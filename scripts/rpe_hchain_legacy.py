@@ -569,6 +569,7 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected, *
     or reanalysis of the saved bound. Retain packet identity across candidates.
     """
     from rpe_hchain_q3 import declared_provider_contract
+    from trottertracks.rpe_q3_evaluation import compatible_provider_contract
     from trottertracks.rpe_pbs_state import read_pbs_state
     inputs = Q3HistoryInputCache() if input_cache is None else input_cache
     def key(r):return r['configuration_id'],tuple(r['N_X']),tuple(r['N_Y'])
@@ -596,7 +597,9 @@ def recovered_summary_records(settings, plan, history, rows, routes, expected, *
                 if (request['method']!=method or request['request_id']!=folder.name or receipt['token'] not in tokens
                         or cid not in packages[receipt['part']] or route['binding']!=plan['binding']
                         or route['target_energy']!=plan['target']):raise ValueError('Imported request is outside the fixed scope')
-                if plan.get('provider_contract') and route.get('provider_contract')!=declared_provider_contract(plan['binding'],plan['provider_contract']):
+                if plan.get('provider_contract') and not compatible_provider_contract(
+                        plan['binding'], route.get('provider_contract'),
+                        declared_provider_contract(plan['binding'], plan['provider_contract'])):
                     raise ValueError('Imported provider contract differs')
                 result=json.loads((folder/'OUTCOME.json').read_bytes(),parse_int=optimizer._outcome_int)
                 process=json.loads((folder/'PROCESS_RETURN.json').read_bytes())

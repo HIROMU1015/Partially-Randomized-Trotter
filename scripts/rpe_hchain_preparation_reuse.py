@@ -19,7 +19,7 @@ from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_completion_acceptance import preparation_result_manifest
 from trottertracks import rpe_hchain_preparation_validation as validation
 from trottertracks.rpe_hchain_mapper import H4_SIGNAL_ADAPTER_FILES
-from trottertracks.rpe_q3_evaluation import validate_prepared_signal
+from trottertracks.rpe_q3_evaluation import compatible_provider_contract, validate_prepared_signal
 from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP_FILE, SIGNAL_ENGINE_FILE
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
@@ -41,6 +41,12 @@ def _positive_end(run):
 
 
 def _matching_packet(packet, plan, *, preparation_additions):
+    if (preparation_additions.get('preparation_validation') == validation.COMMON
+            and packet.get('preparation_validation') == validation.LEGACY):
+        packet = dict(packet, preparation_validation=validation.COMMON)
+    if 'provider_contract' in preparation_additions and compatible_provider_contract(
+            packet.get('binding', {}), packet.get('provider_contract'), plan.get('provider_contract')):
+        packet = dict(packet, provider_contract=plan['provider_contract'])
     fields = [key for key in PLAN_FIELDS if key in packet or key not in preparation_additions]
     return {k: packet[k] for k in fields if k in packet} == {k: plan[k] for k in fields if k in plan}
 

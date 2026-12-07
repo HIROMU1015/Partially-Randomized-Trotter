@@ -8,6 +8,7 @@ import multiprocessing as mp
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -93,6 +94,8 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
         from rpe_hchain_q3 import declared_provider_contract
         contract = declared_provider_contract(plan['binding'], plan['provider_contract'])
         runtime['packages'] = contract['packages']
+        if 'startup_imports' in contract:
+            runtime['imports'] = contract['startup_imports']
         if (stage == 'signal' and (index := contract.get('h4_signal_request_index'))
                 and index not in assets.get('files', {})):
             raise ValueError('The H4 signal request index is missing from the fixed assets')
@@ -448,22 +451,26 @@ def declared_signal(provider, contract, inputs, cell):
     return provider.signal(cell)
 
 
-def validate_signal_leaf(evaluate, system, cell):
+def validate_signal_leaf(evaluate, system, cell, *, legacy=False):
     """Keep a range failure local while other errors still fail the batch."""
     try:
         value = evaluate(cell)
         transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
         return value
-    except FloatingPointError:
-        if system == 'H4':
-            return None
-        raise
-    except ValueError as error:
+    except (ValueError, FloatingPointError) as error:
         reason = str(error)
-        if reason in ('RAW_OUTCOME_RANGE', 'Invalid normalized H8 raw measurement mean',
-                      f'Invalid normalized {system} raw measurement mean'):
-            return None
-        if system == 'H4' and reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic'):
+        normalization_error = reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic')
+        if legacy:
+            if isinstance(error, FloatingPointError):
+                if system == 'H4':
+                    return None
+                raise
+            if reason in ('RAW_OUTCOME_RANGE', 'Invalid normalized H8 raw measurement mean',
+                          f'Invalid normalized {system} raw measurement mean') or (system == 'H4' and normalization_error):
+                return None
+            raise
+        if (normalization_error or reason == 'RAW_OUTCOME_RANGE'
+                or re.fullmatch(r'Invalid normalized H[0-9]+ raw measurement mean', reason)):
             return None
         raise
 
@@ -531,6 +538,13 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     # prefix-scoped startup. Full identity checks and historical providers
     # retain the existing complete startup path and comparisons.
     prefixes = None
+    scoped_prices = (stage in ('compile', 'audit') and validation is not None
+                     and plan['preparation_validation'] == validation.COMMON
+                     and 'methods' in plan['scope'] and 'rank' in plan['binding'])
+    startup_scope = plan['scope']
+    if scoped_prices:
+        prefixes = tuple(sorted({cell['prefix'] for cell, _, _ in selected}))
+        startup_scope = validation.price_startup_scope(startup_scope, plan['binding']['rank'], prefixes)
     signal_mode = None
     policy = None
     startup_engine = None
@@ -546,9 +560,9 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                                                         engine.sparse_action)
         elif not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
             prefixes=tuple(sorted({cell['prefix'] for cell,_,_ in selected}))
-            state=provider.startup(assets,plan['scope'],prefixes=prefixes)
+            state=provider.startup(assets,startup_scope,prefixes=prefixes)
         else:
-            state = provider.startup(assets, plan["scope"])
+            state = provider.startup(assets, startup_scope)
     except StartupMismatch:
         raise
     except Exception as error:
@@ -634,7 +648,10 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                     schedules=counts,**exported)
     if (stage == 'signal' or plan.get('matched_pr_price') is True) and plan.get('adaptive_cases'):
         try:
-            restored_plan['cases'] = transport_module('rpe_hchain_mapper').restore_worker_cases(plan,state,provider)
+            packet = plan
+            if scoped_prices:
+                packet = dict(plan, adaptive_cases=[case for case in plan['adaptive_cases'] if case['prefix'] in prefixes])
+            restored_plan['cases'] = transport_module('rpe_hchain_mapper').restore_worker_cases(packet,state,provider)
         except (ValueError, KeyError, TypeError) as error:
             raise StartupMismatch('adaptive_case', 'verified fixed family and mapper', str(error)) from error
     if stage != "signal":
@@ -668,6 +685,7 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             mismatch('schedule:'+cell['id'], cell, restored.get(cell['id']))
     if check_startup:
         return dict(status='HCHAIN_STARTUP_IDENTITY_PASS',leaf_calls=0, numerical_startup=True)
+    previous_state = getattr(provider, 'STATE', None) if scoped_prices else None
     provider.STATE = state
     owner = plan["owner"]
     cohort = plan.get("price_cohort", "H6_SCOPE_" + owner)
@@ -711,7 +729,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         elif fixed_evaluator is not None:
             evaluate = fixed_evaluator
         if validation is not None:
-            evaluate = partial(validate_signal_leaf, evaluate or provider.signal, plan['scope'].get('system'))
+            evaluate = partial(validate_signal_leaf, evaluate or provider.signal, plan['scope'].get('system'),
+                               legacy=plan['preparation_validation'] == validation.LEGACY)
         values = signal_results(provider, cells, cpus, evaluate=evaluate)
         held = []
         for (_, _, name), value in zip(selected, values, strict=True):
@@ -728,27 +747,33 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     else:
         from contextlib import nullcontext
 
-        for cell, index, name in selected:
-            path = output / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            price_progress('PRICE_MEASUREMENT', name)
-            context = nullcontext()
-            if plan.get('pr_df_price_lowering'):
-                context = transport_module('rpe_hchain_price_lowering').price_context(plan, provider, state, cell)
-            with price_axis_slot(provider, cpus), context as lowering:
-                value = provider.price(cell, index, cohort)
-            price_progress('PRICE_VALIDATION', name)
-            if lowering is not None:
-                value['pr_df_price_lowering'] = lowering
-            receipt = dict(value, owner=owner)
-            if validation is not None:
-                prepared = state.preparations[cell['prefix']]
-                if receipt.get('preparation_hash') != prepared.preparation_hash:
-                    raise ValueError('Scoped price receipt differs from the worker preparation')
-                validation.price_counts(plan, cell, receipt, index)
-            price_progress('PRICE_WRITE', name)
-            provider.write_price(path, receipt)
-            price_progress('PRICE_SAVED', name)
+        try:
+            if scoped_prices and hasattr(provider, 'prepare_price_prefixes'):
+                provider.prepare_price_prefixes(state, prefixes)
+            for cell, index, name in selected:
+                path = output / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                price_progress('PRICE_MEASUREMENT', name)
+                context = nullcontext()
+                if plan.get('pr_df_price_lowering'):
+                    context = transport_module('rpe_hchain_price_lowering').price_context(plan, provider, state, cell)
+                with price_axis_slot(provider, cpus), context as lowering:
+                    value = provider.price(cell, index, cohort)
+                price_progress('PRICE_VALIDATION', name)
+                if lowering is not None:
+                    value['pr_df_price_lowering'] = lowering
+                receipt = dict(value, owner=owner)
+                if validation is not None:
+                    prepared = state.preparations[cell['prefix']]
+                    if receipt.get('preparation_hash') != prepared.preparation_hash:
+                        raise ValueError('Scoped price receipt differs from the worker preparation')
+                    validation.price_counts(plan, cell, receipt, index)
+                price_progress('PRICE_WRITE', name)
+                provider.write_price(path, receipt)
+                price_progress('PRICE_SAVED', name)
+        finally:
+            if scoped_prices:
+                provider.STATE = previous_state
 
 
 def write_startup_failure(output, plan_bytes, stage, field, *, numerical_startup):

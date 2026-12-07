@@ -8,6 +8,7 @@ EXPLORATORY_RAW_RECIPE = 'H4_PR_DF_EXPLORATORY_RAW_V1'
 EXPLORATORY_PF_RECIPE = 'H4_PF_EXPLORATORY_RAW_V1'
 EXPLORATORY_SIGNAL_RECIPES = {'pr_df_signal_recipe': EXPLORATORY_RAW_RECIPE,
                               'pf_signal_recipe': EXPLORATORY_PF_RECIPE}
+FIXED_RAW_TAYLOR_ORDERS = (2, 4, 6)
 M13_RISK = dict(commit='89fcde14f6ac5f4b97be234f9b0822091e7d9ac7',
                 path='src/trottertracks/rpe_deterministic_risk.py',
                 sha256='153f131b76aed35a0043eb60825b89fb62b6fcc616254d56b7a817712a376df3')
@@ -38,6 +39,40 @@ def signal_recipe(contract, method):
         return contract.get('pr_df_signal_recipe')
     if method in ('FULL_PF', 'TRUNCATED_PF'):
         return contract.get('pf_signal_recipe')
+
+
+def archived_provider_contract(binding):
+    """Adapt the two published bindings that predate provider declarations."""
+    identity = binding.get('system'), binding.get('rank')
+    if identity not in (('H6', 19), ('H8', 28)):
+        return None
+    return dict(system=identity[0], rank=identity[1], packages={'qiskit': '1.3.0', 'numpy': '1.26.4'},
+                startup_imports=['matplotlib.pyplot', 'openfermionpyscf'])
+
+
+def provider_taylor_orders(contract):
+    orders = contract.get('pr_df_taylor_orders')
+    if 'pr_df_taylor_orders' in contract:
+        if (not isinstance(orders, list) or not orders or any(type(k) is not int or k < 0 or k % 2 for k in orders)
+                or len(set(orders)) != len(orders)):
+            raise ValueError('Invalid fixed provider Taylor orders')
+        return orders
+    if contract.get('pr_df_signal_recipe') == EXPLORATORY_RAW_RECIPE:
+        return FIXED_RAW_TAYLOR_ORDERS
+    return None
+
+
+def compatible_provider_contract(binding, previous, current):
+    """Compare a fixed declaration with its exact pre-declaration form."""
+    if previous == current:
+        return True
+    if current is None:
+        return False
+    if previous is None:
+        return current == archived_provider_contract(binding)
+    orders = provider_taylor_orders(previous)
+    return ('pr_df_taylor_orders' not in previous and orders is not None
+            and current == dict(previous, pr_df_taylor_orders=list(orders)))
 
 
 def scoped_horizon(M, contract):

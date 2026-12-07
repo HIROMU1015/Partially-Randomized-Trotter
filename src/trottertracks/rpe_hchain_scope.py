@@ -439,6 +439,8 @@ def resolve(config, requested):
                        methods={m: dict(frozen["methods"][m], family="PR" if m == "PR_DF" else "PF") for m in methods},
                        execution_routes={}, search=dict(rule=scaled.RULE, scaled_shots=policy,
                            work_conserving_search=True, max_steps_per_method=max_steps))
+        risk_source = (plan.get('provider_contract') or {}).get('horizon_risk_source')
+        problem['search']['scoped_q3_evaluation'] = {} if risk_source is None else {'horizon_risk_source': risk_source}
         if 'horizons' in frozen:
             problem['search']['native_hchain_horizons'] = True
         spec.update(hchain=settings, methods=methods, max_new_q3_per_method=budgets,

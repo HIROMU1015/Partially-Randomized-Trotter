@@ -784,6 +784,8 @@ Statusの最新観測では、公開時点のsnapshotがmapper追加前で構成
 
 H2・H4・H6・H8は、PLAN作成時に同じ `--search-parameters 設定.json` を受け付ける。共通のPBS入口は `scripts/prepare_hchain_exploratory_profile.py`。H2の単体PLAN生成 `scripts/h2_df/h2_scope_backend.py --scope` とH4の旧幅探索からの生成 `scripts/prepare_h4_scoped_pbs.py` でも同じ設定を使う。初期グリッドや積公式を省略した場合は、元の探索設定を使う。
 候補、各ラウンドの分割、価格の較正点・独立検証点は `rpe_hchain_schedule` で共通に生成する。固定providerは実行時に保存PLANとの照合を行う。既存RUNを再開するときは保存PLANを使う。
+テイラー次数の選択範囲と \(M=13\) の検証は、固定provider・評価器の宣言から決める。固定H6・H8の旧PLANは保存済みの結合情報を共通のprovider宣言に対応付ける。旧価格スクリーニングはPLAN所有者と入力ハッシュが一致する場合に引き継ぎ、準備成果は宣言されたアーカイブと保存ハッシュで照合する。
+新規PLANの準備検証は、既知の数値範囲・正規化異常を候補単位で保留する。価格計測は指定された対象の \(L_D\) に必要な回路部品を準備してから行う。全PLANの同一性を確認する起動検証では全範囲を照合する。
 
 ```json
 {

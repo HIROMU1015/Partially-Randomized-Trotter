@@ -134,8 +134,17 @@ def test_new_profile_defaults_extend_grid_without_inheriting_kappa_limit(system)
     ('H8', dict(methods=dict(PR_DF=dict(formulas=['Yoshida']))), 'Choose distinct product formulas'),
 ])
 def test_invalid_search_choices_fail_before_startup(system, choices, error):
+    contract = {'pr_df_taylor_orders': [2, 4, 6]} if system == 'H4' else None
     with pytest.raises(ValueError, match=error):
-        configure(base_scope(system), choices)
+        configure(base_scope(system), choices, contract=contract)
+
+
+@pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
+def test_taylor_order_domain_is_taken_from_provider_declaration(system):
+    choices = {'methods': {'PR_DF': {'K': 8}}}
+    assert configure(base_scope(system), choices)['methods']['PR_DF']['K'] == 8
+    with pytest.raises(ValueError, match='supports K=2, 4, 6'):
+        configure(base_scope(system), choices, contract={'pr_df_taylor_orders': [2, 4, 6]})
 
 
 @pytest.mark.parametrize('previous_width,cpu_count,initial_width', [(2, 96, 2), (7, 96, 2), (16, 96, 2), (1, 1, 1)])

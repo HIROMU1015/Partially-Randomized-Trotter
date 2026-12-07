@@ -1116,17 +1116,57 @@ def test_range_hold_publishes_valid_neighbors_and_keeps_original(tmp_path, cpus,
     assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test', 'test']
 
 
-def test_h4_pr_numerical_failure_holds_a_round_but_preserves_the_scope_stop():
+@pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
+def test_pr_numerical_failure_holds_a_round_but_preserves_the_scope_stop(system):
     from trottertracks.pr_rpe_signal_provider import NumericalFailure
 
     def evaluate(_):
         raise NumericalFailure(reason, {})
 
     for reason in ('Invalid raw signal normalizer', 'Nonfinite raw signal head diagnostic'):
-        assert hchain.validate_signal_leaf(evaluate, 'H4', {}) is None
+        assert hchain.validate_signal_leaf(evaluate, system, {}) is None
     reason = 'Finite-normalizer scope exhausted'
     with pytest.raises(NumericalFailure, match=reason):
-        hchain.validate_signal_leaf(evaluate, 'H4', {})
+        hchain.validate_signal_leaf(evaluate, system, {})
+
+    def unexpected(_):
+        raise FloatingPointError('Unexpected numerical failure')
+
+    with pytest.raises(FloatingPointError, match='Unexpected numerical failure'):
+        hchain.validate_signal_leaf(unexpected, system, {})
+
+
+@pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
+def test_price_worker_starts_only_targeted_prefixes_and_keeps_full_identity_check(tmp_path, system):
+    from trottertracks import rpe_hchain_schedule as schedule
+    from trottertracks.rpe_hchain_preparation_validation import bind_plan
+
+    prefixes_seen = []
+    binding = dict(system=system, rank=4)
+    scope = dict(system=system, h='1/2', M=2, calibration_max_m=2, price_paths=1,
+                 methods=dict(FULL_PF=dict(formulas=['2nd'], width_over_h=[1]),
+                              PR_DF=dict(prefixes=[1, 2], formulas=['2nd'], width_over_h=[1], kappas=[1])))
+    identities = {str(p): dict(saved=f'old-{p}', scoped=f'new-{p}') for p in (1, 2, 4)}
+
+    def startup(_, active):
+        cases = [schedule.bind_rounds(active, case, binding, lambda_R=1)
+                 for case in schedule.case_rows(active, binding['rank'])]
+        prefixes = {case['prefix'] for case in cases}
+        prefixes_seen.append(prefixes)
+        return SimpleNamespace(cases=cases, binding=binding, target=-1, compiler='fixed',
+                               preparation_sources={p: identities[str(p)] for p in prefixes})
+
+    original = startup(tmp_path, scope)
+    cases = original.cases
+    designs = list(schedule.calibration_design(cases, scope).values())
+    plan = bind_plan(dict(cases=cases, designs=designs, scope=scope, owner='fixture', binding=binding,
+                          target=-1, compiler='fixed', verified_saved_preparations=identities))
+    worker = SimpleNamespace(startup=startup, calibration_design=schedule.calibration_design)
+    target = next(cell for d in designs for cell in d['anchors'] if cell['prefix'] == 1)
+    result = hchain.run(plan, 'compile', [(target['id'], 0)], tmp_path, tmp_path, worker, check_startup=True)
+    assert result['status'] == 'HCHAIN_STARTUP_IDENTITY_PASS' and prefixes_seen[-1] == {1}
+    result = hchain.run(plan, None, None, tmp_path, tmp_path, worker, check_startup=True, check_full_startup=True)
+    assert result['status'] == 'HCHAIN_STARTUP_IDENTITY_PASS' and prefixes_seen[-1] == {1, 2, 4}
 
 
 def test_dead_pool_child_preserves_earlier_verified_signal(tmp_path):

@@ -1073,15 +1073,15 @@ def price_screen(provider, plan, run, settings, *, full_plan=None):
 
     if selected(plan):
         raise ValueError('The legacy price screen cannot use the scoped PR-DF lowering')
-    if plan.get("scope", {}).get("system") == "H6" and settings.get("legacy") and full_plan is not None:
-        # Preserve the already accepted H6 screening, rather than fitting a new
-        # model or introducing additional exclusions on a partition boundary.
+    if settings.get("legacy") and full_plan is not None:
+        # Use the previous decision only when it belongs to the same PLAN.
         path = Path(settings["legacy"]["directory"]) / "PURE_RTE_COST_SCREEN.json"
         if path.is_file():
             from types import SimpleNamespace
             record = json.loads(path.read_bytes())
-            if record["scope_owner"] != full_plan["owner"] or record["input_sha256"] != full_plan["pure_rte_screen_sha256"]:
-                raise ValueError("H6 saved price screening belongs to another plan")
+            expected = full_plan.get('pure_rte_screen_sha256')
+            if not expected or record['scope_owner'] != full_plan['owner'] or record['input_sha256'] != expected:
+                raise ValueError('Saved price screening belongs to another plan')
             ids = {case["id"] for case in plan["cases"]}
             excluded = ids.intersection(record["excluded"])
             retained = provider.select_cases(plan,[case for case in plan["cases"] if case["id"] not in excluded])

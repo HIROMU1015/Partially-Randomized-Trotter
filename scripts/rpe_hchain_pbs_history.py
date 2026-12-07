@@ -21,6 +21,7 @@ from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
 from trottertracks.rpe_hchain_preparation_validation import compatible_fixed_plan
+from trottertracks.rpe_q3_evaluation import compatible_provider_contract
 from trottertracks.rpe_q3_coordinator import verified_staged_result, _same_artifact
 from trottertracks.rpe_q3_store import digest
 
@@ -949,8 +950,9 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
             owner = installed[cid]['scope_owner'] if cid in installed else plan['owner']
             if (route['binding'] != plan['binding'] or route['scope_owner'] != owner
                     or route['target_energy'] != plan['target']
-                    or (plan.get('provider_contract') and route.get('provider_contract') !=
-                        declared_provider_contract(plan['binding'],plan['provider_contract']))):
+                    or (plan.get('provider_contract') and not compatible_provider_contract(
+                        plan['binding'], route.get('provider_contract'),
+                        declared_provider_contract(plan['binding'], plan['provider_contract'])))):
                 raise ValueError('Previous PBS Q3 route differs from fixed scope')
             if cid in installed:
                 if not same_prepared_inputs(cid, installed[cid], route):

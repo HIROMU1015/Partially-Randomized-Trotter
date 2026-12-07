@@ -107,6 +107,7 @@ def declared_provider_contract(binding, contract):
     required={'system','rank','packages'}
     optional={'openblas_coretype','provider_directory','entry_module','worker_module','priority_function',
               'startup_source_files','startup_asset_files','signal_phase_cache_policy','saved_preparation_export','startup_prefixes',
+              'startup_imports', 'pr_df_taylor_orders',
               *EVALUATION.EXPLORATORY_SIGNAL_RECIPES, 'h4_signal_request_index', 'h4_scoped_pr_df_requests',
               'horizon_risk_source'}
     if not isinstance(contract,dict) or not required<=contract.keys() or set(contract)-required-optional:
@@ -134,6 +135,11 @@ def declared_provider_contract(binding, contract):
                   or '..' in PurePosixPath(path).parts for path in paths):
                 raise ValueError('Invalid provider startup path')
         if key=='startup_prefixes' and type(value) is not bool:raise ValueError('Invalid prefix-scoped startup declaration')
+        if key == 'startup_imports' and (not isinstance(value, list) or not value or any(
+                not isinstance(name, str) or not all(part.isidentifier() for part in name.split('.')) for name in value)):
+            raise ValueError('Invalid fixed provider startup imports')
+        if key == 'pr_df_taylor_orders':
+            EVALUATION.provider_taylor_orders(contract)
         if key in EVALUATION.EXPLORATORY_SIGNAL_RECIPES:
             if binding['system'] != 'H4' or value != EVALUATION.EXPLORATORY_SIGNAL_RECIPES[key]:
                 raise ValueError('Unsupported scoped H4 signal recipe')
@@ -156,8 +162,9 @@ def declared_provider_contract(binding, contract):
 
 
 def supported_binding(binding,contract=None):
-    if contract is not None:return declared_provider_contract(binding,contract) is not None
-    return (binding.get('system'),binding.get('rank')) in (('H6',19),('H8',28))
+    if contract is None:
+        contract = EVALUATION.archived_provider_contract(binding)
+    return declared_provider_contract(binding, contract) is not None
 
 
 def prepared_route(entry, price_path, *, owner, target, binding, interpreter, view=None, provider_contract=None):

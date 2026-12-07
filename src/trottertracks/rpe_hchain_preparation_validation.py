@@ -5,7 +5,8 @@ from pathlib import PurePosixPath
 import re
 
 
-COMMON = 'HCHAIN_PREPARATION_VALIDATION_V1'
+LEGACY = 'HCHAIN_PREPARATION_VALIDATION_V1'
+COMMON = 'HCHAIN_PREPARATION_VALIDATION_V2'
 SIGNAL_RANGE_HOLD = 'HCHAIN_SIGNAL_RANGE_HOLD.json'
 
 
@@ -47,13 +48,30 @@ def saved_preparation_archive(plan):
     saved = plan.get('verified_saved_preparations') or {}
     identities = saved and all(isinstance(v, dict) and 'saved' in v for v in saved.values())
     if archive is None:
-        if not identities or plan['scope']['system'] != 'H8':
+        # The original export used paired saved/scoped identities without an
+        # explicit provider declaration. New providers identify the archive.
+        if not identities or plan.get('provider_contract') is not None:
             return None
         archive = legacy_saved_preparation_export()
     if not identities:
         raise ValueError('Declared saved preparation export requires fixed hashes')
     validate_saved_preparation_export(archive)
     return dict(archive, hashes={str(prefix): value['saved'] for prefix, value in saved.items()})
+
+
+def price_startup_scope(scope, rank, prefixes):
+    """Use only the requested circuit prefixes with the same fixed schedules."""
+    methods = {}
+    for method, rule in scope['methods'].items():
+        if method == 'FULL_PF':
+            if rank in prefixes:
+                methods[method] = rule
+            continue
+        domain = rule['prefixes']
+        wanted = [p for p in (range(rank) if domain == 'all' else domain) if p in prefixes]
+        if wanted:
+            methods[method] = dict(rule, prefixes=wanted)
+    return dict(scope, methods=methods)
 
 
 def declared_preparation_openblas_core(plan, selected, archive):
@@ -74,11 +92,10 @@ def declared_preparation_openblas_core(plan, selected, archive):
 
 def legacy_preparation_declarations(plan):
     """Fields a fixed H6/H8 PLAN can add without changing its effective settings."""
-    if plan['scope']['system'] not in ('H6', 'H8'):
-        return {}
     declarations = {}
     contract = plan.get('provider_contract') or {}
-    if 'signal_phase_cache_policy' not in plan and 'signal_phase_cache_policy' not in contract:
+    if (plan['scope']['system'] in ('H6', 'H8') and 'signal_phase_cache_policy' not in plan
+            and 'signal_phase_cache_policy' not in contract):
         declarations['signal_phase_cache_policy'] = legacy_signal_phase_cache_policy(plan)
     if 'saved_preparation_export' not in plan and declared_saved_preparation_export(plan) is None:
         if archive := saved_preparation_archive(plan):
@@ -88,13 +105,13 @@ def legacy_preparation_declarations(plan):
 
 def enabled(plan):
     value = plan.get('preparation_validation')
-    if value not in (None, COMMON):
+    if value not in (None, LEGACY, COMMON):
         raise ValueError('Unknown H-chain preparation validation')
-    return value == COMMON
+    return value is not None
 
 
 def bind_plan(plan):
-    if enabled(plan):
+    if enabled(plan) and plan['preparation_validation'] == COMMON:
         return plan
     # Scientific inputs, sampling and result ownership are unchanged.
     return dict(plan, preparation_validation=COMMON)
@@ -103,6 +120,7 @@ def bind_plan(plan):
 def fixed_preparation_additions(previous, current, current_plan):
     """Identify a verified upgrade limited to validation and existing defaults."""
     from .rpe_hchain_scope import fixed_plan
+    from .rpe_q3_evaluation import compatible_provider_contract
 
     if previous['plan']['sha256'] == current['plan']['sha256']:
         return {}
@@ -113,8 +131,14 @@ def fixed_preparation_additions(previous, current, current_plan):
     if any(json.dumps(current_plan[key], sort_keys=True) != json.dumps(value, sort_keys=True)
            for key, value in additions.items()):
         return {}
-    if common_validation and 'preparation_validation' not in original:
-        additions['preparation_validation'] = COMMON
+    if common_validation and original.get('preparation_validation') != current_plan['preparation_validation']:
+        if original.get('preparation_validation') == COMMON:
+            return {}
+        additions['preparation_validation'] = current_plan['preparation_validation']
+    old_contract, new_contract = original.get('provider_contract'), current_plan.get('provider_contract')
+    if new_contract is not None and old_contract != new_contract and compatible_provider_contract(
+            original.get('binding', {}), old_contract, new_contract):
+        additions['provider_contract'] = new_contract
     return additions if dict(original, **additions) == current_plan else {}
 
 

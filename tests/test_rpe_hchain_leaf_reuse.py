@@ -234,7 +234,7 @@ def test_existing_preparation_defaults_preserve_accepted_leaves(tmp_path, system
         assert not (run/name).exists()
 
 
-@pytest.mark.parametrize('upgrade', ['validation', 'defaults', 'legacy_defaults', 'both'])
+@pytest.mark.parametrize('upgrade', ['validation', 'defaults', 'legacy_defaults', 'both', 'provider_contract'])
 def test_preparation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, monkeypatch, upgrade):
     import rpe_hchain_pbs_history as history
     from trottertracks.rpe_hchain_preparation_validation import bind_plan
@@ -243,6 +243,8 @@ def test_preparation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, 
     predecessor.mkdir()
     original = dict(owner='fixed-owner', target=-1, binding={'system':'H8'}, scope={'system':'H8'},
                     cases=[{'method':'PR_DF','id':'recorded'}])
+    if upgrade == 'provider_contract':
+        original['binding']['rank'] = 28
     if upgrade == 'defaults':
         original = bind_plan(original)
     if upgrade != 'validation':
@@ -262,6 +264,10 @@ def test_preparation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, 
     plan = original if upgrade == 'legacy_defaults' else bind_plan(original)
     if upgrade != 'validation':
         plan = dict(plan, **legacy_preparation_declarations(plan))
+    if upgrade == 'provider_contract':
+        from trottertracks.rpe_q3_evaluation import archived_provider_contract
+
+        plan['provider_contract'] = archived_provider_contract(plan['binding'])
     settings = dict(old, plan=fixed(tmp_path/'PLAN.json', plan), pbs_q3_predecessors=[{}])
     sources = list(history.predecessors(settings, plan, None))
     assert len(sources) == 1 and read_checkpoints == [old['plan']['sha256']]

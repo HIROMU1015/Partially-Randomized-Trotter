@@ -1536,14 +1536,22 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
 def horizon_candidates(candidates, problem, policy, executor=None, catalog=None):
     """Keep base identities for archival reuse and bind shorter views to their owners."""
+    from .rpe_q3_evaluation import M13_RISK, scoped_horizon
+
     by_id = {r['configuration_id']: r for r in (catalog or {}).get('candidates', [])}
     exploratory = problem.get('search', {}).get('exploratory_cost') is True
     native_horizons = problem.get('search', {}).get('native_hchain_horizons') is True
+    scoped_contract = problem.get('search', {}).get('scoped_q3_evaluation')
+    legacy_scalar_scope = scoped_contract is None and problem.get('problem', {}).get('system') == 'H4'
     sources = {(c['method'], c.get('source_configuration_id') or c.get('configuration_id'),
                 c.get('M', problem['rpe']['M'])) for c in candidates if c.get('configuration_id')}
     result, added_routes = [], []
     def unsupported(method, M, route):
-        if problem.get('problem', {}).get('system') != 'H4' or (route or {}).get('kind') == 'artificial':
+        if (route or {}).get('kind') == 'artificial':
+            return False
+        if scoped_contract is not None:
+            return not scoped_horizon(M, scoped_contract)
+        if not legacy_scalar_scope:
             return False
         from run_rpe_optimizer_q3_job import M13_ROUTES
         return M > 13 or (M == 13 and not any(name == method for name, _ in M13_ROUTES))
@@ -1564,14 +1572,12 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
         if c.get('kappa_value') is None and isinstance(kappa, str):
             c['kappa_value'] = kappa
         base_route = executor.route(original_id) if executor is not None and original_id and c['ready'] else None
-        if problem.get('problem', {}).get('system') == 'H4' and original_M > 12:
-            from .rpe_q3_evaluation import M13_RISK, scoped_horizon
-
+        if (scoped_contract is not None or legacy_scalar_scope) and original_M > 12:
             fixed = (base_route or {}).get('horizon_risk_source')
             parent = (base_route or {}).get('horizon_parent')
             scoped = ((base_route or {}).get('kind') == 'hchain_scoped_q3' and fixed == M13_RISK
                       and scoped_horizon(original_M, base_route.get('provider_contract') or {}))
-            if not (original_M == 13 and fixed and (scoped or parent and c.get('source_configuration_id'))
+            if not (original_M == 13 and fixed and (scoped or legacy_scalar_scope and parent and c.get('source_configuration_id'))
                     and (exploratory or len(c.get('prices') or ()) == 28)):
                 c['execution_needs'] = list(dict.fromkeys([*c.get('execution_needs', []),
                     'OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN']))
@@ -1623,7 +1629,7 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
                 item.update(ready=False, prices=None, price_status='HORIZON_INPUTS_MISSING',
                             required_rounds=extension if c['ready'] else list(range(M + 1)),
                             needs=list(dict.fromkeys(item['needs'] + ['SIGNAL_AND_PRICE_FOR_HORIZON'])))
-                if problem.get('problem', {}).get('system') == 'H4' and M > 12:
+                if (scoped_contract is not None or legacy_scalar_scope) and M > 12:
                     item['execution_needs'].append('OUTSIDE_VALIDATED_R3_SCALAR_EQUIVALENCE_DOMAIN')
                 item['horizon_preparation'] = dict(source_M=original_M, base_inputs_ready=c['ready'],
                     base_preparation_needs=list(c['needs']), extension_rounds=extension,

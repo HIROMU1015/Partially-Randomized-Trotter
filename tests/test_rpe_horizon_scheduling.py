@@ -74,6 +74,22 @@ def test_single_horizon_does_not_tag_q3_proposals():
     assert "balance_horizon_q3" not in requested[0]
 
 
+@pytest.mark.parametrize('system', ['H4', 'H6', 'H8'])
+def test_scoped_horizon_eligibility_uses_the_fixed_evaluator_declaration(system):
+    from trottertracks.rpe_q3_evaluation import M13_RISK
+
+    candidate = dict(configuration_id='input', name='input', method='FULL_PF', M=13, ready=True, key={}, needs=[])
+    problem = dict(problem=dict(system=system), rpe=dict(M=13), search=dict(scoped_q3_evaluation={}))
+    absent, = shots.horizon_candidates([candidate], problem, {'M': [13]})
+    assert absent['unsupported_horizon'] and not absent['ready']
+
+    contract = dict(horizon_risk_source=M13_RISK)
+    problem['search'].update(scoped_q3_evaluation=contract, exploratory_cost=True)
+    route = dict(kind='hchain_scoped_q3', provider_contract=contract, horizon_risk_source=M13_RISK)
+    supported, = shots.horizon_candidates([candidate], problem, {'M': [13]}, SimpleNamespace(route=lambda _: route))
+    assert supported['ready'] and not supported.get('execution_needs')
+
+
 @pytest.mark.parametrize('preparation_arrives', [True, False])
 def test_small_points_gate_selection_and_readiness_lookahead(preparation_arrives):
     tau = Fraction(shots.EPSILON)**2

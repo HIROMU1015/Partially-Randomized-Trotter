@@ -5,7 +5,7 @@ from math import ceil
 
 from . import rpe_scaled_shots as scaled
 from .rpe_kappa_schedule import _frac
-from .rpe_q3_evaluation import scoped_horizon
+from .rpe_q3_evaluation import provider_taylor_orders, scoped_horizon
 
 
 FORMULAS = ('2nd', '4th', '4th(m5_best)')
@@ -75,9 +75,13 @@ def configure(scope, choices, *, contract=None):
             if (not orders or any(type(k) is not int or k < 0 or k % 2 for k in orders)
                     or len(set(orders)) != len(orders)):
                 raise ValueError('PR-DF K must be a nonnegative even integer or a list of distinct such integers')
-            if scope['system'] == 'H4' and any(k not in (2, 4, 6) for k in orders):
-                raise ValueError('The H4 scoped PR-DF provider supports K=2, 4, 6')
         result['methods'][method].update(deepcopy(values))
+
+    available = provider_taylor_orders(contract or {})
+    if available is not None and (pr := result['methods'].get('PR_DF')) is not None:
+        orders = pr.get('K', 2)
+        if any(k not in available for k in (orders if isinstance(orders, list) else [orders])):
+            raise ValueError(f'The fixed PR-DF provider supports K={", ".join(map(str, available))}')
 
     shots = result['scaled_shots']
     if 'adaptive_boundaries' in shots:

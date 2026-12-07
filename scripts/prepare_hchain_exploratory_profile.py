@@ -25,6 +25,7 @@ from trottertracks.rpe_hchain_search_parameters import MAX_STEP, configure
 from trottertracks.rpe_hchain_signal import (DEFAULT_SIGNAL_BACKEND, EARLY_SIGNAL_STARTUP, SIGNAL_MODES,
                                              declared_signal_backend, fixed_raw_signal)
 from trottertracks.rpe_kappa_schedule import _frac
+from trottertracks.rpe_q3_evaluation import archived_provider_contract
 from trottertracks.rpe_pbs_offline import uses_fixed_h68_provider
 from trottertracks.rpe_schedule_search import scoped_coarse_priorities
 
@@ -96,6 +97,11 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     fixed_h68 = uses_fixed_h68_provider(original, system)
     if fixed_h68:
         plan = dict(plan, **legacy_preparation_declarations(plan))
+        if 'provider_contract' not in plan:
+            contract = archived_provider_contract(plan['binding'])
+            if contract is None:
+                raise ValueError('Fixed provider binding has no archived contract')
+            plan['provider_contract'] = contract
     primitives = original.get('provider_directory', 'scripts/h6_fixed_run') + '/h8_scope_backend.py'
     if ('signal_backend' in plan or early_signal or fixed_raw_signal(plan) or primitives in original['provider_source']['files']
             or signal_mode is not None or spectral_tail is not None):

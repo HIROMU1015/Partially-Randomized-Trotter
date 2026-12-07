@@ -20,6 +20,7 @@ from trottertracks import pr_df_descriptor_extension as descriptor
 from trottertracks.rpe_h4_raw_inputs import H4_B0I_SCALAR_SOURCE, prefix_configuration
 from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ, controlled_zz, exploratory_plan as priced_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan
+from trottertracks.rpe_q3_evaluation import FIXED_RAW_TAYLOR_ORDERS
 
 WORKER_DIR = 'scripts/h2_df'
 PACKAGES = {'numpy': '1.26.4', 'qiskit': '1.3.0'}
@@ -118,6 +119,7 @@ def scoped_plan(assets, scope, provider_files):
     contract = dict(system='H4', rank=state.binding['rank'], packages=PACKAGES,
                     provider_directory=WORKER_DIR, worker_module='h4_scope_worker',
                     entry_module='h4_scope_worker', priority_function='preparation_priority',
+                    pr_df_taylor_orders=list(FIXED_RAW_TAYLOR_ORDERS),
                     startup_source_files=sorted(provider_files),
                     startup_asset_files=sorted(asset_files()))
     owner = digest(dict(scope=scope, binding=state.binding, contract=contract, source=provider_files))
@@ -132,31 +134,39 @@ def scoped_plan(assets, scope, provider_files):
     return bind_plan(priced_plan(plan)), index
 
 
-def price(cell, index, cohort):
+def prepare_price_prefixes(state, prefixes):
+    missing = [prefix for prefix in prefixes if prefix not in state.preparations]
+    if not missing:
+        return
     from h46_long_time_native import sample_requests
     from h46_new2_native import prepare
     from trotterlib import h46_m5_plan as core
     from h2_scope_backend import use_archived_fingerprint
     from trottertracks import baseline_signal_numerics as pf
-    from run_pr_df_candidate_prices import require_tail_lambda
+    from h2_df.h2_df_circuits import CircuitPieces
 
     use_archived_fingerprint()
-    from h2_df import h2_df_circuits as circuits
-
-    state = STATE
-    prefix, method = cell['prefix'], cell['method']
     if not state.preparations:
         saved, _, _ = pf.load_shared_h4(ROOT, state.binding, path_for=lambda path: state.assets / Path(path).name)
         state.ham = saved.ham
         state.helpers = dict(core=core, sample_requests=sample_requests)
-    if prefix not in state.preparations:
+    for prefix in missing:
         prep = prepare(state.ham, prefix)
         if (prep.ld != prefix or prep.hamiltonian_hash != state.binding['hamiltonian']
                 or tuple(prep.deterministic_fragment_indices) != tuple(range(prefix))
                 or tuple(prep.randomized_block_indices) != tuple(range(prefix, state.binding['rank']))):
             raise ValueError('Native H4 prefix differs from the saved DF order')
         state.preparations[prefix] = prep
-        state.pieces[prefix] = circuits.CircuitPieces(prep)
+        state.pieces[prefix] = CircuitPieces(prep)
+
+
+def price(cell, index, cohort):
+    from h2_df import h2_df_circuits as circuits
+    from run_pr_df_candidate_prices import require_tail_lambda
+
+    state = STATE
+    prefix, method = cell['prefix'], cell['method']
+    prepare_price_prefixes(state, (prefix,))
     prep = state.preparations[prefix]
     tail = 0.0
     lowering = nullcontext()

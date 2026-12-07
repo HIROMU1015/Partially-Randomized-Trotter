@@ -20,6 +20,7 @@ from trottertracks import baseline_signal_numerics as pf, rpe_hchain_scope, rpe_
 from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_search_parameters import configure
+from trottertracks.rpe_q3_evaluation import FIXED_RAW_TAYLOR_ORDERS
 from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
 from trottertracks.rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA, scoped_coarse_priorities
 
@@ -134,7 +135,8 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=ROOT).strip()
     source = source_manifest(commit, source_files())
     scope = configure(scoped_parameters(prior, price_paths, calibration_max_m),
-                      {} if search_parameters is None else search_parameters)
+                      {} if search_parameters is None else search_parameters,
+                      contract={'pr_df_taylor_orders': list(FIXED_RAW_TAYLOR_ORDERS)})
     plan, signals = provider.scoped_plan(assets, scope, source['files'])
     plan['exploration_priority'] = scoped_coarse_priorities(plan['cases'])
     plan['signal_backend'] = dict(DEFAULT_SIGNAL_BACKEND)
