@@ -13,7 +13,7 @@ from trottertracks import rpe_pbs_offline as P
 from trottertracks import rpe_optimizer_concurrent as O
 from trottertracks import rpe_worker_storage as S
 from trottertracks import pr_candidate_completion as C
-from trottertracks.rpe_preparation_worker import select_preparation_profile, preparation_profile_core
+from trottertracks.rpe_preparation_worker import digest, select_preparation_profile, preparation_profile_core
 import run_rpe_pbs_storage_worker as W
 
 
@@ -71,19 +71,51 @@ def test_h8_parallel_compile_profile_and_handoff_are_exact(system):
     problem,spec,old=h8_profiles()
     problem['problem']['system']=system
     new=deepcopy(old)
-    P.h8_parallel_compile_profile(problem,spec,new)
+    P.parallel_hchain_compile_profile(problem,spec,new)
     assert [r['profile']['task_cpu_count'] for r in new['preparation_profiles']]==[1,2,1]
     migrated=deepcopy(old)
-    P.migrate_h8_parallel_compile_profile(migrated,new)
+    P.migrate_parallel_hchain_compile_profile(migrated, new, source=P._parallel_compile_source(problem, spec))
     assert migrated==new and old['preparation_profiles'][1]['profile']['task_cpu_count']==1
     for bad_problem,bad_spec in (({'problem':{'system':'H4'}},spec),(problem,{'hchain':{'provider_source':{'commit':'other'}}})):
-        copy=deepcopy(old);P.h8_parallel_compile_profile(bad_problem,bad_spec,copy)
+        copy=deepcopy(old);P.parallel_hchain_compile_profile(bad_problem,bad_spec,copy)
         assert copy==old
+
+
+@pytest.mark.parametrize('system', ['H2', 'H4'])
+def test_new_scoped_compile_uses_two_cpus_and_migrates_only_matching_profiles(system):
+    problem, spec, old = h8_profiles()
+    problem['problem']['system'] = system
+    source = 'a'*40
+    spec['hchain'].update(provider_source=dict(commit=source), provider_directory='scripts/h2_df',
+                          parallel_price_axes=True)
+    for rule in old['preparation_profiles']:
+        rule['source_commit'] = source
+
+    new = deepcopy(old)
+    P.parallel_hchain_compile_profile(problem, spec, new)
+    assert [r['profile']['task_cpu_count'] for r in new['preparation_profiles']] == [1, 2, 1]
+    migrated = deepcopy(old)
+    P.migrate_parallel_hchain_compile_profile(migrated, new, source=source)
+    assert migrated == new
+    unsupported = deepcopy(old)
+    P.parallel_hchain_compile_profile(problem, {'hchain': dict(spec['hchain'], parallel_price_axes=False)}, unsupported)
+    assert unsupported == old
+
+    request = dict(preparation=dict(provider='HCHAIN_SCOPED', stage='compile', source=dict(commit=source)))
+    previous = preparation_profile_core(select_preparation_profile(old, {'request': request}))
+    assignment = dict(request=request, attempt_id='owned', host_execution_profile=previous,
+                      host_execution_profile_sha256=digest(previous))
+    assert select_preparation_profile(new, assignment)['task_cpu_count'] == 1
+    executor = object.__new__(O.DistributedExecutor)
+    executor._independent_local_host = lambda host: host == 'local'
+    executor._configured_preparation_profile = lambda _: new
+    saved = dict(execution_profiles={'local': previous}, eligible_host_ids=['local'])
+    assert executor._parallel_compile_readiness_update(request, saved)['eligible_host_ids'] == []
 
 
 def test_h8_parallel_compile_rechecks_only_unowned_previous_cpu_proof():
     problem,spec,old=h8_profiles()
-    new=deepcopy(old);P.h8_parallel_compile_profile(problem,spec,new)
+    new=deepcopy(old);P.parallel_hchain_compile_profile(problem,spec,new)
     request=dict(route={'kind':'preparation'},preparation=dict(provider='HCHAIN_SCOPED',
         stage='compile',source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
     previous=preparation_profile_core(select_preparation_profile(old,{'request':request}))
@@ -223,9 +255,8 @@ def test_restarted_parallel_compile_keeps_the_pending_reservation(tmp_path):
 
 
 def test_h8_owned_serial_compile_replays_exact_bound_profile():
-    from trottertracks.rpe_preparation_worker import digest
     problem,spec,old=h8_profiles()
-    new=deepcopy(old);P.h8_parallel_compile_profile(problem,spec,new)
+    new=deepcopy(old);P.parallel_hchain_compile_profile(problem,spec,new)
     request=dict(preparation=dict(provider='HCHAIN_SCOPED',stage='compile',
         source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
     previous=preparation_profile_core(select_preparation_profile(old,{'request':request}))
@@ -277,7 +308,7 @@ def test_invalid_shared_history_clock_does_not_override_hard_storage_hold():
 
 def test_h8_unreserved_stale_serial_readiness_is_invalidated_before_reservation():
     problem,spec,old=h8_profiles()
-    new=deepcopy(old);P.h8_parallel_compile_profile(problem,spec,new)
+    new=deepcopy(old);P.parallel_hchain_compile_profile(problem,spec,new)
     request=dict(route={'kind':'preparation'},preparation=dict(provider='HCHAIN_SCOPED',stage='compile',
         source={'commit':P._H8_PARALLEL_PRICE_SOURCE}))
     previous=preparation_profile_core(select_preparation_profile(old,{'request':request}))

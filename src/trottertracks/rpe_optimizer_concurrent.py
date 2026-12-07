@@ -4638,13 +4638,11 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._eligibility_for(request,job,blocking=False,previous=saved,queued=True)
 
     def _parallel_compile_readiness_update(self,request,saved):
-        """Invalidate only the old one-CPU proof of the fixed H6/H8 compile."""
-        from .rpe_pbs_offline import _H8_PARALLEL_PRICE_SOURCE
+        """Refresh a scoped compile proof when only its CPU reservation changed."""
         from .rpe_preparation_worker import select_preparation_profile,preparation_profile_core
         preparation=request.get('preparation') or {}
         if (not self._independent_local_host('local')
-                or preparation.get('provider')!='HCHAIN_SCOPED' or preparation.get('stage')!='compile'
-                or (preparation.get('source') or {}).get('commit')!=_H8_PARALLEL_PRICE_SOURCE):
+                or preparation.get('provider')!='HCHAIN_SCOPED' or preparation.get('stage')!='compile'):
             return None
         previous=(saved.get('execution_profiles') or {}).get('local')
         if not previous or previous.get('task_cpu_count')!=1:return None

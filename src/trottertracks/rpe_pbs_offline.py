@@ -1126,28 +1126,41 @@ def uses_fixed_h68_provider(settings, system):
             and (settings.get('provider_source') or {}).get('commit') == FIXED_H68_PROVIDER)
 
 
-def h8_parallel_compile_profile(problem, spec, selected):
-    if not uses_fixed_h68_provider(spec.get('hchain') or {}, problem.get('problem', {}).get('system')):
-        return
-    if (selected.get('slot_policy') or {}).get('resource_limits',{}).get('cpu_count',0)<2:
-        return
-    for rule in selected.get('preparation_profiles',()):
-        if (rule.get('provider')=='HCHAIN_SCOPED' and rule.get('stage')=='compile'
-                and rule.get('source_commit')==FIXED_H68_PROVIDER
-                and rule.get('profile',{}).get('task_cpu_count')==1):
-            rule['profile']['task_cpu_count']=2
+def _parallel_compile_source(problem, spec):
+    settings = spec.get('hchain') or {}
+    system = problem.get('problem', {}).get('system')
+    if uses_fixed_h68_provider(settings, system):
+        # Retain the existing H6/H8 profile upgrade on old RUNs.
+        return FIXED_H68_PROVIDER
+    if (system in ('H2', 'H4') and settings.get('parallel_price_axes') is True
+            and settings.get('provider_directory') == 'scripts/h2_df'):
+        return (settings.get('provider_source') or {}).get('commit')
+    return None
 
 
-def migrate_h8_parallel_compile_profile(old, new):
+def _parallel_compile_rule(rule, source):
+    return (rule.get('provider') == 'HCHAIN_SCOPED' and rule.get('stage') == 'compile'
+            and rule.get('source_commit') in (None, source)
+            and (source != FIXED_H68_PROVIDER or rule.get('source_commit') == source)
+            and rule.get('profile', {}).get('task_cpu_count') == 1)
+
+
+def parallel_hchain_compile_profile(problem, spec, selected):
+    source = _parallel_compile_source(problem, spec)
+    if not source or (selected.get('slot_policy') or {}).get('resource_limits', {}).get('cpu_count', 0) < 2:
+        return
+    for rule in selected.get('preparation_profiles', ()):
+        if _parallel_compile_rule(rule, source):
+            rule['profile']['task_cpu_count'] = 2
+
+
+def migrate_parallel_hchain_compile_profile(old, new, *, source):
     # The ordinary handoff equality check still validates all other fields.
-    for a,b in zip(old.get('preparation_profiles',()),new.get('preparation_profiles',())):
-        if (a.get('provider')==b.get('provider')=='HCHAIN_SCOPED'
-                and a.get('stage')==b.get('stage')=='compile'
-                and a.get('source_commit')==b.get('source_commit')==FIXED_H68_PROVIDER
-                and a.get('profile',{}).get('task_cpu_count')==1
-                and b.get('profile',{}).get('task_cpu_count')==2
-                and dict(a['profile'],task_cpu_count=2)==b['profile']):
-            a['profile']['task_cpu_count']=2
+    if not source:
+        return
+    for a, b in zip(old.get('preparation_profiles', ()), new.get('preparation_profiles', ())):
+        if _parallel_compile_rule(a, source) and dict(a, profile=dict(a['profile'], task_cpu_count=2)) == b:
+            a['profile']['task_cpu_count'] = 2
 
 
 def fixed_h68_storage_bridge(update):
@@ -1224,7 +1237,7 @@ def part_documents(plan, part, profile, path):
             worker_script = common_root/'scripts/run_rpe_q3_worker.py'
             restore_h4_large_shot_pf_adapter(problem,spec,selected)
             if (profile.get('pbs') or {}).get('library_threads',1)==1:
-                h8_parallel_compile_profile(problem,spec,selected)
+                parallel_hchain_compile_profile(problem, spec, selected)
             if uses_fixed_h68_provider(spec.get('hchain') or {}, problem.get('problem', {}).get('system')):
                 # The executor drains its own tasks. A previous owner is
                 # reconciled by the keeper and the fixed queue on resume.
@@ -2460,7 +2473,8 @@ class OfflineSearch:
                         migrate_shared_cache_fields(old_profile,new_profile)
                         if common_controller_root(self.plan,self.profile):
                             migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
-                            migrate_h8_parallel_compile_profile(old_profile,new_profile)
+                            migrate_parallel_hchain_compile_profile(old_profile, new_profile,
+                                source=_parallel_compile_source(problem, spec))
                             if new_profile.get('parallel_hchain_readiness') is True:
                                 old_profile['parallel_hchain_readiness'] = True
                         memory = (new_profile.get('slot_policy') or {}).get('q3_trial_memory_bytes')

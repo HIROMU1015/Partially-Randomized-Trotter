@@ -133,18 +133,19 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     validate = ('preparation_validation' in plan
                 and transport_module('rpe_hchain_preparation_validation').enabled(plan))
     shared_signal = stage == 'signal' and 'signal_backend' in plan
-    early_signal = False
+    signal_policy = {}
     if shared_signal:
         engine = transport_module('rpe_hchain_signal')
-        early_signal = 'startup' in engine.declared_signal_backend(plan, source)
-        if early_signal:
+        signal_policy = engine.declared_signal_backend(plan, source)
+        if 'startup' in signal_policy:
             engine.signal_snapshot_file(plan, assets)
-        if engine.uses_fixed_signal_primitives(plan):
+        if engine.uses_fixed_signal_primitives(plan) or signal_policy.get('shared_primitives'):
             runtime.setdefault('imports', []).append('scipy.sparse.linalg')
     if mapper or price or h4_raw or lowering or validate or shared_signal:
         request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
             Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering,
-            validate=validate, signal_backend=shared_signal, early_signal=early_signal))
+            validate=validate, signal_backend=shared_signal, early_signal='startup' in signal_policy,
+            shared_signal_primitives=signal_policy.get('shared_primitives', False)))
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     if archive:
@@ -723,6 +724,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             if inputs is not None:
                 fixed_evaluator = partial(declared_signal, provider, contract, inputs)
         if signal_mode is not None:
+            if policy.get('shared_primitives') and (signal_mode == 'state_vector' or policy['spectral_tail']):
+                signal_primitives = transport_module('rpe_hchain_signal_primitives')
             evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
                                              spectral=policy['spectral_tail'], fixed_evaluator=fixed_evaluator,
                                              manage_phase_cache=policy.get('manage_phase_cache', False))

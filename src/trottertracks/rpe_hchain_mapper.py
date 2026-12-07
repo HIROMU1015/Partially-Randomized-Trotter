@@ -18,7 +18,7 @@ H4_SIGNAL_ADAPTER_FILES = tuple('src/trottertracks/'+name+'.py' for name in (
 
 @lru_cache(maxsize=8)
 def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, lowering=False, validate=False,
-                             signal_backend=False, early_signal=False):
+                             signal_backend=False, early_signal=False, shared_signal_primitives=False):
     """The few new transport dependencies, for ordinary fixed adapter binding."""
     names = ['scripts/run_rpe_hchain_preparation.py']
     if mapper or h4_raw:names.append('src/trottertracks/rpe_hchain_mapper.py')
@@ -33,6 +33,8 @@ def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, l
         names.append('src/trottertracks/rpe_hchain_signal.py')
     if early_signal:
         names.append('src/trottertracks/rpe_hchain_signal_startup.py')
+    if shared_signal_primitives:
+        names.append('src/trottertracks/rpe_hchain_signal_primitives.py')
     return {name:hashlib.sha256((Path(root)/name).read_bytes()).hexdigest() for name in dict.fromkeys(names)}
 
 

@@ -120,12 +120,11 @@ def select_preparation_profile(base, assignment):
             selected['task_cpu_count'] = min(selected['task_cpu_count'], 2)
     bound=assignment.get('host_execution_profile')
     if bound is not None:
-        # Preserve the exact old bound resource profile of a replayed H8
-        # compile attempt. New unassigned work proves the two-CPU profile.
+        # Preserve the exact one-CPU profile of a replayed compile attempt.
+        # New unassigned work proves the two-CPU profile.
         if (assignment.get('attempt_id') and isinstance(bound,dict)
                 and digest(bound)==assignment.get('host_execution_profile_sha256')
                 and spec.get('provider')=='HCHAIN_SCOPED' and spec.get('stage')=='compile'
-                and (spec.get('source') or {}).get('commit')=='9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
                 and selected.get('task_cpu_count')==2 and bound.get('task_cpu_count')==1
                 and preparation_profile_core(dict(selected,task_cpu_count=1))==bound):
             selected['task_cpu_count']=1

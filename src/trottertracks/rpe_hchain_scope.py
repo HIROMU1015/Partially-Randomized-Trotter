@@ -222,11 +222,14 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *,
     h4_raw = bool(('PR_DF' in methods and contract.get('pr_df_signal_recipe'))
                   or ({'FULL_PF', 'TRUNCATED_PF'}.intersection(methods) and contract.get('pf_signal_recipe')))
     validate = shared_validation(plan or {})
-    shared_signal = 'signal_backend' in (plan or {})
+    signal_policy = (plan or {}).get('signal_backend')
+    shared_signal = signal_policy is not None
     if budgets.get('signal') and (mapper or h4_raw or validate or shared_signal):
         required['signal'] = adapter_capability_files(root, mapper=mapper, h4_raw=h4_raw, validate=validate,
                                                       signal_backend=shared_signal,
-                                                      early_signal=shared_signal and 'startup' in plan['signal_backend'])
+                                                      early_signal=shared_signal and 'startup' in signal_policy,
+                                                      shared_signal_primitives=shared_signal and
+                                                          signal_policy.get('shared_primitives', False))
     lowering = 'PR_DF' in methods and price_lowering(plan or {}) is not None
     price = settings.get('adaptive_price_calibration') is True
     if price or lowering or validate:
@@ -366,6 +369,7 @@ def resolve(config, requested):
             apply_new_scoped_pbs_policy(distributed, settings['pbs_offline_search'])
             spec.setdefault('max_steps_per_method', None)
             settings['common_price_registration'] = True
+            settings['parallel_price_axes'] = True
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])

@@ -114,7 +114,7 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     monkeypatch.setattr(worker, "STATE", state)
     plan = backend.fixed_plan(scope, state)
     assert plan["provider_contract"]["rank"] == 3
-    assert plan["signal_backend"] == {"mode": "auto", "spectral_tail": False, "dense_only": True}
+    assert plan["signal_backend"] == {"mode": "auto", "spectral_tail": False, "shared_primitives": True}
     assert set(plan["adaptive_kappa_mapper"]) == {str(prefix)}
     worker.write(tmp_path / "PLAN.json", plan)
     identity = preparation.run(plan, None, None, tmp_path, tmp_path, worker,
@@ -179,6 +179,33 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
         worker.startup(tmp_path, scope)
 
 
+@pytest.mark.parametrize(('mode', 'spectral', 'kappa', 'kernel'), [
+    ('state_vector', False, 1, 'hchain_state_vector_v1'),
+    ('state_vector', True, 524288, 'hchain_state_vector_spectral_v1'),
+    ('dense', True, 524288, 'hchain_spectral_taylor_tail_v1'),
+])
+def test_h2_shared_signal_primitives(tmp_path, monkeypatch, mode, spectral, kappa, kernel):
+    import run_rpe_hchain_preparation as preparation
+    from trottertracks.rpe_hchain_signal import SIGNAL_PRIMITIVES_FILE
+
+    synthetic_input(tmp_path, monkeypatch, mixed=True)
+    scope = backend.read(ROOT / 'scripts/h2_df/scope.json')
+    scope.update(M=1, calibration_max_m=1, price_paths=1,
+                 methods=dict(PR_DF=dict(formulas=['2nd'], prefixes=[1], width_over_h=[1], kappas=[kappa], K=2)))
+    state = worker.startup(tmp_path, scope)
+    monkeypatch.setattr(worker, 'STATE', state)
+    plan = backend.fixed_plan(scope, state, signal_mode=mode, spectral_tail=spectral)
+    cell = state.cases[0]['rounds'][-1]
+    request = preparation.preparation_request(plan, '0'*64, 'signal', [[cell['id'], 0]],
+                    source=dict(commit='a'*40, files=plan['provider_files']), assets={})
+    assert SIGNAL_PRIMITIVES_FILE in request['preparation']['required_adapter_files']
+    expected = worker.signal(cell)['signal']['raw']
+    preparation.run(plan, 'signal', [[cell['id'], 0]], tmp_path, tmp_path, worker)
+    receipt = worker.read(tmp_path/'signals'/(cell['id']+'.json'))
+    assert receipt['signal_kernel'] == kernel
+    assert complex(**receipt['signal']['raw']) == pytest.approx(complex(**expected), abs=2e-9)
+
+
 def test_mixed_orbitals_signal_matches_controlled_circuit(tmp_path, monkeypatch):
     from qiskit.quantum_info import Statevector
 
@@ -241,6 +268,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
                                          {'action': 'preview', 'scope': {'system': 'H2'}})
     assert spec['hchain']['exploratory_cost'] is True and spec['hchain']['matched_pr_price'] is True
     assert spec['hchain']['common_price_registration'] is True
+    assert spec['hchain']['parallel_price_axes'] is True
     transport_settings = spec['executor']['distributed']
     assert transport_settings['hchain_cas_inputs'] is True and transport_settings['hchain_compressed_proof'] is True
     assert spec['hchain']['pbs_offline_search']['node_q3_cpu_learning'] is True
@@ -257,6 +285,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     assert unchanged_worker['dp_workers'] == 7 and unchanged_worker['task_cpu_count'] == 8
     assert unchanged['max_steps_per_method'] == 100000
     assert 'common_price_registration' not in unchanged['hchain']
+    assert 'parallel_price_axes' not in unchanged['hchain']
     new_profile = config['hchain_profiles']['H2']
     central.write(template, dict(central.load(template), max_steps_per_method=72))
     problem, spec, _ = central.resolve(new_profile, {'action': 'preview', 'scope': {'system': 'H2'}})

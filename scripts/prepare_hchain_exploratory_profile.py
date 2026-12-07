@@ -114,6 +114,9 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
             policy['startup'] = dict(rule=EARLY_SIGNAL_STARTUP,
                                      dense_working_bytes=prior['settings']['memory_bytes_per_task'])
         contract = plan.get('provider_contract') or {}
+        if fixed_h68 or (system == 'H2' and contract.get('worker_module') == 'h2_df_worker'):
+            policy.pop('dense_only', None)
+            policy['shared_primitives'] = True
         phase_policy = plan.get('signal_phase_cache_policy')
         if (fixed_h68 and not policy.get('dense_only') and not fixed_raw_signal(plan)
                 and 'signal_phase_cache_policy' not in contract
@@ -151,7 +154,8 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     raw_signals = bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
     adapter = source_manifest(commit, (*PREPARATION, *adapter_capability_files(
         ROOT, mapper=True, price=True, h4_raw=raw_signals, lowering=True, validate=True,
-        signal_backend=policy is not None, early_signal=policy is not None and 'startup' in policy)))
+        signal_backend=policy is not None, early_signal=policy is not None and 'startup' in policy,
+        shared_signal_primitives=policy is not None and policy.get('shared_primitives', False))))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
     distributed.pop('pbs_offline_search', None)

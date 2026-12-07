@@ -20,7 +20,7 @@ from trottertracks.rpe_completion_acceptance import preparation_result_manifest
 from trottertracks import rpe_hchain_preparation_validation as validation
 from trottertracks.rpe_hchain_mapper import H4_SIGNAL_ADAPTER_FILES
 from trottertracks.rpe_q3_evaluation import compatible_provider_contract, validate_prepared_signal
-from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP_FILE, SIGNAL_ENGINE_FILE
+from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP_FILE, SIGNAL_ENGINE_FILE, SIGNAL_PRIMITIVES_FILE
 
 PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df_price_lowering",
              "verified_saved_preparations","saved_preparation_export","provider_contract","price_input_sources",
@@ -825,7 +825,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 adapter_files = expected.get('required_adapter_files', {})
                 prior_adapter_files = prep.get('required_adapter_files', {})
                 if any(name in adapter_files and prior_adapter_files.get(name) != adapter_files[name]
-                       for name in (SIGNAL_ENGINE_FILE, EARLY_SIGNAL_STARTUP_FILE)):
+                       for name in (SIGNAL_ENGINE_FILE, EARLY_SIGNAL_STARTUP_FILE, SIGNAL_PRIMITIVES_FILE)):
                     rejected['SIGNAL_ADAPTER_DIFFERS'] += 1
                     continue
                 if stage == 'signal' and 'src/trottertracks/rpe_h4_raw_inputs.py' in adapter_files and any(

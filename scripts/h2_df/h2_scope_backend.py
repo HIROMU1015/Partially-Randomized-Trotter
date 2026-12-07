@@ -161,7 +161,7 @@ def source_hashes():
     return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in SOURCE_FILES}
 
 
-def fixed_plan(scope, state):
+def fixed_plan(scope, state, *, signal_mode="auto", spectral_tail=False):
     contract = dict(system="H2", rank=RANK, packages=PACKAGES, provider_directory=WORKER_DIR,
                     worker_module="h2_df_worker", entry_module="h2_df_prices", priority_function="preparation_priority",
                     startup_source_files=SOURCE_FILES,
@@ -172,14 +172,15 @@ def fixed_plan(scope, state):
     from trottertracks.rpe_hchain_price_lowering import exploratory_plan
     from trottertracks.rpe_hchain_preparation_validation import bind_plan
     from trottertracks.rpe_hchain_mapper import horizon_cases
-    from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
+    from trottertracks.rpe_hchain_signal import declared_signal_backend
 
     cases = horizon_cases(scope, state.cases, state.binding, digest)
     plan = dict(scope=scope, cases=cases, designs=list(calibration_design(state.cases, scope).values()),
                 provider_contract=contract, verified_saved_preparations=prep_ids, owner=owner, price_cohort="H2_SCOPE_" + owner, binding=state.binding,
                 target=state.target, compiler=state.compiler, provider_files=source,
-                signal_backend=dict(DEFAULT_SIGNAL_BACKEND, dense_only=True),
+                signal_backend=dict(mode=signal_mode, spectral_tail=spectral_tail, shared_primitives=True),
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
+    declared_signal_backend(plan)
     return bind_plan(exploratory_plan(plan))
 
 
@@ -215,10 +216,10 @@ def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
     return {"hchain_profiles": {"H2": new_scoped_pbs_profile(round_path.resolve(), hchain, offline)}}
 
 
-def write_scope_plan(path, assets, scope):
+def write_scope_plan(path, assets, scope, *, signal_mode="auto", spectral_tail=False):
     if path.exists():
         raise FileExistsError(path)
-    plan = fixed_plan(scope, startup(assets, scope))
+    plan = fixed_plan(scope, startup(assets, scope), signal_mode=signal_mode, spectral_tail=spectral_tail)
     from tempfile import NamedTemporaryFile
 
     with NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
@@ -233,6 +234,9 @@ def write_scope_plan(path, assets, scope):
 
 
 def main():
+    sys.path.insert(0, str(ROOT / "src"))
+    from trottertracks.rpe_hchain_signal import SIGNAL_MODES
+
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--scope", type=Path)
@@ -243,8 +247,11 @@ def main():
     parser.add_argument("--pbs-settings", type=Path, help="The release's independent pbs_offline_search settings as JSON")
     parser.add_argument("--write-plan", type=Path,
                         help="Numerically prepare a new PLAN.json")
+    parser.add_argument("--signal-backend", choices=SIGNAL_MODES, help="Fix a signal backend in a new PLAN")
+    parser.add_argument("--spectral-tail", action=argparse.BooleanOptionalAction, help="Select spectral tail evaluation")
     args = parser.parse_args()
-    sys.path.insert(0, str(ROOT / "src"))
+    if not args.write_plan and (args.signal_backend is not None or args.spectral_tail is not None):
+        parser.error("Signal settings apply to a new --write-plan PLAN")
     if args.profile_for_plan:
         if args.search_parameters:
             parser.error("--search-parameters applies when creating a new --scope PLAN")
@@ -268,7 +275,8 @@ def main():
         return
     if args.assets is None or args.write_plan.exists():
         parser.error("--write-plan requires --assets and a new output file")
-    write_scope_plan(args.write_plan, args.assets, scope)
+    write_scope_plan(args.write_plan, args.assets, scope, signal_mode=args.signal_backend or "auto",
+                     spectral_tail=args.spectral_tail is True)
 
 
 if __name__ == "__main__":

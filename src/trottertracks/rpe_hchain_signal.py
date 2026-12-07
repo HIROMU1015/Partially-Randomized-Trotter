@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 SIGNAL_MODES = ('auto', 'dense', 'state_vector')
 SIGNAL_ENGINE_FILE = 'src/trottertracks/rpe_hchain_signal.py'
+SIGNAL_PRIMITIVES_FILE = 'src/trottertracks/rpe_hchain_signal_primitives.py'
 DEFAULT_SIGNAL_BACKEND = {'mode': 'auto', 'spectral_tail': False}
 EARLY_SIGNAL_STARTUP = 'HCHAIN_SIGNAL_BEFORE_OPERATORS_V1'
 EARLY_SIGNAL_STARTUP_FILE = 'src/trottertracks/rpe_hchain_signal_startup.py'
@@ -27,7 +28,8 @@ def fixed_raw_signal(plan):
 
 
 def uses_fixed_signal_primitives(plan):
-    return not fixed_raw_signal(plan) and plan['signal_backend'].get('dense_only') is not True
+    policy = plan['signal_backend']
+    return not fixed_raw_signal(plan) and not (policy.get('dense_only') or policy.get('shared_primitives'))
 
 
 def declared_signal_backend(plan, source=None):
@@ -36,23 +38,25 @@ def declared_signal_backend(plan, source=None):
     policy = plan['signal_backend']
     required = DEFAULT_SIGNAL_BACKEND.keys()
     if (not isinstance(policy, dict) or not required <= policy.keys()
-            or policy.keys() - required - {'dense_only', 'startup', 'manage_phase_cache'}
+            or policy.keys() - required - {'dense_only', 'startup', 'manage_phase_cache', 'shared_primitives'}
             or policy['mode'] not in SIGNAL_MODES or type(policy['spectral_tail']) is not bool
             or type(policy.get('dense_only', False)) is not bool
-            or type(policy.get('manage_phase_cache', False)) is not bool):
+            or type(policy.get('manage_phase_cache', False)) is not bool
+            or type(policy.get('shared_primitives', False)) is not bool):
         raise ValueError('Invalid fixed H-chain signal backend')
     contract = plan.get('provider_contract') or {}
     if fixed_raw_signal(plan):
         if policy != DEFAULT_SIGNAL_BACKEND:
             raise ValueError('Fixed raw signal recipe requires automatic non-spectral selection')
         return policy
-    if not uses_fixed_signal_primitives(plan):
+    if policy.get('dense_only'):
         if (policy['mode'] == 'state_vector' or policy['spectral_tail'] or 'startup' in policy
-                or policy.get('manage_phase_cache')):
+                or policy.get('manage_phase_cache') or policy.get('shared_primitives')):
             raise ValueError('Fixed provider supports dense non-spectral signal evaluation only')
         return policy
     directory = contract.get('provider_directory', 'scripts/h6_fixed_run')
-    if source is not None and directory+'/h8_scope_backend.py' not in source.get('files', {}):
+    if (source is not None and uses_fixed_signal_primitives(plan)
+            and directory+'/h8_scope_backend.py' not in source.get('files', {})):
         raise ValueError('Fixed provider SOURCE does not include the shared signal primitives')
     if policy.get('manage_phase_cache') and source is not None and source.get('commit') != FIXED_H68_SIGNAL_SOURCE:
         raise ValueError('Phase-cache management requires the supported fixed signal primitives')
