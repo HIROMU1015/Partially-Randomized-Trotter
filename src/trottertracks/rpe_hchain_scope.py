@@ -76,6 +76,26 @@ def pbs_profiles(distributed, node_count):
     return hosts
 
 
+def apply_new_scoped_pbs_policy(distributed, offline):
+    """Use shared transport and automatic Q3 sizing for new independent RUNs."""
+    if offline.get('mode') != 'independent':
+        raise ValueError('The shared scoped PBS policy requires an independent RUN')
+    distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
+    offline['node_q3_cpu_learning'] = True
+    pbs = distributed['pbs']
+    for worker in pbs['workers']:
+        profile = worker['profile']
+        if (pbs.get('library_threads', 1) != 1
+                or profile.get('library_threads', 1) != 1):
+            continue
+        # Remove fixed Q3 reservation overrides. The configured DP width
+        # is the cold-start estimate; preparation footprints are separate.
+        profile.pop('task_cpu_count', None)
+        policy = profile.get('q3_cpu_policy') or {}
+        policy.pop('classes', None)
+        policy.pop('from_dp_workers', None)
+
+
 def verify_startup_contract(settings,plan,distributed):
     """Static declaration/placement check; no provider startup or leaf execution."""
     declaration=plan.get('provider_contract') or {}
@@ -301,6 +321,8 @@ def resolve(config, requested):
             from .rpe_run_hosts import select_non_pbs_hosts
             settings.pop("pbs_offline_search", None)
             select_non_pbs_hosts(distributed, host_ids)
+        if uses_pbs and config.get('new_scoped_pbs_policy') is True and requested['action'] in ('preview', 'prepare', 'start'):
+            apply_new_scoped_pbs_policy(distributed, settings['pbs_offline_search'])
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])

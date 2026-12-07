@@ -207,7 +207,8 @@ def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
     template = read(round_path)
     if template["executor"]["scheduler"] != "concurrent" or not set(plan["scope"]["methods"]) <= template["max_new_q3_per_method"].keys():
         raise ValueError("The H2 ROUND must cover the selected methods with the shared concurrent executor")
-    return {"hchain_profiles": {"H2": {"entry": "method", "round": str(round_path.resolve()), "hchain": hchain}}}
+    return {"hchain_profiles": {"H2": {"entry": "method", "round": str(round_path.resolve()), "hchain": hchain,
+                                       "new_scoped_pbs_policy": True}}}
 
 
 def write_scope_plan(path, assets, scope):

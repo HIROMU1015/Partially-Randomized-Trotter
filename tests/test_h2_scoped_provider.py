@@ -49,8 +49,9 @@ def test_h2_independent_pbs_profile(tmp_path, monkeypatch):
     template.write_text(json.dumps(dict(executor=dict(scheduler="concurrent"), max_new_q3_per_method=dict(PR_DF=1))))
     offline = dict(mode="independent", code_root="/synthetic/compute")
     settings.write_text(json.dumps(offline))
-    profile = backend.deployment_profile(plan, tmp_path, template, settings)["hchain_profiles"]["H2"]["hchain"]
-    assert profile["pbs_nodes"] == 1 and profile["pbs_offline_search"] == offline
+    profile = backend.deployment_profile(plan, tmp_path, template, settings)["hchain_profiles"]["H2"]
+    assert profile["new_scoped_pbs_policy"] is True
+    assert profile["hchain"]["pbs_nodes"] == 1 and profile["hchain"]["pbs_offline_search"] == offline
     settings.write_text("{}")
     with pytest.raises(ValueError, match="independent"):
         backend.deployment_profile(plan, tmp_path, template, settings)
@@ -216,17 +217,30 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     settings["pbs_offline_search"] = offline
     pbs = pool(tmp_path)
     pbs["workers"] = pbs["workers"][:1]
+    pbs["workers"][0]['profile'].update(dp_workers=7, task_cpu_count=8)
     template = tmp_path / "ROUND.json"
     central.write(template, dict(executor=dict(scheduler="concurrent", distributed=transport(pbs)),
                                  max_new_q3_per_method={m: 0 for m in scope["methods"]}))
     config = dict(state_directory=str(tmp_path / "state"), code_root=str(ROOT), python=sys.executable,
                   code_source="test", computation_source="test",
-                  hchain_profiles={"H2": dict(entry="method", round=str(template), hchain=settings)})
+                  hchain_profiles={"H2": dict(entry="method", round=str(template), hchain=settings,
+                                               new_scoped_pbs_policy=True)})
     preview = central.Gateway(config).handle(dict(action="preview", scope=dict(system="H2", widths_to_two=1)))
     assert preview["status"] == "PREVIEW" and not preview["started"]
     _, spec, canonical = central.resolve(central.request_service(config, {'scope': {'system': 'H2'}}),
                                          {'action': 'preview', 'scope': {'system': 'H2'}})
     assert spec['hchain']['exploratory_cost'] is True and spec['hchain']['matched_pr_price'] is True
+    transport_settings = spec['executor']['distributed']
+    assert transport_settings['hchain_cas_inputs'] is True and transport_settings['hchain_compressed_proof'] is True
+    assert spec['hchain']['pbs_offline_search']['node_q3_cpu_learning'] is True
+    worker_profile = transport_settings['pbs']['workers'][0]['profile']
+    assert worker_profile['dp_workers'] == 7 and 'task_cpu_count' not in worker_profile
+    assert central.load(template)['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
+    assert 'node_q3_cpu_learning' not in offline
+    older_profile = dict(config['hchain_profiles']['H2'], new_scoped_pbs_policy=False)
+    _, unchanged, _ = central.resolve(older_profile, {'action': 'preview', 'scope': {'system': 'H2'}})
+    assert 'hchain_cas_inputs' not in unchanged['executor']['distributed']
+    assert unchanged['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
     assert canonical['q3_evaluation_policy'] == 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
     assert canonical['pr_df_price_lowering'] == 'CONTROLLED_ZZ_CX_CRZ_CX_V1'
     shots = preview["applied"]["search"]["scaled_shots"]

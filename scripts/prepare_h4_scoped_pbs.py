@@ -30,18 +30,6 @@ PREPARATION = ('scripts/run_rpe_preparation_job.py', 'src/trottertracks/rpe_prep
 SCOPED_BATCH_SIZES = {'signal': 16, 'compile': 1, 'audit': 1}
 
 
-def set_scoped_cpu_defaults(profile):
-    profile['dp_workers'] = 2
-    # Let Q3 account for the selected DP width or a verified serial evaluator.
-    profile.pop('task_cpu_count', None)
-    policy = profile.get('q3_cpu_policy') or {}
-    policy.pop('classes', None)
-    policy.pop('from_dp_workers', None)
-    for rule in profile.get('preparation_profiles', ()):
-        if rule.get('provider') == 'HCHAIN_SCOPED':
-            rule['profile']['task_cpu_count'] = 2
-
-
 def scoped_parameters(prior, price_paths, calibration_max_m):
     applied = prior['scope']['applied']
     fixed = applied['fixed']
@@ -117,20 +105,26 @@ def round_template(prior, source, code, inputs):
                  preparation_adapter_root=str(code),
                  preparation_adapter_manifest=source_manifest(commit, (*PREPARATION, *source['files'])),
                  preparation_paths={'hchain_assets': str(inputs)}, preparation_sources={commit: str(code)})
+    stage_cpus = {rule['stage']: rule['profile']['task_cpu_count']
+                  for rule in profile.get('preparation_profiles', ())
+                  if rule.get('provider') in ('DF_SIGNALS', 'DF_CALIBRATION', 'DF_HOLDOUT_COMPARE')
+                  and rule['profile'].get('task_cpu_count')}
+    stages = []
+    for kind in SCOPED_BATCH_SIZES:
+        runtime = deepcopy(stage)
+        if kind in stage_cpus:
+            runtime['task_cpu_count'] = stage_cpus[kind]
+        stages.append(dict(stage=kind, provider='HCHAIN_SCOPED', source_commit=commit, profile=runtime))
     profile.update(root=str(code), adapter_root=str(code), adapter_manifest=source_manifest(commit, Q3),
                    route_profiles=[], preparation_paths={}, preparation_sources={},
-                   preparation_profiles=[dict(stage=kind, provider='HCHAIN_SCOPED', source_commit=commit,
-                                              profile=deepcopy(stage))
-                                         for kind in ('signal', 'compile', 'audit')])
-    set_scoped_cpu_defaults(profile)
+                   preparation_profiles=stages)
     pbs['transport_root'] = str(code)
     pbs['transport_source'] = commit
     preparation = distributed['preparation']
     prior_preparation = {k: preparation[k] for k in ('automatic_technical_preparation_recovery', 'budgets') if k in preparation}
     distributed.update(computation_root=str(code), computation_source=commit,
                        preparation_profiles={host: deepcopy(profile)}, preparation_provider_hosts={'HCHAIN_SCOPED': [host]},
-                       preparation=prior_preparation, worker_script=str(code/'scripts/run_rpe_q3_worker.py'),
-                       hchain_cas_inputs=True, hchain_compressed_proof=True)
+                       preparation=prior_preparation, worker_script=str(code/'scripts/run_rpe_q3_worker.py'))
     for field in ('live_q3_input_base', 'pbs_offline_search'):
         distributed.pop(field, None)
     return dict(round_id='H4_DF10_SHARED', executor=dict(scheduler='concurrent', distributed=distributed),
@@ -169,9 +163,10 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     plan_path.write_bytes(encode(plan))
     offline = deepcopy(prior['settings'])
     offline.update(code_root=str(code), source=commit, input_repositories=[str(code)],
-                   common_controller=True, node_q3_cpu_learning=True,
+                   common_controller=True,
                    path_map={str(ROOT): str(code), str(copied): str(remote_assets)})
     template = round_template(prior, source, code, remote_assets)
+    rpe_hchain_scope.apply_new_scoped_pbs_policy(template['executor']['distributed'], offline)
     template_path = output/'ROUND.json'
     template_path.write_bytes(encode(template))
     hchain = dict(plan=dict(path=str(plan_path), sha256=file_sha(plan_path)), provider_root=str(ROOT),

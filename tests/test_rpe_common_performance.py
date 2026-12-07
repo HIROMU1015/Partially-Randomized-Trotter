@@ -271,7 +271,7 @@ def test_native_library_threads_are_explicit_bound_and_keep_legacy_environment(m
 
 
 @pytest.mark.parametrize('system,route,initial,overhead', [
-    ('H2', 'hchain_scoped_q3', 8, 1), ('H4', 'pf_b_pf6', 2, 0),
+    ('H2', 'hchain_scoped_q3', 8, 1), ('H2', 'hchain_scoped_q3', 8, 0), ('H4', 'pf_b_pf6', 2, 0),
     ('H6', 'hchain_scoped_q3', 8, 1), ('H8', 'hchain_scoped_q3', 8, 1)])
 def test_independent_q3_width_learns_from_ordinary_jobs(tmp_path, monkeypatch, system, route, initial, overhead):
     from concurrent.futures import ThreadPoolExecutor
@@ -408,9 +408,11 @@ def test_local_learning_accepts_only_bound_completed_observations(tmp_path, monk
     assert P.accepted_q3_cpu_sample(dict(row, state='RUNNING'), tmp_path, 'local') is None
     path = tmp_path/'Q3_CPU.sqlite3'
     P.initialize_q3_cpu_history(path)
-    executor = SimpleNamespace(local_cpu_history=path, distributed={'local_worker': profile})
+    executor = DistributedExecutor.__new__(DistributedExecutor)
+    executor.local_cpu_history = path
+    executor.distributed = {'local_worker': profile}
     for _ in range(2):
-        DistributedExecutor._learn_local_q3_cpu(executor, row, tmp_path)
+        executor._learn_local_q3_cpu(row, tmp_path)
     with sqlite3.connect(path) as db:
         assert db.execute('select count(*), max(seconds) from widths').fetchone() == (1, 1.)
     (tmp_path/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(dict(sample, task_cpu_count=2)))

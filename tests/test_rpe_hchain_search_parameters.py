@@ -9,8 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
 
 from h2_df import h2_df_schedule as schedule
-from prepare_h4_scoped_pbs import SCOPED_BATCH_SIZES, set_scoped_cpu_defaults
+from prepare_h4_scoped_pbs import SCOPED_BATCH_SIZES
 from prepare_hchain_exploratory_profile import with_search_parameters
+from trottertracks.rpe_hchain_scope import apply_new_scoped_pbs_policy
 from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_q3_resources import runtime_cpu_footprint
 from trottertracks.rpe_scaled_shots import scope_coverage
@@ -105,18 +106,22 @@ def test_invalid_search_choices_fail_before_startup(system, choices, error):
         configure(base_scope(system), choices)
 
 
-def test_pbs_scoped_cpu_defaults_replace_inherited_width_and_keep_measurements():
+def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3():
     measurements = {'fixed': [{'task_cpu_count': 2}]}
     profile = dict(dp_workers=7, task_cpu_count=8, q3_cpu_policy=dict(classes={'FULL_PF:4': 4}, from_dp_workers=7,
                   measurements=measurements), preparation_profiles=[
         dict(provider='HCHAIN_SCOPED', stage=stage, profile=dict(task_cpu_count=1))
         for stage in SCOPED_BATCH_SIZES])
     profile['preparation_profiles'].append(dict(provider='PF_SIGNALS', profile=dict(task_cpu_count=8)))
-    set_scoped_cpu_defaults(profile)
-    assert profile['dp_workers'] == 2 and profile['q3_cpu_policy'] == {'measurements': measurements}
+    distributed = dict(pbs=dict(workers=[dict(profile=profile)]))
+    offline = dict(mode='independent', memory_bytes_per_task=123)
+    apply_new_scoped_pbs_policy(distributed, offline)
+    assert distributed['hchain_cas_inputs'] is True and distributed['hchain_compressed_proof'] is True
+    assert offline['node_q3_cpu_learning'] is True and offline['memory_bytes_per_task'] == 123
+    assert profile['dp_workers'] == 7 and profile['q3_cpu_policy'] == {'measurements': measurements}
     assert 'task_cpu_count' not in profile
-    assert runtime_cpu_footprint(profile) == 2
-    assert [rule['profile']['task_cpu_count'] for rule in profile['preparation_profiles']] == [2, 2, 2, 8]
+    assert runtime_cpu_footprint(profile) == 7
+    assert [rule['profile']['task_cpu_count'] for rule in profile['preparation_profiles']] == [1, 1, 1, 8]
 
 
 def test_coverage_distinguishes_selected_taylor_orders():

@@ -11,7 +11,7 @@ import sys
 from rpe_pbs_file_assignment import encode
 from rpe_pbs_rollout_stage import build_payload, file_sha
 from prepare_h4_scoped_pbs import (PREPARATION, Q3, SCOPED_BATCH_SIZES, prepare as prepare_width_predecessor,
-                                   set_scoped_cpu_defaults, source_manifest)
+                                  source_manifest)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src'))
@@ -127,13 +127,12 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
         signal_backend=signal_backend)))
     q3 = source_manifest(commit,Q3)
     distributed = deepcopy(old['executor']['distributed'])
-    distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
     pbs = distributed['pbs']
     pbs.update(transport_root=str(remote_transport), transport_source=commit)
     distributed.pop('pbs_offline_search', None)
     offline = deepcopy(prior['settings'])
     offline['common_controller'] = True
-    offline['node_q3_cpu_learning'] = True
+    scope.apply_new_scoped_pbs_policy(distributed, offline)
     offline['path_map'][str(plan_path)] = str(remote_plan)
     distributed['worker_script'] = str(remote_transport/'scripts/run_rpe_q3_worker.py')
     for worker in pbs['workers']:
@@ -143,7 +142,6 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
                 rule['profile'].update(preparation_adapter_root=str(remote_transport),
                                        preparation_adapter_manifest=adapter)
         profile.update(adapter_root=str(remote_transport), adapter_manifest=q3, route_profiles=[])
-        set_scoped_cpu_defaults(profile)
         distributed['preparation_profiles'][host] = deepcopy(profile)
     template = dict(round_id=system+'_SHARED_EXPLORATION',
                     executor=dict(scheduler='concurrent', distributed=distributed),
