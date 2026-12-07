@@ -21,7 +21,7 @@ from trottertracks.rpe_q3_coordinator import digest
 
 def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports=False, retired_diagnostic=False,
             extra_leaf=False, split_batches=False, mismatched_profile=False, leaf_override=None,
-            validation_upgrade=False, legacy_h68=None, h4_adapter=None, partial_signal=None):
+            validation_upgrade=False, legacy_h68=None, h4_adapter=None, partial_signal=None, early_signal_adapter=None):
     prior=tmp_path/'prior';run=tmp_path/'new';prior.mkdir();run.mkdir()
     for name in ('LAUNCH.json','EXIT.json'):
         (prior/name).write_text(json.dumps({'invocation_id':'ended'}))
@@ -50,6 +50,13 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
     settings=dict(plan={'sha256':'a'*64},provider_source={'commit':'b'*40,'files':{'source.py':'c'*64}},
                   assets={'kind':'directory','files':{'asset':'d'*64},'controller_path':'fixed'},
                   openblas_coretype='HASWELL')
+    if early_signal_adapter is not None:
+        from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP, FIXED_H68_SIGNAL_SOURCE
+        policy = dict(mode='auto', spectral_tail=False,
+                      startup=dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=2**31))
+        plan['signal_backend'] = packet['signal_backend'] = policy
+        settings['provider_source'] = dict(commit=FIXED_H68_SIGNAL_SOURCE,
+                                           files={'scripts/h6_fixed_run/h8_scope_backend.py': 'c'*64})
     if validation_upgrade:
         from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ
         plan['pr_df_price_lowering'] = packet['pr_df_price_lowering'] = CONTROLLED_ZZ
@@ -97,6 +104,13 @@ def fixture(tmp_path, *, stage='signal', changed_candidate=False, legacy_imports
                 prep['required_adapter_files']['src/trottertracks/r_price_phase1_science.py'] = '0'*64
             if h4_adapter == 'changed_transport':
                 prep['required_adapter_files']['scripts/run_rpe_hchain_preparation.py'] = '0'*64
+            if early_signal_adapter in ('changed', 'missing'):
+                from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP_FILE
+                files = prep['required_adapter_files']
+                if early_signal_adapter == 'changed':
+                    files[EARLY_SIGNAL_STARTUP_FILE] = '0'*64
+                else:
+                    files.pop(EARLY_SIGNAL_STARTUP_FILE)
             if legacy_imports:prep['runtime_requirements']['imports']=['numpy']
             req_sha=digest(request)
             process={'returncode':0,'signal':None}
@@ -274,6 +288,13 @@ def test_h4_signal_reuse_binds_numerical_adapter_sources(tmp_path, adapter, expe
         assert (run/name).samefile(old.path(manifest[name]))
     else:
         assert not (run/name).exists()
+
+
+@pytest.mark.parametrize(('adapter', 'expected'), [('same', 1), ('changed', 0), ('missing', 0)])
+def test_early_signal_reuse_binds_operator_startup(tmp_path, adapter, expected):
+    executor, plan, settings, run, _, name, _, _, _ = fixture(tmp_path, early_signal_adapter=adapter)
+    assert reuse_prior_leaves(executor, plan, settings, {'signal': 1}, run) == expected
+    assert (run/name).exists() == bool(expected)
 
 
 @pytest.mark.parametrize('partial_signal,expected', [

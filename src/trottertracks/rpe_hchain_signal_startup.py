@@ -13,7 +13,8 @@ def choose_mode(policy, scope, dimension, one_body, fragments):
     if policy['mode'] != 'auto':
         return policy['mode']
     methods = scope['methods']
-    tails = len(methods.get('PR_DF', {}).get('prefixes', ()))
+    prefixes = methods.get('PR_DF', {}).get('prefixes', ())
+    tails = len(fragments) if prefixes == 'all' else len(set(prefixes))
     # Retained head and tail blocks plus the workspace for exponentials and
     # powers. Use the PLAN's memory estimate, so a retry makes the same choice.
     dense_bytes = 16 * dimension**2 * (1 + len(fragments) + tails + 6)

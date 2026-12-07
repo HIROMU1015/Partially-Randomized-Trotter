@@ -807,6 +807,10 @@ def test_early_signal_choice_depends_on_shape_and_fixed_memory():
         assert choose_mode(policy, scope, 400, one, fragments) == 'dense'
         assert choose_mode(policy, scope, 4900, one, fragments) == 'state_vector'
         assert choose_mode(policy, dict(scope, M=0), 400, one, fragments) == 'state_vector'
+        constrained = dict(policy, startup=dict(dense_working_bytes=90_000_000))
+        assert choose_mode(constrained, scope, 400, one, fragments) == 'state_vector'
+        all_prefixes = dict(scope, methods={'PR_DF': {'prefixes': 'all'}})
+        assert choose_mode(constrained, all_prefixes, 400, one, fragments) == 'state_vector'
 
 
 @pytest.mark.parametrize(('system', 'mode'), [('H6', 'auto'), ('H8', 'auto'), ('H6', 'dense')])
