@@ -239,6 +239,7 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
 
                 profile['storage_limit']['roots'] = [
                     str(Path(distributed['pbs']['remote_root']) / MOLECULES_DIRECTORY / system)]
+                profile['storage_limit'].pop('include_run_root', None)
                 resources = distributed['pbs']['resources']
                 reference_resources = reference['pbs']['resources']
                 if all(resources.get(key) == reference_resources.get(key) for key in ('ncpus', 'mem')):

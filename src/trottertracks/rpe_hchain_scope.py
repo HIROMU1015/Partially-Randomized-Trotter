@@ -155,6 +155,10 @@ def apply_new_scoped_pbs_policy(distributed, offline):
         profile = worker['profile']
         if storage := profile.get('storage_limit'):
             storage.setdefault('reclaim_ended_provider_sources', True)
+            if 'sample_path' not in storage and pbs.get('remote_root'):
+                # The launcher keys shared receipts by the accounting policy.
+                storage['sample_path'] = str(Path(pbs['remote_root']) /
+                    'operational-launchers' / 'storage-limits' / 'usage.json')
         if (pbs.get('library_threads', 1) != 1
                 or profile.get('library_threads', 1) != 1):
             continue
