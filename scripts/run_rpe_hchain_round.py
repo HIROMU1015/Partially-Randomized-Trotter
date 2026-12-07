@@ -944,55 +944,74 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
         signals = {path.stem for path in (run / 'signals').glob('*.json')}
     except OSError:
         return changed
-    for method in spec['methods']:
-        require_all = not final and spec['max_new_q3_per_method'][method] != 'UNLIMITED'
-        candidates = [case for case in plan['cases'] if case['method'] == method
-                      and case['id'] not in excluded and not rows[case['id']]['ready']]
-        ready = [case for case in candidates if all(cell['id'] in signals for cell in case['rounds'])]
-        if require_all and len(ready) != len(candidates):
-            continue
+    methods = spec['methods']
+    candidates = {method: [] for method in methods}
+    for case in plan['cases']:
+        cid = case['id']
+        if case['method'] in candidates and cid not in excluded and not rows[cid]['ready']:
+            candidates[case['method']].append(case)
+    price_cases = set(plan.get('exploratory_price_cases') or ())
+
+    def install_batch(prepared, *, stream=False):
+        published = {}
+        ready_routes = {}
+        for case, entry, route in prepared:
+            cid, method = entry['configuration_id'], case['method']
+            row = rows[cid]
+            row.update(ready=True, needs=[], signal_source=entry['signal_packet'],
+                       price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
+            if 'signal_closure' in entry:
+                row['signal_closure'] = entry['signal_closure']
+            if 'terminal_shot_minimum' in entry:
+                row['terminal_shot_minimum'] = entry['terminal_shot_minimum']
+            row.pop('preparation_hold', None)
+            expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
+            routes[method].append(route)
+            changed.add(method)
+            if signal_published:
+                latest = max((signal_published.get(cell['id'], 0.) for cell in case['rounds']), default=0.)
+                if latest:
+                    publication_delays.append(time.monotonic()-latest)
+            if stream and cid not in price_cases:
+                published[cid] = row
+                ready_routes.setdefault(method, []).append(route)
+        if published:
+            publish(published, ready_routes, {cid: expected[cid] for cid in published})
+
+    def verify(ready, *, require_all=False):
         batch = []
+        stream = publish is not None and not require_all
         stream_chunk = 8
-        price_cases = plan.get('exploratory_price_cases') or ()
-
-        def install_batch(prepared, *, stream=False):
-            published = {}
-            ready_routes = []
-            for case, entry, route in prepared:
-                cid = entry['configuration_id']
-                row = rows[cid]
-                row.update(ready=True, needs=[], signal_source=entry['signal_packet'],
-                           price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
-                if 'signal_closure' in entry:
-                    row['signal_closure'] = entry['signal_closure']
-                if 'terminal_shot_minimum' in entry:
-                    row['terminal_shot_minimum'] = entry['terminal_shot_minimum']
-                row.pop('preparation_hold', None)
-                expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
-                routes[method].append(route)
-                changed.add(method)
-                if signal_published:
-                    latest = max((signal_published.get(cell['id'], 0.) for cell in case['rounds']), default=0.)
-                    if latest:
-                        publication_delays.append(time.monotonic()-latest)
-                if stream and cid not in price_cases:
-                    published[cid] = row
-                    ready_routes.append(route)
-            if published:
-                publish(published, {method: ready_routes}, {cid: expected[cid] for cid in published})
-
         for case in ready:
             try:
                 entry, route = prepared_signals(provider, run, plan, case, interpreter=sys.executable)
                 batch.append((case, entry, route))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 rows[case['id']]['preparation_hold'] = str(error)
-            if publish is not None and not require_all and len(batch) >= stream_chunk:
+            if stream and len(batch) >= stream_chunk:
                 install_batch(batch, stream=True)
                 batch.clear()
                 stream_chunk = min(stream_chunk * 2, 32)
         if not require_all or len(batch) == len(ready):
-            install_batch(batch, stream=publish is not None and not require_all)
+            install_batch(batch, stream=stream)
+
+    ready = {method: [case for case in cases if all(cell['id'] in signals for cell in case['rounds'])]
+             for method, cases in candidates.items()}
+    caps = spec['max_new_q3_per_method']
+    finish_small = spec.get('executor', {}).get('distributed', {}).get('finish_small_scaled_points') is True
+    if publish is not None and finish_small and all(caps[method] == 'UNLIMITED' for method in methods):
+        # Until the signal fixes its terminal-shot floor, each placeholder
+        # can block the grid at the smallest k and its own M. Publish that
+        # M across methods before verifying any larger horizon.
+        horizon = lambda case: rows[case['id']]['M']
+        ordered = sorted((case for cases in ready.values() for case in cases), key=horizon)
+        for _, cases in groupby(ordered, key=horizon):
+            verify(cases)
+    else:
+        for method, cases in ready.items():
+            require_all = not final and caps[method] != 'UNLIMITED'
+            if not require_all or len(cases) == len(candidates[method]):
+                verify(cases, require_all=require_all)
     elapsed = time.monotonic()-began
     if log is not None and (changed or elapsed >= 2):
         log(event='HCHAIN_SIGNAL_READY_TIMING', methods=sorted(changed), seconds=elapsed,

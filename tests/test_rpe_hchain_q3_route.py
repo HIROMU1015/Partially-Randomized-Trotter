@@ -204,6 +204,42 @@ def test_unlimited_signal_route_publication_starts_before_later_candidates(tmp_p
     assert all(row['ready'] for row in rows.values())
 
 
+@pytest.mark.parametrize('budget', ['UNLIMITED', 2])
+def test_signal_publication_clears_the_smallest_horizon_across_methods(tmp_path, monkeypatch, budget):
+    import run_rpe_hchain_round as runner
+
+    methods = ['FULL_PF', 'TRUNCATED_PF', 'PR_DF']
+    (tmp_path/'signals').mkdir()
+    (tmp_path/'signals/signal.json').touch()
+    cases = [dict(id=f'{method}-{M}', method=method, rounds=[dict(id='signal')])
+             for method in methods for M in (1, 0)]
+    rows = {c['id']: dict(ready=False, M=int(c['id'][-1])) for c in cases}
+    routes = {method: [] for method in methods}
+    expected, verified, published = {}, [], []
+    spec = dict(methods=methods, max_new_q3_per_method=dict.fromkeys(methods, budget),
+                executor=dict(distributed=dict(finish_small_scaled_points=True)))
+
+    def prepare(provider, run, plan, case, **kwargs):
+        cid = case['id']
+        verified.append(cid)
+        return dict(configuration_id=cid, signal_packet='packet'), dict(configuration_ids=[cid])
+
+    def publish(candidates, candidate_routes, candidate_expected):
+        assert set(candidates) == set(candidate_expected)
+        assert {rule['configuration_ids'][0] for rules in candidate_routes.values() for rule in rules} == set(candidates)
+        published.append((list(candidates), list(verified)))
+
+    monkeypatch.setattr(runner, 'prepared_signals', prepare)
+    assert runner.install_signal_ready(None, dict(cases=cases), tmp_path, rows, routes, expected, spec, (),
+                                       final=False, publish=publish) == set(methods)
+    lower, upper = ([f'{method}-{M}' for method in methods] for M in (0, 1))
+    if budget == 'UNLIMITED':
+        assert published == [(lower, lower), (upper, lower + upper)]
+    else:
+        assert verified == [case['id'] for case in cases]
+        assert published == []
+
+
 def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):
     ex = optimizer.Executor.__new__(optimizer.Executor)
     ex.method, ex.run_dir, ex.contract = 'FULL_PF', tmp_path, 'fixture'
