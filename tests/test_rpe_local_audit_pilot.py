@@ -341,12 +341,23 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
 
     held = offer(120, jobs=[starting]*2+[prepared], pending=pending)['pbs_live_headroom']
     assert held['ready_q3_waiting_poll'] == 1 and held['poll_reserved_launches'] == 1
+    preflight_poll = dict(slots=2, resource_report=dict(pbs_live_headroom={Pilot.LIVE_SELECTION_BUDGET:
+        dict(cpu=18, launches=0, preflights=5, admissions=5, measured_cpu={})}))
+    checking = offer(120, jobs=[prepared], demand=[next_q3], pending=preflight_poll)
+    assert checking['pbs_live_headroom']['poll_reserved_cpu'] == 2
+    assert checking['permits'] == ['prepared']
     assert full['pbs_live_headroom']['ready_q3_waiting_startup'] == 1
     short = dict(prepared, state='TRANSFERRED', terminal_success=True, terminal_samples=5,
                  max_wall_seconds=10, peak_rss_bytes=Pilot.GIB//8)
     admitted = offer(120, jobs=[starting]*3+[prepared, short])
     assert admitted['permits'] == ['prepared']
     assert admitted['pbs_live_headroom']['measured_extra_permits'] == 1
+    another = dict(prepared, attempt_id='another')
+    at_memory_limit = offer(40, jobs=[starting, starting, prepared, another, short], samples={})
+    assert at_memory_limit['permits'] == ['prepared', 'another']
+    over_memory_limit = offer(40, jobs=[starting, starting, prepared, another, short,
+                                      {**prepared, Pilot.PHASED_Q3: 'checking'}], samples={})
+    assert over_memory_limit['permits'] == []
     assert not offer(120, jobs=[starting]*3+[prepared, short], used=20)['permits']
     assert not offer(7, jobs=[starting]*3+[prepared, short])['permits']
     assert not offer(120, jobs=[starting]*3+[prepared, dict(short, terminal_samples=4)])['permits']

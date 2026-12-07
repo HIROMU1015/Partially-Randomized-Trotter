@@ -2121,6 +2121,39 @@ def test_saved_partition_reports_refresh_after_format_upgrade(tmp_path, monkeypa
     assert read(search.directory/'COVERAGE.json')==current and result_path.stat().st_mtime_ns==result_mtime
 
 
+def test_common_pbs_controller_reads_new_release_git_inputs_with_stale_keeper_alternates(tmp_path, monkeypatch):
+    import run_rpe_pbs_controller as launcher
+    from trottertracks import rpe_controller_context
+
+    def git(root, *args, **options):
+        return subprocess.check_output(['git', '-C', str(root), *args], **options).strip()
+
+    release, previous, fixed = [tmp_path/name for name in ('new-release', 'old-release', 'fixed')]
+    for root in (release, previous, fixed):
+        root.mkdir()
+        git(root, 'init', '--quiet')
+    git(release, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit', '--allow-empty', '--quiet', '-m', 'fixture')
+    source = git(release, 'rev-parse', 'HEAD').decode()
+    blob = git(release, 'hash-object', '-w', '--stdin', input=b'fixed input from this release')
+    old_blob = git(previous, 'hash-object', '-w', '--stdin', input=b'alt from the old keeper')
+    monkeypatch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES', str(previous/'.git/objects'))
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/fixture/allocation')
+    monkeypatch.setenv('PBS_JOBID', 'artificial.pbs')
+    monkeypatch.setattr(launcher, 'ROOT', release)
+    monkeypatch.setattr(sys, 'argv', ['controller', str(fixed), source, 'run_rpe_method_optimizer.py'])
+    monkeypatch.setattr(sys, 'path', sys.path[:])
+    monkeypatch.setattr(rpe_controller_context, 'bind', lambda root, revision: None)
+
+    def check_entry(*args, **kwargs):
+        assert git(fixed, 'cat-file', 'blob', blob.decode()) == b'fixed input from this release'
+        assert git(fixed, 'cat-file', 'blob', old_blob.decode()) == b'alt from the old keeper'
+
+    monkeypatch.setattr(launcher.runpy, 'run_path', check_entry)
+    launcher.main()
+
+
 def test_common_controller_imports_whole_release_with_separate_fixed_root(tmp_path):
     """Both normal optimizer entries import from one release and retain evidence root."""
     from trottertracks import rpe_pbs_offline as offline

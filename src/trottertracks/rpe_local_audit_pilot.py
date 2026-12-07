@@ -383,6 +383,11 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             pending_slots = pending_poll['slots']
             reserved_launches = min(pending_budget.launches, pending_slots)
             reserved_cpu = pending_budget.cpu
+            if not reserved_launches:
+                # The outstanding poll can claim only phased dry-checks,
+                # which cost one CPU each in LiveSelectionBudget.fit().
+                reserved_cpu = min(reserved_cpu, pending_slots, pending_budget.preflights,
+                                   pending_budget.admissions)
             signal_budget = max(0, signal_budget - max(0, reserved_launches - budget))
             budget = max(0, budget - reserved_launches)
             admission_budget = max(0, admission_budget - min(pending_budget.admissions, pending_slots))
@@ -390,8 +395,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         remaining_cpu -= reserved_cpu
     # These owners are already charged in the outer memory window. Only
     # completed same-class measurements can relax the inner cold-start ramp.
-    measured_budget = (max(0, memory_window-len(starting)-reserved_launches)
-                       if admission_budget > 0 else 0)
+    measured_fits = len(starting)+len(preflight)+reserved_launches <= memory_window
+    measured_budget = (max(0, memory_window-len(starting)-reserved_launches) if measured_fits else 0)
     short_q3 = {
         job['resource_class'] for job in jobs if job['state'] == 'TRANSFERRED'
         and job.get('terminal_success') is True and (job.get('resource_class') or '').startswith('q3:')
@@ -422,7 +427,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             if (not budget and not extra) or cpu > remaining_cpu:
                 launches = len(starting)+len(permits)
                 could_start = (launches < launch_window or measured
-                    and len(starting)+len(preflight) < memory_window and launches < memory_window)
+                    and len(starting)+len(preflight) <= memory_window and launches < memory_window)
                 if could_start and cpu <= available_before_poll and (reserved_launches or reserved_cpu):
                     waiting_poll += 1
                 elif not could_start:
