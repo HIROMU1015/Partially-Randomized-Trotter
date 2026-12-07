@@ -356,6 +356,56 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert offer(120, demand=[dict(lighter, cpu=30), older])['pbs_live_headroom']['jobs'] == ['heavy']
 
 
+def test_short_measured_signals_expand_only_their_live_launch_budget(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    signal = 'preparation:signal:HCHAIN_SCOPED:same-runtime'
+    other = 'preparation:signal:HCHAIN_SCOPED:unmeasured'
+    demand = [
+        dict(job='needed', cpu=2, age=0, seconds=30, **{'class': signal}),
+        *(dict(job=f'signal-{n}', cpu=2, age=0, seconds=6, **{'class': signal}) for n in range(9)),
+    ]
+    terminal = dict(state='TRANSFERRED', resource_class=signal, terminal_success=True,
+                    max_wall_seconds=7, peak_rss_bytes=Pilot.GIB, terminal_samples=6)
+
+    def offer(sample=terminal, *, free=128, used=0, candidates=demand, pending=None):
+        report = dict(limits={}, feedback=dict(live_headroom_ready=candidates))
+        Pilot.unified_offer(profile, report, [sample], dict(allocation_bounds_complete=True,
+            allowed_cpu_count=20, observed_live_cpu_cores=used,
+            machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
+            clock=dict(monotonic=20, epoch=200)), deque([(19, free*Pilot.GIB)]), {}, pending_poll=pending)
+        return report['pbs_live_headroom']
+
+    expanded = offer()
+    assert expanded['launch_window'] == 3 and expanded['signal_launch_window'] == 8
+    assert expanded['jobs'] == [row['job'] for row in demand[:8]]
+    assert expanded[Pilot.LIVE_SELECTION_BUDGET]['launches'] == 3
+    budget = Pilot.LiveSelectionBudget.from_offer(expanded)
+    for kind in (other, 'preparation:compile:HCHAIN_SCOPED:other', 'q3:finite_support'):
+        assert budget.fit(kind, 2, False) == 2
+        budget.charge(2, False, kind=kind)
+    assert budget.fit(other, 2, False) is None
+    for _ in range(5):
+        assert budget.fit(signal, 2, False) == 2
+        budget.charge(2, False, kind=signal)
+    assert budget.fit(signal, 2, False) is None
+
+    assert len(offer(dict(terminal, terminal_success=False))['jobs']) == 3
+    assert len(offer(dict(terminal, max_wall_seconds=11))['jobs']) == 3
+    assert len(offer(dict(terminal, peak_rss_bytes=9*Pilot.GIB))['jobs']) == 3
+    assert len(offer(dict(terminal, resource_class=other))['jobs']) == 3
+    reserved = dict(expanded, **{Pilot.LIVE_SELECTION_BUDGET:
+        dict(expanded[Pilot.LIVE_SELECTION_BUDGET], cpu=8)})
+    pending = dict(slots=4, resource_report=dict(pbs_live_headroom=reserved))
+    during_poll = offer(pending=pending)
+    assert during_poll[Pilot.LIVE_SELECTION_BUDGET]['launches'] == 0
+    assert during_poll[Pilot.LIVE_SELECTION_BUDGET]['signal_launches'] == 4
+    assert len(offer(used=18)['jobs']) == 1
+    assert offer(free=7)['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+
+
 def test_audit_stall_observation_requires_continuous_inactive_cpu_and_phase(tmp_path, monkeypatch):
     (tmp_path/'JOB_STAGES.jsonl').touch()
     progress_file = tmp_path/Pilot.PRICE_PROGRESS

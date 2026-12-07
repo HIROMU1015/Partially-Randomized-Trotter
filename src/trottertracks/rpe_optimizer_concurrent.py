@@ -8293,8 +8293,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     evaluator = (eligibility.get('host_decisions') or {}).get(host, {}).get('evaluator')
                     phased = self._phased_live_launch(row, report)
                     declared_cpu = self._declared_task_cpu(row['request'], runtime, evaluator)
-                    cpu = (live_budget.fit(self._task_resource_class(row, host), declared_cpu, phased)
-                           if type(declared_cpu) is int and declared_cpu > 0 else None)
+                    cpu = None
+                    if type(declared_cpu) is int and declared_cpu > 0:
+                        task_class = self._task_resource_class(row, host)
+                        cpu = live_budget.fit(task_class, declared_cpu, phased)
                     if cpu is None:
                         wait(task, 'LIVE_HEADROOM_BUDGET_WAIT')
                         continue
@@ -8353,7 +8355,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
                     if workload:detail['preparation_workload'] = workload
                 if live_budget is not None:
-                    live_budget.charge(cpu, phased)
+                    live_budget.charge(cpu, phased, kind=task_class)
                 planned[row['job_id']] = (task, standby)
                 if class_quotas is not None:
                     class_claimed[task_class] += 1
@@ -9447,6 +9449,8 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                 try:
                     report_failure(method, future)
                 finally:
+                    if on_input_wait := kwargs.get('on_preparation_input_wait'):
+                        on_input_wait(method, frozenset())
                     view.detach_standby_view()
                     with executor.state.cv:
                         active_points.pop(selector, None)

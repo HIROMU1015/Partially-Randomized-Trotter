@@ -543,7 +543,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
-        on_preparation_progress=None, defer_rollover_report=None):
+        on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1172,6 +1172,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     if refresh_completions is not None:
         refresh_completions({cid for cid, _ in registered})
     last_wait = None
+    last_input_wait = None
     while True:
         # A same-RUN handoff can arrive with all heads awaiting dispatch.
         # Stop before refreshing history or ranking another wave. The normal
@@ -1197,6 +1198,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if price_work_pending is not None and price_work_pending():
             requested_stop = 'WORK_SLICE_YIELDED'
             break
+        frontier_changed = series_dirty
         if series_dirty and incremental_small:
             terminal = {}
             for index, (key, group) in enumerate(changed_groups.items()):
@@ -1299,6 +1301,19 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     waiting_front = input_front
         waiting_for_small = (finish_small and waiting_front is not None and (front is None or waiting_front < front)
                              and await_ready is not None and (flagged_stop is None or not flagged_stop()))
+        if on_preparation_input_wait is not None:
+            input_point = waiting_front if waiting_for_small else None
+            input_wait = (input_point, not incremental_small or inputs_open) if input_point is not None else None
+            if input_wait != last_input_wait or (input_wait is not None and frontier_changed):
+                if input_point is None:
+                    inputs = ()
+                elif incremental_small:
+                    inputs = waiting_inputs.get(input_point, {}).values() if inputs_open else ()
+                else:
+                    inputs = (g for g in groups.values() if g.get('waiting_front') == input_point
+                              and not g['candidate'].get('history_pending'))
+                on_preparation_input_wait(name, frozenset(g['candidate']['configuration_id'] for g in inputs))
+                last_input_wait = input_wait
         if waiting_for_small:
             if on_small_point_wait is not None and last_wait != (front, waiting_front):
                 if incremental_small:

@@ -862,6 +862,32 @@ def install_preparation_priorities(executor, ranks):
         executor.hchain_preparation_priority = ranks
 
 
+def rank_waited_signal_inputs(ranks, waiting, cases, pending, requests):
+    """Prefer pending batches that can unblock the selector's actual frontier."""
+    if not waiting:
+        return ranks
+    producers = {}
+    for job in pending & ranks.keys():
+        preparation = requests.get(job, {}).get('preparation', {})
+        if preparation.get('stage') == 'signal':
+            for output in preparation['outputs']:
+                producers[output] = job
+    remaining = {}
+    for case in cases:
+        if case['id'] not in waiting:
+            continue
+        jobs = {producers.get(f"signals/{cell['id']}.json") for cell in case['rounds']}
+        jobs.discard(None)
+        for job in jobs:
+            remaining[job] = min(remaining.get(job, len(jobs)), len(jobs))
+    if not remaining:
+        return ranks
+    # The first two keys are horizon and stage. Keep both and preserve all
+    # existing ties, including the ordinary circuit-size ranking.
+    return {job: (*rank[:2], remaining.get(job, math.inf), *rank[2:]) if rank[1] == 0 else rank
+            for job, rank in ranks.items()}
+
+
 def preparation_priority_descriptors(graph, executor):
     from trottertracks.rpe_preparation_queue import preparation_job_id
     descriptors = []
@@ -1930,6 +1956,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         price_budgets = [budgets.get(stage, 0) for stage in ('compile', 'audit')]
         live_price = (live_unlimited and exploratory and initial_price_plan is not None
                       and 'UNLIMITED' in price_budgets and all(cap in (0, 'UNLIMITED') for cap in price_budgets))
+        input_waits = {}
+        input_wait_updates = SimpleQueue() if startup_timing and live_unlimited and finish_small and exploratory else None
+        published_ranks = dict(ranks, **dynamic_ranks)
+
+        def publish_preparation_priorities():
+            nonlocal published_ranks
+            updated = rank_waited_signal_inputs(dict(ranks, **dynamic_ranks),
+                {cid for ids in input_waits.values() for cid in ids
+                 if cid in rows and cid not in excluded and not rows[cid]['ready']},
+                cases, pending, requests)
+            if updated != published_ranks:
+                install_preparation_priorities(executor, updated)
+                published_ranks = updated
 
         def advance_adaptive(outcomes, *, updated_ids=None):
             nonlocal cases, initial_price_plan, plan
@@ -1949,7 +1988,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
                                     seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks,
                                     start_wave=start_wave)
-            install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+            publish_preparation_priorities()
             return True
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool:
@@ -1967,13 +2006,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
             while not executor._user_stop_requested():
-                rewatch_preparations(executor.store, withheld, pending)
+                signal_order_dirty = False
+                if rewatch_preparations(executor.store, withheld, pending):
+                    signal_order_dirty = bool(input_waits)
                 now = time.monotonic()
                 if now-last_owned_watch >= 2:
                     last_owned_watch = now
                     if rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
                                                   seen_audits, seen_adaptive_signals, withheld):
                         refresh = priority_dirty = True
+                        signal_order_dirty = bool(input_waits)
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
                     receipt = publish_preparation(executor, job, run)
                     if receipt is None:
@@ -1981,13 +2023,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if receipt['status'] == 'PREPARATION_FAILED':
                         receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
                     pending.remove(job)
+                    signal_order_dirty |= bool(input_waits)
                     priority_dirty = True
                     refresh = True
                     if receipt['status'] == 'TECHNICAL_RETRY_PENDING':
                         replacement = receipt['job_id']
                         pending.add(replacement)
-                        if screen is not None:
-                            requests[replacement] = receipt['request']
+                        requests[replacement] = receipt['request']
+                        if input_wait_updates is not None and (rank := dynamic_ranks.get(job, ranks.get(job))):
+                            dynamic_ranks[replacement] = rank
+                            signal_order_dirty = True
                         continue
                     if receipt['status'] == 'PREPARATION_PRUNED':
                         executor.log(event='HCHAIN_PRICE_PRUNED', job=job)
@@ -1999,7 +2044,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         screen if screen is not None else ordering,
                         small_price_size=small_price_size, descriptors=priority_descriptors,
                         ceilings=method_cost_ceilings(plan, cost_incumbents, results), q3_first=exploratory)
-                    install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+                    signal_order_dirty = True
                     if ordering is not None:
                         facts = (sum(ordering.observed_paths.values()), len(ordering.approximation.estimates),
                                  sum(rank[int(finish_small)] == 3 for rank in ranks.values()))
@@ -2013,6 +2058,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         refresh = True
                 if future is not None and future.done():
                     observed = future.result()
+                    signal_order_dirty |= bool(input_waits)
+                    input_waits.clear()
                     results.update((method, value) for method, value in observed.items()
                                    if not value.get('rollover_report_deferred'))
                     observations = None
@@ -2044,6 +2091,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         initial_ready.update(method for method in spec['methods'] if live_source.has_new(method))
                     future = None
                     live_source = None
+                if input_wait_updates is not None:
+                    while not input_wait_updates.empty():
+                        method, ids = input_wait_updates.get_nowait()
+                        if future is not None and input_waits.get(method, frozenset()) != ids:
+                            if ids:
+                                input_waits[method] = ids
+                            else:
+                                input_waits.pop(method, None)
+                            signal_order_dirty = True
+                if signal_order_dirty:
+                    publish_preparation_priorities()
                 if (observations is not None and not observations.empty()
                         and not executor.state.failure and not executor._user_stop_requested()
                         and not controller_rollover_for_run(run)):
@@ -2138,7 +2196,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                               results, rows, seen_audits, pending, requests, matched_price_cache,
                                               dynamic_ranks=dynamic_ranks):
                             initial_ready.add('PR_DF')
-                    if len(dynamic_ranks)!=prior_ranks:install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+                    if len(dynamic_ranks) != prior_ranks:
+                        publish_preparation_priorities()
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()
@@ -2210,6 +2269,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 if finish_small and not pending:
                                     live_source.finish_registration()
                                 options['ready_source'] = live_source
+                                if input_wait_updates is not None:
+                                    def observe_input_wait(method, ids):
+                                        input_wait_updates.put((method, ids))
+
+                                    options['on_preparation_input_wait'] = observe_input_wait
                             if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
                                 options['defer_rollover_report'] = True
                             if live_price or (live_kappa and 'PR_DF' in methods):

@@ -1098,6 +1098,7 @@ class Worker:
                   memory_overlap_enabled=overlap_enabled,
                   overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
                   **({'live_launch_window': headroom['launch_window'],
+                      'live_signal_launch_window': headroom.get('signal_launch_window', headroom['launch_window']),
                       'live_launches_pending': headroom['pending_launches'],
                       'live_launches_observed_early': headroom.get('early_observed_launches', 0),
                       'live_preflight_pending': headroom.get('preflight_pending', 0),

@@ -1645,6 +1645,43 @@ def test_closed_input_registrations_do_not_block_a_ready_higher_point():
     assert next(row for row in result['by_configuration'] if row['configuration_id'] == 'missing')['needs'] == ['SIGNAL']
 
 
+def test_small_point_reports_missing_signals_and_clears_focus_on_arrival():
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False)
+    template = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)])
+    active = dict(template, configuration_id='active', name='active', ready=True, terminal_shot_minimum=12)
+    missing = dict(template, configuration_id='missing', name='missing', ready=False, needs=['SIGNAL'])
+    pending_history = dict(template, configuration_id='history', name='history', ready=False,
+                           history_pending=True, terminal_shot_minimum=100)
+    waits = []
+    arrived = False
+    delivered = False
+
+    def await_ready():
+        nonlocal arrived
+        if arrived:
+            return False
+        arrived = True
+        return True
+
+    def refresh_ready():
+        nonlocal delivered
+        if arrived and not delivered:
+            delivered = True
+            return [dict(missing, ready=True, needs=[])], {}
+        return [], {}
+
+    def answer(row):
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    S.run(method, [active, missing, pending_history], {}, SimpleNamespace(answer=answer),
+          dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True),
+          TAU, None, await_ready=await_ready, refresh_ready=refresh_ready,
+          input_registrations_pending=lambda: not delivered,
+          on_preparation_input_wait=lambda method, ids: waits.append((method, ids)))
+    assert waits == [(method, {'missing'}), (method, set())]
+
+
 @pytest.mark.parametrize('adaptive, owned', [(False, False), (True, False), (False, True)])
 def test_terminal_shot_floor_skips_only_unowned_impossible_allocations(adaptive, owned):
     from trottertracks.rpe_q3_evaluation import terminal_shot_minimum

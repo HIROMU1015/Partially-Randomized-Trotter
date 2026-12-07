@@ -31,6 +31,28 @@ HOSTS = ("pbs-a", "pbs-b")
 GIB = 1024 ** 3
 
 
+def test_waited_signals_prefer_the_candidate_with_fewest_pending_batches():
+    ranks = dict(other=(0, 0, 0), first=(0, 0, 3), second=(0, 0, 2),
+                 close=(0, 0, 4), costly=(1, 0, 1), audit=(0, 2, 0))
+    cases = [
+        dict(id='two-left', rounds=[dict(id=cell) for cell in ('first', 'second')]),
+        dict(id='one-left', rounds=[dict(id=cell) for cell in ('saved', 'close')]),
+        dict(id='higher-M', rounds=[dict(id='costly')]),
+    ]
+    requests = {job: dict(preparation=dict(stage='signal', outputs=[f'signals/{job}.json']))
+                for job in ranks if job != 'audit'}
+    pending = set(ranks)
+    waiting = {'two-left', 'one-left', 'higher-M'}
+
+    focused = hchain.rank_waited_signal_inputs(ranks, waiting, cases, pending, requests)
+    assert sorted(pending, key=focused.__getitem__) == ['close', 'second', 'first', 'other', 'audit', 'costly']
+    pending.remove('first')
+    focused = hchain.rank_waited_signal_inputs(ranks, waiting, cases, pending, requests)
+    assert sorted(pending, key=focused.__getitem__)[0] == 'second'
+    assert hchain.rank_waited_signal_inputs(ranks, set(), cases, pending, requests) is ranks
+    assert hchain.rank_waited_signal_inputs(ranks, waiting, cases, {'other'}, requests) is ranks
+
+
 def pool(tmp_path, **extra):
     limit = dict(limit_bytes=50 * GIB, roots=[str(tmp_path)], sample_path=str(tmp_path / "storage.json"))
     return dict(ssh_alias="ARTIFICIAL_ONLY", remote_root=str(tmp_path / "pbs"), transport_source="transport",

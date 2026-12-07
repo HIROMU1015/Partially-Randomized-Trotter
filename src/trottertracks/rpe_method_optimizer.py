@@ -1987,7 +1987,8 @@ def execution_search_policy(search, executor):
 def optimize(root, problem, *, context=None, methods=None, initial='all', extra_results=(), backend=None, max_new=None,
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
              close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None,
-             small_point_admission=None, on_preparation_progress=None, defer_rollover_report=False):
+             small_point_admission=None, on_preparation_progress=None, defer_rollover_report=False,
+             on_preparation_input_wait=None):
     """Run the per-method search.
 
     initial: 'all' saved results, 'none', or {method: [saved labels]} (replay from seeds).
@@ -2419,6 +2420,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         if executor is not None and finish_small else None,
                                         input_registrations_pending=input_registrations_pending,
                                         on_preparation_progress=on_preparation_progress,
+                                        on_preparation_input_wait=on_preparation_input_wait,
                                         defer_rollover_report=report_can_wait if defer_rollover_report else None)
                     if leverage_sink is not None:
                         leverage_sink({})
