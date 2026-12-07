@@ -2013,7 +2013,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         refresh = True
                 if future is not None and future.done():
                     observed = future.result()
-                    results.update(observed)
+                    results.update((method, value) for method, value in observed.items()
+                                   if not value.get('rollover_report_deferred'))
                     observations = None
                     settled.clear()
                     live_price_cases.clear()
@@ -2249,13 +2250,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         raise RuntimeError(executor.state.failure) from getattr(executor.state, 'primary_exception', None)
                     executor.state.cv.wait(.25)
             if future is not None:
-                if controller_rollover_for_run(run):
+                rollover = controller_rollover_for_run(run)
+                if rollover:
                     began = time.monotonic()
                     executor.log(event='PBS_ROLLOVER_SELECTOR_JOIN_STARTED')
-                    results.update(future.result())
+                observed = future.result()
+                if rollover:
                     executor.log(event='PBS_ROLLOVER_SELECTORS_EXITED', seconds=time.monotonic()-began)
-                else:
-                    results.update(future.result())
+                # An interrupted method keeps its last complete report even
+                # when another method has a decision that must be published.
+                results.update((method, value) for method, value in observed.items()
+                               if not value.get('rollover_report_deferred'))
         if (controller_rollover_for_run(run)
                 and not executor.state.failure and defer_rollover_reports(results)):
             # Preparation receipts and Q3 owners are in the original ledger.

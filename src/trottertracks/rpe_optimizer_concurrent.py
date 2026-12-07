@@ -9346,6 +9346,8 @@ class DistributedExecutor(ConcurrentExecutor):
 def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_rollover_report=False,**kwargs):
     """Parallel methods; each retains O.optimize/run_method's own adoption order."""
     methods=list(methods or problem['methods'])
+    if defer_rollover_report:
+        kwargs['defer_rollover_report'] = True
     finalizers = {}
     ready_source = kwargs.get('ready_source')
     search = problem.get('search', {})
@@ -9424,6 +9426,8 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                 state = executor.state
 
                 def idle_ready():
+                    if defer_rollover_report and executor._controller_rollover_requested():
+                        return []
                     if not keep_active and not executor.has_spare_slot():
                         return []
                     return [m for m in out if m not in futures and ready_source.has_new(m)]
@@ -9465,6 +9469,8 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
         finalize(out[method])
     metrics=executor.metrics()
     for m,result in out.items():
+        if result.get('rollover_report_deferred'):
+            continue
         counts=metrics['by_method'].get(m,{})
         result['adopted_new_calls']=result['new_calls']
         baseline = getattr(executor.state, 'cycle_metric_baseline', {}).get(m, {})

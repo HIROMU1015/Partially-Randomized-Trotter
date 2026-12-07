@@ -368,6 +368,60 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(result['stop_reason'], 'USER_REQUESTED_STOP')
         self.assertEqual(result['new_calls'], 0)
 
+    def test_independent_rollover_skips_grid_report_after_dispatch_wait(self):
+        policy = S.settings(dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=4)))
+        rolling = False
+
+        def await_dispatch(_):
+            nonlocal rolling
+            rolling = True
+            return False
+
+        for may_defer, budget in ((True, None), (False, None), (True, 1)):
+            with self.subTest(may_defer=may_defer, budget=budget):
+                rolling = False
+                report = []
+                result = S.run('PR_PAULI', [self.candidate('c', [2, 2])], {}, None,
+                    dict(scaled_shots=policy), TAU, budget,
+                    answer_now=lambda _: dict(status='DISPATCH_PENDING', job_id='owned', calls=0),
+                    await_dispatch=await_dispatch, rollover_requested=lambda: rolling,
+                    defer_rollover_report=lambda: may_defer, after_drain=report.append)
+                self.assertTrue(rolling)
+                self.assertEqual(result['stop_reason'], 'USER_REQUESTED_STOP')
+                self.assertEqual(result['new_calls'], 0)
+                if may_defer and budget is None:
+                    self.assertTrue(result['rollover_report_deferred'])
+                    self.assertNotIn('by_configuration', result)
+                    self.assertFalse(report)
+                else:
+                    self.assertTrue(result['by_configuration'])
+                    self.assertTrue(report)
+
+    def test_concurrent_selector_propagates_independent_rollover(self):
+        from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
+
+        method = 'FULL_PF'
+        problem, context, routes = fixture([method], configurations=1, steps=None)
+        problem['rpe']['M'] = 0
+        problem['search'].update(rule=S.RULE, scaled_shots=dict(
+            M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+        context['saved'].table.clear()
+        context['tau'] = TAU
+        context['candidates'][0]['prices'] = [F(1), F(1)]
+        budgets = {method: 'UNLIMITED'}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            executor = ConcurrentExecutor(ROOT, run, routes, {}, problem,
+                                          budgets=budgets, science_approved=True)
+            executor._controller_rollover_part = run
+            write(run/'STOP_REQUESTED.json',
+                  dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1)))
+            with patch.object(O, 'summarize_method', side_effect=AssertionError('retired report rebuilt')):
+                result = optimize(ROOT, problem, context=context, executor=executor,
+                                  max_new=budgets, defer_rollover_report=True)
+            self.assertTrue(result[method]['rollover_report_deferred'])
+            self.assertEqual(executor.launched(method), 0)
+
     def test_fleet_supplies_independent_paper_comparison_before_grid_answer(self):
         policy = S.settings(dict(M=[0], grid=dict(min_k=-2, max_k=0, divisor=2)))
         search = dict(scaled_shots=policy, prefetch_independent_references=True)

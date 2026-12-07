@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from hashlib import sha256
 import json
+from time import monotonic
 
 RULE = 'RPE_SCALED_SHOTS_V1'
 PROGRESSIVE_K_STRIDE = 2
@@ -529,7 +530,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
-        small_point_admission=None, on_preparation_progress=None):
+        small_point_admission=None, on_preparation_progress=None, defer_rollover_report=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -562,11 +563,6 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     yielded = set()
     deferred = {}
     retired = set()
-    legacy = O.method_state([c for c in candidates if c.get('prices') is not None],
-                            {key: row for key, row in knowledge.items() if row.get('allocation_rule') != RULE},
-                            threshold)[1]
-    known = dict(knowledge)
-    knowledge.clear()
     held_keys = indexed_holds(held)
     held_configurations = {cid for cid, _ in held_keys} if on_preparation_progress is not None else set()
     trace, holds = [], []
@@ -577,6 +573,30 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     work_slice = search.get('work_slice_steps')
     evaluated = (O.PASS, O.FAIL, 'INCONCLUSIVE')
     budget = 0 if not science_approved else max_new
+    can_defer = (defer_rollover_report is not None and rollover_requested is not None
+                 and budget is None and step_limit is None and not held)
+    next_stop_probe = 0.
+
+    def deferred_report(*, force=False):
+        nonlocal next_stop_probe
+        if not can_defer or fatal or holds:
+            return None
+        now = monotonic()
+        if not force and now < next_stop_probe:
+            return None
+        next_stop_probe = now + .25
+        if rollover_requested() and defer_rollover_report():
+            # The successor reads the same durable queue and evidence. A
+            # retiring selector does not need to rebuild the full grid view.
+            return dict(stop_reason='USER_REQUESTED_STOP', new_calls=used, rollover_report_deferred=True)
+
+    if (handoff := deferred_report(force=True)) is not None:
+        return handoff
+    legacy = O.method_state([c for c in candidates if c.get('prices') is not None],
+                            {key: row for key, row in knowledge.items() if row.get('allocation_rule') != RULE},
+                            threshold)[1]
+    known = dict(knowledge)
+    knowledge.clear()
     slice_mode = search.get('ready_work_at_slice')
     replan_at_slice = (budget is None and work_slice is not None and slice_mode == 'refill'
                        and search.get('replan_at_work_slice') is True
@@ -1081,8 +1101,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         speculated.update(offered_lookaheads)
         submit_standby(choice, standby + extra)
 
-    for c in candidates:
+    for index, c in enumerate(candidates):
+        if index % 16 == 0 and (handoff := deferred_report()) is not None:
+            return handoff
         register(c)
+    if (handoff := deferred_report(force=True)) is not None:
+        return handoff
     if refresh_completions is not None:
         refresh_completions({cid for cid, _ in registered})
     while True:
@@ -1097,7 +1121,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             added, values = refresh_ready()
             for key, value in values.items():
                 known.setdefault(key, value)
-            for c in added:
+            for index, c in enumerate(added):
+                if index % 16 == 0 and (handoff := deferred_report()) is not None:
+                    return handoff
                 register(c)
             if added and refresh_completions is not None:
                 refresh_completions({c['configuration_id'] for c in added})
@@ -1117,7 +1143,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 cutoff.refresh(groups)
                 revision = incumbent_revision
                 series = []
-                for group in groups.values():
+                for index, group in enumerate(groups.values()):
+                    if index % 16 == 0 and (handoff := deferred_report()) is not None:
+                        return handoff
                     if 'pending_cache' not in group:
                         ordinary = pending_allocations(group, depth)
                         group['pending_cache'] = recovery_heads(group, ordinary, depth, free,
@@ -1559,6 +1587,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         **({'work_slice': {'completed': completed_steps, 'replayed': replayed_steps}}
                            if slice_counts_new_results else {}), **shortlist))
 
+    if requested_stop == 'USER_REQUESTED_STOP' and (handoff := deferred_report(force=True)) is not None:
+        return handoff
     if after_drain is not None:
         def finalize():
             completed = collect_completed()

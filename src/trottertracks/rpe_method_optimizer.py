@@ -1800,11 +1800,14 @@ def summarize_method(name, candidates, result, knowledge, threshold):
                     N_X=nx, N_Y=ny, MSE_lower=r['MSE_lower'], MSE_upper=r['MSE_upper'], status=r['status'],
                     cost=inc['cost'], cost_display=show(inc['cost']), evidence=r['source'], point_id=r.get('point_id'),
                     result_sources=r.get('result_sources'))
-    evaluated = [dict(candidate=next(c['name'] for c in candidates if c['configuration_id'] == cid), configuration_id=cid,
+    names_by_id = {}
+    for candidate in candidates:
+        names_by_id.setdefault(candidate['configuration_id'], candidate['name'])
+    evaluated = [dict(candidate=names_by_id[cid], configuration_id=cid,
                       vector=list(v), N_X=split(v)[0], N_Y=split(v)[1], status=r['status'], MSE_lower=r.get('MSE_lower'),
                       MSE_upper=r.get('MSE_upper'), cost=None if r.get('cost') is None else r['cost'], source=r['source'],
                       result_sources=r.get('result_sources'), point_id=r.get('point_id'), job=r.get('job'), label=r.get('label'))
-                 for (cid, v), r in knowledge.items() if any(c['configuration_id'] == cid for c in candidates)]
+                 for (cid, v), r in knowledge.items() if cid in names_by_id]
     unevaluated = [dict(candidate=c['name'], configuration=c['key'], configuration_id=c['configuration_id'], needs=c['needs'] + c.get('execution_needs', []),
                         execution_binding_hold=c.get('execution_binding_hold'),
                         price_status=c['price_status'], price_quote=c.get('price_quote'), price_needs=c.get('price_needs'),
@@ -1984,7 +1987,7 @@ def execution_search_policy(search, executor):
 def optimize(root, problem, *, context=None, methods=None, initial='all', extra_results=(), backend=None, max_new=None,
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
              close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None,
-             small_point_admission=None, on_preparation_progress=None):
+             small_point_admission=None, on_preparation_progress=None, defer_rollover_report=False):
     """Run the per-method search.
 
     initial: 'all' saved results, 'none', or {method: [saved labels]} (replay from seeds).
@@ -2354,6 +2357,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def log_boundary_result(key, answer):
                     ex.log(event='SEARCH_ADOPT', configuration=key[0], job=Path(answer['job']).name,
                            attempt_id=answer['scaled_cycle_boundary_attempt'], cycle_boundary=True)
+
+                def report_can_wait():
+                    return not ex.state.failure and not ex.execution_holds.get(name)
+
                 from contextlib import nullcontext
                 from concurrent.futures import ThreadPoolExecutor
                 method_scope = problem['methods'][name]
@@ -2394,12 +2401,13 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
                                         rollover_requested=rollover_requested, small_point_admission=small_point_admission,
-                                        on_preparation_progress=on_preparation_progress)
+                                        on_preparation_progress=on_preparation_progress,
+                                        defer_rollover_report=report_can_wait if defer_rollover_report else None)
                     if leverage_sink is not None:
                         leverage_sink({})
-                    track_recovery(result)
-                    if ready_history and (result['stop_reason'] == 'WORK_SLICE_YIELDED'
-                            or (ex.run_dir/'STOP_REQUESTED.json').exists()):
+                    report_deferred = result.get('rollover_report_deferred')
+                    if ready_history and (report_deferred or result['stop_reason'] == 'WORK_SLICE_YIELDED'
+                                          or (ex.run_dir/'STOP_REQUESTED.json').exists()):
                         # These unfinished cohorts can no longer feed this
                         # selector. Keep its durable prefix and let the next
                         # slice start with the newly available inputs or prices.
@@ -2409,6 +2417,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     for future in ready_history.values():
                         if not future.cancelled():
                             future.result()
+                if report_deferred:
+                    out[name] = result
+                    continue
+                track_recovery(result)
             else:
                 if executor is not None and hasattr(ex,'q3_recovery_pending'):ex.defer_technical_q3=True
                 result = P.run_priority(name, cands, knowledge, answer, search, threshold, context['generate'], budget,
