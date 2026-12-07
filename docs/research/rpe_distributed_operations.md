@@ -1552,7 +1552,7 @@ python3 -B scripts/rpe_pbs_rollout.py \
 
 明示的に長時間Q3の中断・同一RUN再試行を許可された版切替では、計算ノード内の `scripts/rpe_pbs_release_interruption.py PLAN --session HOST=TOKEN … --release-file UPDATE` を使用できる。通常停止の内部handoffが設定済みで、元のattempt supervisor、固定要求、元SESSION、実予算に一致するQ3だけが対象。旧workerの既存attempt停止機構を使用し、今回新設した停止要求だけを版切替専用と記録する。既存のattempt STOP・永久RUN STOP・科学STOP・数値結果・未回収結果・不明な所有は再試行しない。全旧sessionの正常終了と各attemptの実際のsignal終了、所有lock、保存済み結果の不存在が確認された後に旧試行を保存・課金し、同じjob/requestを通常QUEUEへ戻す。実行中のattemptの回路条件やMSE条件は変えない。複数nodeの場合、停止要求は該当所有node内で行う。通常の切替では明示指示なしに長時間Q3を中断しない。
 
-利用者が版切替のための信号準備の中断と再試行を明示した場合は、同じ入口の `--signal-only --preview` で対象を確認し、`--signal-only --request-only` を使用できる。HCHAIN_SCOPEDの信号準備だけを対象とし、固定要求、所有、既存成果の有無、再試行予算を照合する。別ノードの試行は旧sessionの心拍が進み、当該試行の所有ロックが保持されている場合に、正確な所有者宛ての停止要求を共有領域に置く。実際の停止は各ノードで試行を所有するsupervisorが行う。旧sessionの正常終了と試行の終了証跡を確認した後、元の試行を保存・課金し、同じ要求を再試行に戻す。
+利用者が版切替のための信号準備の中断と再試行を明示した場合は、同じ入口の `--signal-only --preview` で対象を確認し、`--signal-only --request-only` を使用できる。HCHAIN_SCOPEDの信号準備だけを対象とし、固定要求、所有、既存成果の有無、再試行予算を照合する。元の割当が回収処理を継続していることも確認する。別ノードの試行は旧sessionの心拍が進み、当該試行の所有ロックが保持されている場合に、正確な所有者宛ての停止要求を共有領域に置く。実際の停止は各ノードで試行を所有するsupervisorが行う。旧sessionの正常終了と試行の終了証跡を確認した後、元の試行を保存・課金し、同じ要求を再試行に戻す。
 
 通常の版切替で旧controllerの科学試行・回収がすべて終了していることを60秒間確認した場合、親workerは実際に所有する未回収の `Popen` handleを通じてcontrollerに通常のSIGINT終了を要求する。版切替以外のSTOPや未確定所有を対象にしない。残る科学子を直接signalする経路ではなく、keeperの子孫回収と正常終了記録、従来の所有照合を必ず待つ。旧OSでpidfdが使えない場合も、親が所有する子のhandleに限定する。
 

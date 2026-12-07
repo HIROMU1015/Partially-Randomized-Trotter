@@ -149,6 +149,12 @@ def peer_supervisor(worker, owner, peers):
     return False
 
 
+def signal_collector_active(root, owner):
+    state = optional(root/'allocations'/owner['token']/'STATE.json') or {}
+    return (state.get('state') == 'DRAINING' and state.get('independent_active') is True
+            and state.get('job_id') == owner.get('pbs_job_id') and state.get('clock_id') == owner.get('clock_id'))
+
+
 def release_q3_grace(update):
     """An absent grace means ordinary drain, without automatic interruption."""
     value = update.get('q3_drain_grace_seconds') if isinstance(update,dict) else None
@@ -316,8 +322,9 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                 try:
                     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
                     signal=release_signal(row)
-                    if not (live_supervisor(worker,owner)
-                            or signal and signal_peers and peer_supervisor(worker,owner,signal_peers)):
+                    if (signal and not signal_collector_active(root,owner)
+                            or not (live_supervisor(worker,owner)
+                            or signal and signal_peers and peer_supervisor(worker,owner,signal_peers))):
                         continue
                     state=read(worker/'WORKER_STATE.json')
                     if (state['state']!='RUNNING' or (worker/'PROCESS_RETURN.json').exists()
@@ -345,7 +352,8 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                     if limit!='UNLIMITED' and (type(limit) is not int or
                             JobStore._counts(db,row['method'])+outstanding.get(row['method'],0)+1>limit):
                         continue
-                    if (not _current_drain(root,part,owner['token'],update)
+                    if (release_signal(row) and not signal_collector_active(root,owner)
+                            or not _current_drain(root,part,owner['token'],update)
                             or not preview and not publish_request(worker,owner,update)):
                         continue
                     outstanding[row['method']]=outstanding.get(row['method'],0)+1

@@ -189,7 +189,7 @@ def test_compile_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypa
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
 
 
-@pytest.mark.parametrize('fault',[None,'no_lock','wrong_peer','no_budget','saved_leaf','late_leaf','missing_marker'])
+@pytest.mark.parametrize('fault',[None,'no_lock','wrong_peer','collector_exited','no_budget','saved_leaf','late_leaf','missing_marker'])
 def test_release_signal_requires_verified_owner_and_replays_exact_request(tmp_path,monkeypatch,fault):
     import fcntl
 
@@ -197,6 +197,8 @@ def test_release_signal_requires_verified_owner_and_replays_exact_request(tmp_pa
               preparation=('signal','HCHAIN_SCOPED'))
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
     original=store.row('job')
+    put(allocation/'STATE.json',dict(state='EXITED' if fault=='collector_exited' else 'DRAINING',
+                       independent_active=fault!='collector_exited',job_id=owner['pbs_job_id'],clock_id=owner['clock_id']))
     monkeypatch.setattr(local_release,'live_supervisor',lambda *_:False)
     monkeypatch.setattr(release,'active_signal_peers',lambda *_:{
         owner['token']:(owner['pbs_job_id'],'wrong' if fault=='wrong_peer' else owner['clock_id'])})
@@ -210,7 +212,7 @@ def test_release_signal_requires_verified_owner_and_replays_exact_request(tmp_pa
         assert not (worker/release.attempt_control.REQUEST).exists()
         requested=release.request_interruptions(path,sessions,update,include_q3=False,include_signal=True)
         assert requested==preview
-    if fault in ('no_lock','wrong_peer','no_budget','saved_leaf'):
+    if fault in ('no_lock','wrong_peer','collector_exited','no_budget','saved_leaf'):
         assert not requested and store.row('job')['state']=='RUNNING'
         return
     assert len(requested)==1
