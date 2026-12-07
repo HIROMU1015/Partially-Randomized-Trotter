@@ -2504,6 +2504,7 @@ class Worker:
         if self.profile.get('prefetch_before_poll') is True:
             self._native_prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-prefetch')
             self._native_prefetch_request = None
+            self._native_prefetch_active = True
             self._native_prefetch_checks = 0
             self._native_publication_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-readiness-send')
             self._native_publication_lock = threading.Lock()
@@ -2539,19 +2540,23 @@ class Worker:
             return
         if request := self._native_prefetch_request:
             if not request.done():
+                payload['native_prefetch_active'] = self._native_prefetch_active
                 return
             self._native_prefetch_request = None
             try:
                 response = request.result()
             except (OSError, ValueError, urllib.error.URLError):
-                pass  # The ordinary acquisition response still carries challenges.
+                # Restore ordinary discovery while the background lane retries.
+                self._native_prefetch_active = False
             else:
                 if response.get('stop'):
                     self.stop.set()
                     return
+                self._native_prefetch_active = True
                 before = len(self._native_probes)
                 self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
                 self._native_prefetch_checks += len(self._native_probes) - before
+        payload['native_prefetch_active'] = self._native_prefetch_active
         pending = self._native_probes
         limit = report.get('readiness_headroom_limit', max(1, report['slots']))
         if limit <= len(pending):

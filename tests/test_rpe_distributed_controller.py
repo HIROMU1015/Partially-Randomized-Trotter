@@ -655,6 +655,25 @@ class ControllerFailures(unittest.TestCase):
             self.assertEqual(answer['assignments'], [])
             build.assert_called_once()
 
+    def test_native_claim_does_not_rebuild_an_expired_prefetch_wave(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 3}
+        job = self.enqueue(ex, 'claim-while-next-wave-is-building')
+        challenge = dict(job_id='next', request_sha256='next-fixed', request={'route': {'kind': 'hchain_scoped_q3'}})
+        ex.prefetch_q3_challenges['local'] = (time.monotonic()-6, [challenge])
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=3,
+                     native_readiness_checked_at={}, native_prefetch_active=True,
+                     resource_report={'readiness_headroom_limit': 3})
+        with (patch.object(ex, '_independent_q3_challenge', return_value=[challenge]) as build,
+              patch.object(ex, '_timing_queue')):
+            response = ex.rpc('/v1/poll', offer)
+            self.assertEqual([row['job_id'] for row in response['assignments']], [job.job.name])
+            self.assertEqual(response['eligibility_challenges'], [])
+            build.assert_not_called()
+            fallback = ex.rpc('/v1/poll', dict(offer, slots=0, native_prefetch_active=False))
+            self.assertEqual(fallback['eligibility_challenges'], [challenge])
+            build.assert_called_once()
+
     def test_independent_poll_uses_cached_owners_until_the_atomic_claim(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}

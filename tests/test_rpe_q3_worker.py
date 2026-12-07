@@ -469,6 +469,7 @@ class WorkerTests(unittest.TestCase):
         worker.stop = threading.Event()
         worker._native_proofs, worker._native_probes = {}, {}
         worker._native_prefetch_request = None
+        worker._native_prefetch_active = True
         worker._native_prefetch_checks = 0
         worker.eligibility_challenges = []
         scheduled, checks = [], []
@@ -491,16 +492,22 @@ class WorkerTests(unittest.TestCase):
         worker._prefetch_before_poll(offer, payload)
         assert len(scheduled) == 1
         assert checks == []
+        assert payload['native_prefetch_active'] is True
         challenge = dict(job_id='next', request_sha256='next-fixed', request={'route': {'kind': 'artificial'}})
-        scheduled[0][1].set_result({'eligibility_challenges': [challenge]})
+        scheduled[0][1].set_exception(OSError('fixture: prefetch unavailable'))
+        worker._prefetch_before_poll(offer, payload)
+        assert payload['native_prefetch_active'] is False
+        assert len(scheduled) == 2
+        scheduled[1][1].set_result({'eligibility_challenges': [challenge]})
         worker._prefetch_before_poll(offer, payload)
         assert checks == ['next']
+        assert payload['native_prefetch_active'] is True
         assert worker._native_prefetch_checks == 1
-        assert scheduled[1][0]['readiness_inflight'] == {'next': 'next-fixed'}
-        scheduled[1][1].set_result({'stop': True, 'eligibility_challenges': [challenge]})
+        assert scheduled[2][0]['readiness_inflight'] == {'next': 'next-fixed'}
+        scheduled[2][1].set_result({'stop': True, 'eligibility_challenges': [challenge]})
         worker._prefetch_before_poll(offer, payload)
         assert worker.stop.is_set()
-        assert len(scheduled) == 2
+        assert len(scheduled) == 3
         assert checks == ['next']
 
     def test_native_completed_readiness_is_sent_without_another_poll(self):

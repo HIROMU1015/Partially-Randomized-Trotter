@@ -7720,6 +7720,7 @@ class DistributedExecutor(ConcurrentExecutor):
             raise ValueError('Host readiness must map job IDs to current facts or errors')
         checked_at = value.get('native_readiness_checked_at')
         native_readiness = isinstance(checked_at, dict) and self._native_readiness_enabled(host)
+        dedicated_q3_prefetch = native_readiness and value.get('native_prefetch_active') is True
         if native_readiness:
             self._record_native_readiness({
                 job: dict(request_sha256=facts.get('request_sha256'), facts=facts, checked_at=checked_at[job])
@@ -7813,9 +7814,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 q3_hints = [item for item in last[1] if item['job_id'] not in fingerprints
                             and (item['job_id'] not in inflight
                                  or item['request_sha256'] != inflight[item['job_id']])][:lookahead]
-            else:
+            elif not dedicated_q3_prefetch:
                 q3_hints = self._independent_q3_challenge(
                     host, fingerprints, limit=lookahead, **({'inflight': inflight} if inflight else {}))
+            else:
+                # The worker's background request already builds this wave.
+                # A stale hint should not repeat metadata IO on the claim path.
+                q3_hints = []
             pending_challenges = q3_hints + pending_challenges
         mark("prepare_readiness_challenges")
         observed_only = value.get('observe_only') is True
@@ -7875,6 +7880,9 @@ class DistributedExecutor(ConcurrentExecutor):
             is_pbs = self.pbs_manager is not None and host in self.pbs_manager.configured
             prioritize_q3 = is_pbs or self._independent_hchain_host(host)
             independent = self._independent_local_host(host)
+            if dedicated_q3_prefetch:
+                probe_rows = [row for row in probe_rows
+                              if row['request']['route']['kind'] not in Q3_EXECUTION_ROUTE_KINDS]
             if independent and probe_rows:
                 # Filter before sizing/advancing the metadata window. A
                 # blocked preparation or a held method cannot use a native
