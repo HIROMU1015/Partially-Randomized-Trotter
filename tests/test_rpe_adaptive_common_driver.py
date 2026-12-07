@@ -5,7 +5,7 @@ import json
 import math
 from pathlib import Path
 import sys
-from threading import Condition
+from threading import Condition, Event
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +19,7 @@ from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import mapped_case, encode, _frac
 from trottertracks.rpe_local0_search import write, load
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
+from trottertracks.rpe_q3_store import JobStore
 
 
 def fixture(system):
@@ -59,9 +60,11 @@ def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,mo
                  accuracy={'epsilon_E_decimal':'0.00159360010199040'}, methods={'PR_DF':{'family':'PR'}})
     run=tmp_path/'run';run.mkdir()
     calls=[];queued={};dynamic=[]
+    registered_while_selecting = Event()
     cache=ArtifactCache(run/'cas')
     executor=SimpleNamespace(_user_stop_requested=lambda:False,state=SimpleNamespace(cv=Condition(),failure=None),
-        artifact_cache=cache,source_manifest={'commit':'fixture','files':{}},store=SimpleNamespace(),finish=lambda:None)
+        artifact_cache=cache,source_manifest={'commit':'fixture','files':{}},
+        store=JobStore(run/'distributed'/'QUEUE.sqlite3'),finish=lambda:None,log=lambda **_:None)
 
     def submit(request, **_):
         job=mapper.digest(request);queued[job]=request
@@ -71,6 +74,7 @@ def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,mo
             targets=json.loads(request['preparation']['command'][-1])
             assert worker_entry.run(packet,'signal',targets,None,None,mapper,check_startup=True)['leaf_calls']==0
             dynamic.append(job)
+            registered_while_selecting.set()
         return job
 
     def register(graph,**_):
@@ -82,13 +86,19 @@ def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,mo
             write(run/output,{'artificial':True})
         return {'status':'PREPARATION_COMPLETE'}
 
-    def optimize(root, problem, *, context, **_):
+    def optimize(root, problem, *, context, on_preparation_progress, **_):
         points=[]
         for c in context['candidates']:
             if not c['ready']:continue
             k=_frac(c['kappa_value'])
             points.append(dict(configuration_id=c['configuration_id'],best=dict(cost=1+abs(k-4)),
                 minimum_status='GRID_MINIMUM_CONFIRMED',unresolved_competitors=0))
+        if not calls:
+            for point in points:
+                on_preparation_progress('PR_DF', point)
+            # The controller must register the next signal before this
+            # selector returns its ordinary wave summary.
+            assert registered_while_selecting.wait(3)
         calls.append([_frac(c['kappa_value']) for c in context['candidates'] if c['ready']])
         return {'PR_DF':dict(stop_reason='SCALED_SHOT_GRID_COMPLETE',by_configuration=points)}
 
@@ -103,7 +113,7 @@ def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,mo
     monkeypatch.setattr(driver,'prepared_case',lambda p,run,plan,c,m,**kw:([{'unit_price_RZ':1}]*2,
         {'signal_packet':c['id']},{'kind':'fixture'}))
     monkeypatch.setattr(driver,'publish_preparation',receive)
-    monkeypatch.setattr(driver,'publish_search_view',lambda *_:None)
+    monkeypatch.setattr(driver,'publish_search_view',lambda *_,**__:None)
     # Price model integration is covered independently; here isolate the real
     # adaptive controller/queue and worker schedule identity behavior.
     import trottertracks.rpe_hchain_adaptive_price as prices

@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import signal
 import sqlite3
 import subprocess
@@ -523,7 +524,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     return changed
 
 
-def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False):
+def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False, start_wave=0):
     """Replay batches from candidate waves, independent of receipt arrival.
 
     Seed/shared physical cells never acquire a second preparation owner.
@@ -531,10 +532,12 @@ def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False)
     """
     seen = {c['id'] for case in adaptive.seed for c in case['rounds']}
     phase_weights, phase_limit = signal_batch_policy(plan, worker)
-    for wave in adaptive.waves:
+    for index, wave in enumerate(adaptive.waves):
         candidates = [case for case in wave if case['id'] not in adaptive.aliases]
         cells = {c['id']: c for case in candidates for c in case['rounds'] if c['id'] not in seen}
         seen.update(cells)
+        if index < start_wave:
+            continue
         packet_plan = dict(plan, adaptive_case_definitions=candidates)
         horizons = preparation_horizons(dict(plan, cases=candidates, designs=[]), worker) if finish_small else {}
         def horizon(cell):
@@ -546,12 +549,13 @@ def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False)
                 yield packet_plan, batch
 
 
-def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, budgets, seen, pending, requests, *, dynamic_ranks=None):
+def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, budgets, seen, pending, requests, *,
+                            dynamic_ranks=None, start_wave=0):
     if not budgets.get('signal') or executor._user_stop_requested():
         return
     finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
     for packet, batch in adaptive_signal_batches(plan, adaptive, worker, settings['batch_sizes'].get('signal', 1),
-                                                  finish_small=finish_small):
+                                                  finish_small=finish_small, start_wave=start_wave):
         identity = tuple(cell['id'] for _, cell, _ in batch)
         if identity in seen:
             continue
@@ -1911,9 +1915,43 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         receipt_pruning_enabled = ordering is not None and distributed.get('fixed_pf_receipt_pruning') is True
         receipt_protected_history = ({r.get('configuration_id') for r in extra}
                                      if receipt_pruning_enabled else set())
+        # Keep the established wave ordering of capped searches. The common
+        # unlimited path can prepare verified successors while Q3 continues.
+        live_unlimited = (problem.get('search', {}).get('max_steps_per_method') is None
+                          and all(spec['max_new_q3_per_method'][method] == 'UNLIMITED'
+                                  for method in search_methods))
+        live_kappa = live_unlimited and adaptive is not None and budgets.get('signal') == 'UNLIMITED'
+        price_budgets = [budgets.get(stage, 0) for stage in ('compile', 'audit')]
+        live_price = (live_unlimited and exploratory and initial_price_plan is not None
+                      and 'UNLIMITED' in price_budgets and all(cap in (0, 'UNLIMITED') for cap in price_budgets))
+
+        def advance_adaptive(outcomes, *, updated_ids=None):
+            nonlocal cases, initial_price_plan, plan
+            start_wave = len(adaptive.waves)
+            added = adaptive.advance(outcomes, updated_ids=updated_ids)
+            if not added:
+                return False
+            cases = adaptive.physical_cases
+            for case in added:
+                if case['id'] not in adaptive.aliases:
+                    rows[case['id']] = candidate(full_plan, case)
+            initial_price_plan = dict(initial_price_plan, cases=cases)
+            if initial_price_plan.get('exploration_priority'):
+                initial_price_plan = dict(initial_price_plan, exploration_priority=dict(
+                    initial_price_plan['exploration_priority'], **{c['id']: 1 for c in added}))
+            plan = initial_price_plan
+            submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
+                                    seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks,
+                                    start_wave=start_wave)
+            install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
+            return True
+
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool:
             future = None
             live_source = None
+            observations = None
+            settled = {}
+            live_price_cases = set()
             idle_marker = run/'HCHAIN_IDLE_WAIT.json'
             idle_marker.unlink(missing_ok=True)
             last_idle_check = 0.
@@ -1970,6 +2008,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if future is not None and future.done():
                     observed = future.result()
                     results.update(observed)
+                    observations = None
+                    settled.clear()
+                    live_price_cases.clear()
                     if exploratory:
                         refresh = True  # The completed Q3 wave can make new price groups relevant.
                     if ordering is not None:
@@ -1984,21 +2025,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if (adaptive is not None and 'PR_DF' in observed
                             and observed['PR_DF'].get('stop_reason') not in HCHAIN_LIMIT_STOPS
                             and not executor._user_stop_requested()):
-                        added = adaptive.advance(results)
-                        if added:
-                            cases = adaptive.physical_cases
-                            for c in added:
-                                if c['id'] not in adaptive.aliases:
-                                    rows[c['id']] = candidate(full_plan, c)
-                            initial_price_plan = dict(initial_price_plan, cases=cases)
-                            if initial_price_plan.get('exploration_priority'):
-                                initial_price_plan = dict(initial_price_plan, exploration_priority=dict(
-                                    initial_price_plan['exploration_priority'], **{c['id']: 1 for c in added}))
-                            plan = initial_price_plan
-                            submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
-                                                    seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks)
-                            install_preparation_priorities(executor,dict(ranks,**dynamic_ranks))
-                            refresh = True
+                        refresh |= advance_adaptive(results)
                     if controller_rollover_for_run(run):
                         break  # the ordinary final stop check still publishes real holds
                     report()
@@ -2010,6 +2037,32 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         initial_ready.update(method for method in spec['methods'] if live_source.has_new(method))
                     future = None
                     live_source = None
+                if (observations is not None and not observations.empty()
+                        and not executor.state.failure and not executor._user_stop_requested()
+                        and not controller_rollover_for_run(run)):
+                    new_prices = set()
+                    updated_ids = set()
+                    while not observations.empty():
+                        observation = observations.get_nowait()
+                        cid = observation['configuration_id']
+                        if cid not in rows or cid in excluded:
+                            continue
+                        if observation.get('price_needed'):
+                            if rows[cid]['prices'] is None and cid not in live_price_cases:
+                                new_prices.add(cid)
+                        elif settled.get(cid) != observation:
+                            settled[cid] = observation
+                            updated_ids.add(cid)
+                    if new_prices:
+                        live_price_cases.update(new_prices)
+                        refresh = True
+                        executor.log(event='HCHAIN_LIVE_PRICE_NEEDED', candidates=len(new_prices))
+                    if updated_ids and advance_adaptive({'PR_DF': {'by_configuration': settled.values()}},
+                                                        updated_ids=updated_ids):
+                        if live_source is not None and pending:
+                            live_source.begin_registration()
+                        refresh = True
+                        executor.log(event='HCHAIN_LIVE_KAPPA_ADVANCED', settled=len(settled))
                 if future is None and (refresh or initial_ready) and receipt_pruning_enabled:
                     if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):
                         executor.replay_prior_q3(wait=False)
@@ -2058,6 +2111,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if exploratory:
                         eligible = exploratory_price_candidates(results,
                             adaptive=problem['search']['scaled_shots'].get('adaptive_bounds') is True)
+                        eligible.update(live_price_cases)
                         price_cases = {c['id'] for c in initial_price_plan['cases'] if c['id'] in eligible
                                        and c['id'] not in excluded and rows[c['id']]['prices'] is None}
                         price_plan = provider.select_cases(initial_price_plan,
@@ -2151,6 +2205,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 options['ready_source'] = live_source
                             if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
                                 options['defer_rollover_report'] = True
+                            if live_price or (live_kappa and 'PR_DF' in methods):
+                                observations = SimpleQueue()
+
+                                def observe_preparation(method, observation, queue=observations):
+                                    if (live_price if observation.get('price_needed') else live_kappa and method == 'PR_DF'):
+                                        queue.put(observation)
+
+                                options['on_preparation_progress'] = observe_preparation
                             future = pool.submit(optimize, root, problem, context=context, executor=executor,
                                                  methods=methods, extra_results=extra,
                                                  max_new=spec["max_new_q3_per_method"], science_approved=True, **options)

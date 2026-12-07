@@ -1969,7 +1969,7 @@ def execution_search_policy(search, executor):
 def optimize(root, problem, *, context=None, methods=None, initial='all', extra_results=(), backend=None, max_new=None,
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
              close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None,
-             small_point_admission=None):
+             small_point_admission=None, on_preparation_progress=None):
     """Run the per-method search.
 
     initial: 'all' saved results, 'none', or {method: [saved labels]} (replay from seeds).
@@ -2378,7 +2378,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         leverage_evidence_sink=leverage_sink,
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
-                                        rollover_requested=rollover_requested, small_point_admission=small_point_admission)
+                                        rollover_requested=rollover_requested, small_point_admission=small_point_admission,
+                                        on_preparation_progress=on_preparation_progress)
                     if leverage_sink is not None:
                         leverage_sink({})
                     track_recovery(result)

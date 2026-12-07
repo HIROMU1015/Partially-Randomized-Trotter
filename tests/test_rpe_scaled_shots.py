@@ -666,6 +666,45 @@ class ScaleTests(unittest.TestCase):
         result['by_configuration'][-1].update(M=0, prices=[1, 1])
         self.assertEqual(exploratory_price_candidates({method: result}, adaptive=True), {'unpriced'})
 
+    def test_preparation_progress_uses_adopted_prices_and_independently_settled_grids(self):
+        method = 'PR_DF'
+        candidates = [dict(self.candidate(cid, prices), method=method) for cid, prices in
+                      [('settled', [1, 1]), ('uncertain', [5, 5]), ('unpriced', None)]]
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False)
+        events = []
+
+        def evaluate(cid, _):
+            events.append(('q3', cid))
+            return (TAU/2, 2*TAU) if cid == 'uncertain' else self.bounds(True)
+
+        def observe(name, row):
+            self.assertEqual(name, method)
+            events.append(('prepare', row['configuration_id']))
+            if row['configuration_id'] == 'settled':
+                self.assertEqual(row['minimum_status'], 'PROVISIONAL_GRID_MINIMUM')
+            else:
+                self.assertTrue(row['price_needed'])
+
+        S.run(method, candidates, {}, O.FixtureBackend(evaluate, TAU),
+              dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True), TAU, None,
+              on_preparation_progress=observe)
+        self.assertEqual(events, [('q3', 'settled'), ('prepare', 'settled'), ('q3', 'uncertain'),
+                                  ('q3', 'unpriced'), ('prepare', 'unpriced')])
+
+    def test_preparation_progress_does_not_price_saved_distant_allocation(self):
+        method = 'PR_DF'
+        candidate = dict(self.candidate('c', None), method=method)
+        policy = dict(M=[0], grid=dict(min_k=-1,max_k=0,divisor=1), compare_paper=False)
+        allocations = S.allocation_menu(0, S.settings(policy))
+        last = next(vector for vector, aliases in allocations.items()
+                    if any(a['kind'] == 'GRID' and a['k'] == 0 for a in aliases))
+        saved = {('c', last): dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='SAVED')}
+        observed = []
+        S.run(method, [candidate], saved, O.FixtureBackend(lambda *_: self.bounds(False), TAU),
+              dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True), TAU, None,
+              on_preparation_progress=lambda _, row: observed.append(row))
+        self.assertEqual(observed, [])
+
     def test_pr_cost_limited_endpoint_can_still_propose_next_kappa(self):
         from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
 

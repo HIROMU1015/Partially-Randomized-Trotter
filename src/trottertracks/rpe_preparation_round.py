@@ -95,6 +95,10 @@ class ReadySnapshotSource:
         with self.lock:
             return self.installing
 
+    def begin_registration(self):
+        with self.lock:
+            self.installing = True
+
     def finish_registration(self):
         with self.lock:
             self.installing = False

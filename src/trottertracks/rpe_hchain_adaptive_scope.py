@@ -105,6 +105,7 @@ class AdaptiveCases:
             raise ValueError('Each adaptive family must own all three κ seed points')
         self.waves = []
         self.cases, self.aliases, self.schedules, self.ids = [], {}, {}, set()
+        self.cases_by_family, self.family_by_id = defaultdict(list), {}
         record = json.loads(self.path.read_bytes()) if self.path.is_file() else None
         if record is not None:
             if record['fixed_plan_sha256'] != self.fixed_sha or record['seed_ids'] != self.seed_ids:
@@ -152,7 +153,10 @@ class AdaptiveCases:
         if case['id'] in self.ids:
             raise ValueError('Repeated adaptive logical case')
         if case['method'] == 'PR_DF':
-            key = family_key(case), physical_schedule(case)
+            family = family_key(case)
+            self.cases_by_family[family].append(case)
+            self.family_by_id[case['id']] = family
+            key = family, physical_schedule(case)
             if key in self.schedules and not preserve:
                 self.aliases[case['id']] = self.schedules[key]
             else:
@@ -160,18 +164,21 @@ class AdaptiveCases:
         self.cases.append(case)
         self.ids.add(case['id'])
 
-    def frontier(self, results):
+    def frontier(self, results, *, families=None):
         maximum = self.plan["scope"].get("maximum_kappa")
-        return kappa_frontier(self.cases, results, self.aliases,
+        cases = self.cases if families is None else (c for key in families for c in self.cases_by_family[key])
+        return kappa_frontier(cases, results, self.aliases,
                               maximum=None if maximum is None else _frac(maximum))
 
-    def advance(self, results):
+    def advance(self, results, *, updated_ids=None):
         added = []
+        families = None if updated_ids is None else {
+            self.family_by_id[cid] for cid in updated_ids if cid in self.family_by_id}
         # Resolve inexpensive physical aliases immediately, then reevaluate the
         # same common frontier. Actual new cases remain pending until Q3.
         while True:
             wave = []
-            for family in self.frontier(results):
+            for family in self.frontier(results, families=families):
                 key = family_key(family)
                 for point in family['next']:
                     case = mapped_case(self.plan, self.families[key][0], point['kappa'], self.worker, self.mapping)

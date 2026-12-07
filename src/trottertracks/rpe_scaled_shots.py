@@ -529,7 +529,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
-        small_point_admission=None):
+        small_point_admission=None, on_preparation_progress=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -568,6 +568,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     known = dict(knowledge)
     knowledge.clear()
     held_keys = indexed_holds(held)
+    held_configurations = {cid for cid, _ in held_keys} if on_preparation_progress is not None else set()
     trace, holds = [], []
     used, steps, completed_steps = 0, 0, 0
     replayed_steps = 0
@@ -973,6 +974,39 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             holds.append(dict(row))
         if row['status'] == 'UNKNOWN' and answer.get('failure_scope') == 'GLOBAL':
             fatal = True
+        if (on_preparation_progress is not None and exploratory and c.get('prices') is None
+                and c['configuration_id'] not in held_configurations and not c.get('technical_recovery_only')
+                and row['smallest_grid_k'] is not None and row['status'] in (O.PASS, 'INCONCLUSIVE')):
+            # Notify from the adoption path. Loading saved rows during grid
+            # construction must not prepare prices for distant shot exponents.
+            on_preparation_progress(name, dict(configuration_id=c['configuration_id'], price_needed=True))
+
+    def publish_settled_grid(group):
+        c = group['candidate']
+        cid = c['configuration_id']
+        if (group.get('preparation_reported') or group['pending_cache'] or not group['ready']
+                or group['prices'] is None or cid in held_configurations
+                or c.get('technical_recovery_only') or c.get('closure_screening_rounds')
+                or group.get('adaptive_wait') or group.get('adaptive_stop')):
+            return
+        # Advance early only on evidence that is independent of other
+        # configurations' incumbents. Method-cost closures, unresolved rows
+        # and technical recovery still go through the ordinary wave summary.
+        points = [row for row in group['rows'] if row['smallest_grid_k'] is not None]
+        if not points or any(
+                row.get('conflicting_results') or not (
+                    row['status'] in (O.PASS, O.FAIL, TERMINAL_MSE_PRUNED)
+                    or (row['status'] == 'COST_PRUNED' and row['reason'] in (
+                        'OWN_GRID_PASS_COST_OR_TIE', 'OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')))
+                for row in points):
+            return
+        best = best_for(group, True)
+        verdict = 'NO_GRID_POINT_MEETS_LIMIT'
+        if best is not None:
+            verdict = 'PROVISIONAL_GRID_MINIMUM' if exploratory else 'GRID_MINIMUM_CONFIRMED'
+        group['preparation_reported'] = True
+        on_preparation_progress(name, dict(configuration_id=cid, best=None if best is None else {'cost': best['cost']},
+                                           minimum_status=verdict, unresolved_competitors=0))
 
     def collect_completed():
         changed = False
@@ -1089,6 +1123,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         group['pending_cache'] = recovery_heads(group, ordinary, depth, free,
                             dispatch_order if progressive or finish_small else allocation_order,
                             progressive=progressive or finish_small)
+                        if on_preparation_progress is not None and name == 'PR_DF' and not walking:
+                            publish_settled_grid(group)
                     if group['pending_cache']:
                         series.append(group['pending_cache'])
                 # Reading a previously saved out-of-grid PASS can establish
