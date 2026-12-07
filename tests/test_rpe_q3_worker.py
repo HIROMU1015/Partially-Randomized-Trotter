@@ -353,9 +353,10 @@ class WorkerTests(unittest.TestCase):
                 attempt = worker.work/assignment['job_id']/assignment['attempt_id']
                 attempt.mkdir(parents=True)
                 W.atomic(attempt/'ASSIGNMENT.json', assignment)
-                W.atomic(attempt/'OUTCOME.json', {'status': 'PASS'})
+                status = 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'
+                W.atomic(attempt/'OUTCOME.json', {'status': status})
                 W.atomic(attempt/'PROCESS_RETURN.json', {'returncode': 0})
-                W.save_state(attempt, 'COMPLETED_PENDING_TRANSFER', outcome_status='PASS')
+                W.save_state(attempt, 'COMPLETED_PENDING_TRANSFER', outcome_status=status)
                 state = W.read(attempt/'WORKER_STATE.json')
                 worker.reported[attempt] = {'state': 'RUNNING', 'detail': {}}
                 endpoints = []

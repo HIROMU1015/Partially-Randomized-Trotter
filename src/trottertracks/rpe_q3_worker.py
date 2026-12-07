@@ -6,6 +6,7 @@ or polling daemon disappears. An ambiguous launch is never retried elsewhere.
 from collections import deque
 from copy import deepcopy
 from .rpe_dry_check_recovery import dry_check_rejection, failed_dry_check_released
+from .rpe_q3_evidence import COMPLETE as COMPLETE_Q3_OUTCOMES
 from .rpe_q3_timing import stamp, append as timing_append, read_lines as timing_read
 from . import rpe_pbs_attempt_control as PBSAttempt
 from . import rpe_local_audit_pilot as AuditPilot
@@ -2058,7 +2059,7 @@ class Worker:
         previous=self.reported.get(attempt) or {}
         transfer_pending = transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER'
         direct_completion = (transfer_pending and previous.get('state') == 'RUNNING'
-                             and state['detail'].get('outcome_status') in ('PASS', 'FAIL', 'INCONCLUSIVE')
+                             and state['detail'].get('outcome_status') in COMPLETE_Q3_OUTCOMES
                              and self.profile.get('local_result_manifest') is True
                              and not Preparation.is_preparation(assignment)
                              and attempt not in getattr(self, '_transfer_backoff', {}))
