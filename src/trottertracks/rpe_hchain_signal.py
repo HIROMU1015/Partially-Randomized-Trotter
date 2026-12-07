@@ -286,7 +286,7 @@ def fixed_raw_propagation(mode, primitives, context, cell, weights, counts=None,
         return forward, reverse
 
     coefficient = context.constant
-    state = SimpleNamespace(state=context.state, matrices=matrices,
+    state = SimpleNamespace(state=context.state, matrices=matrices, lambdas={}, tail={},
         helpers={'core': SimpleNamespace(weights=lambda _: weights, allocation=lambda *_: counts)})
     if tail is not None:
         coefficient += tail['scalar']
@@ -297,10 +297,8 @@ def fixed_raw_propagation(mode, primitives, context, cell, weights, counts=None,
             normalizer = finite_rte_distribution(tau, cell['K']).exact_finite_distribution
             if not math.isfinite(normalizer) or normalizer < 1.:
                 raise NumericalFailure('Invalid raw signal normalizer', {'tau': tau, 'normalizer': normalizer})
-    else:
-        state.tail = {}
-        if cell['method'] == 'B0I':
-            coefficient += context.tail_scalar(prefix)
+    elif cell['method'] == 'B0I':
+        coefficient += context.tail_scalar(prefix)
 
     if mode == 'dense':
         result = dense_signal(state, cell, head_blocks=head_blocks, scalar=lambda _: coefficient)

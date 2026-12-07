@@ -647,6 +647,22 @@ def test_h6_saved_preparation_checks_archive_and_reconstructed_identity(tmp_path
         hchain.run(plan, 'signal', [['signal',0]], tmp_path, tmp_path, provider, check_startup=True)
 
 
+@pytest.mark.parametrize(('method', 'prefix'), [('FULL', 1), ('B0I', 0)])
+def test_h4_fixed_pf_can_use_state_vector_propagation(method, prefix):
+    import numpy as np
+    from trottertracks import rpe_hchain_signal_primitives
+    from trottertracks.rpe_hchain_signal import fixed_raw_propagation
+
+    context = SimpleNamespace(state=np.array([1., 1j])/np.sqrt(2),
+                              matrices=(np.array([[0., .1], [.1, 0.]]), np.diag([.08, -.05])),
+                              half={}, constant=.06, tail_scalar=lambda _: .02)
+    cell = dict(id='pf-fixture', method=method, prefix=prefix, formula='2nd',
+                T=.3, q=3, R_outer=None, K=None)
+    dense, _ = fixed_raw_propagation('dense', rpe_hchain_signal_primitives, context, cell, (1.,))
+    sparse, _ = fixed_raw_propagation('state_vector', rpe_hchain_signal_primitives, context, cell, (1.,))
+    assert sparse == pytest.approx(dense, abs=2e-13)
+
+
 @pytest.mark.parametrize('imaginary', [0., .04])
 def test_h6_spectral_tail_preserves_dense_head_and_low_count_fallback(tmp_path, monkeypatch, imaginary):
     import math
