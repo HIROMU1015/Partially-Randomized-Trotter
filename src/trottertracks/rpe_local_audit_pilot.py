@@ -397,11 +397,11 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     # completed same-class measurements can relax the inner cold-start ramp.
     measured_fits = len(starting)+len(preflight)+reserved_launches <= memory_window
     measured_budget = (max(0, memory_window-len(starting)-reserved_launches) if measured_fits else 0)
-    short_q3 = {
+    low_memory_q3 = {
         job['resource_class'] for job in jobs if job['state'] == 'TRANSFERRED'
         and job.get('terminal_success') is True and (job.get('resource_class') or '').startswith('q3:')
         and job.get('terminal_samples', 0) >= 5
-        and 0 < job.get('max_wall_seconds', 0) <= 2 * PBS.STOP_GRACE_SECONDS
+        and job.get('max_wall_seconds', 0) > 0
         and 0 < max(job.get('peak_rss_bytes', 0), job.get('peak_pss_charge_bytes', 0))
                 * max(1, launch_window) <= PBS_MEMORY_FLOOR
     } if measured_cpu is not None else set()
@@ -422,7 +422,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             if job[PHASED_Q3] != 'ready':
                 continue
             cpu = Resources._class_cpu_charge(peaks.get(job['resource_class']) or job, cpus)
-            measured = job['resource_class'] in short_q3
+            measured = job['resource_class'] in low_memory_q3
             extra = not budget and measured and measured_budget > 0
             if (not budget and not extra) or cpu > remaining_cpu:
                 launches = len(starting)+len(permits)
@@ -487,6 +487,10 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             chosen.append(row['job'])
             selection.charge(cpu, phased, kind=row['class'])
         remaining_cpu = selection.cpu
+        # The poll has at most len(chosen) slots. Limit its claim to the
+        # CPU those offers can consume so unused CPU can start local owners.
+        selection_budget['cpu'] = min(selection_budget['cpu'],
+                                      math.ceil(selection_budget['cpu'] - remaining_cpu))
         if not chosen:
             reason = ('LIVE_STARTUP_OBSERVATION_WAIT' if not budget and not signal_budget and not preflight_budget
                       else 'CPU_CAPACITY_WAIT')

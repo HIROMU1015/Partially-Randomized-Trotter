@@ -328,7 +328,7 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert admit['permits'] == ['prepared']
     assert admit['pbs_live_headroom']['jobs'] == ['heavy']
     budget = Pilot.LiveSelectionBudget.from_offer(admit['pbs_live_headroom'])
-    assert budget.launches == 0 and budget.cpu == 2
+    assert budget.launches == 0 and budget.cpu == 1
     assert budget.fit(candidates[1]['class'], 2, phased=False) is None
     assert budget.fit(next_q3['class'], 8, phased=True) == 1
 
@@ -352,6 +352,10 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     admitted = offer(120, jobs=[starting]*3+[prepared, short])
     assert admitted['permits'] == ['prepared']
     assert admitted['pbs_live_headroom']['measured_extra_permits'] == 1
+    long_measured = dict(short, max_wall_seconds=120)
+    assert offer(120, jobs=[starting]*3+[prepared, long_measured])['permits'] == ['prepared']
+    heavy_measured = dict(long_measured, peak_rss_bytes=8*Pilot.GIB)
+    assert not offer(120, jobs=[starting]*3+[prepared, heavy_measured])['permits']
     another = dict(prepared, attempt_id='another')
     at_memory_limit = offer(40, jobs=[starting, starting, prepared, another, short], samples={})
     assert at_memory_limit['permits'] == ['prepared', 'another']
