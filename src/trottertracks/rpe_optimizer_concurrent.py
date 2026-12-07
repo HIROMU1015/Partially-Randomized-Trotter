@@ -7616,9 +7616,11 @@ class DistributedExecutor(ConcurrentExecutor):
         if value.get('source_sha') != self.optimizer_source:
             raise ValueError('Worker fixed SOURCE differs')
         limit = value.get('limit')
+        q3_limit = value.get('q3_limit', limit)
         fingerprints = value.get('host_fingerprints') or {}
         inflight = value.get('readiness_inflight') or {}
-        if type(limit) is not int or limit < 0 or not isinstance(fingerprints, dict) or not isinstance(inflight, dict):
+        if (type(limit) is not int or limit < 0 or type(q3_limit) is not int or q3_limit < 0
+                or not isinstance(fingerprints, dict) or not isinstance(inflight, dict)):
             raise ValueError('Invalid readiness offer')
 
         def stopping():
@@ -7641,8 +7643,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     self.prefetch_tasks = tasks_with_status(self.state, 'QUEUED')
                 finally:
                     self.state.cv.release()
-            challenges = self._independent_q3_challenge(host, fingerprints, limit=limit, inflight=inflight,
-                                                        tasks=self.prefetch_tasks)
+            if q3_limit:
+                challenges = self._independent_q3_challenge(host, fingerprints, limit=min(q3_limit, limit),
+                                                            inflight=inflight, tasks=self.prefetch_tasks)
             self.prefetch_q3_challenges[host] = (time.monotonic(), challenges)
             preparation = self._pending_preparation_challenges(host, limit, fingerprints=fingerprints,
                                                                inflight=inflight, advisory=True)

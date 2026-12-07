@@ -24,6 +24,7 @@ import fcntl
 import hashlib
 import json
 import errno
+import math
 import os
 from pathlib import Path
 import stat
@@ -1950,9 +1951,11 @@ class Worker:
     inline_readiness_retry = True
 
     def _timed_readiness(self, item, report, runtime_cache=None):
+        started = time.monotonic()
         result = (self._check_readiness_batch([item], report, runtime_cache=runtime_cache)
                   if runtime_cache is not None else self._check_readiness_batch([item], report))
-        return result, time.monotonic()
+        checked_at = time.monotonic()
+        return dict(result, readiness_seconds=checked_at-started), checked_at
 
     def _queue_readiness_publication(self, item, future):
         if future.cancelled() or self.stop.is_set():
@@ -2000,7 +2003,7 @@ class Worker:
         return {job: cache[job][0]['request_sha256'] for job in preferred
                 if job in cache and 0 < cache[job][2]-now <= 15}
 
-    def _poll_readiness(self, report, accepting):
+    def _poll_readiness(self, report, accepting, *, defer_errors=False):
         challenges = self.eligibility_challenges if accepting else []
         if getattr(self, '_native_readiness', None) is not None:
             now = time.monotonic()
@@ -2009,7 +2012,10 @@ class Worker:
             for job, (item, fact, expires) in list(cache.items()):
                 if expires <= now or (job in current and current[job] != item):
                     del cache[job]
-            result = {'host_fingerprints': {}, 'readiness_errors': {}}
+            failures = getattr(self, '_native_readiness_failures', {}) if accepting else {}
+            for job, (item, checked_at, _) in list(failures.items()):
+                if checked_at+NATIVE_READINESS_SECONDS <= now or current.get(job, item) != item:
+                    del failures[job]
             expired = 0
             for job, (item, future) in list(pending.items()):
                 if not future.done():
@@ -2025,11 +2031,22 @@ class Worker:
                     fact = observations.get('host_fingerprints', {}).get(job)
                     if fact is not None:
                         cache[job] = (item, fact, checked_at+NATIVE_READINESS_SECONDS)
+                        failures.pop(job, None)
+                        elapsed = observations.get('readiness_seconds')
+                        if (getattr(self, '_native_q3_completion_times', None) is not None
+                                and not Preparation.is_preparation(item) and elapsed is not None):
+                            previous = getattr(self, '_native_q3_check_seconds', elapsed)
+                            self._native_q3_check_seconds = .75*previous + .25*elapsed
                     if accepting and job in observations.get('readiness_errors', {}):
                         cache.pop(job, None)
-                        result['readiness_errors'][job] = observations['readiness_errors'][job]
+                        failures[job] = (item, checked_at, observations['readiness_errors'][job])
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     event(self.profile, 'READINESS_OFFLINE', reason=str(error))
+            # A slow assignment RPC need not hold a completed check in the
+            # pool. Preserve rejections for the next ordinary poll.
+            self._native_readiness_failures = failures if defer_errors else {}
+            result = {'host_fingerprints': {},
+                      'readiness_errors': {job: error for job, (_, _, error) in failures.items()}}
             if expired:
                 event(self.profile, 'READINESS_EXPIRED_BEFORE_DELIVERY', count=expired)
             if not accepting:
@@ -2259,6 +2276,9 @@ class Worker:
                 save_state(attempt, 'TRANSFERRED', duplicate=response.get('duplicate', False))
                 self._transfer_backoff.pop(attempt,None)
                 Storage.reclaim_transferred_attempt(self.profile.get('storage_limit'), attempt)
+                completions = getattr(self, '_native_q3_completion_times', None)
+                if completions is not None and not response.get('duplicate') and not Preparation.is_preparation(assignment):
+                    completions.append(delivered)
                 event(self.profile, 'TRANSFER_ACK', job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
                       seconds=timing['upload_roundtrip_seconds'], bytes=size,
                       state_report_seconds=state_report_seconds, coalesced_terminal_report=direct_completion,
@@ -2294,6 +2314,15 @@ class Worker:
         report = self._resource_offer(pending_poll=pending[1]) if pending is not None else self._resource_offer()
         offered_at = time.monotonic()
         active = report['occupied']
+        if (pending is not None and acquire and getattr(self, '_native_prefetch', None) is not None
+                and not self.stop.is_set()):
+            storage_accepting = report.get('storage', {}).get('accepting_new_jobs', True)
+            readiness = self._poll_readiness(report, storage_accepting, defer_errors=True)
+            if storage_accepting:
+                self._prefetch_before_poll(report, readiness, poll_wait=started-pending[2][2])
+            elif request := self._native_prefetch_request:
+                request.cancel()
+                self._native_prefetch_request = None
         if pending is None and acquire and not self.stop.is_set():
             cached = self._cached_prefixes()
             try:
@@ -2389,6 +2418,10 @@ class Worker:
                 prefetch_offer = dict(report, readiness_headroom_limit=1)
             self._prefetch_delivered_readiness(response, prefetch_offer, failed=payload.get('readiness_errors', ()))
         elapsed = time.monotonic()-started
+        if report['slots'] and getattr(self, '_native_q3_completion_times', None) is not None:
+            dispatch = time.monotonic()-checked_at
+            previous = getattr(self, '_native_q3_dispatch_seconds', dispatch)
+            self._native_q3_dispatch_seconds = .75*previous + .25*dispatch
         if elapsed >= 2:
             event(self.profile, 'NATIVE_POLL_TIMING', seconds=elapsed,
                 offer_seconds=offered_at-started, metadata_seconds=checked_at-offered_at,
@@ -2513,6 +2546,8 @@ class Worker:
         if AuditPilot.unified_binding(self.profile) is not None:
             # Keep node measurements and permits moving while one durable claim is in flight.
             self._native_assignment_poll = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-assignment')
+            if self.profile.get('prefetch_before_poll') is True:
+                self._native_q3_completion_times = deque(maxlen=bound*int(NATIVE_READINESS_SECONDS))
             if (self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True:
                 self._native_pss_sampling = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-pss')
                 self._native_pss_samples = {}
@@ -2534,7 +2569,7 @@ class Worker:
     def _readiness_delivered(self, response):
         """Allocation workers may schedule their own readiness after delivery."""
 
-    def _prefetch_before_poll(self, report, payload):
+    def _prefetch_before_poll(self, report, payload, *, poll_wait=0.):
         lane = getattr(self, '_native_prefetch', None)
         if lane is None or self.stop.is_set():
             return
@@ -2562,9 +2597,34 @@ class Worker:
         if limit <= len(pending):
             return
         inflight = {job: item['request_sha256'] for job, (item, _) in pending.items()}
+        q3_limit = self._native_q3_prefetch_limit(report, limit, poll_wait)
         self._native_prefetch_request = lane.submit(self._post, '/v1/prefetch', dict(source_sha=self.source_sha,
             accepting_new_jobs=True, limit=limit-len(pending), readiness_inflight=inflight,
-            host_fingerprints=payload['host_fingerprints']))
+            host_fingerprints=payload['host_fingerprints'],
+            **({'q3_limit': q3_limit} if q3_limit is not None else {})))
+
+    def _native_q3_prefetch_limit(self, report, limit, poll_wait):
+        completions = getattr(self, '_native_q3_completion_times', None)
+        check = getattr(self, '_native_q3_check_seconds', None)
+        dispatch = getattr(self, '_native_q3_dispatch_seconds', None)
+        if not completions or check is None or dispatch is None:
+            return None
+        now = time.monotonic()
+        recent = sum(0 <= now-at <= NATIVE_READINESS_SECONDS for at in completions.copy())
+        if not recent:
+            return None
+        dispatch = min(NATIVE_READINESS_SECONDS, max(dispatch, poll_wait))
+        # Cover completions expected during a check, a claim and the next
+        # worker tick. Keep a fresh proof for that turnover even at saturation.
+        lead = min(NATIVE_READINESS_SECONDS, check + dispatch + self.poll_seconds)
+        replacements = math.ceil(recent * lead / NATIVE_READINESS_SECONDS)
+        target = min(limit, report['slots'] + replacements)
+        stock = sum(not Preparation.is_preparation(item) and expires > now + dispatch
+                    for item, _, expires in self._native_proofs.values())
+        checking = sum(not Preparation.is_preparation(item) for item, _ in self._native_probes.values())
+        # Cached proofs can outlive candidate retirement. Keep a lane open
+        # to discover the next queued request even when that stock looks full.
+        return max(1, target - stock - checking)
 
     def _prefetch_delivered_readiness(self, response, report, *, failed=()):
         """Start a delivered metadata wave without waiting for execution slots."""

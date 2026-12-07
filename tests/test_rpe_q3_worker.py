@@ -510,6 +510,76 @@ class WorkerTests(unittest.TestCase):
         assert len(scheduled) == 3
         assert checks == ['next']
 
+    def test_native_prefetch_services_new_checks_while_assignment_reply_is_pending(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True, 'prefetch_before_poll': True}
+        worker.source_sha, worker.stop = 'fixed', threading.Event()
+        worker.eligibility_challenges = []
+        worker._native_prefetch_active, worker._native_prefetch_checks = True, 0
+        first_poll = Future()
+        now = time.monotonic()
+        worker._native_poll_request = (first_poll, {'slots': 1}, (now, now, now), False)
+        report = dict(occupied=1, slots=0, readiness_headroom_limit=3)
+        worker._resource_offer = lambda **_: report
+
+        ready = dict(job_id='ready', request_sha256='ready-fixed')
+        failed = dict(job_id='failed', request_sha256='failed-fixed')
+        next_item = dict(job_id='next', request_sha256='next-fixed')
+        done, rejected = Future(), Future()
+        done.set_result(({'host_fingerprints': {'ready': {'request_sha256': 'ready-fixed'}}}, now))
+        rejected.set_result(({'readiness_errors': {'failed': 'fixture: check failed'}}, now))
+        worker._native_proofs = {}
+        worker._native_probes = {'ready': (ready, done), 'failed': (failed, rejected)}
+        worker._native_prefetch_request = Future()
+        worker._native_prefetch_request.set_result({'eligibility_challenges': [next_item, failed]})
+        checks, requests = [], []
+
+        def check(fn, item, offer, cache):
+            checks.append(item['job_id'])
+            return Future()
+
+        def request(fn, endpoint, payload):
+            requests.append((endpoint, payload))
+            return Future()
+
+        worker._native_readiness = SimpleNamespace(submit=check)
+        worker._native_prefetch = SimpleNamespace(submit=request)
+        worker._poll_assignments(True)
+
+        assert not first_poll.done()
+        assert worker._native_poll_request[0] is first_poll
+        assert checks == ['next']
+        assert requests[0][0] == '/v1/prefetch'
+        assert requests[0][1]['host_fingerprints'] == {'ready': {'request_sha256': 'ready-fixed'}}
+        assert requests[0][1]['readiness_inflight'] == {'next': 'next-fixed'}
+        assert worker._poll_readiness(report, True)['readiness_errors'] == {'failed': 'fixture: check failed'}
+
+    def test_native_q3_refill_tracks_turnover_and_only_counts_usable_proofs(self):
+        from collections import deque
+
+        worker = object.__new__(W.Worker)
+        worker.poll_seconds = 1
+        worker._native_q3_check_seconds = worker._native_q3_dispatch_seconds = 2
+        worker._native_q3_completion_times = deque(100-i for i in range(30))
+        worker._native_proofs = {
+            'ready': ({}, {}, 115),
+            'expires-during-dispatch': ({}, {}, 101),
+            'preparation': ({'route': {'kind': 'preparation'}}, {}, 115),
+        }
+        worker._native_probes = {'checking': ({}, None)}
+        report = {'slots': 0}
+        with patch.object(W.time, 'monotonic', return_value=100):
+            assert worker._native_q3_prefetch_limit(report, 16, 0) == 3
+            assert worker._native_q3_prefetch_limit(report, 16, 8) == 9
+            assert worker._native_q3_prefetch_limit(report, 6, 8) == 4
+            worker._native_q3_completion_times = deque([98])
+            assert worker._native_q3_prefetch_limit(report, 16, 0) == 1
+            worker._native_q3_completion_times = deque([50])
+            assert worker._native_q3_prefetch_limit(report, 16, 0) is None
+
     def test_native_completed_readiness_is_sent_without_another_poll(self):
         from concurrent.futures import Future, ThreadPoolExecutor
         from types import SimpleNamespace

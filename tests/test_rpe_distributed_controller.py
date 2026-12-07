@@ -635,6 +635,23 @@ class ControllerFailures(unittest.TestCase):
         self.assertTrue(json.loads(profile_path.read_bytes())['prefetch_before_poll'])
         self.assertNotIn('prefetch_before_poll', older)
 
+    def test_independent_prefetch_q3_allowance_leaves_preparation_window_available(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 8}
+        q3 = {'job_id': 'q', 'request': {'route': {'kind': 'hchain_scoped_q3'}}}
+        prep = {'job_id': 'p', 'request': {'route': {'kind': 'preparation'}}}
+        offer = dict(host_id='local', source_sha=self.source, accepting_new_jobs=True, limit=4)
+        with (patch.object(ex, '_independent_q3_challenge', return_value=[q3]) as probe,
+              patch.object(ex, '_pending_preparation_challenges', return_value=[prep]) as preparation):
+            result = ex.rpc('/v1/prefetch', dict(offer, q3_limit=2))
+            self.assertEqual(result['eligibility_challenges'], [q3, prep])
+            probe.assert_called_once_with('local', {}, limit=2, inflight={}, tasks=())
+            preparation.assert_called_once_with('local', 4, fingerprints={}, inflight={}, advisory=True)
+            probe.reset_mock()
+            result = ex.rpc('/v1/prefetch', dict(offer, q3_limit=0))
+            self.assertEqual(result['eligibility_challenges'], [prep])
+            probe.assert_not_called()
+
     def test_normal_poll_reuses_prefetch_candidates_and_excludes_current_checks(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 3}
