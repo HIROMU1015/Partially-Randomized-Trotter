@@ -54,9 +54,15 @@ def storage_retry_delay(report):
     seconds = report.get('measurement_seconds')
     if type(seconds) not in (int, float) or not 0 <= seconds < float('inf'):
         return 60
-    if (report.get('measurement_error') in ('TimeoutExpired', 'TimeoutError')
-            and seconds <= MAX_COMPUTE_DU_TIMEOUT):
-        return 60  # Retry promptly after a short sweep that needs a longer budget.
+    if report.get('measurement_error') in ('TimeoutExpired', 'TimeoutError'):
+        deadline = report.get('measurement_timeout_seconds')
+        if type(deadline) in (int, float) and 0 < deadline < float('inf'):
+            seconds = deadline
+        elif MAX_COMPUTE_DU_TIMEOUT < seconds <= MAX_COMPUTE_DU_TIMEOUT + 5:
+            # Older receipts included process termination in the elapsed time.
+            seconds = MAX_COMPUTE_DU_TIMEOUT
+        if seconds <= MAX_COMPUTE_DU_TIMEOUT:
+            return 60
     return max(60, min(900, seconds))
 
 
@@ -293,14 +299,21 @@ class SharedStorageObservation:
 
     def in_progress(self, active, max_age):
         """Only a real shared scan started against this observed generation."""
+        sweep = active.get('sweep_timeout_seconds', active['timeout_seconds'])
+        age_limit = max_age
+        if self.warm_start and 0 < sweep <= MAX_STORAGE_SWEEP_SECONDS:
+            age_limit = max(age_limit, sweep)
         if (self.receipt is None or active['policy'] != self.policy
                 or active['base_generation'] != self.generation
-                or not 0 <= self.clock()['monotonic']-self.receipt['local_observation_clock']['monotonic'] <= max_age):
+                or not 0 <= self.clock()['monotonic']-self.receipt['local_observation_clock']['monotonic'] <= age_limit):
             return None
         # A conservative lower bound on the scan's start; expiry is never
         # later than the actual scan's deadline.
-        return dict(policy=self.policy, started_epoch=self.receipt['sampled_epoch'],
-                    timeout_seconds=min(active['timeout_seconds'], MAX_COMPUTE_DU_TIMEOUT))
+        result = dict(policy=self.policy, started_epoch=self.receipt['sampled_epoch'],
+                      timeout_seconds=min(active['timeout_seconds'], MAX_COMPUTE_DU_TIMEOUT))
+        if self.warm_start and 0 < sweep <= MAX_STORAGE_SWEEP_SECONDS:
+            result['sweep_timeout_seconds'] = sweep
+        return result
 
 
 def initial_scan_sample_epoch(record, scan_clock, max_age, now):

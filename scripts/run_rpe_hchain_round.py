@@ -935,8 +935,11 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
         ranks[job] = rank
     return ranks
 
-def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, *, final):
+def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, *, final,
+                         publish=None, signal_published=None, log=None):
+    began = time.monotonic()
     changed = set()
+    publication_delays = []
     try:
         signals = {path.stem for path in (run / 'signals').glob('*.json')}
     except OSError:
@@ -948,28 +951,53 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
         ready = [case for case in candidates if all(cell['id'] in signals for cell in case['rounds'])]
         if require_all and len(ready) != len(candidates):
             continue
-        prepared = []
+        batch = []
+        stream_chunk = 8
+        price_cases = plan.get('exploratory_price_cases') or ()
+
+        def install_batch(prepared, *, stream=False):
+            published = {}
+            ready_routes = []
+            for case, entry, route in prepared:
+                cid = entry['configuration_id']
+                row = rows[cid]
+                row.update(ready=True, needs=[], signal_source=entry['signal_packet'],
+                           price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
+                if 'signal_closure' in entry:
+                    row['signal_closure'] = entry['signal_closure']
+                if 'terminal_shot_minimum' in entry:
+                    row['terminal_shot_minimum'] = entry['terminal_shot_minimum']
+                row.pop('preparation_hold', None)
+                expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
+                routes[method].append(route)
+                changed.add(method)
+                if signal_published:
+                    latest = max((signal_published.get(cell['id'], 0.) for cell in case['rounds']), default=0.)
+                    if latest:
+                        publication_delays.append(time.monotonic()-latest)
+                if stream and cid not in price_cases:
+                    published[cid] = row
+                    ready_routes.append(route)
+            if published:
+                publish(published, {method: ready_routes}, {cid: expected[cid] for cid in published})
+
         for case in ready:
             try:
                 entry, route = prepared_signals(provider, run, plan, case, interpreter=sys.executable)
-                prepared.append((entry, route))
+                batch.append((case, entry, route))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 rows[case['id']]['preparation_hold'] = str(error)
-        if require_all and len(prepared) != len(ready):
-            continue
-        for entry, route in prepared:
-            cid = entry['configuration_id']
-            row = rows[cid]
-            row.update(ready=True, needs=[], signal_source=entry['signal_packet'],
-                       price_status='WAITING_FOR_SCOPED_EXPLORATORY_PRICE')
-            if 'signal_closure' in entry:
-                row['signal_closure'] = entry['signal_closure']
-            if 'terminal_shot_minimum' in entry:
-                row['terminal_shot_minimum'] = entry['terminal_shot_minimum']
-            row.pop('preparation_hold', None)
-            expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
-            routes[method].append(route)
-            changed.add(method)
+            if publish is not None and not require_all and len(batch) >= stream_chunk:
+                install_batch(batch, stream=True)
+                batch.clear()
+                stream_chunk *= 2
+        if not require_all or len(batch) == len(ready):
+            install_batch(batch, stream=publish is not None and not require_all)
+    elapsed = time.monotonic()-began
+    if log is not None and (changed or elapsed >= 2):
+        log(event='HCHAIN_SIGNAL_READY_TIMING', methods=sorted(changed), seconds=elapsed,
+            observed_candidates=len(publication_delays),
+            acceptance_to_ready_max=max(publication_delays, default=None))
     return changed
 
 
@@ -995,7 +1023,8 @@ def exploratory_price_candidates(results, *, adaptive):
     return eligible
 
 
-def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=()):
+def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
+                  publish_signals=None, signal_published=None, log=None):
     methods = spec["methods"]
     installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
     caps = spec["max_new_q3_per_method"]
@@ -1003,7 +1032,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     changed = set()
     price_cases = plan.get('exploratory_price_cases')
     if price_cases is not None:
-        changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, final=final)
+        changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, final=final,
+                                       publish=publish_signals, signal_published=signal_published, log=log)
         installed = {cid for cid in price_cases if rows[cid]['prices'] is not None or not rows[cid]['ready']} | set(excluded)
         plan = provider.select_cases(plan, [case for case in plan['cases'] if case['id'] in price_cases])
         finite = []  # Signal admission, above, already owns finite-method ordering.
@@ -1956,6 +1986,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         price_budgets = [budgets.get(stage, 0) for stage in ('compile', 'audit')]
         live_price = (live_unlimited and exploratory and initial_price_plan is not None
                       and 'UNLIMITED' in price_budgets and all(cap in (0, 'UNLIMITED') for cap in price_budgets))
+        signal_published = {}
         input_waits = {}
         input_wait_updates = SimpleQueue() if startup_timing and live_unlimited and finish_small and exploratory else None
         published_ranks = dict(ranks, **dynamic_ranks)
@@ -2023,6 +2054,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if receipt['status'] == 'PREPARATION_FAILED':
                         receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
                     pending.remove(job)
+                    if startup_timing:
+                        completed_at = time.monotonic()
+                        for name in receipt.get('artifacts', ()):
+                            if name.startswith('signals/') and name.endswith('.json'):
+                                signal_published.setdefault(Path(name).stem, completed_at)
                     signal_order_dirty |= bool(input_waits)
                     priority_dirty = True
                     refresh = True
@@ -2082,7 +2118,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         refresh |= advance_adaptive(results)
                     if controller_rollover_for_run(run):
                         break  # the ordinary final stop check still publishes real holds
+                    before_report = time.monotonic()
                     report()
+                    if startup_timing:
+                        executor.log(event='HCHAIN_WAVE_REPORT_TIMING', seconds=time.monotonic()-before_report)
                     if live_source is not None:
                         if screen is not None:
                             refresh=True  # update screening only after the frozen wave ends
@@ -2206,8 +2245,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     updated_routes = {method:list(items) for method,items in routes.items()}
                     updated_expected = dict(expected)
                     unpriced = {cid for cid, row in rows.items() if row['ready'] and row['prices'] is None} if exploratory else ()
+                    def publish_early(candidates, candidate_routes, candidate_expected):
+                        live_source.publish(candidates, candidate_routes, candidate_expected, excluded, partial=True)
+
                     changed = install_ready(provider, plan, run, rows, updated_routes, updated_expected, spec,
-                                             final=not pending, excluded=excluded)
+                                             final=not pending, excluded=excluded,
+                                             publish_signals=publish_early if startup_timing and live_unlimited else None,
+                                             signal_published=signal_published, log=executor.log if startup_timing else None)
                     initial_ready.update(rows[cid]['method'] for cid in unpriced if rows[cid]['prices'] is not None)
                     refresh = False
                     if changed:
@@ -2245,7 +2289,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     refresh = False
                     last_ready_install=time.monotonic()
                     changed = initial_ready | install_ready(provider, plan, run, rows, routes, expected, spec,
-                                                            final=not pending, excluded=excluded)
+                                                            final=not pending, excluded=excluded,
+                                                            signal_published=signal_published,
+                                                            log=executor.log if startup_timing else None)
                     initial_ready.clear()
                     if changed or not pending:
                         streaming=stream_ready_in_wave(screen,settings,dict(spec, methods=search_methods),executor)

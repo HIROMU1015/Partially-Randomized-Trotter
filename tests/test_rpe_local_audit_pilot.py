@@ -338,6 +338,18 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
         dict(cpu=2, launches=1, preflights=0, admissions=1, measured_cpu={})}))
     assert offer(120, jobs=[starting]*2+[prepared], pending=pending)['permits'] == []
     assert offer(120, jobs=[starting]+[prepared], pending=pending)['permits'] == ['prepared']
+
+    held = offer(120, jobs=[starting]*2+[prepared], pending=pending)['pbs_live_headroom']
+    assert held['ready_q3_waiting_poll'] == 1 and held['poll_reserved_launches'] == 1
+    assert full['pbs_live_headroom']['ready_q3_waiting_startup'] == 1
+    short = dict(prepared, state='TRANSFERRED', terminal_success=True, terminal_samples=5,
+                 max_wall_seconds=10, peak_rss_bytes=Pilot.GIB//8)
+    admitted = offer(120, jobs=[starting]*3+[prepared, short])
+    assert admitted['permits'] == ['prepared']
+    assert admitted['pbs_live_headroom']['measured_extra_permits'] == 1
+    assert not offer(120, jobs=[starting]*3+[prepared, short], used=20)['permits']
+    assert not offer(7, jobs=[starting]*3+[prepared, short])['permits']
+    assert not offer(120, jobs=[starting]*3+[prepared, dict(short, terminal_samples=4)])['permits']
     granted = dict(prepared, **{Pilot.PHASED_Q3: 'permitted'})
     assert offer(120, jobs=[starting]*2+[granted], demand=())['permits'] == []
     assert offer(120, jobs=[prepared], accepting=False, demand=())['permits'] == []

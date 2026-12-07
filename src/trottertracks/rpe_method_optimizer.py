@@ -2434,6 +2434,16 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         reservation_free = lambda p: (p['configuration_id'], p['vector']) in table or current_job(p)
                     leverage_sink = (getattr(ex, 'q3_incumbent_leverage_sink', lambda: None)()
                                      if executor is not None else None)
+                    if (history_io is not None and history_pool is not None
+                            and not (ex.run_dir/'STOP_REQUESTED.json').exists()
+                            and not (rollover_requested is not None and rollover_requested())):
+                        # The selector still needs to build its allocation table.
+                        # Start the first history reads before that CPU work.
+                        for lane in initial_lanes[:initial_window()]:
+                            if not initial_batches:
+                                break
+                            stage_history(lane, initial_batches.popleft())
+                    selector_inputs_started = time.monotonic()
                     # Keep exact history work pending, with the known shot floor
                     # available to the selector's separate new-dispatch frontier.
                     selector_candidates = (cands + [dict(c, ready=False, history_pending=True) for c in initial_ready]
@@ -2457,6 +2467,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
                                         flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
                                         rollover_requested=rollover_requested, small_point_admission=small_point_admission,
+                                        on_input_registration=(lambda count: ex.log(event='Q3_SELECTOR_INPUT_REGISTRATION',
+                                            candidates=count, seconds=time.monotonic()-selector_inputs_started))
+                                        if history_io is not None else None,
                                         on_small_point_wait=(lambda detail: ex.log(event='Q3_SMALL_POINT_WAIT', **detail))
                                         if executor is not None and finish_small else None,
                                         input_registrations_pending=input_registrations_pending,

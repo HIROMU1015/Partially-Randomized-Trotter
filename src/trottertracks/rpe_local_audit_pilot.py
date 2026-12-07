@@ -369,21 +369,38 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     # an existing dry-check converts one owner and does not add to the total.
     admission_budget = max(0, memory_window-len(starting)-len(preflight))
     preflight_budget = max(0, report.get('readiness_headroom_limit', cpus)-len(preflight))
+    reserved_launches = reserved_cpu = 0
+    available_before_poll = remaining_cpu
     if pending_poll and pending_poll['slots']:
         # The controller may still claim up to the launch/CPU budget it saw.
         # Reserve it until its reply is reconciled into the local owner list.
         pending_offer = pending_poll['resource_report'].get('pbs_live_headroom') or {}
         pending_budget = LiveSelectionBudget.from_offer(pending_offer)
         if pending_budget is None:
+            reserved_launches, reserved_cpu = memory_window, max(0, remaining_cpu)
             budget = signal_budget = admission_budget = preflight_budget = 0
         else:
             pending_slots = pending_poll['slots']
-            pending_launches = min(pending_budget.launches, pending_slots)
-            signal_budget = max(0, signal_budget - max(0, pending_launches - budget))
-            budget = max(0, budget - pending_launches)
+            reserved_launches = min(pending_budget.launches, pending_slots)
+            reserved_cpu = pending_budget.cpu
+            signal_budget = max(0, signal_budget - max(0, reserved_launches - budget))
+            budget = max(0, budget - reserved_launches)
             admission_budget = max(0, admission_budget - min(pending_budget.admissions, pending_slots))
             preflight_budget = max(0, preflight_budget - min(pending_budget.preflights, pending_slots))
-            remaining_cpu -= pending_budget.cpu
+        remaining_cpu -= reserved_cpu
+    # These owners are already charged in the outer memory window. Only
+    # completed same-class measurements can relax the inner cold-start ramp.
+    measured_budget = (max(0, memory_window-len(starting)-reserved_launches)
+                       if admission_budget > 0 else 0)
+    short_q3 = {
+        job['resource_class'] for job in jobs if job['state'] == 'TRANSFERRED'
+        and job.get('terminal_success') is True and (job.get('resource_class') or '').startswith('q3:')
+        and job.get('terminal_samples', 0) >= 5
+        and 0 < job.get('max_wall_seconds', 0) <= 2 * PBS.STOP_GRACE_SECONDS
+        and 0 < max(job.get('peak_rss_bytes', 0), job.get('peak_pss_charge_bytes', 0))
+                * max(1, launch_window) <= PBS_MEMORY_FLOOR
+    } if measured_cpu is not None else set()
+    measured_permits = waiting_startup = waiting_poll = 0
     permits = []
     reason = 'LIVE_HEADROOM_READY'
     if len(history) < 2 or not memory_window:
@@ -397,16 +414,28 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         # Owners which finished their dry-check go first. Reserving a permit
         # counts as a scientific start until the ordinary RSS observation.
         for job in preflight:
-            if not budget:
-                break
             if job[PHASED_Q3] != 'ready':
                 continue
             cpu = Resources._class_cpu_charge(peaks.get(job['resource_class']) or job, cpus)
-            if cpu > remaining_cpu:
+            measured = job['resource_class'] in short_q3
+            extra = not budget and measured and measured_budget > 0
+            if (not budget and not extra) or cpu > remaining_cpu:
+                launches = len(starting)+len(permits)
+                could_start = (launches < launch_window or measured
+                    and len(starting)+len(preflight) < memory_window and launches < memory_window)
+                if could_start and cpu <= available_before_poll and (reserved_launches or reserved_cpu):
+                    waiting_poll += 1
+                elif not could_start:
+                    waiting_startup += 1
                 continue
             permits.append(job['attempt_id'])
-            budget -= 1
+            if extra:
+                measured_permits += 1
+                signal_budget = max(0, signal_budget-1)
+            budget = max(0, budget-1)
+            measured_budget = max(0, measured_budget-1)
             remaining_cpu -= cpu
+            available_before_poll -= cpu
         if not demand:
             reason = 'NO_READY_DEMAND'
         elif not admission_budget or (
@@ -464,6 +493,9 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                          signal_launch_window=signal_window,
                                          early_observed_launches=len(early),
                                          preflight_pending=len(preflight), execute_permits=len(permits),
+                                         measured_extra_permits=measured_permits,
+                                         ready_q3_waiting_startup=waiting_startup, ready_q3_waiting_poll=waiting_poll,
+                                         poll_reserved_launches=reserved_launches, poll_reserved_cpu=reserved_cpu,
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
                                          wait=None if chosen else reason,
                                          **({LIVE_SELECTION_BUDGET: selection_budget} if chosen else {})))

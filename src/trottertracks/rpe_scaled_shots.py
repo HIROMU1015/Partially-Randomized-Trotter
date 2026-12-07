@@ -543,7 +543,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
-        on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None):
+        on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1169,6 +1169,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         register(c)
     if (handoff := deferred_report(force=True)) is not None:
         return handoff
+    if on_input_registration is not None:
+        on_input_registration(len(groups))
     if refresh_completions is not None:
         refresh_completions({cid for cid, _ in registered})
     last_wait = None

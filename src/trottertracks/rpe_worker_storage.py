@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,7 @@ from .rpe_pbs_paths import is_molecule_directory, run_molecule
 SAMPLE_SECONDS = 5
 STALE_LOW_WATER_SECONDS = 30
 INDEPENDENT_LOW_WATER_SECONDS = 600
+INDEPENDENT_SWEEP_MAX_SECONDS = 1800
 PREPARATION_COPIES = ('inputs', 'workspace', 'workspaces')
 PF_SIGNAL_CACHE = 'pf-runtime-cache'
 GIT_TEMP_PACK_MIN_AGE = 300
@@ -110,7 +112,8 @@ def local_storage_sample_age(record, *, clock=None):
     return age if 0<=age<float('inf') else None
 
 
-def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WATER_SECONDS, initial_scan=False, sampled_epoch=None):
+def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WATER_SECONDS, initial_scan=False,
+                              sampled_epoch=None, recovering_measurement=False):
     """Estimate delayed low-water usage from the measured bytes and real free space.
 
     A long independent lease is only allowed strictly below the cleanup
@@ -138,14 +141,19 @@ def reusable_low_water_sample(policy, observation, age, *, max_age=STALE_LOW_WAT
     except (OSError,ValueError):return None
     start,target=reclaim_watermarks(policy['limit_bytes'],proactive=True,policy=policy)
     minimum=observation.get('filesystem_min_free_bytes',policy['limit_bytes']//10)
-    estimate=None if filesystem_only else used+max(0,old_free-free)
+    growth = max(0, old_free-free)
+    if recovering_measurement:
+        recent_growth = observation.get('recent_growth_bytes')
+        if type(recent_growth) is int and recent_growth > 0:
+            growth = max(growth, math.ceil(recent_growth * age / INDEPENDENT_LOW_WATER_SECONDS))
+    estimate = None if filesystem_only else used + growth
     boundary=(policy['limit_bytes']*80//100 if initial_scan else
               min(start,policy['limit_bytes']*80//100) if long else start)
     reserve_lease = long and observation.get('independent_reserve_lease') is True
-    if reserve_lease:
+    if reserve_lease or recovering_measurement:
         boundary = independent_reserve_boundary(policy['limit_bytes'], observation)
     if (free<minimum or not filesystem_only and
-            (estimate>=boundary or long and not initial_scan and not reserve_lease
+            (estimate>=boundary or long and not initial_scan and not reserve_lease and not recovering_measurement
              and (used>target or observation.get('reclaim_pending')))):
         return None
     report=dict(observation,filesystem_free_bytes=free,measurement_in_progress=True,
@@ -2598,6 +2606,36 @@ def filesystem_only_report(identity, sample, *, measurement_only, cache_only):
     return result
 
 
+def recover_allocation_storage_sample(policy, sample, data, prior, lease, *, failed):
+    """Keep admitting from a bounded estimate while a real scan recovers."""
+    if policy.get('filesystem_only') or not prior.get('report', {}).get('admission_sample'):
+        return None
+    age = local_storage_sample_age(prior)
+    if age is None:
+        return None
+    if failed:
+        report = data['report']
+        sweep = report.get('measurement_timeout_seconds', report.get('measurement_seconds'))
+        # Include the timed-out sweep and a bounded interval for its rescan.
+        recovering_until = 2 * lease
+    else:
+        try:
+            active = json.loads(sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json').read_bytes())
+            if active['policy'] != data['policy'] or active['started_epoch'] < data['sampled_epoch']:
+                return None
+            sweep = active.get('sweep_timeout_seconds', active.get('timeout_seconds'))
+            if type(sweep) not in (int, float) or not 0 <= time.time()-active['started_epoch'] < sweep:
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        recovering_until = lease
+    if type(sweep) not in (int, float) or not 0 < sweep <= INDEPENDENT_SWEEP_MAX_SECONDS:
+        return None
+    estimate = reusable_low_water_sample(policy, prior['report'], age, max_age=recovering_until+sweep,
+                                         sampled_epoch=prior['sampled_epoch'], recovering_measurement=True)
+    return dict(estimate, measurement_recovery_reuse=True) if estimate is not None else None
+
+
 def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, stale_hold=False):
     """Read only the one allocation sampler, with bounded low-water reuse."""
     limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
@@ -2626,6 +2664,9 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
                     max_age=lease,sampled_epoch=prior['sampled_epoch']) if prior_age is not None else None)
                 if estimate is not None:
                     return estimate
+                recovery_estimate = recover_allocation_storage_sample(policy, sample, data, prior, lease, failed=failed)
+                if recovery_estimate is not None:
+                    return recovery_estimate
                 if prior is not data or (type(used := prior['report'].get('used_bytes')) is int
                         and used <= reclaim_watermarks(policy['limit_bytes'],proactive=True,policy=policy)[1]):
                     return unavailable
@@ -2824,6 +2865,8 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
                 measured = dict(limit_bytes=limit, used_bytes=None, accepting_new_jobs=False,
                                 reason='STORAGE_USAGE_UNAVAILABLE',filesystem_free_bytes=None,
                                 filesystem_min_free_bytes=limit//10, measurement_error=type(error).__name__)
+                if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+                    measured['measurement_timeout_seconds'] = du_timeout
             else:
                 measured = dict(limit_bytes=limit, used_bytes=used, accepting_new_jobs=used < limit and not low_roots,
                                 reason='STORAGE_LIMIT_REACHED' if used >= limit else 'FILESYSTEM_SPACE_LOW' if low_roots else None,

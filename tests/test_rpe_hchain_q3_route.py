@@ -179,6 +179,29 @@ def test_h4_scoped_signal_prepares_the_original_terminal_request(tmp_path, monke
         prepare(dict(packet, scope=dict(M=12)), 'signal', targets, tmp_path, tmp_path, provider)
 
 
+def test_unlimited_signal_route_publication_starts_before_later_candidates(tmp_path, monkeypatch):
+    import run_rpe_hchain_round as runner
+
+    method = 'FULL_PF'
+    (tmp_path/'signals').mkdir()
+    (tmp_path/'signals/signal.json').touch()
+    cases = [dict(id=str(i), method=method, rounds=[dict(id='signal')]) for i in range(9)]
+    rows = {c['id']: dict(ready=False, M=0) for c in cases}
+    actions = []
+
+    def prepare(provider, run, plan, case, **kwargs):
+        actions.append(('verify', case['id']))
+        return dict(configuration_id=case['id'], signal_packet='packet'), dict(configuration_ids=[case['id']])
+
+    monkeypatch.setattr(runner, 'prepared_signals', prepare)
+    routes, expected = {method: []}, {}
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    assert runner.install_signal_ready(None, dict(cases=cases), tmp_path, rows, routes, expected, spec, (), final=False,
+                publish=lambda candidates, *_: actions.append(('publish', tuple(candidates)))) == {method}
+    assert actions[8:] == [('publish', tuple(str(i) for i in range(8))), ('verify', '8'), ('publish', ('8',))]
+    assert all(row['ready'] for row in rows.values())
+
+
 @pytest.mark.parametrize(('residual','allowance','reason'), [
     (None, None, None),
     (1e-9, 1e-9, None),

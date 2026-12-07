@@ -1072,6 +1072,37 @@ def test_independent_low_water_lease_is_bounded_and_fails_closed(tmp_path):
         assert not gateway.report(policy)['accepting_new_jobs']
 
 
+def test_independent_timeout_preserves_positive_bounded_storage_estimate(tmp_path):
+    from run_rpe_pbs_storage_worker import storage_retry_delay
+
+    sample = tmp_path/'STORAGE_USAGE_GATEWAY.json'
+    policy = dict(roots=[str(tmp_path)], limit_bytes=100*GIB, sample_path=str(sample))
+    identity = storage.policy_identity(policy)
+    measured = dict(reason=None, accepting_new_jobs=True, used_bytes=56*GIB, filesystem_free_bytes=100*GIB,
+                    filesystem_min_free_bytes=10*GIB, admission_sample=True, recent_growth_bytes=2*GIB)
+    prior = dict(policy=identity, sampled_epoch=100, independent_low_water_seconds=600, report=measured)
+    timed_out = dict(reason='STORAGE_USAGE_UNAVAILABLE', accepting_new_jobs=False, used_bytes=None,
+                     measurement_error='TimeoutExpired', measurement_seconds=601.2, measurement_timeout_seconds=600)
+    write(sample, dict(prior, sampled_epoch=701.2, last_good=prior, report=timed_out))
+    assert storage_retry_delay(timed_out) == 60
+    assert storage_retry_delay({k:v for k,v in timed_out.items() if k != 'measurement_timeout_seconds'}) == 60
+    with patch.object(storage.time, 'time', return_value=1000), \
+         patch.object(storage, '_independent_free_sample', return_value=99*GIB):
+        report = storage.allocation_storage_report(policy, sample)
+        assert report['accepting_new_jobs'] and report['used_bytes'] == 59*GIB
+        assert report['last_measured_used_bytes'] == 56*GIB and report['measurement_recovery_reuse']
+    for now, free in ((1000, 60*GIB), (1000, 9*GIB), (1900, 99*GIB)):
+        with patch.object(storage.time, 'time', return_value=now), \
+             patch.object(storage, '_independent_free_sample', return_value=free):
+            assert not storage.allocation_storage_report(policy, sample)['accepting_new_jobs']
+    write(sample, prior)
+    write(sample.with_name('STORAGE_SAMPLE_IN_PROGRESS.json'),
+          dict(policy=identity, started_epoch=660, timeout_seconds=600, sweep_timeout_seconds=1200))
+    with patch.object(storage.time, 'time', return_value=1000), \
+         patch.object(storage, '_independent_free_sample', return_value=99*GIB):
+        assert storage.allocation_storage_report(policy, sample)['measurement_recovery_reuse']
+
+
 def test_ended_fixed_tree_duplicate_is_reclaimed_once_and_remains_readable(tmp_path):
     import shutil
     part=tmp_path/'part'

@@ -1103,13 +1103,20 @@ class Worker:
                       'live_launches_observed_early': headroom.get('early_observed_launches', 0),
                       'live_preflight_pending': headroom.get('preflight_pending', 0),
                       'live_execute_permits': headroom.get('execute_permits', 0),
-                      'live_offered_slots': report['slots']} if headroom else {}),
+                      'live_offered_slots': report['slots'],
+                      'live_q3_admission': {key: headroom[key] for key in (
+                          'measured_extra_permits', 'ready_q3_waiting_startup', 'ready_q3_waiting_poll',
+                          'poll_reserved_launches', 'poll_reserved_cpu') if key in headroom},
+                      'live_q3_wait_seconds': self._live_q3_wait_seconds.copy()
+                      if hasattr(self, '_live_q3_wait_seconds') else {}} if headroom else {}),
                   **({'audit_prefetch_ready': feedback['audit_prefetch_ready'],
                       'audit_prefetch_target': len(feedback['audit_prefetch_jobs'])}
                      if 'audit_prefetch_ready' in feedback else {}),
                   stage=report.get('stage'), **usage)
         except OSError:
             pass  # An unavailable advisory log does not interrupt the worker.
+        if hasattr(self, '_live_q3_wait_seconds'):
+            self._live_q3_wait_seconds.clear()
 
     def _storage_offer(self, report):
         background = getattr(self, '_background_storage', None)
@@ -1558,6 +1565,19 @@ class Worker:
                 resources['observed_live_cpu_cores'] = cpu_percent/100*machine_cpus
             permits = AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
                                               state.get('task_resource_peaks', {}), pending_poll=pending_poll)
+            headroom = report['pbs_live_headroom']
+            now = time.monotonic()
+            previous_wait = getattr(self, '_live_q3_wait_sample', None)
+            if not hasattr(self, '_live_q3_wait_seconds'):
+                self._live_q3_wait_seconds = {}
+            if previous_wait is not None:
+                elapsed = now-previous_wait[0]
+                if 0 <= elapsed <= Resources.PSS_SAMPLE_MAX_AGE:
+                    for reason in previous_wait[1]:
+                        seconds = self._live_q3_wait_seconds
+                        seconds[reason] = seconds.get(reason, 0.) + elapsed
+            self._live_q3_wait_sample = (now, [reason for reason in ('ready_q3_waiting_startup',
+                                                                   'ready_q3_waiting_poll') if headroom[reason]])
             for attempt_id in permits:
                 self._permit_q3_execute(*ready_to_execute[attempt_id])
             if phased_q3:
