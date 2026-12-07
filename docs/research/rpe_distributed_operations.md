@@ -1416,6 +1416,9 @@ PBS独立探索の明示的なSSH接続・ファイル割当CLIでは `ConnectTi
 
 ### ファイルによるRUN割当
 
+- H2・H4・H6・H8の新規共通PBS探索では、分子の固定入力と探索範囲を固定PLANで選ぶ。通常のPreview・Prepare・Startの `scope` には対象分子、対象方式、必要な予算・停止条件を渡す。PBS予約を明示する場合は、同じ要求の `placement.pbs_reservations` を使う。旧形式の予約指定も受け付ける。
+- Q3の評価経路、価格較正、タスク供給、実測による資源配分、準備履歴の再利用、結果の圧縮・整理には、共通版が定めた設定を使う。探索範囲を決めるショットとκの適応設定は固定探索プロファイルに含める。旧形式の開始要求でこれらの設定を明記する場合は、解決済みの値と一致する必要がある。
+- 解決した設定と実行版はRUNの記録に残す。既存RUNは保存済みの科学条件・台帳・結果から再開する。
 - `scripts/rpe_pbs_file_assignment.py` の準備処理はRomuTailの通常Startの固定scope・前RUN所有・予算のpreflightを再利用し、元のPBS managerが作るsession SPECと独立PLANをファイルに出力する。準備結果は `ASSIGNMENT_PREPARED` であり、計算開始ではない。既存の未確定所有を保全するため割当意図をRUNのLAUNCHに記録する。旧実行の終了を意味しない。
 - 新版keeperは計算ノード側からgenerationの `assignments/<session-token>` を読み、既存の `attach_managed` を使用する。SSH/SCPでファイルを送り、共有ファイル上でatomicに公開するだけで割当できる。単一ノードでは、明示候補IDのあるH-chainも元の範囲全体を1packageとし、除外済み候補を復活させない。
 - 既に確保した旧keeperを維持する場合は短時間のPBS制御ジョブから同じ `attach_managed` を呼ぶ。割当対象は既存の予約または照合済みのRUN handoffであり、新しい探索用予約は取得しない。制御ジョブ自身のscheduler受付は必要である。ログインノード上のPythonは使わない。

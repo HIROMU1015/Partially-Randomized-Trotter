@@ -1111,6 +1111,48 @@ def test_q3_evaluation_policy_is_fixed_on_the_normal_scope(tmp_path):
         scope=dict(system='H8')))[1]['executor']
 
 
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_independent_scope_owns_science_and_uses_common_procedure(tmp_path, system):
+    from trottertracks.rpe_q3_evaluation import ADAPTIVE, BOUNDED
+
+    plan, settings = fixed_scope(tmp_path)
+    plan['scope'].update(system=system, scaled_shots={'adaptive_bounds': True})
+    plan['binding']['system'] = system
+    path = Path(settings['plan']['path'])
+    central.write(path, plan)
+    settings['plan']['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    settings.update(exploratory_cost=False, adaptive_price_calibration=False, matched_pr_price=False,
+                    reuse_preparation_leaves=False, compact_intermediate_reports=False)
+    template = tmp_path/'round.json'
+    central.write(template, dict(max_new_q3_per_method={'FULL_PF': 3}, executor=dict(
+        scheduler='concurrent', distributed=transport(pool(tmp_path)))))
+    config = scope.new_scoped_pbs_profile(template, settings, {'mode': 'independent'})
+    requested = dict(system=system, methods=['FULL_PF'], preparation_budgets={'signal': 2},
+                     stop={'max_new_q3_per_method': 5, 'max_steps_per_method': 17})
+    request = dict(action='preview', scope=requested, placement={'pbs_reservations': {HOSTS[0]: 'slot'}})
+    problem, spec, applied = scope.resolve(config, request)
+    assert applied['hchain_scope'] == plan['scope']
+    assert applied['pbs_reservations'] == request['placement']['pbs_reservations']
+    assert applied['execution_hosts'] == [HOSTS[0]]
+    assert spec['max_new_q3_per_method'] == {'FULL_PF': 5}
+    assert spec['max_steps_per_method'] == 17
+    assert spec['executor']['distributed']['preparation']['budgets'] == {'signal': 2}
+    assert spec['executor']['q3_evaluation_policy'] == BOUNDED
+    assert problem['search']['scaled_shots']['adaptive_bounds'] is True
+    for key in ('exploratory_cost', 'adaptive_price_calibration', 'matched_pr_price',
+                'reuse_preparation_leaves', 'compact_intermediate_reports'):
+        assert spec['hchain'][key] is True
+    assert scope.resolve(config, dict(request, scope=dict(requested,
+        exploratory_cost=True, adaptive_shots=True, q3_evaluation_policy=BOUNDED))) == (problem, spec, applied)
+    for key, value in dict(q3_evaluation_policy=ADAPTIVE, adaptive_shots=False,
+                           adaptive_price_calibration=False, matched_pr_price=False).items():
+        with pytest.raises(central.RequestError, match='scope\\.' + key):
+            scope.resolve(config, dict(request, scope=dict(requested, **{key: value})))
+    with pytest.raises(central.RequestError, match='Conflicts'):
+        scope.resolve(config, dict(request, scope=dict(requested, pbs_reservations={HOSTS[0]: 'other'})))
+    assert central.load(path) == plan
+
+
 def test_exploratory_cost_pins_the_q3_first_policy(tmp_path):
     from trottertracks.rpe_q3_evaluation import BOUNDED
 

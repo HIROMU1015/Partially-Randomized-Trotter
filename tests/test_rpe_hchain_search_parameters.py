@@ -223,7 +223,10 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous
         for stage in SCOPED_BATCH_SIZES])
     profile['preparation_profiles'].append(dict(provider='PF_SIGNALS', profile=dict(task_cpu_count=8)))
     sizing = {'q3_startup_memory_bytes_per_task': 252 * 1024**3, 'per_task_resources': True}
-    distributed = dict(pbs=dict(remote_root='/fixed/runs', workers=[dict(profile=profile)], allocation_sizing=sizing))
+    configured = {'pbs_live_headroom_scheduling': False, 'pbs': {'offline_controller_supply': {'live_ready_refill': False}}}
+    distributed = dict(pbs=dict(remote_root='/fixed/runs', workers=[dict(host_id='node', profile=profile)],
+                               allocation_sizing=sizing), preparation_profiles={'node': configured},
+                       controller_queue_first=False, live_ready_refill=False, ready_queue_waves=1)
     offline = dict(mode='independent', memory_bytes_per_task=123, node_q3_cpu_learning=False)
     apply_new_scoped_pbs_policy(distributed, offline, 'H2')
     assert distributed['hchain_cas_inputs'] is True and distributed['hchain_compressed_proof'] is True
@@ -236,13 +239,19 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous
         sample_path='/fixed/runs/operational-launchers/storage-limits/usage.json')
     assert sizing == {'per_task_resources': True}
     assert profile['pbs_live_headroom_scheduling'] is True
+    assert configured == {'pbs_live_headroom_scheduling': True, 'pbs': {}}
+    assert distributed['controller_queue_first'] is True and distributed['live_ready_refill'] is True
+    assert distributed['ready_queue_waves'] == 2
     profile['storage_limit']['sample_path'] = '/fixed/existing/usage.json'
+    profile['storage_limit']['cleanup_on_completion'] = False
+    profile['storage_limit']['reclaim_ended_provider_sources'] = False
     profile['pbs_live_headroom_scheduling'] = False
     sizing['q3_startup_memory_bytes_per_task'] = 160 * 1024**3
     apply_new_scoped_pbs_policy(distributed, offline, 'H2')
-    assert sizing['q3_startup_memory_bytes_per_task'] == 160 * 1024**3
+    assert sizing == {'per_task_resources': True}
     assert profile['storage_limit']['sample_path'] == '/fixed/existing/usage.json'
-    assert profile['pbs_live_headroom_scheduling'] is False
+    assert profile['storage_limit']['cleanup_on_completion'] and profile['storage_limit']['reclaim_ended_provider_sources']
+    assert profile['pbs_live_headroom_scheduling'] is True
     assert offline == dict(mode='independent', memory_bytes_per_task=123)
     assert profile['dp_workers'] == initial_width and profile['q3_cpu_policy'] == {'measurements': measurements}
     assert 'task_cpu_count' not in profile

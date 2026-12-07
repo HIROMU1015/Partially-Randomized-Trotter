@@ -155,17 +155,18 @@ def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest,
 
 
 def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_watermarks=None):
-    """Use shared execution and cleanup defaults for new independent RUNs."""
+    """Resolve the shared execution and cleanup policy for new independent RUNs."""
     from .rpe_local_audit_pilot import UNIFIED
     from .rpe_pbs_paths import MOLECULES_DIRECTORY, hydrogen_chain
     from .rpe_worker_storage import RECLAIM_WATERMARK_FIELDS
 
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
-    distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
-    for key in ('work_conserving_search', 'pbs_ready_buffer', 'pbs_q3_memory_backfill',
-                'common_preparation_priority', 'finish_small_scaled_points'):
-        distributed.setdefault(key, True)
+    distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True,
+                       work_conserving_search=True, pbs_ready_buffer=True, pbs_q3_memory_backfill=True,
+                       common_preparation_priority=True, finish_small_scaled_points=True,
+                       controller_parallel=True, controller_queue_first=True, live_ready_refill=True,
+                       ready_queue_waves=2, live_readiness_max_workers=8, preparation_time_priority=True)
     offline.pop('node_q3_cpu_learning', None)
     pbs = distributed['pbs']
     if not hydrogen_chain(system):
@@ -174,7 +175,8 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
     if storage_watermarks is None:
         storage_watermarks = dict(zip(storage_fields, (100 * 1024**3, 40 * 1024**3, 35 * 1024**3)))
     # A fresh scoped RUN already has its own manifest-bound Q3 adapter.
-    legacy_bindings = ('q3_storage_adapter', 'offline_controller_overlay', 'offline_fixed_controller')
+    legacy_bindings = ('q3_storage_adapter', 'offline_controller_overlay', 'offline_fixed_controller',
+                       'offline_controller_supply')
     for key in legacy_bindings:
         pbs.pop(key, None)
     for worker in pbs['workers']:
@@ -186,15 +188,16 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
                 (configured.get('pbs') or {}).pop(key, None)
         # The method optimizer uses the same measured admission as the
         # older PBS width entry when it starts inside its allocation.
-        profile.setdefault(UNIFIED, True)
+        profile[UNIFIED] = True
+        if isinstance(configured, dict):
+            configured[UNIFIED] = True
         if storage := profile.get('storage_limit'):
             if pbs.get('remote_root'):
                 storage['roots'] = [str(Path(pbs['remote_root']) / MOLECULES_DIRECTORY / system)]
                 storage.pop('include_run_root', None)
             if storage.get('filesystem_only') is not True:
                 storage.update({key: storage_watermarks[key] for key in storage_fields})
-            storage.setdefault('cleanup_on_completion', True)
-            storage.setdefault('reclaim_ended_provider_sources', True)
+            storage.update(cleanup_on_completion=True, reclaim_ended_provider_sources=True)
             if 'sample_path' not in storage and pbs.get('remote_root'):
                 # The launcher keys shared receipts by the accounting policy.
                 storage['sample_path'] = str(Path(pbs['remote_root']) /
@@ -210,8 +213,7 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
         policy = profile.get('q3_cpu_policy') or {}
         policy.pop('classes', None)
         policy.pop('from_dp_workers', None)
-    if all(worker['profile'].get(UNIFIED) is True for worker in pbs['workers']):
-        (pbs.get('allocation_sizing') or {}).pop('q3_startup_memory_bytes_per_task', None)
+    (pbs.get('allocation_sizing') or {}).pop('q3_startup_memory_bytes_per_task', None)
 
 
 def scoped_preparation_openblas_core(workers):
@@ -358,10 +360,33 @@ def exploratory_price_defaults(settings):
         settings.setdefault('matched_pr_price', True)
 
 
+def scoped_start_request(scope, settings, plan):
+    """Use the common exploration procedure and read search choices from the fixed PLAN."""
+    from .rpe_local0_search import RequestError
+    from .rpe_q3_evaluation import BOUNDED
+
+    settings.update(exploratory_cost=True, adaptive_price_calibration=True, matched_pr_price=True,
+                    reuse_preparation_leaves=True, compact_intermediate_reports=True)
+    adaptive_kappa = settings.get('adaptive_kappa') is True
+    fixed_choices = dict(exploratory_cost=True, adaptive_price_calibration=True, matched_pr_price=True,
+                         q3_evaluation_policy=BOUNDED,
+                         adaptive_kappa=adaptive_kappa,
+                         adaptive_kappa_planning=adaptive_kappa or settings.get('adaptive_kappa_planning') is True,
+                         adaptive_shots=plan['scope']['scaled_shots'].get('adaptive_bounds') is True)
+    for key, expected in fixed_choices.items():
+        if key in scope and (type(scope[key]) is not type(expected) or scope[key] != expected):
+            where = ('the fixed search profile'
+                     if key in ('adaptive_shots', 'adaptive_kappa', 'adaptive_kappa_planning')
+                     else 'the common release')
+            raise RequestError('scope.' + key, 'Selected by ' + where + ' for new independent PBS RUNs')
+    # Older request writers can repeat the resolved value during migration.
+    return {key: value for key, value in scope.items() if key not in fixed_choices}
+
+
 def resolve(config, requested):
     from .rpe_local0_search import RequestError, keys, load
 
-    keys(requested, {"scope", "instruction", "action", "release", "run_id"}, "request")
+    keys(requested, {"scope", "placement", "instruction", "action", "release", "run_id"}, "request")
     scope = requested["scope"]
     keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
                  "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two",
@@ -369,6 +394,19 @@ def resolve(config, requested):
     try:
         settings = deepcopy(config["hchain"])
         _, plan = fixed_plan(settings)
+        new_pbs_run = (config.get('new_scoped_pbs_policy') is True
+                       and requested['action'] in ('preview', 'prepare', 'start'))
+        if new_pbs_run:
+            scope = scoped_start_request(scope, settings, plan)
+        if 'placement' in requested:
+            if not new_pbs_run:
+                raise RequestError('placement', 'Requires the common independent PBS profile')
+            placement = requested['placement']
+            keys(placement, {'pbs_reservations', 'execution_hosts'}, 'placement')
+            for key, value in placement.items():
+                if key in scope and scope[key] != value:
+                    raise RequestError('placement.' + key, 'Conflicts with the old scope field')
+            scope.update(placement)
         from .rpe_hchain_price_lowering import selected as price_lowering
         if price_lowering(plan):
             if settings.get('saved_price_screen'):
@@ -403,8 +441,6 @@ def resolve(config, requested):
             raise ValueError('Matched PR prices require the Q3-first exploratory scope')
         from .rpe_release_registry import common_worker_policy
         policy = common_worker_policy(config.get("release_worker_policy"))
-        new_pbs_run = (config.get('new_scoped_pbs_policy') is True
-                       and requested['action'] in ('preview', 'prepare', 'start'))
         if config.get('scoped_deployment_input') and requested['action'] in ('prepare', 'start'):
             raise ValueError('Build the shared PBS deployment from this fixed profile before starting')
         if settings.get("pbs_nodes", 0) > 0 and "pbs_offline_search" in policy:
