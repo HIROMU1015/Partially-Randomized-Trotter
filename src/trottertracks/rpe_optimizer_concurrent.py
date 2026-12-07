@@ -1861,6 +1861,13 @@ class DistributedExecutor(ConcurrentExecutor):
         self.distributed = deepcopy(distributed)
         self.pbs_held_methods = frozenset(distributed.get('pbs_held_methods', ()))
         self.local_pbs_horizon = json.loads(os.environ.get('RPE_PBS_LOCAL_HORIZON', 'null'))
+        local = self.distributed.get('local_worker') or {}
+        if (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                and local.get('host_id') == 'local' and self._independent_local_host('local')
+                and local.get('parallel_hchain_readiness') is True):
+            # A controller-only rollout retains the previous gateway, which
+            # can still generate a profile from before this prefetch option.
+            local.setdefault('prefetch_before_poll', True)
         # H-chain Resume restores queue ownership before the runner has ranked its frozen graph.
         self.hchain_priority_pending = distributed.get('hchain_initialize_priority') is True
         self.ready_queue_waves = distributed.get('ready_queue_waves', 2 if distributed.get('work_conserving_search') else 1)
@@ -2193,7 +2200,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 from .rpe_pbs import PbsManager
                 self.pbs_manager = PbsManager(self, distributed['pbs'])
                 self.pbs_manager.start()
-            profile = distributed.get('local_worker')
+            profile = self.distributed.get('local_worker')
             if profile and profile.get('slots', 0) > 0:
                 profile = dict(profile)
                 profile.setdefault('root', str(self.computation_root))

@@ -625,6 +625,16 @@ class ControllerFailures(unittest.TestCase):
                 release.set()
             self.assertEqual(normal.result(timeout=3)['assignments'], [])
 
+    def test_independent_controller_enables_prefetch_for_an_older_gateway_profile(self):
+        older = dict(host_id='local', slots=1, interpreter=sys.executable, parallel_hchain_readiness=True)
+        with (patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'}),
+              patch.object(DistributedExecutor, '_start_local_worker') as start):
+            ex = self.executor(independent_local_search=True, execution_hosts=['local'], local_worker=older)
+        profile_path, = start.call_args.args
+        self.assertTrue(ex.distributed['local_worker']['prefetch_before_poll'])
+        self.assertTrue(json.loads(profile_path.read_bytes())['prefetch_before_poll'])
+        self.assertNotIn('prefetch_before_poll', older)
+
     def test_independent_poll_uses_cached_owners_until_the_atomic_claim(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
