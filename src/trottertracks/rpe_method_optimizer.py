@@ -2060,6 +2060,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
 
             lanes = inventory.initial_history_io
             history_io = lanes.setdefault(name, ReadinessIOLane(min(2, history_lanes)))
+        history_directories = tuple(Path(base)/'jobs'/name for base in ex.prior_run_dirs) if history_io is not None else ()
+        check_history_index = history_io is not None and fixed_small_order and not prior_q3_holds
+
+        def without_prior_jobs(candidates):
+            if not check_history_index:
+                return set()
+            return inventory.configurations_without_prior_jobs(
+                history_directories, (c['configuration_id'] for c in candidates if c.get('configuration_id')))
+
         width_boundary_adoption = (search.get('rule') == 'RPE_SCALED_SHOTS_V1' and executor is not None
                                    and getattr(getattr(ex, 'state', None), 'width_boundary_adoption', False))
         if width_boundary_adoption:
@@ -2075,6 +2084,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             recoveries = {cid for _, cid in recovery_candidate_ids(prior_q3_holds)}
             initial_ready = [c for c in cands if c['ready'] and c.get('configuration_id')
                              and c['configuration_id'] not in recoveries]
+            no_prior_jobs = without_prior_jobs(initial_ready)
+            if no_prior_jobs:
+                initial_ready = [c for c in initial_ready if c['configuration_id'] not in no_prior_jobs]
+                ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs), lane='initial')
             first_ready = set(search.get('prior_history_first_ready', ()))
             boundary_ready = (ex.width_boundary_candidates(c['configuration_id'] for c in initial_ready)
                               if width_boundary_adoption else set())
@@ -2085,7 +2098,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 # a large replay does not use the first I/O lanes of a new
                 # slice. The inventory only orders work; prior_records still
                 # validates the full history for every selected series.
-                sizes = inventory.candidate_history_sizes(Path(base)/'jobs'/name for base in ex.prior_run_dirs)
+                sizes = inventory.candidate_history_sizes(history_directories)
             if first_ready or boundary_ready or sizes:
                 initial_ready.sort(key=lambda c: (c['configuration_id'] not in boundary_ready,
                     c['configuration_id'] not in first_ready and c.get('source_configuration_id') not in first_ready,
@@ -2146,6 +2159,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         size = min(size * 2, maximum)
 
             initial_batches.extend(ready_batches(initial_ready, 4 if history_io is not None else 8))
+            recheck_initial_index = check_history_index and bool(initial_batches)
             # Independent PBS already splits late arrivals by candidate. Allow
             # a second candidate to pass its own history check while the first
             # is still reading predecessors, using the same bounded pool.
@@ -2156,8 +2170,12 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 overlap_late_cohorts = budget is None and len(late_lanes) > 1
                 ready_versions = Counter()
 
+                def ready_knowledge(added, saved_snapshot):
+                    return ingest(initial_knowledge(saved_snapshot or context['saved'], added, start),
+                                  added, extra_results)
+
                 def validate_ready(view, added, saved_snapshot, initial_batch=False):
-                    saved = ingest(initial_knowledge(saved_snapshot or context['saved'], added, start), added, extra_results)
+                    saved = ready_knowledge(added, saved_snapshot)
                     began = time.perf_counter()
                     prior_saved, refused = view.prior_records(added)
                     seconds = time.perf_counter()-began
@@ -2244,6 +2262,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 ex.ready_pending = ready_pending
 
                 def refresh_ready():
+                    nonlocal recheck_initial_index
                     if rollover_requested is not None and rollover_requested():
                         return [], {}
                     completed = []
@@ -2258,6 +2277,21 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                     ex.log(event='PRIOR_HISTORY_IO_WINDOW', old=change[0], new=change[1], seconds=seconds)
                             del ready_history[lane]
                             completed.append((checked, known, versions))
+                    if recheck_initial_index and completed:
+                        recheck_initial_index = False
+                        # The first read can make a cold index current. Leave
+                        # active reads alone and release only unchecked misses.
+                        unchecked = [c for batch in initial_batches for c in batch
+                                     if not ready_versions[c['configuration_id']]]
+                        no_prior_jobs = without_prior_jobs(unchecked)
+                        if no_prior_jobs:
+                            direct = [c for c in unchecked if c['configuration_id'] in no_prior_jobs]
+                            initial_batches.clear()
+                            initial_batches.extend(ready_batches(
+                                (c for c in unchecked if c['configuration_id'] not in no_prior_jobs), 4))
+                            completed.append((direct, ready_knowledge(direct, None),
+                                              dict.fromkeys(no_prior_jobs, 0)))
+                            ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs), lane='initial')
                     # Only the selector installs new routes. A free lane can
                     # check its own snapshot while another finishes an older one.
                     if can_take_ready() and pending_ready():
@@ -2267,6 +2301,13 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         ids = {candidate['configuration_id'] for candidate in arrived}
                         if overlap_late_cohorts:
                             ready_versions.update(ids)
+                        no_prior_jobs = without_prior_jobs(arrived)
+                        if no_prior_jobs:
+                            direct = [c for c in arrived if c['configuration_id'] in no_prior_jobs]
+                            arrived = [c for c in arrived if c['configuration_id'] not in no_prior_jobs]
+                            completed.append((direct, ready_knowledge(direct, saved_snapshot),
+                                              {cid: ready_versions[cid] for cid in no_prior_jobs}))
+                            ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs), lane='late')
                         if arrived and history_pool is None:
                             checked, known, _ = validate_ready(ex, arrived, saved_snapshot)
                             completed.append((checked, known, {cid:ready_versions[cid] for cid in ids}))

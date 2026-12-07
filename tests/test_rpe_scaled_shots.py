@@ -942,6 +942,63 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual(result[method]['evaluated_count'], 3)
             self.assertFalse(list(run.glob('jobs/*/*/LAUNCH.json')))
 
+    def test_independent_ready_candidates_skip_only_unmatched_history(self):
+        from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
+        from trottertracks.rpe_plan_history_cache import HistoryCache
+
+        method = 'FULL_PF'
+        problem, context, routes = fixture([method], configurations=3)
+        problem['rpe'] = {'M': 0}
+        problem['search'].update(rule=S.RULE, work_conserving_search=True, finish_small_scaled_points=True,
+            exploratory_cost=True, max_steps_per_method=None,
+            scaled_shots=dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+        context['saved'].table.clear()
+        context['tau'] = TAU
+        first, historical, late = context['candidates']
+        for candidate in (first, historical, late):
+            candidate['prices'] = [F(1), F(1)]
+        context['candidates'] = [historical, first]
+        pending = []
+        checked = []
+        launched = []
+
+        def take():
+            return [pending.pop()], None
+
+        def prior(view, candidates):
+            checked.extend(c['configuration_id'] for c in candidates)
+            self.assertEqual(checked, [historical['configuration_id']])
+            with HistoryCache(view.optimizer_history_directory/(method+'.sqlite3')) as cache:
+                view.prior_history_inventory.index(jobs, cache)
+            pending.append(late)
+            return {(historical['configuration_id'], (11, 11)): dict(
+                status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='PRIOR_ROUND_JOB',
+                allocation_rule=S.RULE)}, []
+
+        def answer(view, proposal):
+            launched.append(proposal['configuration_id'])
+            return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+        ready_source = SimpleNamespace(subscribe=lambda *args: (lambda: bool(pending), take),
+                                       has_new=lambda _: bool(pending))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run, previous = root/'run', root/'previous'
+            jobs = previous/'jobs'/method
+            (jobs/'saved').mkdir(parents=True)
+            (jobs/'saved'/'REQUEST.json').write_text(json.dumps({'configuration_id':historical['configuration_id']}))
+            executor = ConcurrentExecutor(ROOT, run, routes, {}, problem, budgets={method: None},
+                                          science_approved=True, prior_run_dirs=[previous])
+            executor.optimizer_history_directory = run/'history'
+            with (patch.object(ConcurrentExecutor, 'prior_records', prior),
+                  patch.object(ConcurrentExecutor, 'answer', answer),
+                  patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'})):
+                result = optimize(ROOT, problem, context=context, executor=executor, methods=[method],
+                                  max_new={method:'UNLIMITED'}, ready_source=ready_source)
+            self.assertEqual(result[method]['evaluated_count'], 3)
+            self.assertEqual(checked, [historical['configuration_id']])
+            self.assertCountEqual(launched, [first['configuration_id'], late['configuration_id']])
+
     def test_late_candidate_runs_while_unrelated_saved_history_is_still_open(self):
         from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
 

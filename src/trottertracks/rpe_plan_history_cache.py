@@ -639,6 +639,28 @@ class HistoryInventory:
             return any(index is not None and job_name in index.names
                        for index in (self.directories.get(path) for path in directories))
 
+    def configurations_without_prior_jobs(self, directories, configuration_ids):
+        """Classify a cohort with current indexes. Exact claims still check ownership."""
+        unmatched = set(configuration_ids)
+        if not unmatched:
+            return unmatched
+        directories = tuple(directories)
+        with self.lock:
+            indexes = [self.directories.get(path) for path in directories]
+        for directory, index in zip(directories, indexes):
+            try:
+                version = _directory_version(directory)
+                if version is None and directory.parent.parent.is_dir():
+                    continue  # The prior RUN exists; it has no jobs for this method.
+            except OSError:
+                return set()
+            if version is None or index is None or index.version != version or index.pending:
+                return set()
+            unmatched = {cid for cid in unmatched if cid not in index.configurations}
+            if not unmatched:
+                break
+        return unmatched
+
     def candidate_history_sizes(self, directories):
         """Advisory ordering of history batches from already indexed jobs."""
         with self.lock:

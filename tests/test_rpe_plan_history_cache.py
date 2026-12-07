@@ -745,6 +745,32 @@ if __name__ == '__main__':
     unittest.main()
 
 
+def test_history_index_exempts_only_candidates_with_current_negative_evidence(tmp_path):
+    prior = tmp_path/'old'/'independent-search'
+    method = prior/'jobs'/'PR_DF'
+    peers = tmp_path/'peer'/'independent-search'/'jobs'/'PR_DF'
+    prior.mkdir(parents=True)
+    inventory = HistoryInventory()
+    candidates = ['known', 'new']
+
+    assert inventory.configurations_without_prior_jobs([method], candidates) == set(candidates)
+    assert inventory.configurations_without_prior_jobs([method, peers], candidates) == set()
+    (method/'first').mkdir(parents=True)
+    (method/'first'/'REQUEST.json').write_text('{"configuration_id":"known"}')
+    assert inventory.configurations_without_prior_jobs([method], candidates) == set()
+    with HistoryCache(tmp_path/'index.sqlite3') as cache:
+        inventory.index(method, cache)
+        assert inventory.configurations_without_prior_jobs([method], candidates) == {'new'}
+        (method/'appeared').mkdir()
+        assert list(inventory.prior_paths([method], 'appeared')) == [method/'appeared']
+        assert inventory.configurations_without_prior_jobs([method], candidates) == set()
+        inventory.index(method, cache)
+        assert inventory.configurations_without_prior_jobs([method], candidates) == set()
+        (method/'appeared'/'REQUEST.json').write_text('{"configuration_id":"new"}')
+        inventory.index(method, cache)
+        assert inventory.configurations_without_prior_jobs([method], [*candidates, 'other']) == {'other'}
+
+
 def test_pbs_history_index_seeds_successor_without_copying_outcome_cache(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from trottertracks import rpe_plan_history_cache as history
