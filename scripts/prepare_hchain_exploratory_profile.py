@@ -109,7 +109,7 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     if uses_fixed_h68_provider(original, system):
         plan = dict(plan, **legacy_preparation_declarations(plan))
     primitives = original.get('provider_directory', 'scripts/h6_fixed_run') + '/h8_scope_backend.py'
-    if (fixed_raw_signal(plan) or primitives in original['provider_source']['files'] or early_signal
+    if ('signal_backend' in plan or early_signal or fixed_raw_signal(plan) or primitives in original['provider_source']['files']
             or signal_mode is not None or spectral_tail is not None):
         policy = dict(plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND))
         if signal_mode is not None:

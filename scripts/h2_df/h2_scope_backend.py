@@ -28,16 +28,19 @@ SOURCE_FILES = [RECORD, f"{ARCHIVED_SRC}/trottertracks/resource_applicability/h6
                     "h2_df_prices", "h2_df_axes")),
                 "scripts/h46_b3_fast_fingerprint.py", "scripts/h46_long_time_native.py",
                 "scripts/h46_new2_native.py", "scripts/h46_new2_core.py", "src/trotterlib/h46_m5_plan.py",
-                "src/trottertracks/rpe_hchain_preparation_validation.py"]
+                "src/trottertracks/rpe_hchain_preparation_validation.py",
+                "src/trottertracks/rpe_hchain_signal.py", "src/trottertracks/rpe_q3_evaluation.py"]
 PACKAGES = {"numpy": "1.26.4", "qiskit": "1.3.0"}
 
 
 def scope_cases(scope):
     if scope.get("system") != "H2":
         raise ValueError("The H2 adapter requires an H2 scope")
-    if type(scope.get("M")) is not int or scope["M"] < 1:
-        raise ValueError("The fixed Q3 evaluator needs at least two rounds (M >= 1)")
     from trottertracks import rpe_scaled_shots
+    from trottertracks.rpe_q3_evaluation import scoped_horizon
+
+    if not scoped_horizon(scope.get("M"), {}):
+        raise ValueError("The fixed Q3 evaluator supports M=0 through M=12")
     rpe_scaled_shots.settings(dict(scope["scaled_shots"], M=[scope["M"]]))
     cases = list(case_rows(scope, RANK))
     if "prefixes" in scope["methods"].get("FULL_PF", {}) and scope["methods"]["FULL_PF"]["prefixes"] != [RANK]:
@@ -169,11 +172,13 @@ def fixed_plan(scope, state):
     from trottertracks.rpe_hchain_price_lowering import exploratory_plan
     from trottertracks.rpe_hchain_preparation_validation import bind_plan
     from trottertracks.rpe_hchain_mapper import horizon_cases
+    from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
 
     cases = horizon_cases(scope, state.cases, state.binding, digest)
     plan = dict(scope=scope, cases=cases, designs=list(calibration_design(state.cases, scope).values()),
                 provider_contract=contract, verified_saved_preparations=prep_ids, owner=owner, price_cohort="H2_SCOPE_" + owner, binding=state.binding,
                 target=state.target, compiler=state.compiler, provider_files=source,
+                signal_backend=dict(DEFAULT_SIGNAL_BACKEND, dense_only=True),
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
     return bind_plan(exploratory_plan(plan))
 

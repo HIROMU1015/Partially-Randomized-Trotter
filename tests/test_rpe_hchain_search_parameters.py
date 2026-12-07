@@ -28,10 +28,10 @@ def base_scope(system):
 @pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
 def test_molecule_independent_search_choices(system):
     original = base_scope(system)
-    parameters = dict(M=[8, 3], scaled_shots=dict(grid=dict(max_k=19)),
+    parameters = dict(M=[8, 0], scaled_shots=dict(grid=dict(max_k=19)),
                       methods=dict(PR_DF=dict(formulas=['2nd', '4th', '4th(m5_best)'], K=[2, 4, 6])))
     scope = configure(original, parameters)
-    assert scope['M'] == 8 and scope['horizons'] == [3, 8]
+    assert scope['M'] == 8 and scope['horizons'] == [0, 8]
     assert scope['calibration_max_m'] == 5
     assert scope['scaled_shots'] == dict(grid=dict(min_k=-12, max_k=19, divisor=4), adaptive_bounds=True)
     assert scope['methods']['FULL_PF'] == original['methods']['FULL_PF']
@@ -92,7 +92,6 @@ def test_new_profile_defaults_extend_grid_without_inheriting_kappa_limit(system)
 
 
 @pytest.mark.parametrize(('system', 'choices', 'error'), [
-    ('H2', dict(M=0), 'Unsupported M'),
     ('H8', dict(M=13), 'Unsupported M'),
     ('H6', dict(M=[8, 8]), 'distinct'),
     ('H6', dict(scaled_shots=dict(grid=dict(min_k=19))), 'min_k <= max_k'),

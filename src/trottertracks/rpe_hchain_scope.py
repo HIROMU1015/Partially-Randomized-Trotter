@@ -114,8 +114,7 @@ def verify_startup_contract(settings,plan,distributed):
         frozen = plan['scope']
         horizons = frozen['horizons']
         if (not isinstance(horizons, list) or len(horizons) < 2
-                or any(not scoped_horizon(M, declaration) or (frozen['system'] == 'H2' and M == 0)
-                       for M in horizons)
+                or any(not scoped_horizon(M, declaration) for M in horizons)
                 or horizons != sorted(set(horizons)) or horizons[-1] != frozen['M']
                 or {c.get('M', frozen['M']) for c in plan['cases']} != set(horizons)):
             raise ValueError('Fixed H-chain cases must cover the declared horizons')
@@ -329,6 +328,7 @@ def resolve(config, requested):
             select_non_pbs_hosts(distributed, host_ids)
         if uses_pbs and config.get('new_scoped_pbs_policy') is True and requested['action'] in ('preview', 'prepare', 'start'):
             apply_new_scoped_pbs_policy(distributed, settings['pbs_offline_search'])
+            spec.setdefault('max_steps_per_method', None)
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])

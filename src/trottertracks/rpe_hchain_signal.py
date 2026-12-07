@@ -16,18 +16,27 @@ def fixed_raw_signal(plan):
     return bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
 
 
+def uses_fixed_signal_primitives(plan):
+    return not fixed_raw_signal(plan) and plan['signal_backend'].get('dense_only') is not True
+
+
 def declared_signal_backend(plan, source=None):
     if 'signal_backend' not in plan:
         return None
     policy = plan['signal_backend']
-    if (not isinstance(policy, dict) or set(policy) - {'mode', 'spectral_tail', 'startup'}
-            or not {'mode', 'spectral_tail'} <= policy.keys()
-            or policy['mode'] not in SIGNAL_MODES or type(policy['spectral_tail']) is not bool):
+    required = DEFAULT_SIGNAL_BACKEND.keys()
+    if (not isinstance(policy, dict) or not required <= policy.keys() or policy.keys() - required - {'dense_only', 'startup'}
+            or policy['mode'] not in SIGNAL_MODES or type(policy['spectral_tail']) is not bool
+            or type(policy.get('dense_only', False)) is not bool):
         raise ValueError('Invalid fixed H-chain signal backend')
     contract = plan.get('provider_contract') or {}
     if fixed_raw_signal(plan):
         if policy != DEFAULT_SIGNAL_BACKEND:
             raise ValueError('Fixed raw signal recipe requires automatic non-spectral selection')
+        return policy
+    if not uses_fixed_signal_primitives(plan):
+        if policy['mode'] == 'state_vector' or policy['spectral_tail'] or 'startup' in policy:
+            raise ValueError('Fixed provider supports dense non-spectral signal evaluation only')
         return policy
     directory = contract.get('provider_directory', 'scripts/h6_fixed_run')
     if source is not None and directory+'/h8_scope_backend.py' not in source.get('files', {}):
@@ -42,6 +51,38 @@ def declared_signal_backend(plan, source=None):
                 or (source is not None and source.get('commit') != FIXED_H68_SIGNAL_SOURCE)):
             raise ValueError('Early signal choice requires the supported fixed H6/H8 input provider')
     return policy
+
+
+def dense_signal(state, cell, *, head_blocks, scalar):
+    """Evaluate the normalized dense propagation in fixed stage order."""
+    import numpy as np
+    from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
+
+    prefix, T, q = cell['prefix'], cell['T'], cell['q']
+    normalized = np.eye(len(state.state), dtype=complex)
+    core = state.helpers['core']
+    weights = core.weights(cell['formula'])
+    repetitions = cell['R_outer']
+    if repetitions is None:
+        counts = [None] * len(weights)
+    else:
+        counts = (repetitions,) if len(weights) == 1 else core.allocation(weights, repetitions)
+    for weight, count in zip(weights, counts, strict=True):
+        interval = T * weight / q
+        forward, reverse = head_blocks(prefix, interval)
+        part = forward
+        if count is not None:
+            lam = state.lambdas[prefix]
+            scaled = lam * (interval / count)
+            norm = finite_rte_distribution(scaled, cell['K']).exact_finite_distribution
+            step = finite_taylor_operator(state.tail[prefix] / lam, scaled, cell['K'])
+            part = np.linalg.matrix_power(step / norm, count) @ forward
+        normalized = (reverse @ part) @ normalized
+    raw = complex(np.vdot(state.state, np.linalg.matrix_power(normalized, q) @ state.state)
+                  * np.exp(-1j * T * scalar(cell)))
+    if not np.isfinite(abs(raw)) or abs(raw) > 1 + 1e-9:
+        raise ValueError('RAW_OUTCOME_RANGE')
+    return dict(candidate=cell, signal={'raw': {'real': raw.real, 'imag': raw.imag}})
 
 
 def dense_spectral_signal(provider, state, cells, backend, *, fallback=None):
@@ -146,7 +187,7 @@ def select_signal_mode(provider, state, policy, *, raw=False):
     dense = getattr(state, 'matrices', None) is not None and callable(getattr(provider, 'head_blocks', None))
     mode = policy['mode']
     if mode == 'auto':
-        mode = 'state_vector' if native_vector else 'dense'
+        mode = 'state_vector' if native_vector and not policy.get('dense_only') else 'dense'
     if (mode == 'state_vector' and (native_vector or dense)) or (mode == 'dense' and dense):
         return mode
     raise ValueError(f'Fixed provider inputs do not support the {mode} signal backend')
@@ -157,7 +198,7 @@ def evaluate_batch(provider, state, cells, backend, mode, *, spectral, fixed_eva
         return fixed_evaluator if fixed_evaluator is not None else provider.signal
     if mode == 'state_vector':
         return state_vector_signal(provider, state, cells, backend, spectral=spectral)
-    primary = fixed_evaluator if fixed_evaluator is not None else provider.signal
+    primary = partial(dense_signal, state, head_blocks=provider.head_blocks, scalar=provider.scalar)
     if spectral:
         primary = dense_spectral_signal(provider, state, cells, backend, fallback=primary)
     return partial(_record_dense_kernel, primary)

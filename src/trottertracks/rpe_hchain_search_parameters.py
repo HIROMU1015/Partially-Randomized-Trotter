@@ -44,8 +44,7 @@ def configure(scope, choices, *, contract=None):
     if 'M' in choices:
         requested = choices['M']
         horizons = requested if isinstance(requested, list) else [requested]
-        if not horizons or any(not scoped_horizon(M, contract or {})
-                               or (scope['system'] == 'H2' and M == 0) for M in horizons):
+        if not horizons or any(not scoped_horizon(M, contract or {}) for M in horizons):
             raise ValueError(f'Unsupported M={requested!r} for this fixed {scope["system"]} evaluator')
         if len(set(horizons)) != len(horizons):
             raise ValueError('M must list distinct horizons')

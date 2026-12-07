@@ -3,7 +3,6 @@ from functools import lru_cache
 import hashlib
 import json
 import lzma
-import math
 import os
 
 import h2_df_axes as pool
@@ -92,33 +91,9 @@ def scalar(cell):
 
 
 def signal(cell):
-    import numpy as np
-    from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
+    from trottertracks.rpe_hchain_signal import dense_signal
 
-    prefix, T, q = cell["prefix"], cell["T"], cell["q"]
-    state = STATE.state
-    normalized = np.eye(len(state), dtype=complex)
-    core = STATE.helpers["core"]
-    weights = core.weights(cell["formula"])
-    r = cell["R_outer"]
-    counts = [None] * len(weights)
-    if r is not None:
-        counts = (r,) if len(weights) == 1 else core.allocation(weights, r)
-    for weight, count in zip(weights, counts, strict=True):
-        t = T * weight / q
-        forward, reverse = head_blocks(prefix, t)
-        part = forward
-        if count is not None:
-            lam = STATE.lambdas[prefix]
-            scaled = lam * (t / count)
-            norm = finite_rte_distribution(scaled, cell["K"]).exact_finite_distribution
-            step = finite_taylor_operator(STATE.tail[prefix] / lam, scaled, cell["K"])
-            part = np.linalg.matrix_power(step / norm, count) @ forward
-        normalized = (reverse @ part) @ normalized
-    z = complex(np.vdot(state, np.linalg.matrix_power(normalized, q) @ state) * np.exp(-1j * T * scalar(cell)))
-    if not math.isfinite(abs(z)) or abs(z) > 1 + 1e-9:
-        raise ValueError("Invalid normalized H2 raw measurement mean")
-    return dict(candidate=cell, signal={"raw": {"real": z.real, "imag": z.imag}})
+    return dense_signal(STATE, cell, head_blocks=head_blocks, scalar=scalar)
 
 
 def native_price(state, cell, index, cohort, scalar):

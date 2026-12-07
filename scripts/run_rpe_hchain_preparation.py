@@ -134,7 +134,7 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     if shared_signal:
         engine = transport_module('rpe_hchain_signal')
         early_signal = 'startup' in engine.declared_signal_backend(plan, source)
-        if not engine.fixed_raw_signal(plan):
+        if engine.uses_fixed_signal_primitives(plan):
             runtime.setdefault('imports', []).append('scipy.sparse.linalg')
     if mapper or price or h4_raw or lowering or validate or shared_signal:
         request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
@@ -700,8 +700,6 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                     raise ValueError('Declared H4 PR-DF recipe requires fixed worker inputs')
             if inputs is not None:
                 fixed_evaluator = partial(declared_signal, provider, contract, inputs)
-        if startup_engine is not None and signal_mode == 'dense':
-            fixed_evaluator = partial(startup_engine.dense_leaf, provider, state, signal_primitives)
         if signal_mode is not None:
             evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
                                              spectral=policy['spectral_tail'], fixed_evaluator=fixed_evaluator)
@@ -802,7 +800,9 @@ def main():
         if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
             raise ValueError("H-chain preparation worker is outside the fixed provider view")
         if args.stage == 'signal' and 'signal_backend' in plan:
-            if not transport_module('rpe_hchain_signal').fixed_raw_signal(plan):
+            engine = transport_module('rpe_hchain_signal')
+            engine.declared_signal_backend(plan)
+            if engine.uses_fixed_signal_primitives(plan):
                 import h8_scope_backend as signal_primitives
                 if Path(signal_primitives.__file__).resolve().parent != args.provider.resolve():
                     raise ValueError('H-chain signal primitives are outside the fixed provider view')

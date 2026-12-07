@@ -132,27 +132,3 @@ def startup(provider, assets, scope, policy, sparse_action):
         state.tail = corrected_tails(state.matrices, state.preparations, state.lambdas,
                                      identity=unit, zero=np.zeros_like(unit))
     return state, mode
-
-
-def dense_leaf(provider, state, backend, cell):
-    import numpy as np
-    from trotterlib.rte import finite_rte_distribution, finite_taylor_operator
-
-    prefix, q = cell['prefix'], cell['q']
-    normalized = np.eye(len(state.state), dtype=complex)
-    for weight, count in backend.signal_stages(state, cell):
-        interval = cell['T'] * weight / q
-        forward, reverse = provider.head_blocks(prefix, interval)
-        part = forward
-        if count is not None:
-            lam = state.lambdas[prefix]
-            scaled = lam * (interval / count)
-            norm = finite_rte_distribution(scaled, cell['K']).exact_finite_distribution
-            step = finite_taylor_operator(state.tail[prefix] / lam, scaled, cell['K'])
-            part = np.linalg.matrix_power(step / norm, count) @ forward
-        normalized = (reverse @ part) @ normalized
-    raw = complex(np.vdot(state.state, np.linalg.matrix_power(normalized, q) @ state.state)
-                  * np.exp(-1j * cell['T'] * provider.scalar(cell)))
-    if not np.isfinite(abs(raw)) or abs(raw) > 1 + 1e-9:
-        raise ValueError('RAW_OUTCOME_RANGE')
-    return dict(candidate=cell, signal={'raw': {'real': raw.real, 'imag': raw.imag}})

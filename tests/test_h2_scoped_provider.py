@@ -88,8 +88,8 @@ def synthetic_input(tmp_path, monkeypatch, *, mixed=False):
     return ham, sector, full
 
 
-@pytest.mark.parametrize("formula,prefix", [("2nd", 1), ("4th", 0), ("4th(m5_best)", 2)])
-def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix):
+@pytest.mark.parametrize("formula,prefix,M", [("2nd", 1, 0), ("2nd", 1, 2), ("4th", 0, 2), ("4th(m5_best)", 2, 2)])
+def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix, M):
     import rpe_hchain_q3 as q3
     import run_rpe_hchain_preparation as preparation
     from trotterlib.rte import finite_rte_distribution
@@ -101,7 +101,9 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     fragment = np.array([lam * (occupations @ g.diagonal()).real**2
                          for lam, g in zip(ham.lambdas, ham.g_matrices, strict=True)])
     scope = backend.read(ROOT / "scripts/h2_df/scope.json")
-    scope.update(M=2, horizons=[1, 2], calibration_max_m=2, price_paths=1)
+    scope.update(M=M, calibration_max_m=M, price_paths=1)
+    if M:
+        scope["horizons"] = [0, M]
     for method, spec in scope["methods"].items():
         spec.update(formulas=[formula], width_over_h=[1])
         if method != "FULL_PF":
@@ -112,12 +114,14 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     monkeypatch.setattr(worker, "STATE", state)
     plan = backend.fixed_plan(scope, state)
     assert plan["provider_contract"]["rank"] == 3
+    assert plan["signal_backend"] == {"mode": "auto", "spectral_tail": False, "dense_only": True}
     assert set(plan["adaptive_kappa_mapper"]) == {str(prefix)}
     worker.write(tmp_path / "PLAN.json", plan)
     identity = preparation.run(plan, None, None, tmp_path, tmp_path, worker,
                                check_startup=True, check_full_startup=True)
     assert identity["status"] == "HCHAIN_STARTUP_IDENTITY_PASS"
-    assert identity["restored_cases"] == 6 and identity["schedules"]["signal"] == 9
+    assert identity["restored_cases"] == (6 if M else 3)
+    assert identity["schedules"]["signal"] == 3 * (M + 1)
     # The distributed stage may be the first writer in a fresh work directory.
     probe = next(cell for design in plan["designs"] for cell in design["anchors"] if cell["method"] == "PR")
     scratch = tmp_path / "fresh-worker"
@@ -149,7 +153,9 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
                     norm = finite_rte_distribution(dt * state.lambdas[p], 2).exact_finite_distribution
                     expected *= ((1 + z + z*z/2 + z**3/6) / norm)**(count * cell["q"])
             assert complex(raw["real"], raw["imag"]) == pytest.approx(expected, abs=2e-12)
-            worker.write(tmp_path / "signals" / (cell["id"] + ".json"), dict(signal, owner=plan["owner"]))
+            preparation.run(plan, "signal", [[cell["id"], 0]], tmp_path, tmp_path, worker)
+            saved = worker.read(tmp_path / "signals" / (cell["id"] + ".json"))
+            assert saved == dict(signal, owner=plan["owner"], signal_kernel="hchain_dense_v1")
             preparation.run(plan, "compile", [[cell["id"], 0]], tmp_path, tmp_path, worker)
     models, errors = entry.price_models(plan, tmp_path)
     assert not errors
@@ -237,10 +243,20 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     assert worker_profile['dp_workers'] == 7 and 'task_cpu_count' not in worker_profile
     assert central.load(template)['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
     assert 'node_q3_cpu_learning' not in offline
+    assert spec['max_steps_per_method'] is None
+    assert preview['applied']['search']['max_steps_per_method'] is None
     older_profile = dict(config['hchain_profiles']['H2'], new_scoped_pbs_policy=False)
     _, unchanged, _ = central.resolve(older_profile, {'action': 'preview', 'scope': {'system': 'H2'}})
     assert 'hchain_cas_inputs' not in unchanged['executor']['distributed']
     assert unchanged['executor']['distributed']['pbs']['workers'][0]['profile']['task_cpu_count'] == 8
+    assert unchanged['max_steps_per_method'] == 100000
+    new_profile = config['hchain_profiles']['H2']
+    central.write(template, dict(central.load(template), max_steps_per_method=72))
+    problem, spec, _ = central.resolve(new_profile, {'action': 'preview', 'scope': {'system': 'H2'}})
+    assert problem['search']['max_steps_per_method'] == spec['max_steps_per_method'] == 72
+    problem, spec, _ = central.resolve(new_profile, {'action': 'prepare', 'scope': {
+        'system': 'H2', 'stop': {'max_steps_per_method': 31}}})
+    assert problem['search']['max_steps_per_method'] == spec['max_steps_per_method'] == 31
     assert canonical['q3_evaluation_policy'] == 'ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2'
     assert canonical['pr_df_price_lowering'] == 'CONTROLLED_ZZ_CX_CRZ_CX_V1'
     shots = preview["applied"]["search"]["scaled_shots"]
