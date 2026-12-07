@@ -506,7 +506,8 @@ def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkey
     assert retained['signal'] == round_result['signal']
 
 
-def test_h4_shared_sparse_blocks_feed_pf_and_scoped_pr_q3(tmp_path, monkeypatch):
+@pytest.mark.parametrize('live_startup', [False, True])
+def test_h4_shared_sparse_blocks_feed_pf_and_scoped_pr_q3(tmp_path, monkeypatch, live_startup):
     from copy import deepcopy
     from functools import partial
 
@@ -520,10 +521,10 @@ def test_h4_shared_sparse_blocks_feed_pf_and_scoped_pr_q3(tmp_path, monkeypatch)
     from trottertracks import rpe_hchain_signal, rpe_hchain_signal_primitives
     from trottertracks.pf_pr_rpe_pipeline import structure
     from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX, exploratory_plan, H4_B0I_SCALAR_SOURCE
-    from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP
+    from trottertracks.rpe_hchain_signal import EARLY_SIGNAL_STARTUP, LIVE_SIGNAL_STARTUP
 
     binding = dict(system='H4', rank=2)
-    scope = dict(system='H4', M=0, h=.25)
+    scope = dict(system='H4', M=0, h=.25, methods={})
     one_body = np.array([[.12, .08 + .09j], [.08 - .09j, -.05]])
     fragments = np.array([[[.36, -.17], [-.17, .1]], [[.21, .13], [.13, .16]]])
     ham = SimpleNamespace(one_body=one_body, g_matrices=fragments, lambdas=[.7, .9], constant=.08)
@@ -598,8 +599,10 @@ def test_h4_shared_sparse_blocks_feed_pf_and_scoped_pr_q3(tmp_path, monkeypatch)
                               cases=cases, lambdas={1: lam})
     provider = SimpleNamespace(startup=lambda *_: startup, __file__=__file__, write=write, retain=write,
                                read=hchain.read, sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+    startup_policy = (dict(rule=LIVE_SIGNAL_STARTUP) if live_startup else
+                      dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=1024))
     plan['signal_backend'] = dict(mode='state_vector', shared_primitives=True, spectral_tail=False,
-                                 startup=dict(rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=1024))
+                                 startup=startup_policy)
     prepare(plan, 'signal', [(case['rounds'][0]['id'], 0) for case in cases], tmp_path, tmp_path, provider)
     assert len(opened) == 1
     dense = pr.make_context(dense_blocks, state, ham.constant,

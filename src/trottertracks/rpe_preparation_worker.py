@@ -1163,11 +1163,17 @@ def execute(assignment, base_profile, directory):
             return outcome
         command.append('--publish-binding')
         command = pauli_calibration_command(command, fingerprint['pauli_calibration_runtime'], directory, source)
+    signal_mode_record = None
     if spec.get('provider') == 'HCHAIN_SCOPED':
         cpus = profile.get('task_cpu_count', 1)
         if type(cpus) is not int or cpus < 1:
             raise ValueError('H-chain preparation requires a positive CPU reservation')
         env['RPE_HCHAIN_PREPARATION_CPUS'] = str(cpus)
+        if spec['stage'] == 'signal':
+            from .rpe_hchain_signal_startup import SIGNAL_MODE_ENV, SIGNAL_MODE_FILE
+
+            signal_mode_record = directory/SIGNAL_MODE_FILE
+            env[SIGNAL_MODE_ENV] = str(signal_mode_record)
         if spec['stage'] == 'audit':
             from .rpe_local_audit_pilot import PRICE_PROGRESS, PRICE_PROGRESS_ENV
 
@@ -1223,6 +1229,9 @@ def execute(assignment, base_profile, directory):
     receipt=dict(command=command,source=spec['source'],runtime=fingerprint['runtime'],tools=fingerprint['tools'],returncode=process.returncode if process.returncode>=0 else None,signal=-process.returncode if process.returncode<0 else None,wall_seconds=time.monotonic()-start,automatic_retry=False)
     receipt['numerical_environment']={key:env.get(key) for key in
         ('OPENBLAS_CORETYPE','OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS','RAYON_NUM_THREADS','QISKIT_NUM_PROCS')}
+    if signal_mode_record is not None and signal_mode_record.is_file():
+        receipt['signal_startup'] = read(signal_mode_record)
+        outcome['signal_startup'] = receipt['signal_startup']
     if measurement['samples']:
         measurement.update(scope='OWNED_PROCESS_TREE_SAMPLED_NOT_UPPER_BOUND',sample_period_seconds=.25,
                            task_cpu_count=profile.get('task_cpu_count'),provider=spec.get('provider'),

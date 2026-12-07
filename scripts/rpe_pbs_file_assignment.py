@@ -21,10 +21,10 @@ from types import SimpleNamespace
 import uuid
 
 try:
-    from rpe_pbs_paths import offline_controller_release, uses_fixed_h2_shot_grid
+    from rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-    from trottertracks.rpe_pbs_paths import offline_controller_release, uses_fixed_h2_shot_grid
+    from trottertracks.rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 
 ROOT = Path(__file__).resolve().parents[1]
 SSH_CONNECT_TIMEOUT = 60
@@ -281,8 +281,7 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
             options.append('--check-q3-storage-profile')
             probe['input'] = json.dumps(dict(profile=spec['profile'],
                                              problem=plan['problem'], spec=plan['round']))
-        result = subprocess.run([settings['interpreter'], '-B', str(common_root/'scripts/run_rpe_pbs_controller.py'),
-                        str(code), release['worker_source'], entry, *options],
+        result = subprocess.run(offline_controller_command(plan, pbs, entry, *options),
                        check=True, timeout=30, text=True,
                        stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL, **probe)
         if legacy_h2:
@@ -1392,13 +1391,16 @@ def release_update_bindings(inventory, plan, root, previous, update):
             for host, row in inventory['sessions'].items()}
 
 
-def updated_worker_spec(before, token, update, *, peers=None):
+def updated_worker_spec(before, token, update, *, peers=None, plan=None):
     """Only the operational transport may change; the fixed PLAN is untouched."""
     validate_release_update(update)
     result = deepcopy(before)
     pbs = result['profile']['pbs']
     if pbs.get('offline_common_controller') is not True:
         raise ValueError('Release update requires an already selected common controller')
+    if plan is not None and uses_fixed_h2_shot_grid(plan):
+        previous = offline_controller_release(plan, pbs)
+        pbs['offline_fixed_controller'] = {key: previous[key] for key in ('worker_root', 'worker_source')}
     pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
     if 'q3_storage_adapter' in update:
         pbs['q3_storage_adapter'] = deepcopy(update['q3_storage_adapter'])
@@ -1423,9 +1425,9 @@ def updated_worker_spec(before, token, update, *, peers=None):
     return result
 
 
-def released_worker_spec(before, token, binding, update, *, peers=None):
+def released_worker_spec(before, token, binding, update, *, peers=None, plan=None):
     """Derive the exact new transport spec; fixed scientific PLAN stays byte-identical."""
-    result = updated_worker_spec(before, token, update, peers=peers)
+    result = updated_worker_spec(before, token, update, peers=peers, plan=plan)
     result['managed_reservation'] = dict(slot=binding['slot'], minimum_remaining_seconds=
         (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
     fence = {k:binding[k] for k in ('token','job_id')}
@@ -1479,7 +1481,7 @@ def request_release_drain(plan_path, sessions, update):
         physical = release_binding(root, host, binding, start)
         # Validate this release against every fixed profile before stopping
         # even a single worker.
-        target = released_worker_spec(spec, token, physical, update)
+        target = released_worker_spec(spec, token, physical, update, plan=plan)
         if 'q3_storage_adapter' in update:
             validate(root, target, plan)
         rows[host] = (directory, spec, physical, pilot.session_pool(root,binding))
@@ -1490,7 +1492,7 @@ def request_release_drain(plan_path, sessions, update):
     if rolling:
         from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
     for host,(directory,spec,physical,pool) in rows.items():
-        target = released_worker_spec(spec,spec['token'],physical,update)
+        target = released_worker_spec(spec,spec['token'],physical,update,plan=plan)
         key = (target['python'], update['worker_source'], target['transport_root'])
         if key not in checked or 'q3_storage_adapter' in update:
             if rolling:
@@ -1670,7 +1672,7 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         before = read(root/'allocations'/previous[host]/'SPEC.json')
         if update is not None:
             if released_worker_spec(before, spec['token'], resume['release_bindings'][host], update,
-                                    peers=resume.get('peer_cost_jobs', {})) != spec:
+                                    peers=resume.get('peer_cost_jobs', {}), plan=plan) != spec:
                 raise ValueError('Release update changed fixed worker or scientific resources')
         else:
             def fixed_fields(value):
@@ -1771,7 +1773,8 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
                 raise ValueError('Release update must retain the same named reservations')
             reservations = actual
             for _,_,_,before,_ in packets:
-                released_worker_spec(before,before['token'],bindings[before['profile']['host_id']],release_update)
+                released_worker_spec(before,before['token'],bindings[before['profile']['host_id']],release_update,
+                                     plan=plan)
         if set(reservations) != set(previous) or len(set(reservations.values())) != len(previous) or not all(
                 re.fullmatch(r'[A-Za-z0-9_.-]+',slot) and slot not in ('.','..') for slot in reservations.values()):
             raise ValueError('Select a distinct managed reservation for each previous host')
@@ -1805,7 +1808,8 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
                 (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
             spec['token'] = selected[host]
             if release_update is not None:
-                spec = released_worker_spec(before, selected[host], bindings[host], release_update, peers=peers)
+                spec = released_worker_spec(before, selected[host], bindings[host], release_update,
+                                            peers=peers, plan=plan)
             packet = dict(read(path/'ASSIGNMENT.json'), spec=spec, interrupted_resume=recovery)
             if release_update is not None and 'launcher' in release_update:
                 packet['launcher'] = deepcopy(release_update['launcher'])
@@ -1836,11 +1840,7 @@ def stopped_resume_spec(before, token, slot, update, *, plan=None):
     if (str(before.get('python','')).endswith('.pyz')
             and before['profile']['pbs']['worker_source']!=update['worker_source'] and 'launcher' not in update):
         raise ValueError('The new transport requires its fixed matching worker launcher')
-    result = updated_worker_spec(before, token, update)
-    if plan is not None and uses_fixed_h2_shot_grid(plan):
-        previous = offline_controller_release(plan, before['profile']['pbs'])
-        result['profile']['pbs']['offline_fixed_controller'] = {
-            key: previous[key] for key in ('worker_root', 'worker_source')}
+    result = updated_worker_spec(before, token, update, plan=plan)
     result['managed_reservation'] = dict(slot=slot, minimum_remaining_seconds=
         (before.get('managed_reservation') or {}).get('minimum_remaining_seconds',30))
     return result

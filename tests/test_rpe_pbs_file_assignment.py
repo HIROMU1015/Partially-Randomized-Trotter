@@ -2924,11 +2924,14 @@ def test_stopped_h2_resume_retains_fixed_controller_across_transport_updates(tmp
                 round=dict(hchain=dict(plan=dict(sha256='c'*64))))
     successor = assignment.stopped_resume_spec(before, '1'*32, 'node', dict(
         worker_root=str(tmp_path/'new-transport'), worker_source='b'*40), plan=plan)
+    retained = assignment.released_worker_spec(before, '1'*32, dict(slot='node', token='r', job_id='42.pbs'),
+        dict(worker_root=str(tmp_path/'new-transport'), worker_source='b'*40), plan=plan)
     next_update = assignment.stopped_resume_spec(successor, '2'*32, 'next-node', dict(
         worker_root=str(tmp_path/'next-transport'), worker_source='d'*40), plan=plan)
     expected = dict(worker_root=str(old_root), worker_source='a'*40)
     assert 'offline_fixed_controller' not in before['profile']['pbs']
     assert successor['profile']['pbs']['offline_fixed_controller'] == expected
+    assert retained['profile']['pbs']['offline_fixed_controller'] == expected
     assert next_update['profile']['pbs']['offline_fixed_controller'] == expected
     search = object.__new__(OfflineSearch)
     search.plan, search.profile = plan, next_update['profile']

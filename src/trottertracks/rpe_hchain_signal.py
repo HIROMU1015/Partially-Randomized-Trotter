@@ -1,4 +1,5 @@
 """Select a scoped signal implementation from the fixed inputs and PLAN."""
+from collections.abc import MutableMapping
 from functools import partial
 import math
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ SIGNAL_ENGINE_FILE = 'src/trottertracks/rpe_hchain_signal.py'
 SIGNAL_PRIMITIVES_FILE = 'src/trottertracks/rpe_hchain_signal_primitives.py'
 DEFAULT_SIGNAL_BACKEND = {'mode': 'auto', 'spectral_tail': False}
 EARLY_SIGNAL_STARTUP = 'HCHAIN_SIGNAL_BEFORE_OPERATORS_V1'
+LIVE_SIGNAL_STARTUP = 'HCHAIN_SIGNAL_BEFORE_OPERATORS_V2'
 EARLY_SIGNAL_STARTUP_FILE = 'src/trottertracks/rpe_hchain_signal_startup.py'
 FIXED_H68_SIGNAL_SOURCE = '9aa6d186b45201fda02178edd62e2a5d89cc8d7c'
 SIGNAL_SNAPSHOT_FILES = {'H2': 'tol_only_snapshot.npz', 'H4': 'tol_only_snapshot.npz',
@@ -32,6 +34,11 @@ def fixed_raw_signal(plan):
 def uses_fixed_signal_primitives(plan):
     policy = plan['signal_backend']
     return not fixed_raw_signal(plan) and not (policy.get('dense_only') or policy.get('shared_primitives'))
+
+
+def uses_live_signal_startup(policy):
+    startup = policy.get('startup')
+    return isinstance(startup, dict) and startup.get('rule') == LIVE_SIGNAL_STARTUP
 
 
 def declared_signal_backend(plan, source=None):
@@ -67,7 +74,10 @@ def declared_signal_backend(plan, source=None):
         raise ValueError('Phase-cache management requires the supported fixed signal primitives')
     if 'startup' in policy:
         startup = policy['startup']
-        if (not isinstance(startup, dict) or set(startup) != {'rule', 'dense_working_bytes'}
+        if uses_live_signal_startup(policy):
+            if set(startup) != {'rule'} or not policy.get('shared_primitives') or 'manage_phase_cache' in policy:
+                raise ValueError('Live signal startup requires shared primitives and automatic phase-cache handling')
+        elif (not isinstance(startup, dict) or set(startup) != {'rule', 'dense_working_bytes'}
                 or startup['rule'] != EARLY_SIGNAL_STARTUP
                 or type(startup['dense_working_bytes']) is not int or startup['dense_working_bytes'] <= 0):
             raise ValueError('Invalid fixed H-chain signal startup policy')
@@ -193,7 +203,7 @@ def prune_native_phase_caches(context, cell, stages):
     required = {cell['T'] * weight / cell['q'] / 2 for weight, _ in stages}
     for action in context.actions[:cell['prefix'] + 1]:
         cached = getattr(action, 'phases', None)
-        if cached is None:
+        if not isinstance(cached, MutableMapping):
             continue
         excess = len(cached.keys() | required) - NATIVE_PHASE_CACHE_KEYS
         if excess > 0:
@@ -219,6 +229,11 @@ def state_vector_signal(provider, state, cells, backend, *, spectral, manage_pha
     direct = SimpleNamespace(actions=actions, tails=tails, state=state.state,
                              lambdas=state.lambdas, helpers=state.helpers,
                              tail_normalizer=raw_signal_normalizer)
+    if manage_phase_cache is None:
+        # Only native actions exposing the mutable cache use half-step eviction.
+        # This is decided from the prepared input, independently of its molecule.
+        manage_phase_cache = any(isinstance(getattr(action, 'phases', None), MutableMapping)
+                                 for action in actions)
     # Decide before forking so a finished spectrum never changes another cell's route.
     accelerated = [cell for cell in cells if spectral and cell['R_outer'] is not None
                    and backend.spectral_work(cell, backend.signal_stages(direct, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
@@ -286,7 +301,7 @@ def fixed_raw_propagation(mode, primitives, context, cell, weights, counts=None,
 
     if mode == 'state_vector':
         provider = SimpleNamespace(scalar=lambda _: coefficient)
-        result = state_vector_signal(provider, state, [cell], primitives, spectral=False)(cell)
+        result = evaluate_batch(provider, state, [cell], primitives, mode, spectral=False)(cell)
         return complex(**result['signal']['raw']), None
 
     import numpy as np
@@ -311,5 +326,6 @@ def fixed_raw_propagation(mode, primitives, context, cell, weights, counts=None,
             forward, reverse = factor @ forward, reverse @ factor
         return forward, reverse
 
-    result = dense_signal(state, cell, head_blocks=head_blocks, scalar=lambda _: coefficient)
+    provider = SimpleNamespace(head_blocks=head_blocks, scalar=lambda _: coefficient)
+    result = evaluate_batch(provider, state, [cell], primitives, mode, spectral=False)(cell)
     return complex(**result['signal']['raw']), maximum_error

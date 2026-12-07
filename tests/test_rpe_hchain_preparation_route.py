@@ -949,7 +949,8 @@ def test_early_sparse_df_blocks_keep_occupation_order_and_square():
     np.testing.assert_allclose(fragment.toarray(), .5 * (expected @ expected))
 
 
-def test_shared_vector_signal_keeps_native_phase_cache_bounded_across_full_batch():
+@pytest.mark.parametrize('manage_phase_cache', [True, None])
+def test_shared_vector_signal_keeps_native_phase_cache_bounded_across_full_batch(manage_phase_cache):
     import cmath
 
     from trottertracks.rpe_hchain_signal import NATIVE_PHASE_CACHE_KEYS, state_vector_signal
@@ -982,10 +983,47 @@ def test_shared_vector_signal_keeps_native_phase_cache_bounded_across_full_batch
     state = SimpleNamespace(actions=(action,), tails={}, state=None, helpers={}, lambdas={})
     backend = SimpleNamespace(signal=signal, signal_stages=stages)
     provider = SimpleNamespace(scalar=lambda _: 0)
-    evaluate = state_vector_signal(provider, state, cells, backend, spectral=False, manage_phase_cache=True)
+    evaluate = state_vector_signal(provider, state, cells, backend, spectral=False,
+                                   manage_phase_cache=manage_phase_cache)
     for cell in cells:
         assert evaluate(cell)['raw'] == pytest.approx(1+0j)
         assert len(action.phases) <= NATIVE_PHASE_CACHE_KEYS
+
+
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+def test_live_signal_startup_keeps_attempt_mode_and_accounts_for_group_and_workers(tmp_path, system):
+    import numpy as np
+
+    from trottertracks.rpe_hchain_signal import LIVE_SIGNAL_STARTUP
+    from trottertracks.rpe_hchain_signal_startup import SIGNAL_MODE_FILE, live_snapshot_mode
+
+    snapshot = tmp_path/'snapshot.npz'
+    np.savez(snapshot, sector_state_vector=np.ones(32), one_body=np.ones((6, 6)),
+             g_matrices=np.ones((2, 6, 6)))
+    policy = dict(mode='auto', startup=dict(rule=LIVE_SIGNAL_STARTUP))
+    scope = dict(system=system, M=12, methods={})
+    cells = [dict(method='FULL', prefix=1), dict(method='B0I', prefix=1)]
+    fixed_raw = system == 'H4'
+    mode_record = tmp_path/SIGNAL_MODE_FILE
+    resources = dict(machine_mem_available_bytes=100_000_000, remaining_group_memory_bytes=0)
+    assert live_snapshot_mode(snapshot, scope, policy, cells, 2, lambda: resources,
+                              fixed_raw=fixed_raw, record=mode_record, identity='attempt-a') == (32, 'state_vector')
+    assert json.loads(mode_record.read_bytes())['available_bytes'] == 0
+    resources['remaining_group_memory_bytes'] = 100_000_000
+    assert live_snapshot_mode(snapshot, scope, policy, cells, 2, lambda: resources,
+                              fixed_raw=fixed_raw, record=mode_record, identity='attempt-a') == (32, 'state_vector')
+    with pytest.raises(ValueError, match='different preparation inputs'):
+        live_snapshot_mode(snapshot, scope, policy, cells, 2, lambda: resources,
+                           fixed_raw=fixed_raw, record=mode_record, identity='attempt-b')
+
+    from trottertracks.rpe_hchain_signal_startup import dense_memory_estimate
+
+    resources['remaining_group_memory_bytes'] = dense_memory_estimate(
+        scope, 32, 2, workers=1, cells=cells, fixed_raw=fixed_raw)
+    assert live_snapshot_mode(snapshot, scope, policy, cells, 2, lambda: resources,
+                              fixed_raw=fixed_raw) == (32, 'state_vector')
+    assert live_snapshot_mode(snapshot, scope, policy, cells, 1, lambda: resources,
+                              fixed_raw=fixed_raw) == (32, 'dense')
 
 
 def test_startup_failure_is_consumed_not_prelaunch(tmp_path):

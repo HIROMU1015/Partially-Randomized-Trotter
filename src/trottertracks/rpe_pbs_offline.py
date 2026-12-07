@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 
-from .rpe_pbs_paths import offline_controller_release, uses_fixed_h2_shot_grid
+from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
 from .rpe_saved_report import report_sha256, saved_report_path
 
@@ -2367,10 +2367,9 @@ class OfflineSearch:
     def _controller_command(self, entry):
         """Run the common release against the fixed data checkout, or honor a legacy overlay."""
         command = [self.plan['settings']['interpreter'], '-B']
-        if root := common_controller_root(self.plan, self.profile):
-            release = offline_controller_release(self.plan, self.profile['pbs'])
-            return command+[str(root/'scripts/run_rpe_pbs_controller.py'), str(entry.parents[1]),
-                            release['worker_source'], entry.name]
+        if common_controller_root(self.plan, self.profile):
+            return offline_controller_command(self.plan, self.profile['pbs'], entry.name,
+                                              fixed_root=entry.parents[1])
         overlay = self.profile.get('pbs', {}).get('offline_controller_overlay')
         if not overlay:
             return command+[str(entry)]

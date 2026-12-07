@@ -23,7 +23,7 @@ from trottertracks.rpe_hchain_price_lowering import exploratory_plan
 from trottertracks.rpe_hchain_preparation_validation import (bind_plan, legacy_preparation_declarations,
                                                            legacy_signal_phase_cache_policy)
 from trottertracks.rpe_hchain_search_parameters import MAX_STEP, configure
-from trottertracks.rpe_hchain_signal import (DEFAULT_SIGNAL_BACKEND, EARLY_SIGNAL_STARTUP, SIGNAL_MODES,
+from trottertracks.rpe_hchain_signal import (DEFAULT_SIGNAL_BACKEND, LIVE_SIGNAL_STARTUP, SIGNAL_MODES,
                                              declared_signal_backend, fixed_raw_signal)
 from trottertracks.rpe_kappa_schedule import _frac
 from trottertracks.rpe_q3_evaluation import archived_provider_contract
@@ -167,6 +167,10 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
     primitives = original.get('provider_directory', 'scripts/h6_fixed_run') + '/h8_scope_backend.py'
     contract = plan.get('provider_contract') or {}
     h2_primitives = contract.get('worker_module') == 'h2_df_worker'
+    raw_signals = fixed_raw_signal(plan)
+    scoped_raw = raw_signals and (not contract.get('pr_df_signal_recipe') or contract.get('h4_scoped_pr_df_requests'))
+    # Retained Q3 requires the exact signal policy of the predecessor PLAN.
+    live_signal = q3_history is None and (early_signal or h2_primitives or fixed_h68 or scoped_raw)
     if ('signal_backend' in plan or early_signal or fixed_raw_signal(plan) or primitives in original['provider_source']['files']
             or h2_primitives or signal_mode is not None or spectral_tail is not None):
         policy = dict(plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND))
@@ -174,20 +178,16 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
             policy['mode'] = signal_mode
         if spectral_tail is not None:
             policy['spectral_tail'] = spectral_tail
-        if early_signal:
-            policy['startup'] = dict(rule=EARLY_SIGNAL_STARTUP,
-                                     dense_working_bytes=prior['settings']['memory_bytes_per_task'])
-        if fixed_h68 or h2_primitives:
+        if live_signal or (q3_history is None and (fixed_h68 or h2_primitives)):
             policy.pop('dense_only', None)
             policy['shared_primitives'] = True
         phase_policy = plan.get('signal_phase_cache_policy')
-        if (fixed_h68 and not policy.get('dense_only') and not fixed_raw_signal(plan)
-                and 'signal_phase_cache_policy' not in contract
-                and (phase_policy is None or phase_policy == legacy_signal_phase_cache_policy(plan))):
-            # The shared worker evicts unused keys from cached primitives.
-            # Leave explicit provider limits intact for other contracts.
-            policy['manage_phase_cache'] = True
-            plan['signal_phase_cache_policy'] = None
+        if live_signal:
+            policy['startup'] = dict(rule=LIVE_SIGNAL_STARTUP)
+            policy.pop('manage_phase_cache', None)
+            if ('signal_phase_cache_policy' not in contract
+                    and (phase_policy is None or phase_policy == legacy_signal_phase_cache_policy(plan))):
+                plan.pop('signal_phase_cache_policy', None)
         plan['signal_backend'] = policy
     # A predecessor supplies the PBS template. Its former search step limit
     # belongs to that RUN, while the new request can supply an explicit limit.
@@ -356,8 +356,7 @@ def main():
     parser.add_argument('--signal-backend', choices=SIGNAL_MODES, help='Fix a common signal backend in the new PLAN')
     parser.add_argument('--spectral-tail', action=argparse.BooleanOptionalAction,
                         help='Set the common PR-DF spectrum option in the new PLAN')
-    parser.add_argument('--early-signal-selection', action='store_true',
-                        help='Select the signal representation from the fixed snapshot and scope')
+    parser.add_argument('--early-signal-selection', action='store_true', help=argparse.SUPPRESS)
     args=parser.parse_args()
     pbs_round = json.loads(args.pbs_round_template.read_bytes()) if args.pbs_round_template else None
     if args.fixed_profile:
@@ -399,7 +398,7 @@ def main():
                                   args.remote_plan.parent, price_paths=8, calibration_max_m=5,
                                   search_parameters=choices, preparation_python=args.preparation_python,
                                   preparation_openblas_core=args.preparation_openblas_core,
-                                  q3_python=args.q3_python, early_signal=args.early_signal_selection, pbs_round=pbs_round)
+                                  q3_python=args.q3_python, pbs_round=pbs_round)
 
 
 if __name__ == '__main__':

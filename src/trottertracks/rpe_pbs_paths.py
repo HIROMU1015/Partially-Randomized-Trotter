@@ -32,6 +32,17 @@ def offline_controller_release(plan, pbs):
     return pbs
 
 
+def offline_controller_command(plan, pbs, entry, *options, fixed_root=None):
+    """Use the selected controller and the RUN's fixed checkout in all PBS entry points."""
+    release = offline_controller_release(plan, pbs)
+    launcher = Path(release['worker_root'])/'scripts/run_rpe_pbs_controller.py'
+    settings = plan['settings']
+    if fixed_root is None:
+        fixed_root = settings['code_root']
+    return [settings['interpreter'], '-B', str(launcher), str(fixed_root),
+            release['worker_source'], entry, *options]
+
+
 def is_molecule_directory(root):
     return root.parent.name == MOLECULES_DIRECTORY and hydrogen_chain(root.name)
 

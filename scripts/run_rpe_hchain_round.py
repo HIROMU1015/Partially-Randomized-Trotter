@@ -140,6 +140,7 @@ def preparation_order(kind, cell, base_priority):
 def signal_batch_policy(plan, worker):
     """Use a provider-declared phase-cache policy, retaining fixed H8 defaults."""
     from trottertracks.rpe_hchain_preparation_validation import legacy_signal_phase_cache_policy
+    from trottertracks.rpe_hchain_signal import uses_live_signal_startup
 
     policy=getattr(worker,'SIGNAL_BATCH_POLICY',None)
     provider_policy=(plan.get('provider_contract') or {}).get('signal_phase_cache_policy')
@@ -151,7 +152,8 @@ def signal_batch_policy(plan, worker):
         policy=declared
     elif 'signal_phase_cache_policy' in plan and policy is not None:
         raise ValueError('Provider signal batch policy differs from fixed PLAN')
-    elif policy is None and 'signal_phase_cache_policy' not in plan:
+    elif (policy is None and 'signal_phase_cache_policy' not in plan
+          and not uses_live_signal_startup(plan.get('signal_backend', {}))):
         policy=legacy_signal_phase_cache_policy(plan)
     if policy is None:
         return {},None

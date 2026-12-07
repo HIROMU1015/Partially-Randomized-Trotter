@@ -30,21 +30,27 @@ def transport_module(name):
     return module
 
 
-@lru_cache(maxsize=1)
-def h4_raw_adapter():
+@lru_cache(maxsize=4)
+def transport_package_module(name):
     from importlib import import_module
     from types import ModuleType
 
     directory = Path(__file__).resolve().parents[1] / 'src' / 'trottertracks'
     loaded = sys.modules.get('trottertracks')
     if loaded is not None and str(directory) in loaded.__path__:
-        return import_module('trottertracks.rpe_h4_raw_inputs')
+        return import_module('trottertracks.' + name)
     # A pinned older provider can import its own trottertracks package during
     # startup. Load transport-relative modules without altering that package.
-    package = ModuleType('_rpe_h4_transport')
-    package.__path__ = [str(directory)]
-    sys.modules[package.__name__] = package
-    return import_module(package.__name__ + '.rpe_h4_raw_inputs')
+    package_name = '_rpe_h4_transport'
+    if package_name not in sys.modules:
+        package = ModuleType(package_name)
+        package.__path__ = [str(directory)]
+        sys.modules[package_name] = package
+    return import_module(package_name + '.' + name)
+
+
+def h4_raw_adapter():
+    return transport_package_module('rpe_h4_raw_inputs')
 
 
 def planned_inputs(plan, stage):
@@ -558,20 +564,38 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     policy = None
     startup_engine = None
     raw_propagation_mode = None
+    selection = None
+    live_signal = False
     if (stage == 'signal' or check_full_startup) and 'signal_backend' in plan:
         engine = transport_module('rpe_hchain_signal')
         policy = engine.declared_signal_backend(plan)
         if 'startup' in policy:
             startup_engine = transport_module('rpe_hchain_signal_startup')
+            snapshot = assets / engine.SIGNAL_SNAPSHOT_FILES[plan['scope']['system']]
+            raw_input = engine.fixed_raw_signal(plan)
+            live_signal = engine.uses_live_signal_startup(policy)
+            if live_signal:
+                resources = transport_package_module('rpe_q3_resources')
+                cells = [cell for cell, _, _ in selected]
+                identity = hashlib.sha256(json.dumps([plan, targets], sort_keys=True,
+                    separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+                record = None
+                if not check_startup:
+                    assigned_record = os.environ.get(startup_engine.SIGNAL_MODE_ENV)
+                    record = (Path(assigned_record) if assigned_record
+                              else output/'signal-startup'/(identity + '.json'))
+                selection = startup_engine.live_snapshot_mode(snapshot, plan['scope'], policy,
+                    cells, max(1, min(cpus, len(cells))), lambda: resources.resource_snapshot({}),
+                    fixed_raw=raw_input, record=record, identity=identity)
     try:
         if startup_engine is not None:
-            snapshot = assets / engine.SIGNAL_SNAPSHOT_FILES[plan['scope']['system']]
-            if engine.fixed_raw_signal(plan):
-                _, raw_propagation_mode = startup_engine.snapshot_mode(snapshot, plan['scope'], policy)
+            if raw_input:
+                _, raw_propagation_mode = (startup_engine.snapshot_mode(snapshot, plan['scope'], policy)
+                                            if selection is None else selection)
                 state = provider.startup(assets, startup_scope)
             else:
                 state, signal_mode = startup_engine.startup(provider, assets, snapshot, plan['scope'], policy,
-                                                            engine.sparse_action)
+                                                            engine.sparse_action, selection=selection)
         elif not check_full_startup and (plan.get('provider_contract') or {}).get('startup_prefixes') is True:
             prefixes=tuple(sorted({cell['prefix'] for cell,_,_ in selected}))
             state=provider.startup(assets,startup_scope,prefixes=prefixes)
@@ -731,7 +755,11 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 for cell in cells:
                     if ((cell['method'] == 'PR' and index)
                             or (cell['method'] in ('FULL', 'B0I') and contract.get('pf_signal_recipe'))):
-                        inputs(cell)  # Share the validated contexts with forked workers.
+                        context = inputs(cell)  # Share validated contexts with forked workers.
+                        if live_signal:
+                            if cell['method'] == 'PR':
+                                context, _ = context
+                            mismatch('signal_dimension', selection[0], context.state.size)
             if contract.get('pr_df_signal_recipe') and any(cell['method'] == 'PR' for cell in cells):
                 if inputs is None or (not index and not callable(getattr(provider, 'h4_raw_signal_input', None))):
                     raise ValueError('Declared H4 PR-DF recipe requires fixed worker inputs')
@@ -746,7 +774,7 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                 signal_primitives = transport_module('rpe_hchain_signal_primitives')
             evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
                                              spectral=policy['spectral_tail'], fixed_evaluator=fixed_evaluator,
-                                             manage_phase_cache=policy.get('manage_phase_cache', False))
+                                             manage_phase_cache=None if live_signal else policy.get('manage_phase_cache', False))
         elif fixed_evaluator is not None:
             evaluate = fixed_evaluator
         if validation is not None:

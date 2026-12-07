@@ -33,6 +33,12 @@ SIGNAL_ADAPTER_COMPATIBLE_DIGESTS = {
     SIGNAL_ENGINE_FILE: (
         '6119c51d47283e758e1351a0f3a58dec25af1a25b00230f9f6a903ade33ccd25',
         '5c8fac6e9f79f0f141c113af98f80f008a940d8ddfd0ae851151bb167672a1a6',
+        'fd0b85ffe8016da30a3f694fc8cd434553ba8b83c2fa90da643b9dcafe2594ce',
+    ),
+    # V1 keeps the fixed budget; packets with a V2 policy are compared separately.
+    EARLY_SIGNAL_STARTUP_FILE: (
+        '10bacfcb1a15e9fb7a1415b0619132b06e8d2361127ca6b1a9d91899a7bfc7c6',
+        'ca630e1620a1bbc26fa3891ffee68c27ede5098358f6c052bb78c56709418000',
     ),
     SIGNAL_PRIMITIVES_FILE: (
         '58e8e1c8a2c832a1ec24fa218faf19e0a535a66934eadf9a591bda7d15472117',

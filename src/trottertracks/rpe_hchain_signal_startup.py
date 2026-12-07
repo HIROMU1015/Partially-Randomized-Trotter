@@ -1,19 +1,43 @@
 """Choose a signal representation before constructing the sector operators."""
+import json
+import os
+from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
 
 
-def choose_mode(policy, scope, dimension, one_body, fragments):
+SIGNAL_MODE_FILE = 'HCHAIN_SIGNAL_MODE.json'
+SIGNAL_MODE_ENV = 'RPE_HCHAIN_SIGNAL_MODE_RECORD'
+
+
+def dense_memory_estimate(scope, dimension, fragments, *, workers=1, cells=None, fixed_raw=False):
+    prefixes = scope['methods'].get('PR_DF', {}).get('prefixes', ())
+    tails = fragments if prefixes == 'all' else len(set(prefixes))
+    blocks = 1 + fragments
+    if cells is None:
+        return 16 * dimension**2 * (blocks + tails + 6)
+    # Work arrays are private after fork. Frozen providers cache head products
+    # or half steps; an H4 raw batch can also hold one context per PR prefix.
+    if fixed_raw:
+        contexts = len({cell['prefix'] for cell in cells if cell['method'] == 'PR'})
+        contexts += any(cell['method'] != 'PR' for cell in cells)
+        retained = max(1, contexts) * blocks + tails
+        cached = 6 * len(cells) * blocks
+    else:
+        retained = blocks + tails
+        cached = 2 * min(24, 6 * len(cells))
+    return 16 * dimension**2 * (retained + workers * (6 + cached))
+
+
+def choose_mode(policy, scope, dimension, one_body, fragments, *, available_bytes=None,
+                workers=1, cells=None, fixed_raw=False):
     import numpy as np
 
     if policy['mode'] != 'auto':
         return policy['mode']
-    methods = scope['methods']
-    prefixes = methods.get('PR_DF', {}).get('prefixes', ())
-    tails = len(fragments) if prefixes == 'all' else len(set(prefixes))
-    # Retained head and tail blocks plus the workspace for exponentials and
-    # powers. Use the PLAN's memory estimate, so a retry makes the same choice.
-    dense_bytes = 16 * dimension**2 * (1 + len(fragments) + tails + 6)
-    if dense_bytes > policy['startup']['dense_working_bytes']:
+    dense_bytes = dense_memory_estimate(scope, dimension, len(fragments), workers=workers,
+                                        cells=cells, fixed_raw=fixed_raw)
+    budget = policy['startup'].get('dense_working_bytes', available_bytes)
+    if budget is None or dense_bytes > budget:
         return 'state_vector'
     # One off-diagonal one-body coefficient contributes at most one edge to
     # an occupation column. Use the squared degree for a DF fragment and the
@@ -106,11 +130,53 @@ def snapshot_mode(snapshot, scope, policy):
     return dimension, mode
 
 
-def startup(provider, assets, snapshot, scope, policy, sparse_action):
+def live_snapshot_mode(snapshot, scope, policy, cells, workers, resource_snapshot, *, fixed_raw,
+                       record=None, identity=None):
+    """Publish the representation before numerical startup and reuse it on re-entry."""
+    import numpy as np
+
+    def recorded(value):
+        if (value.get('input') != identity or value.get('mode') not in ('dense', 'state_vector')
+                or type(value.get('dimension')) is not int or value['dimension'] < 1
+                or policy['mode'] not in ('auto', value['mode'])):
+            raise ValueError('Saved signal representation belongs to different preparation inputs')
+        return value['dimension'], value['mode']
+
+    if record is not None and record.exists():
+        return recorded(json.loads(record.read_bytes()))
+    with np.load(snapshot, allow_pickle=False) as raw:
+        dimension = raw['sector_state_vector'].size
+        one_body, fragments = raw['one_body'], raw['g_matrices']
+        resources = resource_snapshot()
+        available = min((resources[key] for key in ('machine_mem_available_bytes', 'remaining_group_memory_bytes')
+                         if resources.get(key) is not None), default=None)
+        mode = choose_mode(policy, scope, dimension, one_body, fragments, available_bytes=available,
+                           cells=cells, workers=workers, fixed_raw=fixed_raw)
+    if record is None:
+        return dimension, mode
+    data = dict(input=identity, dimension=dimension, mode=mode, workers=workers, available_bytes=available,
+                dense_estimate_bytes=dense_memory_estimate(scope, dimension, len(fragments), workers=workers,
+                                                          cells=cells, fixed_raw=fixed_raw))
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=record.parent, mode='w', delete=False) as temporary:
+        try:
+            json.dump(data, temporary, sort_keys=True)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            try:
+                os.link(temporary.name, record)
+            except FileExistsError:
+                return recorded(json.loads(record.read_bytes()))
+        finally:
+            os.unlink(temporary.name)
+    return dimension, mode
+
+
+def startup(provider, assets, snapshot, scope, policy, sparse_action, *, selection=None):
     import numpy as np
 
     layout = scope['system']
-    dimension, mode = snapshot_mode(snapshot, scope, policy)
+    dimension, mode = snapshot_mode(snapshot, scope, policy) if selection is None else selection
     # The frozen H8 input reader already constructs a sparse representation.
     # The frozen H6 input reader also has a direct sparse startup here.
     if mode == 'state_vector' and layout == 'H6':

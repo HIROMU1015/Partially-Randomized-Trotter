@@ -172,14 +172,15 @@ def fixed_plan(scope, state, *, signal_mode="auto", spectral_tail=False):
     from trottertracks.rpe_hchain_price_lowering import exploratory_plan
     from trottertracks.rpe_hchain_preparation_validation import bind_plan
     from trottertracks.rpe_hchain_mapper import horizon_cases
-    from trottertracks.rpe_hchain_signal import declared_signal_backend
+    from trottertracks.rpe_hchain_signal import LIVE_SIGNAL_STARTUP, declared_signal_backend
     from trottertracks.rpe_schedule_search import scoped_coarse_priorities
 
     cases = horizon_cases(scope, state.cases, state.binding, digest)
     plan = dict(scope=scope, cases=cases, designs=list(calibration_design(state.cases, scope).values()),
                 provider_contract=contract, verified_saved_preparations=prep_ids, owner=owner, price_cohort="H2_SCOPE_" + owner, binding=state.binding,
                 target=state.target, compiler=state.compiler, provider_files=source,
-                signal_backend=dict(mode=signal_mode, spectral_tail=spectral_tail, shared_primitives=True),
+                signal_backend=dict(mode=signal_mode, spectral_tail=spectral_tail, shared_primitives=True,
+                                    startup=dict(rule=LIVE_SIGNAL_STARTUP)),
                 adaptive_kappa_mapper={str(p): enc(value) for p, value in state.lambdas.items()})
     plan['exploration_priority'] = scoped_coarse_priorities(cases)
     declared_signal_backend(plan)

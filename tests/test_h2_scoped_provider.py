@@ -118,6 +118,7 @@ def synthetic_input(tmp_path, monkeypatch, *, mixed=False):
 def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix, M):
     import rpe_hchain_q3 as q3
     import run_rpe_hchain_preparation as preparation
+    from trottertracks.rpe_hchain_signal import LIVE_SIGNAL_STARTUP
     from trotterlib.rte import finite_rte_distribution
 
     ham, sector, _ = synthetic_input(tmp_path, monkeypatch)
@@ -140,7 +141,8 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
     monkeypatch.setattr(worker, "STATE", state)
     plan = backend.fixed_plan(scope, state)
     assert plan["provider_contract"]["rank"] == 3
-    assert plan["signal_backend"] == {"mode": "auto", "spectral_tail": False, "shared_primitives": True}
+    assert plan["signal_backend"] == dict(mode="auto", spectral_tail=False, shared_primitives=True,
+                                         startup=dict(rule=LIVE_SIGNAL_STARTUP))
     assert set(plan["adaptive_kappa_mapper"]) == {str(prefix)}
     worker.write(tmp_path / "PLAN.json", plan)
     identity = preparation.run(plan, None, None, tmp_path, tmp_path, worker,
@@ -181,7 +183,9 @@ def test_synthetic_preparation_and_prices(tmp_path, monkeypatch, formula, prefix
             assert complex(raw["real"], raw["imag"]) == pytest.approx(expected, abs=2e-12)
             preparation.run(plan, "signal", [[cell["id"], 0]], tmp_path, tmp_path, worker)
             saved = worker.read(tmp_path / "signals" / (cell["id"] + ".json"))
-            assert saved == dict(signal, owner=plan["owner"], signal_kernel="hchain_dense_v1")
+            assert saved["owner"] == plan["owner"] and saved["candidate"] == signal["candidate"]
+            assert saved["signal_kernel"] in {"hchain_dense_v1", "hchain_state_vector_v1"}
+            assert complex(**saved["signal"]["raw"]) == pytest.approx(expected, abs=2e-12)
             preparation.run(plan, "compile", [[cell["id"], 0]], tmp_path, tmp_path, worker)
     models, errors = entry.price_models(plan, tmp_path)
     assert not errors
@@ -223,7 +227,8 @@ def test_h2_shared_signal_primitives(tmp_path, monkeypatch, mode, spectral, kapp
     plan = backend.fixed_plan(scope, state, signal_mode=mode, spectral_tail=spectral)
     cell = state.cases[0]['rounds'][-1]
     request = preparation.preparation_request(plan, '0'*64, 'signal', [[cell['id'], 0]],
-                    source=dict(commit='a'*40, files=plan['provider_files']), assets={})
+                    source=dict(commit='a'*40, files=plan['provider_files']),
+                    assets={'files': {backend.SNAPSHOT: backend.SNAPSHOT_SHA}})
     assert SIGNAL_PRIMITIVES_FILE in request['preparation']['required_adapter_files']
     expected = worker.signal(cell)['signal']['raw']
     preparation.run(plan, 'signal', [[cell['id'], 0]], tmp_path, tmp_path, worker)

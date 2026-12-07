@@ -21,7 +21,7 @@ from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_search_parameters import configure
 from trottertracks.rpe_q3_evaluation import FIXED_RAW_TAYLOR_ORDERS
-from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND, EARLY_SIGNAL_STARTUP
+from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND, LIVE_SIGNAL_STARTUP
 from trottertracks.rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA, scoped_coarse_priorities
 
 Q3 = ('scripts/rpe_hchain_q3.py', 'scripts/run_rpe_optimizer_q3_job.py',
@@ -91,7 +91,7 @@ def git_inputs(state):
 
 
 def round_template(prior, source, code, inputs, *, preparation_python=None,
-                   preparation_openblas_core=None, q3_python=None, early_signal=False, pbs_round=None):
+                   preparation_openblas_core=None, q3_python=None, pbs_round=None):
     old = prior['round']
     distributed = rpe_hchain_scope.scoped_pbs_placement(old['executor']['distributed'], pbs_round)
     pbs = distributed['pbs']
@@ -119,7 +119,7 @@ def round_template(prior, source, code, inputs, *, preparation_python=None,
                        preparation_provider_hosts={'HCHAIN_SCOPED': [worker['host_id'] for worker in workers]},
                        preparation={'budgets': distributed['preparation'].get('budgets', {})})
     adapter_files = tuple(adapter_capability_files(ROOT, h4_raw=True, signal_backend=True,
-        early_signal=True, shared_signal_primitives=True)) if early_signal else ()
+        early_signal=True, shared_signal_primitives=True))
     rpe_hchain_scope.pin_scoped_pbs_runtime(distributed, code,
         source_manifest(commit, (*PREPARATION, *source['files'], *adapter_files)), source_manifest(commit, Q3),
         preparation_python=preparation_python, preparation_openblas_core=preparation_openblas_core,
@@ -133,7 +133,7 @@ def round_template(prior, source, code, inputs, *, preparation_python=None,
 
 def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m,
             search_parameters=None, preparation_python=None, preparation_openblas_core=None,
-            q3_python=None, early_signal=False, pbs_round=None):
+            q3_python=None, pbs_round=None):
     if prior['settings']['mode'] != 'independent' or not code.is_absolute() or not remote_assets.is_absolute():
         raise ValueError('Require the independent template and absolute compute-side paths')
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=ROOT).strip()
@@ -143,10 +143,8 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
                       contract={'pr_df_taylor_orders': list(FIXED_RAW_TAYLOR_ORDERS)})
     plan, signals = provider.scoped_plan(assets, scope, source['files'])
     plan['exploration_priority'] = scoped_coarse_priorities(plan['cases'])
-    plan['signal_backend'] = dict(DEFAULT_SIGNAL_BACKEND)
-    if early_signal:
-        plan['signal_backend'].update(shared_primitives=True, startup=dict(
-            rule=EARLY_SIGNAL_STARTUP, dense_working_bytes=prior['settings']['memory_bytes_per_task']))
+    plan['signal_backend'] = dict(DEFAULT_SIGNAL_BACKEND, shared_primitives=True,
+                                  startup=dict(rule=LIVE_SIGNAL_STARTUP))
     locations = list({(item['commit'], item['path']): dict(commit=item['commit'], path=item['path'])
                       for item in git_inputs(provider.source_inputs(assets, scope))}.values())
     from trottertracks.rpe_q3_coordinator import fixed_git_blob_sha
@@ -172,7 +170,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
                    common_controller=True,
                    path_map={str(ROOT): str(code), str(copied): str(remote_assets)})
     template = round_template(prior, source, code, remote_assets, preparation_python=preparation_python,
-                              preparation_openblas_core=preparation_openblas_core, early_signal=early_signal,
+                              preparation_openblas_core=preparation_openblas_core,
                               q3_python=q3_python, pbs_round=pbs_round)
     rpe_hchain_scope.apply_new_scoped_pbs_policy(template['executor']['distributed'], offline, 'H4')
     template_path = output/'ROUND.json'
@@ -220,7 +218,7 @@ def main():
     parser.add_argument('--preparation-python', type=Path, help='Use a fixed compute-node interpreter for preparation')
     parser.add_argument('--q3-python', type=Path, help='Use a fixed compute-node interpreter for Q3')
     parser.add_argument('--preparation-openblas-core', help='Pin the OpenBLAS core for the new preparation profile')
-    parser.add_argument('--early-signal-selection', action='store_true')
+    parser.add_argument('--early-signal-selection', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--pbs-round-template', type=Path, help='ROUND with worker placements for the new PBS RUN')
     args = parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
@@ -229,7 +227,7 @@ def main():
     prepare(prior, args.assets.resolve(), args.output.resolve(), args.remote_code,
             args.remote_assets, price_paths=args.price_paths, calibration_max_m=args.calibration_max_m,
             search_parameters=choices, preparation_python=args.preparation_python,
-            preparation_openblas_core=args.preparation_openblas_core, early_signal=args.early_signal_selection,
+            preparation_openblas_core=args.preparation_openblas_core,
             q3_python=args.q3_python, pbs_round=pbs_round)
 
 
