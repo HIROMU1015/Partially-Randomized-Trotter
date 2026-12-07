@@ -2228,10 +2228,14 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             initial_batches.extend(ready_batches(initial_ready, 4 if history_io is not None else 8))
             recheck_initial_index = check_history_index and bool(initial_batches)
             recheck_late_index = False
-            late_batch_limit = 4 if check_history_index else 1 if history_io is not None else 8
+            late_batch_limit = 16 if check_history_index else 1 if history_io is not None else 8
             # A second late cohort can pass while the first is still reading.
-            # Keep the batches bounded and within the same possible shot point.
-            late_lanes = [('late', i) for i in range(2 if history_io is not None and history_lanes > 1 else 1)]
+            # Broaden that window only for fixed unlimited searches with
+            # indexed history. Initial and late reads keep the same pool size.
+            base_late_window = 2 if history_io is not None and history_lanes > 1 else 1
+            late_io = ReadinessIOLane(base_late_window) if check_history_index and history_lanes > 2 else None
+            late_lanes = [('late', i) for i in range(history_lanes if late_io is not None else base_late_window)]
+            history_pool_capacity = history_lanes + base_late_window
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
                 registrations_pending = getattr(ready_source, 'registrations_pending', lambda: False)
@@ -2266,11 +2270,16 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def initial_inflight():
                     return sum(kind == 'initial' for kind, _ in tuple(ready_history))
 
+                def late_inflight():
+                    return sum(kind == 'late' for kind, _ in tuple(ready_history))
+
                 def initial_window():
-                    return min(history_lanes, history_io.window) if history_io is not None else history_lanes
+                    window = history_io.window if history_io is not None else history_lanes
+                    return min(history_lanes, window, history_pool_capacity - late_inflight())
 
                 def late_slot_available():
-                    return any(lane not in ready_history for lane in late_lanes)
+                    window = late_io.window if late_io is not None else len(late_lanes)
+                    return late_inflight() < min(window, history_pool_capacity - initial_inflight())
 
                 def can_take_ready():
                     # A finite method keeps its original cohort order because
@@ -2344,6 +2353,12 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                                             inflight=initial_inflight(), maximum=history_lanes)
                                 if change:
                                     ex.log(event='PRIOR_HISTORY_IO_WINDOW', old=change[0], new=change[1], seconds=seconds)
+                            elif lane[0] == 'late' and late_io is not None:
+                                change = late_io.observe(dict(status='PASS', readiness_seconds=seconds),
+                                                         inflight=late_inflight(), maximum=history_lanes)
+                                if change:
+                                    ex.log(event='PRIOR_HISTORY_IO_WINDOW', lane='late',
+                                           old=change[0], new=change[1], seconds=seconds)
                             del ready_history[lane]
                             completed.append((checked, known, versions))
                             completed_late |= lane[0] == 'late'
@@ -2408,6 +2423,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             recheck_late_index = check_history_index and len(late_batches) > 1
                     if history_pool is not None:
                         for lane in late_lanes:
+                            if not late_slot_available():
+                                break
                             if lane not in ready_history and late_batches:
                                 stage_history(lane, *late_batches.popleft())
                         for lane in initial_lanes:
@@ -2513,7 +2530,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     domain = method_scope['L_D_range']
                     upper = context['facts']['fragment_count'] + domain['max_offset_from_fragment_count']
                     method_scope = dict(method_scope, L_D_values=range(domain['min'], upper + 1))
-                with (ThreadPoolExecutor(max_workers=len(late_lanes) + history_lanes if stream_initial else 1,
+                with (ThreadPoolExecutor(max_workers=history_pool_capacity if stream_initial else 1,
                                          thread_name_prefix='rpe-ready-history')
                       if parallel_history else nullcontext()) as history_pool:
                     from .rpe_q3_recovery import recovery_result_check
