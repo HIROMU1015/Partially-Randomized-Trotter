@@ -131,8 +131,10 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
                 and transport_module('rpe_hchain_preparation_validation').enabled(plan))
     shared_signal = stage == 'signal' and 'signal_backend' in plan
     if shared_signal:
-        transport_module('rpe_hchain_signal').declared_signal_backend(plan, source)
-        runtime.setdefault('imports', []).append('scipy.sparse.linalg')
+        engine = transport_module('rpe_hchain_signal')
+        engine.declared_signal_backend(plan, source)
+        if not engine.fixed_raw_signal(plan):
+            runtime.setdefault('imports', []).append('scipy.sparse.linalg')
     if mapper or price or h4_raw or lowering or validate or shared_signal:
         request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
             Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering,
@@ -554,7 +556,7 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         engine = transport_module('rpe_hchain_signal')
         policy = engine.declared_signal_backend(plan)
         try:
-            signal_mode = engine.select_signal_mode(provider, state, policy)
+            signal_mode = engine.select_signal_mode(provider, state, policy, raw=engine.fixed_raw_signal(plan))
         except ValueError as error:
             mismatch('signal_backend', policy['mode'], str(error))
     if 'verified_saved_preparations' in plan:
@@ -660,7 +662,7 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         raise ValueError("H-chain preparation CPU reservation must be positive")
     if stage == "signal":
         evaluate = None
-        if signal_mode is not None:
+        if signal_mode is not None and signal_mode != 'fixed_raw':
             cells = [cell for cell, _, _ in selected]
             if cells:
                 evaluate = engine.evaluate_batch(provider, state, cells, signal_primitives, signal_mode,
@@ -788,9 +790,10 @@ def main():
         if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
             raise ValueError("H-chain preparation worker is outside the fixed provider view")
         if args.stage == 'signal' and 'signal_backend' in plan:
-            import h8_scope_backend as signal_primitives
-            if Path(signal_primitives.__file__).resolve().parent != args.provider.resolve():
-                raise ValueError('H-chain signal primitives are outside the fixed provider view')
+            if not transport_module('rpe_hchain_signal').fixed_raw_signal(plan):
+                import h8_scope_backend as signal_primitives
+                if Path(signal_primitives.__file__).resolve().parent != args.provider.resolve():
+                    raise ValueError('H-chain signal primitives are outside the fixed provider view')
         elif args.spectral_signals:
             from h8_scope_backend import prepare_tail_spectra as prepare_spectra
     except ImportError:

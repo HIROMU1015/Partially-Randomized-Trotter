@@ -5,6 +5,12 @@ from types import SimpleNamespace
 
 SIGNAL_MODES = ('auto', 'dense', 'state_vector')
 SIGNAL_ENGINE_FILE = 'src/trottertracks/rpe_hchain_signal.py'
+DEFAULT_SIGNAL_BACKEND = {'mode': 'auto', 'spectral_tail': False}
+
+
+def fixed_raw_signal(plan):
+    contract = plan.get('provider_contract') or {}
+    return bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
 
 
 def declared_signal_backend(plan, source=None):
@@ -15,8 +21,10 @@ def declared_signal_backend(plan, source=None):
             or policy['mode'] not in SIGNAL_MODES or type(policy['spectral_tail']) is not bool):
         raise ValueError('Invalid fixed H-chain signal backend')
     contract = plan.get('provider_contract') or {}
-    if contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'):
-        raise ValueError('Fixed raw signal recipe cannot use a different signal backend')
+    if fixed_raw_signal(plan):
+        if policy != DEFAULT_SIGNAL_BACKEND:
+            raise ValueError('Fixed raw signal recipe requires automatic non-spectral selection')
+        return policy
     directory = contract.get('provider_directory', 'scripts/h6_fixed_run')
     if source is not None and directory+'/h8_scope_backend.py' not in source.get('files', {}):
         raise ValueError('Fixed provider SOURCE does not include the shared signal primitives')
@@ -117,7 +125,9 @@ def state_vector_signal(provider, state, cells, backend, *, spectral):
     return evaluate
 
 
-def select_signal_mode(provider, state, policy):
+def select_signal_mode(provider, state, policy, *, raw=False):
+    if raw:
+        return 'fixed_raw'
     native_vector = getattr(state, 'actions', None) is not None
     dense = getattr(state, 'matrices', None) is not None and callable(getattr(provider, 'head_blocks', None))
     mode = policy['mode']

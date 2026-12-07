@@ -156,6 +156,14 @@ def test_h4_scoped_signal_prepares_the_original_terminal_request(tmp_path, monke
     receipt = json.loads((tmp_path/'signals'/(cell['id']+'.json')).read_bytes())
     assert receipt['m'] == 13 and receipt['signal_closure']['status'] == 'UNMEASURED'
     assert receipt['B_identity'] == job['B_identity']
+    automatic = dict(packet, signal_backend={'mode': 'auto', 'spectral_tail': False})
+    prepare(automatic, 'signal', targets, tmp_path, tmp_path/'automatic', provider)
+    repeated = json.loads((tmp_path/'automatic/signals'/(cell['id']+'.json')).read_bytes())
+    assert {key: value for key, value in repeated.items() if key != 'macro_cache_hit'} == {
+        key: value for key, value in receipt.items() if key != 'macro_cache_hit'}
+    with pytest.raises(ValueError, match='automatic non-spectral selection'):
+        prepare(dict(automatic, signal_backend={'mode': 'auto', 'spectral_tail': True}),
+                'signal', targets, tmp_path, tmp_path, provider)
     with pytest.raises(ValueError, match='fixed fourteen-round scope'):
         prepare(dict(packet, scope=dict(M=12)), 'signal', targets, tmp_path, tmp_path, provider)
 

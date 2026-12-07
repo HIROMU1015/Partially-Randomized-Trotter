@@ -20,12 +20,24 @@ from trottertracks import baseline_signal_numerics as pf, rpe_hchain_scope, rpe_
 from trottertracks.rpe_h4_raw_inputs import REQUEST_INDEX
 from trottertracks.rpe_hchain_mapper import adapter_capability_files
 from trottertracks.rpe_hchain_search_parameters import configure
+from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
 from trottertracks.rpe_schedule_search import INITIAL_ABSOLUTE_KAPPA
 
 Q3 = ('scripts/rpe_hchain_q3.py', 'scripts/run_rpe_optimizer_q3_job.py',
       'src/trottertracks/rpe_q3_evidence.py', 'src/trottertracks/rpe_q3_round_tables.py',
       'src/trottertracks/rpe_q3_timing.py', 'src/trottertracks/rpe_q3_evaluation.py')
 PREPARATION = ('scripts/run_rpe_preparation_job.py', 'src/trottertracks/rpe_preparation_worker.py')
+SCOPED_BATCH_SIZES = {'signal': 16, 'compile': 1, 'audit': 1}
+
+
+def set_scoped_cpu_defaults(profile):
+    profile['dp_workers'] = 2
+    policy = profile.get('q3_cpu_policy') or {}
+    policy.pop('classes', None)
+    policy.pop('from_dp_workers', None)
+    for rule in profile.get('preparation_profiles', ()):
+        if rule.get('provider') == 'HCHAIN_SCOPED':
+            rule['profile']['task_cpu_count'] = 2
 
 
 def scoped_parameters(prior, price_paths, calibration_max_m):
@@ -61,7 +73,8 @@ def scoped_parameters(prior, price_paths, calibration_max_m):
 
 def source_files():
     return sorted(set(SOURCE_FILES[1:]) |
-                  set(adapter_capability_files(ROOT, mapper=True, price=True, h4_raw=True, lowering=True, validate=True)) |
+                  set(adapter_capability_files(ROOT, mapper=True, price=True, h4_raw=True, lowering=True,
+                                               validate=True, signal_backend=True)) |
                   {'scripts/h2_df/h4_scope_worker.py', 'scripts/run_pr_df_candidate_prices.py'})
 
 
@@ -105,14 +118,12 @@ def round_template(prior, source, code, inputs):
                  preparation_adapter_root=str(code),
                  preparation_adapter_manifest=source_manifest(commit, (*PREPARATION, *source['files'])),
                  preparation_paths={'hchain_assets': str(inputs)}, preparation_sources={commit: str(code)})
-    stage_cpus = {r['stage']: r['profile'].get('task_cpu_count') for r in profile['preparation_profiles']
-                  if r.get('provider') in ('DF_SIGNALS', 'DF_CALIBRATION', 'DF_HOLDOUT_COMPARE')
-                  and r['profile'].get('task_cpu_count')}
     profile.update(root=str(code), adapter_root=str(code), adapter_manifest=source_manifest(commit, Q3),
                    route_profiles=[], preparation_paths={}, preparation_sources={},
                    preparation_profiles=[dict(stage=kind, provider='HCHAIN_SCOPED', source_commit=commit,
-                                              profile=dict(stage, task_cpu_count=stage_cpus.get(kind, 1)))
+                                              profile=deepcopy(stage))
                                          for kind in ('signal', 'compile', 'audit')])
+    set_scoped_cpu_defaults(profile)
     pbs['transport_root'] = str(code)
     pbs['transport_source'] = commit
     preparation = distributed['preparation']
@@ -125,7 +136,7 @@ def round_template(prior, source, code, inputs):
         distributed.pop(field, None)
     return dict(round_id='H4_DF10_SHARED', executor=dict(scheduler='concurrent', distributed=distributed),
                 max_new_q3_per_method=old['max_new_q3_per_method'],
-                max_steps_per_method=old['max_steps_per_method'])
+                max_steps_per_method=None)
 
 
 def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m, search_parameters=None):
@@ -136,6 +147,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
     scope = configure(scoped_parameters(prior, price_paths, calibration_max_m),
                       {} if search_parameters is None else search_parameters)
     plan, signals = provider.scoped_plan(assets, scope, source['files'])
+    plan['signal_backend'] = dict(DEFAULT_SIGNAL_BACKEND)
     locations = list({(item['commit'], item['path']): dict(commit=item['commit'], path=item['path'])
                       for item in git_inputs(provider.source_inputs(assets, scope))}.values())
     from trottertracks.rpe_q3_coordinator import fixed_git_blob_sha
@@ -168,7 +180,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
                   assets=dict(kind='directory', controller_path=str(copied), files=files),
                   adaptive_kappa=True, adaptive_kappa_planning=True, adaptive_price_calibration=True,
                   exploratory_cost=True, matched_pr_price=True, pbs_nodes=1, pbs_offline_search=offline,
-                  batch_sizes=dict(signal=16, compile=1, audit=1))
+                  batch_sizes=dict(SCOPED_BATCH_SIZES))
     config = dict(round=str(template_path), hchain=hchain)
     request = dict(action='preview', scope=dict(system='H4'))
     problem, selected, canonical = rpe_hchain_scope.resolve(config, request)
