@@ -185,7 +185,7 @@ def test_unlimited_signal_route_publication_starts_before_later_candidates(tmp_p
     method = 'FULL_PF'
     (tmp_path/'signals').mkdir()
     (tmp_path/'signals/signal.json').touch()
-    cases = [dict(id=str(i), method=method, rounds=[dict(id='signal')]) for i in range(9)]
+    cases = [dict(id=str(i), method=method, rounds=[dict(id='signal')]) for i in range(92)]
     rows = {c['id']: dict(ready=False, M=0) for c in cases}
     actions = []
 
@@ -198,8 +198,32 @@ def test_unlimited_signal_route_publication_starts_before_later_candidates(tmp_p
     spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
     assert runner.install_signal_ready(None, dict(cases=cases), tmp_path, rows, routes, expected, spec, (), final=False,
                 publish=lambda candidates, *_: actions.append(('publish', tuple(candidates)))) == {method}
-    assert actions[8:] == [('publish', tuple(str(i) for i in range(8))), ('verify', '8'), ('publish', ('8',))]
+    batches = [(0, 8), (8, 24), (24, 56), (56, 88), (88, 92)]
+    assert actions == [action for start, end in batches for action in [
+        *(('verify', str(i)) for i in range(start, end)), ('publish', tuple(str(i) for i in range(start, end)))]]
     assert all(row['ready'] for row in rows.values())
+
+
+def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):
+    ex = optimizer.Executor.__new__(optimizer.Executor)
+    ex.method, ex.run_dir, ex.contract = 'FULL_PF', tmp_path, 'fixture'
+    ex.pf_template_reader = None
+    first = dict(kind='hchain_scoped_q3', configuration_ids=['a'])
+    duplicate = dict(first, price_independent=True, configurations={'a': {'signal': {'sha256': 'test'}}})
+    fallback = dict(kind='fixture', configuration_ids='*')
+    proposal = dict(configuration_id='a', vector=(1, 1))
+    rules = [first, duplicate]
+    ex.routes = {ex.method: rules}
+    original_job = ex.job_dir(proposal)
+    snapshot = optimizer.snapshot_q3_routes(rules)
+    rules.reverse()
+    ex.routes = {ex.method: snapshot}
+    assert ex.route('a') is first and ex.job_dir(proposal) == original_job
+    assert ex.route('b') is None
+    ex.routes = {ex.method: optimizer.prepend_q3_routes(optimizer.snapshot_q3_routes([duplicate]), snapshot)}
+    assert ex.route('a') is duplicate and ex.job_dir(proposal) != original_job
+    ex.routes = {ex.method: optimizer.prepend_q3_routes([fallback], snapshot)}
+    assert ex.route('a') is fallback and ex.route('b') is fallback
 
 
 @pytest.mark.parametrize(('residual','allowance','reason'), [

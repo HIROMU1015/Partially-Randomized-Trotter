@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, RLock
 import time
+from .rpe_method_optimizer import prepend_q3_routes, snapshot_q3_routes
 
 PF_METHODS=frozenset(('FULL_PF','TRUNCATED_PF'))
 PR_METHODS=frozenset(('PR_PAULI','PR_DF'))
@@ -53,7 +54,8 @@ def install_ready_candidates(view, method, candidates, routes, expected):
         bindings[cid] = trial.expected_for(cid, route)
         installed.append(candidate)
     if installed:
-        view.routes = dict(view.routes, **{method: additions + view.routes.get(method, [])})
+        rules = prepend_q3_routes(snapshot_q3_routes(additions), view.routes.get(method, ()))
+        view.routes = dict(view.routes, **{method: rules})
         view.expected = bindings
     return installed, deferred
 
@@ -80,10 +82,10 @@ class ReadySnapshotSource:
                     self.sent.add(cid)
             if partial:
                 for method, rules in routes.items():
-                    self.routes[method] = list(rules) + self.routes.get(method, [])
+                    self.routes[method] = prepend_q3_routes(snapshot_q3_routes(rules), self.routes.get(method, ()))
                 self.expected.update(expected)
             else:
-                self.routes = {method:list(rules) for method,rules in routes.items()}
+                self.routes = {method:snapshot_q3_routes(rules) for method,rules in routes.items()}
                 self.expected = dict(expected)
         with self.executor.state.cv:
             self.executor.state.cv.notify_all()

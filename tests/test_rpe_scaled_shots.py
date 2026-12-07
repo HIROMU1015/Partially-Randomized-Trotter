@@ -585,6 +585,19 @@ class ScaleTests(unittest.TestCase):
               reservation_free=lambda row: row['configuration_id'] == '19', submit_standby=submit,
               answer_now=lambda proposal: dict(status='STOP_REQUESTED'))
         self.assertEqual(offers, [('19', [])])
+        offers.clear()
+        batches = []
+
+        def current_batch(rows):
+            batches.append(len(rows))
+            return {(row['configuration_id'], row['vector']) for row in rows if row['configuration_id'] == '19'}
+
+        S.run('PR_PAULI', candidates, {}, None, search, TAU, None, free=free,
+              reservation_free=lambda _: self.fail('ranking performed an individual lookup'),
+              reservation_free_many=current_batch, submit_standby=submit,
+              answer_now=lambda proposal: dict(status='STOP_REQUESTED'))
+        self.assertEqual(offers, [('19', [])])
+        self.assertEqual(batches, [19])
 
         # A finite budget still checks which older proposals may be recovered
         # at the cap. The ranking-only hint may never deny that recovery.
@@ -1760,6 +1773,34 @@ def test_closed_input_registrations_do_not_block_a_ready_higher_point():
                    TAU, None, await_ready=await_ready, input_registrations_pending=lambda: False)
     assert order == ['run', 'wait']
     assert next(row for row in result['by_configuration'] if row['configuration_id'] == 'missing')['needs'] == ['SIGNAL']
+
+
+def test_blocked_method_prefetches_readiness_before_reserving_or_evaluating():
+    method = 'FULL_PF'
+    candidate = dict(method=method, configuration_id='ready', name='ready', M=0, key={},
+                     needs=[], prices=[F(1), F(1)], ready=True)
+    policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False)
+    events = []
+
+    def gate(point, *, wait):
+        return not wait or 'probe' in events
+
+    def probe(rows):
+        assert [row['configuration_id'] for row in rows] == ['ready']
+        events.append('probe')
+
+    def submit(choice, _):
+        if choice is not None:
+            events.append('reserve')
+
+    def evaluate(_):
+        events.append('evaluate')
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    S.run(method, [candidate], {}, None, dict(scaled_shots=policy, exploratory_cost=True,
+          finish_small_scaled_points=True, work_conserving_search=True), TAU, None,
+          answer_now=evaluate, submit_standby=submit, prefetch_readiness=probe, small_point_admission=gate)
+    assert events == ['probe', 'reserve', 'evaluate']
 
 
 def test_small_point_reports_missing_signals_and_clears_focus_on_arrival():

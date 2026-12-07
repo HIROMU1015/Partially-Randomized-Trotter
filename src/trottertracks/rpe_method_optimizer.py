@@ -610,6 +610,37 @@ def route_supports_configuration(rule, cid, reader):
     return True  # artificial/custom adapters retain their own contract
 
 
+class ScopedQ3Routes(tuple):
+    """An ordered snapshot of explicit H-chain routes."""
+
+    def __new__(cls, rules):
+        snapshot = super().__new__(cls, rules)
+        snapshot.by_configuration = {}
+        for rule in snapshot:
+            for cid in rule['configuration_ids']:
+                snapshot.by_configuration.setdefault(cid, rule)
+        return snapshot
+
+
+def snapshot_q3_routes(rules):
+    if isinstance(rules, ScopedQ3Routes):
+        return rules
+    rules = tuple(rules)
+    if all(rule.get('kind') == 'hchain_scoped_q3'
+           and isinstance(ids := rule.get('configuration_ids'), (list, tuple))
+           and all(isinstance(cid, str) for cid in ids) for rule in rules):
+        return ScopedQ3Routes(rules)
+    return rules
+
+
+def prepend_q3_routes(additions, previous):
+    if isinstance(additions, ScopedQ3Routes) and isinstance(previous, ScopedQ3Routes):
+        snapshot = tuple.__new__(ScopedQ3Routes, additions + previous)
+        snapshot.by_configuration = previous.by_configuration | additions.by_configuration
+        return snapshot
+    return snapshot_q3_routes((*additions, *previous))
+
+
 def run_method(name, candidates, knowledge, backend, search, threshold, generate, max_new, routes=None, spent=0, free=None,
                science_approved=True, prefetch=None):
     """Finite loop: select, ask backend, update knowledge, repeat until a stop rule fires.
@@ -833,7 +864,10 @@ class Executor:
         return row
 
     def route(self, cid):
-        for rule in self.routes.get(self.method, []):
+        rules = self.routes.get(self.method, ())
+        if isinstance(rules, ScopedQ3Routes):
+            return rules.by_configuration.get(cid)
+        for rule in rules:
             try:
                 if route_supports_configuration(rule, cid, self.pf_template_reader):
                     return rule
@@ -850,6 +884,8 @@ class Executor:
         def lookup(cid):
             nonlocal indexed_rules, indexed_count, by_configuration
             rules = self.routes.get(self.method, ())
+            if isinstance(rules, ScopedQ3Routes):
+                return rules.by_configuration.get(cid)
             if rules is not indexed_rules or indexed_count != len(rules):
                 indexed_rules, indexed_count = rules, len(rules)
                 # Other route types can have wildcard or template matching.
@@ -2461,8 +2497,28 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     from .rpe_q3_recovery import recovery_result_check
                     current_job = getattr(ex, 'has_current_job', None) if executor is not None else None
                     reservation_free = None
-                    if history_io is not None and budget is None and current_job is not None:
-                        reservation_free = lambda p: (p['configuration_id'], p['vector']) in table or current_job(p)
+                    reservation_free_many = None
+                    current_only = history_io is not None or (
+                        fixed_small_order and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                        and executor is not None and not ex.prior_run_dirs)
+                    if current_only and budget is None and current_job is not None:
+                        if hasattr(ex, 'current_job_keys'):
+                            # Ranking uses the current ledger. Registration
+                            # separately checks owners and prior evidence.
+                            def reservation_free_many(proposals):
+                                saved, unresolved = set(), []
+                                for proposal in proposals:
+                                    key = proposal['configuration_id'], proposal['vector']
+                                    if key in table:
+                                        saved.add(key)
+                                    else:
+                                        unresolved.append(proposal)
+                                return saved | ex.current_job_keys(unresolved)
+                        else:
+                            reservation_free = lambda p: (p['configuration_id'], p['vector']) in table or current_job(p)
+                    prefetch_readiness = (getattr(ex, 'prefetch_q3_readiness', None)
+                                          if fixed_small_order and small_point_admission is not None and executor is not None
+                                          else None)
                     leverage_sink = (getattr(ex, 'q3_incumbent_leverage_sink', lambda: None)()
                                      if executor is not None else None)
                     if (history_io is not None and history_pool is not None
@@ -2499,7 +2555,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             empty_initial_history = empty_prior.difference(cid for cid, _ in table)
                     result = scaled.run(name, selector_candidates, knowledge, answer, search, threshold, budget,
                                         spent=spent, free=free, science_approved=science_approved,
-                                        reservation_free=reservation_free,
+                                        reservation_free=reservation_free, reservation_free_many=reservation_free_many,
+                                        prefetch_readiness=prefetch_readiness,
                                         method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
                                         await_ready=await_ready if parallel_history or (finish_small and ready_source is not None) else None,
                                         answer_now=answer_now, await_dispatch=await_dispatch,

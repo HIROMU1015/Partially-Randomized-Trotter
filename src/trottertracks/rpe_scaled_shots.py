@@ -545,7 +545,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
-        allocation_owners=None, empty_initial_history=()):
+        allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -850,9 +850,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     # On a streaming history path ranking may use already-known work. Keep
     # the full lookup for the selected head, recovery, and scientific pruning.
     rank_free = reservation_free if reservation_free is not None and budget is None and step_limit is None else free
+    rank_owned = None
 
     def reservation_priority(row):
-        return (row['configuration_id'], row['vector']) in yielded, rank_free is None or not rank_free(row)
+        key = row['configuration_id'], row['vector']
+        owned = key in rank_owned if rank_owned is not None else rank_free is not None and rank_free(row)
+        return key in yielded, not owned
 
     walk = None
     lookahead_holds = {}
@@ -1229,6 +1232,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         return handoff
     last_wait = None
     last_input_wait = None
+    last_readiness_probe = None
     while True:
         # A same-RUN handoff can arrive with all heads awaiting dispatch.
         # Stop before refreshing history or ranking another wave. The normal
@@ -1471,9 +1475,21 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 break
         if (finish_small and small_point_admission is not None and (flagged_stop is None or not flagged_stop())
                 and not small_point_admission(front, wait=True)):
+            if prefetch_readiness is not None and science_approved and budget is None and step_limit is None:
+                now = monotonic()
+                if (last_readiness_probe is None or last_readiness_probe[0] != front
+                        or now - last_readiness_probe[1] >= 1):
+                    prefetch_readiness(proposals)
+                    last_readiness_probe = front, now
             if pending_initial and (handoff := register_next_point()) is not None:
                 return handoff
             continue
+        last_readiness_probe = None
+        # Recompute the advisory ranking from the current ledger before each
+        # sort. Pruning, recovery and dispatch still use their exact checks.
+        rank_owned = None
+        if reservation_free_many is not None and budget is None and step_limit is None:
+            rank_owned = reservation_free_many(proposals) if len(proposals) > 1 else set()
         estimate = (proposal_estimator() if proposal_estimator is not None
                     and (balance_horizons or single_time_order) else None)
         time_order = balance_horizons or (single_time_order and estimate is not None)
@@ -1809,6 +1825,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
 def horizon_candidates(candidates, problem, policy, executor=None, catalog=None):
     """Keep base identities for archival reuse and bind shorter views to their owners."""
+    from .rpe_method_optimizer import snapshot_q3_routes
     from .rpe_q3_evaluation import M13_RISK, scoped_horizon
 
     by_id = {r['configuration_id']: r for r in (catalog or {}).get('candidates', [])}
@@ -1916,5 +1933,5 @@ def horizon_candidates(candidates, problem, policy, executor=None, catalog=None)
         ids = {v['configuration_ids'][0] for v in added_routes}
         remaining = [v for v in executor.routes.get(executor.method, [])
                      if not (v.get('horizon_projection') and v['configuration_ids'][0] in ids)]
-        executor.routes[executor.method] = added_routes + remaining
+        executor.routes[executor.method] = snapshot_q3_routes(added_routes + remaining)
     return result

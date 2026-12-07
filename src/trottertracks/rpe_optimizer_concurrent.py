@@ -12,6 +12,7 @@ from io import BytesIO
 from copy import copy, deepcopy
 import fcntl
 import hashlib
+from itertools import chain, islice
 import json
 import math
 import os
@@ -1054,7 +1055,11 @@ class ConcurrentExecutor(O.Executor):
         with self.state.cv:
             task=self.state.tasks.get(job)
             queued=task is not None and task.status!='CANCELLED'
-        return (queued or (job/'OUTCOME.json').exists() or (job/'LAUNCH.json').exists()
+        return queued or self._has_job_markers(job)
+
+    @staticmethod
+    def _has_job_markers(job):
+        return ((job/'OUTCOME.json').exists() or (job/'LAUNCH.json').exists()
                 or (job/'STARTING.json').exists())
 
     def has_job(self,proposal,*,advisory=False):
@@ -4849,7 +4854,7 @@ class DistributedExecutor(ConcurrentExecutor):
         return previous
 
     def _eligibility_for(self, request, job_id, *, blocking=True, previous=None, host=None,
-                         prefetch=False, queued=False):
+                         prefetch=False, queued=False, readiness_only=False):
         """Bind a prepared host decision to this exact scientific request."""
         from . import rpe_q3_coordinator as Q
         if request.get('route', {}).get('kind') == 'preparation':
@@ -4914,7 +4919,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 and result['reasons'] in (['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'],
                                           ['HOST_ELIGIBILITY_CHANGED_REQUEST_SHA256'])):
             return self._live_eligibility(request, job_id, result, blocking=blocking, previous=previous,
-                                          host=host, prefetch=prefetch)
+                                          host=host, prefetch=prefetch, readiness_only=readiness_only)
         if (self.distributed.get('live_q3_readiness') is True and queued and host is not None
                 and host not in result['eligible_host_ids'] and 'decision_sha256' in result):
             # One host's PASS must not freeze another host's old HOLD after
@@ -5010,7 +5015,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self.log(event='PBS_Q3_PREFLIGHT_BEFORE_RESERVATION', host_id=host, jobs=unreserved)
         return result
 
-    def _live_eligibility(self, request, job_id, result, *, blocking, previous, host, prefetch=False):
+    def _live_eligibility(self, request, job_id, result, *, blocking, previous, host,
+                          prefetch=False, readiness_only=False):
         """Share a probe per REQUEST and admit hosts as their independent checks pass."""
         from .rpe_live_q3_readiness import probe
         from .rpe_q3_coordinator import digest
@@ -5148,13 +5154,16 @@ class DistributedExecutor(ConcurrentExecutor):
 
                     future = self.live_readiness_pool.submit(check)
                     self.live_readiness_inflight[key] = future
-                    if self._independent_local_host('local'):
-                        from .rpe_q3_timing import q3_grid_coordinate
-                        if (point := q3_grid_coordinate(request)) is not None:
-                            lane = q3_dispatch_lane(request, request['method'])
-                            self.live_readiness_grid_coordinates[key] = (*point, lane) if lane is not None else point
                     if self.controller_parallel:
                         self._mark_readiness_planning(key)
+            # A blocked method may warm its input proof. It enters the
+            # dispatch frontier only when an ordinary requester reaches it.
+            if (not readiness_only and future is not None and self._independent_local_host('local')
+                    and key not in self.live_readiness_grid_coordinates):
+                from .rpe_q3_timing import q3_grid_coordinate
+                if (point := q3_grid_coordinate(request)) is not None:
+                    lane = q3_dispatch_lane(request, request['method'])
+                    self.live_readiness_grid_coordinates[key] = (*point, lane) if lane is not None else point
             if not blocking or future is None or eligible['eligible_host_ids']:
                 return deepcopy(eligible)
             while key in self.live_readiness_inflight and not self._user_stop_requested():
@@ -5169,13 +5178,8 @@ class DistributedExecutor(ConcurrentExecutor):
         return self._enqueue(proposal, demand=True,
                              defer_readiness=self.controller_parallel and self.live_readiness_pool is not None)
 
-    def prefetch_standby(self, choice, proposals, *, retain_independent=False):
-        self._awaiting_probe_revision = None
+    def _prefetch_input_readiness(self, candidates, *, readiness_only=False, max_checks=None):
         if (self.controller_parallel or self.distributed.get('controller_queue_first')) and self.live_readiness_pool:
-            # Start the fixed-input checks for the demand and independent next
-            # candidates together. A check does not create a reservation.
-            proposals = list(proposals)
-            candidates = ([choice] if choice is not None else []) + proposals
             overlap_history = (self._independent_local_host('local')
                                and self.distributed.get('work_conserving_search') is True
                                and self.state.budgets.get(self.method) == 'UNLIMITED')
@@ -5188,8 +5192,9 @@ class DistributedExecutor(ConcurrentExecutor):
             checked = 0
             for proposal in candidates:
                 with self.state.cv:
+                    limit = self._live_readiness_window() if max_checks is None else max_checks
                     if (self.state.closed or self._user_stop_requested() or self._budget_reserved()
-                            or checked >= self._live_readiness_window()
+                            or checked >= limit
                             or not self._live_readiness_has_room()):
                         break
                 # An in-memory task already answers has_job without a ledger read.
@@ -5206,8 +5211,24 @@ class DistributedExecutor(ConcurrentExecutor):
                 if route is None:
                     continue
                 request = self.request(proposal, job, route)
-                self._eligibility_for(request, job.name, blocking=False, prefetch=True)
+                self._eligibility_for(request, job.name, blocking=False, prefetch=True, readiness_only=readiness_only)
                 checked += 1
+
+    def prefetch_q3_readiness(self, proposals):
+        """Check a blocked method's head inputs without reserving an attempt."""
+        if (self._independent_local_host('local')
+                and self.distributed.get('work_conserving_search') is True
+                and self.state.budgets.get(self.method) == 'UNLIMITED'
+                and self.live_readiness_pool):
+            # Keep the ordinary readiness lanes available for the smaller point.
+            window = self._live_readiness_window()
+            self._prefetch_input_readiness(islice(proposals, window), readiness_only=True,
+                                           max_checks=max(1, window // 4))
+
+    def prefetch_standby(self, choice, proposals, *, retain_independent=False):
+        self._awaiting_probe_revision = None
+        proposals = list(proposals)
+        self._prefetch_input_readiness(chain((choice,) if choice is not None else (), proposals))
         return super().prefetch_standby(choice, proposals, retain_independent=retain_independent)
 
     @staticmethod
@@ -7003,8 +7024,22 @@ class DistributedExecutor(ConcurrentExecutor):
         return self.store.counts(method, started_only=True)
 
     def has_current_job(self, proposal):
-        row = self.store.row(self.job_dir(proposal).name)
-        return (row is not None and row['state'] != 'CANCELLED') or super().has_current_job(proposal)
+        job = self.job_dir(proposal)
+        row = self.store.attempt_owner(job.name)
+        return (row is not None and row['state'] != 'CANCELLED') or self._has_current_job_path(job)
+
+    def current_job_keys(self, proposals):
+        """Bulk advisory lookup for ranking, including pre-ledger markers."""
+        jobs = {(p['configuration_id'], p['vector']): self.job_dir(p) for p in proposals}
+        if not jobs:
+            return set()
+        owners = self.store.attempt_owners(job.name for job in jobs.values())
+        occupied = {name for name, row in owners.items() if row['state'] != 'CANCELLED'}
+        with self.state.cv:
+            occupied.update(job.name for job in jobs.values()
+                            if (task := self.state.tasks.get(job)) is not None and task.status != 'CANCELLED')
+        return {key for key, job in jobs.items()
+                if job.name in occupied or (job.is_dir() and self._has_job_markers(job))}
 
     def selection_allocation_owners(self, cid, vectors, *, route):
         """Read owners for one candidate without re-resolving its route per vector."""

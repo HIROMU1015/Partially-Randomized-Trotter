@@ -3157,6 +3157,61 @@ def test_stale_worker_notification_does_not_repeat_or_discard_result(tmp_path):
     assert attempt not in worker.outside_current_run
 
 
+def test_bulk_current_ownership_reads_queue_and_legacy_markers(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore
+
+    view = DistributedExecutor.__new__(DistributedExecutor)
+    view.method, view.run_dir, view.contract = 'FULL_PF', tmp_path, 'fixture'
+    view.routes = {}
+    view.store = JobStore(tmp_path/'queue.sqlite')
+    view.state = SimpleNamespace(cv=threading.Condition(), tasks={})
+    rows = [dict(configuration_id=cid, vector=(1, 1)) for cid in
+            ('queued', 'cancelled', 'memory', 'launch', 'starting', 'outcome', 'empty')]
+    queued, cancelled, memory, launch, starting, outcome, empty = map(view.job_dir, rows)
+    for job in (queued, cancelled):
+        assert view.store.reserve(view.method, job.name, {'artificial': True}, 8, True)
+    assert view.store.cancel(view.method, cancelled.name)
+    view.state.tasks[memory] = SimpleNamespace(status='QUEUED')
+    for job, name in [(launch, 'LAUNCH.json'), (starting, 'STARTING.json'), (outcome, 'OUTCOME.json')]:
+        job.mkdir(parents=True)
+        (job/name).touch()
+    empty.mkdir()
+    expected = {(row['configuration_id'], row['vector']) for row in rows if view.has_current_job(row)}
+    assert expected == {(name, (1, 1)) for name in ('queued', 'memory', 'launch', 'starting', 'outcome')}
+    with patch.object(view.store, 'attempt_owners', wraps=view.store.attempt_owners) as batch:
+        assert view.current_job_keys(rows) == expected
+        assert batch.call_count == 1
+    assert view.store.cancel(view.method, queued.name)
+    (empty/'OUTCOME.json').touch()
+    assert view.current_job_keys(rows) == (expected - {('queued', (1, 1))}) | {('empty', (1, 1))}
+
+
+def test_input_readiness_prefetch_leaves_scientific_queue_empty():
+    view = DistributedExecutor.__new__(DistributedExecutor)
+    view.method, view.controller_parallel, view.live_readiness_pool = 'FULL_PF', True, object()
+    view.distributed = {'work_conserving_search': True}
+    view.state = SimpleNamespace(cv=threading.Condition(), closed=False, budgets={'FULL_PF': 'UNLIMITED'})
+    view._independent_local_host = lambda host: host == 'local'
+    view._live_readiness_window = lambda: 8
+    view._live_readiness_has_room = lambda: True
+    view._user_stop_requested = lambda: False
+    view._budget_reserved = lambda: False
+    view._standby_has_task = view.has_current_job = lambda _: False
+    view._candidate_preparation_ready = lambda _: True
+    view.prior_run_dirs = []
+    view.job_dir = lambda proposal: Path(proposal['configuration_id'])
+    view.route = lambda _: {'kind': 'hchain_scoped_q3'}
+    view.request = lambda proposal, *_: proposal
+    checks = []
+    view._eligibility_for = lambda request, job, **kwargs: checks.append((job, kwargs))
+    view._enqueue = lambda *_a, **_k: (_ for _ in ()).throw(AssertionError('unexpected reservation'))
+    proposals = [dict(configuration_id=str(i), vector=(1, 1)) for i in range(8)]
+    view.prefetch_q3_readiness(proposals)
+    view._user_stop_requested = lambda: True
+    view.prefetch_q3_readiness(proposals[2:])
+    assert checks == [(str(i), {'blocking': False, 'prefetch': True, 'readiness_only': True}) for i in range(2)]
+
+
 def test_local_state_rpc_coalesces_concurrent_reports(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     import threading

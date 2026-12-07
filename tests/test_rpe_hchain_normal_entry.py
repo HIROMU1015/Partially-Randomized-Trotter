@@ -5,7 +5,7 @@ from fractions import Fraction
 import hashlib
 from pathlib import Path
 import sys
-from threading import Condition
+from threading import Condition, Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 import pytest
@@ -1219,9 +1219,11 @@ def test_historical_h4_pins_the_same_exploratory_price_defaults(tmp_path):
         central.resolve(config, dict(request, scope=dict(request['scope'], adaptive_price_calibration=False)))
 
 
-@pytest.mark.parametrize(('q3_budget', 'signal_state'),
-                         [('UNLIMITED', 'ready'), (2, 'ready'), (2, 'missing'), (2, 'invalid')])
-def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monkeypatch, q3_budget, signal_state):
+@pytest.mark.parametrize(('q3_budget', 'signal_state', 'independent'),
+                         [('UNLIMITED', 'ready', True), ('UNLIMITED', 'ready', False),
+                          (2, 'ready', False), (2, 'missing', False), (2, 'invalid', False)])
+def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monkeypatch,
+                                                                 q3_budget, signal_state, independent):
     from trottertracks import rpe_hchain_adaptive_price as calibration
     import rpe_hchain_preparation_reuse as reuse
 
@@ -1237,6 +1239,9 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
     spec = dict(hchain=options, methods=['FULL_PF'], science_approved=True,
                 max_new_q3_per_method={'FULL_PF': q3_budget}, executor=dict(
                     distributed=dict(preparation={'budgets': {'signal': 'UNLIMITED', 'compile': 1}})))
+    if independent:
+        monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+        spec['executor']['distributed']['finish_small_scaled_points'] = True
     run = tmp_path/'run'
     run.mkdir()
     monkeypatch.setattr(hchain, 'selected_plan', lambda *_: (plan, plan['cases']))
@@ -1276,6 +1281,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
         dict(mode='DIRECT', anchors=case['rounds'], holdout=None, adaptive_holdouts=[]) for case in cases])
 
     submitted, science_routes, priced, settled_signals = [], {}, [], set()
+    first_ready = Event()
 
     def register(graph, **_):
         initial = {task['name']: task['request']['preparation']['outputs'][0] for task in graph['tasks']}
@@ -1290,8 +1296,10 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
 
     def receive(executor, job, run):
         if job.startswith('signals/'):
-            settled_signals.add(job)
             second = Path(job).stem == HOSTS[1] + '-physical'
+            if second and independent:
+                assert first_ready.wait(5), 'The first candidate was not published before the second receipt'
+            settled_signals.add(job)
             if second and signal_state == 'missing':
                 return {'status': 'PREPARATION_BUDGET_OR_PERMISSION_HOLD'}
             real = 1.1 if second and signal_state == 'invalid' else 0.9
@@ -1302,21 +1310,22 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
         return {'status': 'PREPARATION_COMPLETE'}
 
     executor = SimpleNamespace(_user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
+        supports_nonblocking_prefetch=independent, log=lambda **_: None,
         artifact_cache=ArtifactCache(run/'cas'), source_manifest=dict(commit='fixture', files={}),
         store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda _: {}),
         configure_preparation_graph=register, submit_preparation=submit,
         ready_preparations=lambda jobs, **_: sorted(jobs)[:1], finish=lambda: None)
     monkeypatch.setattr(hchain, 'publish_preparation', receive)
 
-    def optimize(root, problem, *, context, **_):
+    def optimize(root, problem, *, context, ready_source=None, **_):
         outcomes = []
-        for row in context['candidates']:
+        def evaluate(row, routes):
             cid = row['configuration_id']
             if not row['ready']:
-                continue
+                return
             if q3_budget != 'UNLIMITED':
                 assert len(settled_signals) == 2
-            rule = next(rule for rule in executor.routes['FULL_PF'] if cid in rule['configuration_ids'])
+            rule = next(rule for rule in routes['FULL_PF'] if cid in rule['configuration_ids'])
             assert rule['price_independent'] is True
             science_routes.setdefault(cid, rule)
             assert rule is science_routes[cid]
@@ -1326,6 +1335,22 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
             status = optimizer.PASS if cid == HOSTS[0] else optimizer.FAIL
             outcomes.append(dict(configuration_id=cid, M=row['M'], prices=row['prices'],
                                  allocations=[dict(status=status, smallest_grid_k=0)]))
+        for row in context['candidates']:
+            evaluate(row, executor.routes)
+        if ready_source is not None and not first_ready.is_set():
+            assert not outcomes
+            while ready_source.registrations_pending() or ready_source.has_new('FULL_PF'):
+                with executor.state.cv:
+                    assert executor.state.cv.wait_for(lambda: ready_source.has_new('FULL_PF')
+                        or not ready_source.registrations_pending(), timeout=5)
+                with ready_source.lock:
+                    added = ready_source.pending.pop('FULL_PF', {})
+                    routes = ready_source.routes.copy()
+                for row in added.values():
+                    evaluate(row, routes)
+                if len(outcomes) == 1:
+                    assert len(settled_signals) == 1
+                    first_ready.set()
         return {'FULL_PF': dict(by_configuration=outcomes, stop_reason='EXPLORATORY_GRID_COMPLETE')}
 
     def factory(root, run, routes, expected, problem, spec):

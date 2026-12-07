@@ -990,7 +990,7 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
             if publish is not None and not require_all and len(batch) >= stream_chunk:
                 install_batch(batch, stream=True)
                 batch.clear()
-                stream_chunk *= 2
+                stream_chunk = min(stream_chunk * 2, 32)
         if not require_all or len(batch) == len(ready):
             install_batch(batch, stream=publish is not None and not require_all)
     elapsed = time.monotonic()-began
@@ -2036,6 +2036,78 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_owned_watch = float('-inf')
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
+
+            def publish_executor_routes():
+                executor.routes = {method:optimizer.snapshot_q3_routes(items) for method,items in routes.items()}
+                executor.expected = dict(expected)
+
+            def start_search_wave(methods, streaming, *, installing=False):
+                nonlocal future, live_source, observations
+                with executor.state.cv:
+                    publish_executor_routes()
+                prices = {cid: row["prices"] for cid, row in rows.items() if row["ready"]}
+                context = dict(candidates=deepcopy([row for cid, row in rows.items() if cid not in excluded]),
+                               scope_excluded=[dict(configuration_id=cid,reason=('PROVEN_RECEIPT_COST_FLOOR'
+                                               if cid in receipt_pruned else 'SAVED_PRICE_SCREEN'))
+                                               for cid in excluded],
+                               tau=optimizer.tau(problem),
+                               expected=dict(expected), saved=optimizer.SavedBackend([], prices),
+                               catalog={"candidates": []}, generate=None, generation={})
+                if cost_incumbents:
+                    context['method_cost_incumbents'] = cost_incumbents
+                options = {}
+                if streaming:
+                    live_source = HChainReadySource(executor, rows)
+                    if finish_small and not pending and not installing:
+                        live_source.finish_registration()
+                    options['ready_source'] = live_source
+                    if input_wait_updates is not None:
+                        def observe_input_wait(method, ids):
+                            input_wait_updates.put((method, ids))
+
+                        options['on_preparation_input_wait'] = observe_input_wait
+                if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+                    options['defer_rollover_report'] = True
+                if live_price or (live_kappa and 'PR_DF' in methods):
+                    observations = SimpleQueue()
+
+                    def observe_preparation(method, observation, queue=observations):
+                        if (live_price if observation.get('price_needed') else live_kappa and method == 'PR_DF'):
+                            queue.put(observation)
+
+                    options['on_preparation_progress'] = observe_preparation
+                future = pool.submit(optimize, root, problem, context=context, executor=executor,
+                                     methods=methods, extra_results=extra,
+                                     max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
+
+            def install_live_ready():
+                nonlocal routes, expected, refresh
+                # The opt-in screened wave uses its original exclusion
+                # set; never re-screen while the selector is running.
+                updated_routes = {method:list(items) for method,items in routes.items()}
+                updated_expected = dict(expected)
+                unpriced = {cid for cid, row in rows.items() if row['ready'] and row['prices'] is None} if exploratory else ()
+                def publish_early(candidates, candidate_routes, candidate_expected):
+                    live_source.publish(candidates, candidate_routes, candidate_expected, excluded, partial=True)
+
+                try:
+                    changed = install_ready(provider, plan, run, rows, updated_routes, updated_expected, spec,
+                                             final=not pending, excluded=excluded,
+                                             publish_signals=publish_early if startup_timing and live_unlimited else None,
+                                             signal_published=signal_published, log=executor.log if startup_timing else None)
+                except BaseException as error:
+                    executor._stop_after_failure(error)
+                    raise
+                initial_ready.update(rows[cid]['method'] for cid in unpriced if rows[cid]['prices'] is not None)
+                refresh = False
+                if changed:
+                    routes, expected = updated_routes, updated_expected
+                    with executor.state.cv:
+                        publish_executor_routes()
+                live_source.publish(rows, executor.routes, expected, excluded)
+                if finish_small and not pending:
+                    live_source.finish_registration()
+
             while not executor._user_stop_requested():
                 signal_order_dirty = False
                 if rewatch_preparations(executor.store, withheld, pending):
@@ -2240,30 +2312,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if (future is not None and live_source is not None and refresh
                         and (not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()
-                    # The opt-in screened wave uses its original exclusion
-                    # set; never re-screen while the selector is running.
-                    updated_routes = {method:list(items) for method,items in routes.items()}
-                    updated_expected = dict(expected)
-                    unpriced = {cid for cid, row in rows.items() if row['ready'] and row['prices'] is None} if exploratory else ()
-                    def publish_early(candidates, candidate_routes, candidate_expected):
-                        live_source.publish(candidates, candidate_routes, candidate_expected, excluded, partial=True)
-
-                    changed = install_ready(provider, plan, run, rows, updated_routes, updated_expected, spec,
-                                             final=not pending, excluded=excluded,
-                                             publish_signals=publish_early if startup_timing and live_unlimited else None,
-                                             signal_published=signal_published, log=executor.log if startup_timing else None)
-                    initial_ready.update(rows[cid]['method'] for cid in unpriced if rows[cid]['prices'] is not None)
-                    refresh = False
-                    if changed:
-                        routes, expected = updated_routes, updated_expected
-                        with executor.state.cv:
-                            executor.routes, executor.expected = routes, expected
-                    live_source.publish(rows, routes, expected, excluded)
-                    if finish_small and not pending:
-                        live_source.finish_registration()
+                    install_live_ready()
                 elif future is not None and live_source is not None and live_source.retry_due():
                     # Recheck a held route without rereading the signal/price tree.
-                    live_source.publish(rows, routes, expected, excluded)
+                    live_source.publish(rows, executor.routes, expected, excluded)
                 if future is None and (refresh or initial_ready):
                     # Explicit inherited exact replays use the same ordinary
                     # nonblocking owner reconciliation as schedule searches.
@@ -2288,51 +2340,26 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         priority_dirty = True
                     refresh = False
                     last_ready_install=time.monotonic()
+                    streaming = stream_ready_in_wave(screen, settings, dict(spec, methods=search_methods), executor)
+                    if (search_methods and not results and finish_small and startup_timing and live_unlimited and streaming
+                            and plan.get('exploratory_price_cases') is not None):
+                        # Let the normal point gate see all candidate placeholders
+                        # while the producer verifies the first signal cohorts.
+                        initial_ready.clear()
+                        start_search_wave(search_methods, True, installing=True)
+                        install_live_ready()
+                        continue
                     changed = initial_ready | install_ready(provider, plan, run, rows, routes, expected, spec,
                                                             final=not pending, excluded=excluded,
                                                             signal_published=signal_published,
                                                             log=executor.log if startup_timing else None)
                     initial_ready.clear()
                     if changed or not pending:
-                        streaming=stream_ready_in_wave(screen,settings,dict(spec, methods=search_methods),executor)
                         methods = search_methods if streaming and changed else [
                             method for method in search_methods if method in changed or method not in results]
                         if methods:
                             refresh = bool(pending)  # A coarse wave may have unsubmitted ready successors.
-                            prices = {cid: row["prices"] for cid, row in rows.items() if row["ready"]}
-                            context = dict(candidates=deepcopy([row for cid, row in rows.items() if cid not in excluded]),
-                                           scope_excluded=[dict(configuration_id=cid,reason=('PROVEN_RECEIPT_COST_FLOOR'
-                                                           if cid in receipt_pruned else 'SAVED_PRICE_SCREEN'))
-                                                           for cid in excluded],
-                                           tau=optimizer.tau(problem),
-                                           expected=dict(expected), saved=optimizer.SavedBackend([], prices),
-                                           catalog={"candidates": []}, generate=None, generation={})
-                            if cost_incumbents:
-                                context['method_cost_incumbents'] = cost_incumbents
-                            options = {}
-                            if streaming:
-                                live_source = HChainReadySource(executor, rows)
-                                if finish_small and not pending:
-                                    live_source.finish_registration()
-                                options['ready_source'] = live_source
-                                if input_wait_updates is not None:
-                                    def observe_input_wait(method, ids):
-                                        input_wait_updates.put((method, ids))
-
-                                    options['on_preparation_input_wait'] = observe_input_wait
-                            if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
-                                options['defer_rollover_report'] = True
-                            if live_price or (live_kappa and 'PR_DF' in methods):
-                                observations = SimpleQueue()
-
-                                def observe_preparation(method, observation, queue=observations):
-                                    if (live_price if observation.get('price_needed') else live_kappa and method == 'PR_DF'):
-                                        queue.put(observation)
-
-                                options['on_preparation_progress'] = observe_preparation
-                            future = pool.submit(optimize, root, problem, context=context, executor=executor,
-                                                 methods=methods, extra_results=extra,
-                                                 max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
+                            start_search_wave(methods, streaming)
                 if future is None and not pending:
                     with executor.state.cv:
                         restored = rewatch_preparations(executor.store, withheld, pending)
