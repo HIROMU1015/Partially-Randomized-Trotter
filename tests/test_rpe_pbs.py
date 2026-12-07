@@ -71,7 +71,7 @@ def test_standalone_width_to_scoped_handoff_uses_full_terminal_inventory(tmp_pat
     settings = dict(remote_root='/rpe/runs', ssh_alias='test', workers=[dict(host_id='pbs-0')],
                     managed_run_handoff=dict(parent_run_id='old', sessions={'pbs-0':'old-session'},
                                              allow_search_scope_change=True))
-    namespace = Path(P.namespaced_remote_root(settings, parent)).name
+    namespace = 'b'*20  # The local registry has moved since this namespace was selected.
     def save(root, name, value):
         (root/name).write_text(json.dumps(value))
     snapshot = 'd'*64
@@ -86,12 +86,14 @@ def test_standalone_width_to_scoped_handoff_uses_full_terminal_inventory(tmp_pat
     save(parent,'LAUNCH.json',dict(mode='PBS_FILE_ASSIGNMENT',invocation_id='original',token='old-session'))
     save(parent,'STOP_REQUESTED.json',dict(reason='USER_REQUESTED_STOP',invocation_id='original'))
     save(pbs,'SETTINGS.json',dict(remote_root='/rpe/runs/'+namespace,ssh_alias='test'))
-    save(pbs,'STATE.json',dict(allocations={'old-session':dict(spec=dict(profile={
-        'host_id':'pbs-0','pbs':{'independent_root':'/rpe/part'}}))},requests={}))
     plan = dict(packages=[dict(id='package')],round={})
     save(parent,'PBS_PARTITION_PLAN.json',plan)
+    plan_hash = hashlib.sha256(json.dumps(plan,sort_keys=True,separators=(',', ':')).encode()).hexdigest()
+    save(pbs,'STATE.json',dict(allocations={'old-session':dict(spec=dict(profile={
+        'host_id':'pbs-0','pbs':{'independent_root':'/rpe/part',
+            'offline_plan':{'path':f'/rpe/runs/{namespace}/offline-plans/{plan_hash}.json'}}}))},requests={}))
     inventory = dict(status='PASS', namespace=namespace,
-        plan_sha256=hashlib.sha256(json.dumps(plan,sort_keys=True,separators=(',', ':')).encode()).hexdigest(),
+        plan_sha256=plan_hash,
         sessions={'pbs-0':dict(session='old-session',session_start=dict(job_id='13.prism'),
             session_end=dict(reason='WORKER_EXIT',returncode=0),
             pilot=dict(token='physical',managed_host='pbs-0'))},

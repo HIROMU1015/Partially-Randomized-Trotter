@@ -1209,14 +1209,24 @@ def managed_run_handoff(run, settings, prior_runs):
     previous = read(pbs/'SETTINGS.json')
     old_root = Path(previous['remote_root'])
     # The origin may be a legacy flat RUN or a molecule-specific RUN at the
-    # same PBS base. Validate the path against the freshly derived RUN key.
+    # same PBS base. A copied local registry can have a different path hash.
     previous_layout = dict(settings, molecule_directory=previous.get('molecule_directory'))
     new_root = Path(namespaced_remote_root(settings, run))
-    if (str(old_root) != namespaced_remote_root(previous_layout, parent)
-            or previous.get('ssh_alias') != settings.get('ssh_alias')):
+    derived = Path(namespaced_remote_root(previous_layout, parent))
+    allocations = read_pbs_state(pbs/'STATE.json')['allocations']
+    if old_root != derived and file_assignment and old_root.parent == derived.parent:
+        # Only the originally selected session paths, bound to their exact
+        # PLAN below, can vouch for an older namespace key.
+        package_plan = read(parent/'PBS_PARTITION_PLAN.json')
+        selected = launch.get('sessions', {}).values() if 'sessions' in launch else (launch['token'],)
+        plan_path = str(old_root/'offline-plans'/(digest(package_plan)+'.json'))
+        if re.fullmatch(r'[0-9a-f]{20}',old_root.name) and all(
+                ((allocations[token]['spec']['profile'].get('pbs') or {}).get('offline_plan') or {}).get(
+                    'path') == plan_path for token in selected):
+            derived = old_root
+    if old_root != derived or previous.get('ssh_alias') != settings.get('ssh_alias'):
         raise ValueError('PBS handoff requires the same gateway host and reservation namespace')
     origin = encode_run_path(new_root, old_root)
-    allocations = read_pbs_state(pbs/'STATE.json')['allocations']
     fleet_recovery = None
     if file_assignment:
         # The standalone compute-node package never creates a central queue.
