@@ -32,6 +32,8 @@ SCOPED_BATCH_SIZES = {'signal': 16, 'compile': 1, 'audit': 1}
 
 def set_scoped_cpu_defaults(profile):
     profile['dp_workers'] = 2
+    # Let Q3 account for the selected DP width or a verified serial evaluator.
+    profile.pop('task_cpu_count', None)
     policy = profile.get('q3_cpu_policy') or {}
     policy.pop('classes', None)
     policy.pop('from_dp_workers', None)

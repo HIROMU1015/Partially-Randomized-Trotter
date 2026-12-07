@@ -12,6 +12,7 @@ from h2_df import h2_df_schedule as schedule
 from prepare_h4_scoped_pbs import SCOPED_BATCH_SIZES, set_scoped_cpu_defaults
 from prepare_hchain_exploratory_profile import with_search_parameters
 from trottertracks.rpe_hchain_search_parameters import configure
+from trottertracks.rpe_q3_resources import runtime_cpu_footprint
 from trottertracks.rpe_scaled_shots import scope_coverage
 
 
@@ -71,13 +72,15 @@ def test_invalid_search_choices_fail_before_startup(system, choices, error):
 
 def test_pbs_scoped_cpu_defaults_replace_inherited_width_and_keep_measurements():
     measurements = {'fixed': [{'task_cpu_count': 2}]}
-    profile = dict(dp_workers=7, q3_cpu_policy=dict(classes={'FULL_PF:4': 4}, from_dp_workers=7,
+    profile = dict(dp_workers=7, task_cpu_count=8, q3_cpu_policy=dict(classes={'FULL_PF:4': 4}, from_dp_workers=7,
                   measurements=measurements), preparation_profiles=[
         dict(provider='HCHAIN_SCOPED', stage=stage, profile=dict(task_cpu_count=1))
         for stage in SCOPED_BATCH_SIZES])
     profile['preparation_profiles'].append(dict(provider='PF_SIGNALS', profile=dict(task_cpu_count=8)))
     set_scoped_cpu_defaults(profile)
     assert profile['dp_workers'] == 2 and profile['q3_cpu_policy'] == {'measurements': measurements}
+    assert 'task_cpu_count' not in profile
+    assert runtime_cpu_footprint(profile) == 2
     assert [rule['profile']['task_cpu_count'] for rule in profile['preparation_profiles']] == [2, 2, 2, 8]
 
 
