@@ -1097,7 +1097,7 @@ def settled_package_inventory(row, plan):
                                       technical_preparation_holds=preparation_holds, termination=True))
 
 
-def settled_file_assignment_inventory(launch, recovery, plan, allocations, namespace):
+def settled_file_assignment_inventory(launch, recovery, plan, allocations, namespace, *, ownership_only=False):
     """Validate the collected terminal inventory without claiming raw result adoption."""
     tokens = launch.get('sessions')
     if tokens is None:
@@ -1107,7 +1107,8 @@ def settled_file_assignment_inventory(launch, recovery, plan, allocations, names
     rows = recovery.get('sessions', {})
     packages = recovery.get('packages', {})
     plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    if (recovery.get('ownership_only') or recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
+    if (bool(recovery.get('ownership_only')) != ownership_only
+            or recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
             or recovery.get('plan_sha256') != plan_sha or not tokens
             or set(tokens) != set(rows) or set(allocations) != set(tokens.values())
             or set(packages) != expected_packages or not expected_packages):
@@ -1142,6 +1143,8 @@ def settled_file_assignment_inventory(launch, recovery, plan, allocations, names
     for row in packages.values():
         if not settled_package_inventory(row, plan):
             raise ValueError('PBS file-assignment predecessor has no settled final package inventory')
+        if ownership_only and any(states.get('UNKNOWN', 0) for states in row['counts'].values()):
+            raise ValueError('PBS ownership-only inventory includes a held attempt')
     return rows
 
 
@@ -1171,8 +1174,12 @@ def finished_file_assignment(run, launch):
         settings = read(pbs/'SETTINGS.json')
         allocations = read_pbs_state(pbs/'STATE.json')['allocations']
         plan = read(run/'PBS_PARTITION_PLAN.json')
-        recovery = read(run/'PBS_FILE_ASSIGNMENT_RECOVERY.json')
-        settled_file_assignment_inventory(launch, recovery, plan, allocations, Path(settings['remote_root']).name)
+        proof = run/'PBS_FILE_ASSIGNMENT_RECOVERY.json'
+        ownership_only = not proof.is_file()
+        if ownership_only:
+            proof = run/'PBS_FILE_ASSIGNMENT_OWNERSHIP.json'
+        settled_file_assignment_inventory(launch, read(proof), plan, allocations,
+                                          Path(settings['remote_root']).name, ownership_only=ownership_only)
         return True
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False

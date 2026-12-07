@@ -103,6 +103,15 @@ def test_standalone_width_to_scoped_handoff_uses_full_terminal_inventory(tmp_pat
     launch = json.loads((parent/'LAUNCH.json').read_text())
     assert P.finished_file_assignment(parent, launch)
     assert not P.finished_file_assignment(parent, dict(launch, invocation_id='later'))
+    (parent/'PBS_FILE_ASSIGNMENT_RECOVERY.json').unlink()
+    ownership = deepcopy(inventory)
+    ownership['ownership_only'] = True
+    save(parent,'PBS_FILE_ASSIGNMENT_OWNERSHIP.json',ownership)
+    assert P.finished_file_assignment(parent, launch)
+    ownership['packages']['package']['counts']['PR_DF']['UNKNOWN'] = 1
+    save(parent,'PBS_FILE_ASSIGNMENT_OWNERSHIP.json',ownership)
+    assert not P.finished_file_assignment(parent, launch)
+    save(parent,'PBS_FILE_ASSIGNMENT_RECOVERY.json',inventory)
     current['problem']['binding']['snapshot']='c'*64
     save(run,'PROBLEM.json',current)
     with unittest.TestCase().assertRaisesRegex(ValueError,'same fixed physical problem'):
