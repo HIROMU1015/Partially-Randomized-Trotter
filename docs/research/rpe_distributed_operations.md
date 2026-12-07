@@ -1426,6 +1426,7 @@ PBS独立探索の明示的なSSH接続・ファイル割当CLIでは `ConnectTi
 
 ### 同じ分子を複数PBSノードで独立探索する
 
+- H2・H4・H6・H8とも、新規RUNの台数は通常Prepareの `scope.pbs_reservations` に指定した予約で決める。配備用ROUNDには選択可能な論理hostと互換なworker設定を用意する。共通の配備準備入口では `--pbs-round-template ROUND.json` で配置を変えられる。元のPLANと探索予算は配備テンプレートの値で上書きしない。
 - 新規H-chain RUNの通常Prepareで、同一分子の互換なPBS worker profileを複数選び、それぞれに異なる物理予約を指定できる。固定済み旧RUNや探索途中のPLANは分割し直さない。終了・結果回収が照合できた旧予約と未割当の名前付き予約の組合せも、通常の明示されたhandoff条件で選択できる。
 - ファイル割当は、既存の互いに素な方式・幅のblockを `packages_per_node` に従ってpackageへ分割し、全PBS sessionに**同一の固定PLAN・共有RUN namespace**を渡す。予算はblock間で配分し、ノードごとに元の予算を複製しない。候補ID・packageの重複、選択ノード数より少ないpackage、不適格な工程配置を拒否する。適格なpackageは計算ノード内の既存 `OWNER.lock` で取得し、別ノードは同じpackageを同時に実行しない。先に担当packageが終了したノードは、まだ所有されていないpackageを通常の独立経路で取得できる。移管・再試行に必要な既存の固定入力・所有条件は維持する。
 - すべてのノードで同じ分子のRUN領域とストレージ設定を共有する。容量上限を明示した場合は、既存の共有計測・整理を使い、上限の適用単位はRUN全体とする。実ファイルシステムの空き確認は固定設定に従う。

@@ -64,6 +64,30 @@ def test_legacy_h2_mk_plan_keeps_all_fixed_case_ids_including_the_longest():
     assert old['scope']['scaled_shots']['h2_mk_expansion'] is True
 
 
+def test_h4_legacy_template_converts_each_new_worker(tmp_path, monkeypatch):
+    import prepare_h4_scoped_pbs as builder
+    from test_rpe_hchain_normal_entry import pool, transport
+
+    pbs = pool(tmp_path)
+    for count, worker in enumerate(pbs['workers'], 2):
+        worker['profile']['preparation_profiles'] = [
+            dict(stage='compile', provider='DF_CALIBRATION', profile=dict(task_cpu_count=count))]
+    old = dict(executor=dict(distributed={'preparation': {'budgets': {'compile': 11}}}),
+               max_new_q3_per_method={'PR_DF': 19})
+    placement = dict(executor=dict(distributed=transport(pbs)))
+    monkeypatch.setattr(builder, 'source_manifest', lambda commit, files: dict(commit=commit, files={}))
+    result = builder.round_template({'round': old}, dict(commit='b'*40, files={}), Path('/pbs/code'),
+                                    Path('/pbs/assets'), pbs_round=placement)
+    distributed = result['executor']['distributed']
+    assert result['max_new_q3_per_method'] == old['max_new_q3_per_method']
+    assert distributed['preparation']['budgets'] == {'compile': 11}
+    assert distributed['preparation_provider_hosts']['HCHAIN_SCOPED'] == [w['host_id'] for w in pbs['workers']]
+    for count, worker in enumerate(distributed['pbs']['workers'], 2):
+        compile_rule = next(rule for rule in worker['profile']['preparation_profiles'] if rule['stage'] == 'compile')
+        assert compile_rule['provider'] == 'HCHAIN_SCOPED' and compile_rule['profile']['task_cpu_count'] == count
+        assert compile_rule['profile']['host_id'] == worker['host_id']
+
+
 @pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
 def test_molecule_independent_search_choices(system):
     original = base_scope(system)
@@ -240,8 +264,9 @@ def test_fixed_h68_recreates_leaf_and_case_identities(system, rank):
         with_search_parameters(dict(old, adaptive_kappa_mapper={}), choices)
 
 
-@pytest.mark.parametrize('system', ['H2', 'H8'])
-def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, system):
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+@pytest.mark.parametrize('nodes', [1, 2])
+def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, system, nodes):
     import json
     from hashlib import sha256
     from subprocess import check_output
@@ -259,10 +284,11 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     settings['provider_source'] = dict(commit=revision, files={})
     settings['pbs_nodes'] = 1
     pbs = pool(tmp_path)
-    pbs['workers'] = pbs['workers'][:1]
-    pbs['workers'][0]['profile']['preparation_profiles'] = [
-        dict(stage=stage, provider='HCHAIN_SCOPED', source_commit='previous', profile=dict(task_cpu_count=3))
-        for stage in SCOPED_BATCH_SIZES]
+    for worker in pbs['workers']:
+        worker['profile']['preparation_profiles'] = [
+            dict(stage=stage, provider='HCHAIN_SCOPED', source_commit='previous', profile=dict(task_cpu_count=3))
+            for stage in SCOPED_BATCH_SIZES]
+    hosts = [worker['host_id'] for worker in pbs['workers']]
     template = dict(executor=dict(scheduler='concurrent', distributed=transport(pbs)),
                     max_new_q3_per_method=dict(FULL_PF=0), max_steps_per_method=7)
     offline = dict(mode='independent', code_root='/previous', source='previous')
@@ -273,7 +299,15 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     monkeypatch.setattr(builder, 'build_payload', lambda *args, **kwargs: payload.append((args, kwargs)))
 
     round_path = tmp_path/'input-round.json'
-    round_path.write_text(json.dumps(template))
+    base = deepcopy(template)
+    base['executor']['distributed']['pbs']['workers'] = pbs['workers'][:1]
+    base['executor']['distributed']['preparation'] = {'budgets': {'signal': 2}}
+    round_path.write_text(json.dumps(base))
+    placement_path = tmp_path/'pbs-round.json'
+    template['executor']['distributed']['pbs']['workers'] = pbs['workers'][:nodes]
+    template['executor']['distributed']['preparation'] = {'budgets': {'signal': 5}}
+    template['executor']['distributed']['preparation_provider_hosts'] = {'HCHAIN_SCOPED': hosts[:nodes]}
+    placement_path.write_text(json.dumps(template))
     fixed_profile = tmp_path/'fixed-profile.json'
     from trottertracks.rpe_hchain_scope import new_scoped_pbs_profile, resolve
 
@@ -282,23 +316,35 @@ def test_fresh_fixed_profile_prepares_common_pbs_runtime(tmp_path, monkeypatch, 
     output = tmp_path/'launch'
     monkeypatch.setattr(sys, 'argv', ['prepare_hchain_exploratory_profile.py', '--fixed-profile', str(fixed_profile),
                                      '--output', str(output), '--remote-plan', '/pbs/PLAN.json',
-                                     '--remote-transport', '/pbs/current'])
+                                     '--remote-transport', '/pbs/current', '--pbs-round-template', str(placement_path)])
     builder.main()
     assert (output/'PLAN.json').read_bytes() == plan_path.read_bytes()
     profile = json.loads((output/'PROFILE.json').read_bytes())['hchain_profiles'][system]
     assert profile['new_scoped_pbs_policy'] is True
     assert profile['hchain']['provider_source'] == settings['provider_source']
+    assert profile['hchain']['pbs_nodes'] == nodes
     assert profile['hchain']['pbs_offline_search']['code_root'] == '/pbs/current'
     assert profile['hchain']['pbs_offline_search']['source'] == revision
     assert offline['source'] == 'previous'
     template = json.loads((output/'ROUND.json').read_bytes())
     assert template['max_steps_per_method'] == 7
-    worker = template['executor']['distributed']['pbs']['workers'][0]['profile']
-    assert worker['adapter_root'] == '/pbs/current'
-    for rule in worker['preparation_profiles']:
-        assert rule['source_commit'] == revision
-        assert rule['profile']['task_cpu_count'] == 3
-        assert rule['profile']['preparation_sources'][revision] == '/pbs/current'
+    distributed = template['executor']['distributed']
+    assert distributed['preparation']['budgets'] == {'signal': 2}
+    for row in distributed['pbs']['workers']:
+        worker = row['profile']
+        assert worker['adapter_root'] == '/pbs/current'
+        for rule in worker['preparation_profiles']:
+            assert rule['source_commit'] == revision
+            assert rule['profile']['task_cpu_count'] == 3
+            assert rule['profile']['preparation_sources'][revision] == '/pbs/current'
     assert payload[0][0][2] == dict(worker_root='/pbs/current', worker_source=revision)
     _, selected, _ = resolve(profile, dict(action='preview', scope=dict(system=system)))
     assert selected['hchain']['common_price_registration'] is True
+    profile['release_worker_policy'] = {'pbs_q3_cpu_policies': {host: {} for host in hosts[:nodes]},
+        'pbs_q3_memory_learning': {'preferred_methods_by_host': {host: ['FULL_PF'] for host in hosts[:nodes]}}}
+    reservation = {'action': 'preview', 'scope': {'system': system, 'pbs_reservations': {hosts[0]: 'fixture'}}}
+    _, selected, _ = resolve(profile, reservation)
+    assert selected['hchain']['pbs_nodes'] == 1
+    distributed = selected['executor']['distributed']
+    assert distributed['preparation_provider_hosts'] == {'HCHAIN_SCOPED': [hosts[0]]}
+    assert distributed['pbs']['q3_memory_learning']['preferred_methods_by_host'] == {hosts[0]: ['FULL_PF']}

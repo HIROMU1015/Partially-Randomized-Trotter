@@ -30,7 +30,8 @@ def test_metadata_menu():
         backend.scope_cases(scope)
 
 
-def test_h2_independent_pbs_profile(tmp_path, monkeypatch):
+@pytest.mark.parametrize('nodes', [1, 2])
+def test_h2_independent_pbs_profile(tmp_path, monkeypatch, nodes):
     snapshot = tmp_path / backend.SNAPSHOT
     snapshot.write_bytes(b"synthetic input")
     source = tmp_path / "synthetic.py"
@@ -46,12 +47,14 @@ def test_h2_independent_pbs_profile(tmp_path, monkeypatch):
     plan.write_text(json.dumps(dict(scope=dict(system="H2", methods=["PR_DF"]), binding=dict(snapshot=sha),
                                     provider_files=backend.source_hashes(),
                                     provider_contract=dict(startup_source_files=[source.name]))))
-    template.write_text(json.dumps(dict(executor=dict(scheduler="concurrent"), max_new_q3_per_method=dict(PR_DF=1))))
+    workers = [{'host_id': f'pbs-{index}'} for index in range(nodes)]
+    template.write_text(json.dumps(dict(executor=dict(scheduler='concurrent', distributed={'pbs': {'workers': workers}}),
+                                        max_new_q3_per_method=dict(PR_DF=1))))
     offline = dict(mode="independent", code_root="/synthetic/compute")
     settings.write_text(json.dumps(dict(offline, node_q3_cpu_learning=False)))
     profile = backend.deployment_profile(plan, tmp_path, template, settings)["hchain_profiles"]["H2"]
     assert profile["new_scoped_pbs_policy"] is True
-    assert profile["hchain"]["pbs_nodes"] == 1 and profile["hchain"]["pbs_offline_search"] == offline
+    assert profile["hchain"]["pbs_nodes"] == nodes and profile["hchain"]["pbs_offline_search"] == offline
     settings.write_text("{}")
     with pytest.raises(ValueError, match="independent"):
         backend.deployment_profile(plan, tmp_path, template, settings)

@@ -210,8 +210,7 @@ def deployment_profile(plan_path, assets, round_path, pbs_settings_path):
     hchain = dict(plan=dict(path=str(plan_path), sha256=hashlib.sha256(raw).hexdigest()),
                   provider_root=str(ROOT), provider_directory=WORKER_DIR, provider_source=dict(commit=commit, files=source),
                   assets=dict(kind="directory", controller_path=str(assets.resolve()), files={SNAPSHOT: SNAPSHOT_SHA}),
-                  adaptive_kappa=True, adaptive_price_calibration=True, adaptive_kappa_planning=True,
-                  pbs_nodes=1)
+                  adaptive_kappa=True, adaptive_price_calibration=True, adaptive_kappa_planning=True)
     template = read(round_path)
     if template["executor"]["scheduler"] != "concurrent" or not set(plan["scope"]["methods"]) <= template["max_new_q3_per_method"].keys():
         raise ValueError("The H2 ROUND must cover the selected methods with the shared concurrent executor")

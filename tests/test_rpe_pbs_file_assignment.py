@@ -461,11 +461,11 @@ def put(path, value):
 
 
 def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=True,
-             stage_capabilities=None, molecule_directory=False):
+             stage_capabilities=None, molecule_directory=False, system='H8', packages_per_node=1):
     run, output, remote = tmp_path/'run', tmp_path/'packet', tmp_path/'remote'
-    problem = dict(problem={'system':'H8'})
+    problem = dict(problem={'system':system})
     settings = dict(mode='independent', code_root=str(ROOT), interpreter=sys.executable,
-                    source='a'*40, packages_per_node=1, memory_bytes_per_task=1024**3)
+                    source='a'*40, packages_per_node=packages_per_node, memory_bytes_per_task=1024**3)
     quota = dict(limit_bytes=50*1024**3, roots=[str(remote/'older-h8' if molecule_directory else remote)],
                  sample_path=str(remote/'storage.json'))
     workers = [dict(host_id=host, profile=dict(host_id=host, root=str(ROOT), interpreter=sys.executable,
@@ -487,7 +487,7 @@ def prepared(tmp_path, monkeypatch, hosts=HOSTS, width_count=4, *, shared_quota=
         executor={'distributed':distributed})
     if molecule_directory:
         rpe_pbs.pin_molecule_directory(distributed, spec['hchain'], problem)
-    fixed = dict(owner='artificial', binding={'system':'H8'}, scope={'price_paths':1}, designs=[],
+    fixed = dict(owner='artificial', binding={'system':system}, scope={'price_paths':1}, designs=[],
         cases=[dict(id=f'case-{i}', method='PR_DF', width_over_h=i, rounds=[]) for i in range(1,width_count+1)])
     monkeypatch.setattr(rpe_hchain_scope, 'fixed_plan', lambda _: (None, fixed))
     monkeypatch.setattr(rpe_local0_search, 'fixed_implementation', lambda _: None)
@@ -515,6 +515,20 @@ def prepare(tmp_path, monkeypatch, **kwargs):
     result = assignment.prepare(run, output, [f'{host}={path}' for host,path in inboxes.items()],
                                 '/fixed/gateway.pyz', 'artificial only')
     return run, output, result
+
+
+@pytest.mark.parametrize('system', ['H2', 'H4', 'H6', 'H8'])
+@pytest.mark.parametrize('hosts', [HOSTS[:1], HOSTS, (*HOSTS, 'pbs-c')])
+def test_scoped_assignment_keeps_one_budget_for_either_node_count(tmp_path, monkeypatch, system, hosts):
+    run, output, _ = prepare(tmp_path, monkeypatch, system=system, hosts=hosts, packages_per_node=2)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    assert len(plan['packages']) == (1 if len(hosts) == 1 else 4)
+    assert (plan['settings'].get('file_assignment_shared_stop') is True) == (len(hosts) > 1)
+    assert sorted(cid for part in plan['parts'] for cid in part['case_ids']) == [f'case-{i}' for i in range(1, 5)]
+    assert sum(part['q3_budget'] for part in plan['parts']) == 11
+    _, multi, packets = assignment.selected_packets(output)
+    assert multi == (len(hosts) > 1)
+    assert len(packets) == len(hosts)
 
 
 @pytest.mark.parametrize('molecule_directory', [False, True])

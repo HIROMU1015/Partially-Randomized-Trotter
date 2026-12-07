@@ -1056,9 +1056,14 @@ def select_named_pbs_reservations(distributed, slots, execution_hosts=None):
     distributed.pop('pbs_hold_node', None)
     distributed.pop('local_worker', None)
     distributed.pop('relay', None)
+    distributed.pop('pbs_pinned_settings', None)
     distributed['required_hosts'] = [host for host in distributed.get('required_hosts', ()) if host in hosts]
     distributed['preparation_profiles'] = {
         host: profile for host, profile in (distributed.get('preparation_profiles') or {}).items() if host in hosts}
+    for key in ('preparation_provider_hosts', 'preparation_request_hosts'):
+        if key in distributed:
+            distributed[key] = {name: [host for host in eligible if host in hosts]
+                                for name, eligible in distributed[key].items()}
     return hosts
 
 

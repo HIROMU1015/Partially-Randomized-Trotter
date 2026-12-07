@@ -91,33 +91,32 @@ def git_inputs(state):
 
 
 def round_template(prior, source, code, inputs, *, preparation_python=None,
-                   preparation_openblas_core=None, early_signal=False):
+                   preparation_openblas_core=None, early_signal=False, pbs_round=None):
     old = prior['round']
-    distributed = deepcopy(old['executor']['distributed'])
+    distributed = rpe_hchain_scope.scoped_pbs_placement(old['executor']['distributed'], pbs_round)
     pbs = distributed['pbs']
-    if len(pbs['workers']) != 1 or distributed.get('local_worker') or (distributed.get('relay') or {}).get('workers'):
-        raise ValueError('Use the fixed one-node H4 PBS profile')
-    worker = pbs['workers'][0]
-    host = worker['host_id']
-    profile = worker['profile']
+    workers = pbs['workers']
+    if not workers or distributed.get('local_worker') or (distributed.get('relay') or {}).get('workers'):
+        raise ValueError('Use a PBS-only H4 profile with at least one worker')
     commit = source['commit']
-    # The exact profile is shared by each stage. Stage selection still happens
-    # through the ordinary worker and a matched source commit.
-    stage = dict(host_id=host, interpreter=profile['interpreter'], root=str(code),
-                 preparation_paths={'hchain_assets': str(inputs)}, preparation_sources={commit: str(code)})
-    stage_cpus = {rule['stage']: rule['profile']['task_cpu_count']
-                  for rule in profile.get('preparation_profiles', ())
-                  if rule.get('provider') in ('DF_SIGNALS', 'DF_CALIBRATION', 'DF_HOLDOUT_COMPARE')
-                  and rule['profile'].get('task_cpu_count')}
-    stages = []
-    for kind in SCOPED_BATCH_SIZES:
-        runtime = deepcopy(stage)
-        if kind in stage_cpus:
-            runtime['task_cpu_count'] = stage_cpus[kind]
-        stages.append(dict(stage=kind, provider='HCHAIN_SCOPED', source_commit=commit, profile=runtime))
-    profile.update(root=str(code), preparation_paths={}, preparation_sources={}, preparation_profiles=stages)
+    for worker in workers:
+        profile = worker['profile']
+        stage = dict(host_id=worker['host_id'], interpreter=profile['interpreter'], root=str(code),
+                     preparation_paths={'hchain_assets': str(inputs)}, preparation_sources={commit: str(code)})
+        stage_cpus = {rule['stage']: rule['profile']['task_cpu_count']
+                      for rule in profile.get('preparation_profiles', ())
+                      if rule.get('provider') in ('DF_SIGNALS', 'DF_CALIBRATION', 'DF_HOLDOUT_COMPARE', 'HCHAIN_SCOPED')
+                      and rule['profile'].get('task_cpu_count')}
+        stages = []
+        for kind in SCOPED_BATCH_SIZES:
+            runtime = deepcopy(stage)
+            if kind in stage_cpus:
+                runtime['task_cpu_count'] = stage_cpus[kind]
+            stages.append(dict(stage=kind, provider='HCHAIN_SCOPED', source_commit=commit, profile=runtime))
+        profile.update(root=str(code), preparation_paths={}, preparation_sources={}, preparation_profiles=stages)
     distributed.update(computation_root=str(code), computation_source=commit,
-                       preparation_profiles={}, preparation_provider_hosts={'HCHAIN_SCOPED': [host]},
+                       preparation_profiles={},
+                       preparation_provider_hosts={'HCHAIN_SCOPED': [worker['host_id'] for worker in workers]},
                        preparation={'budgets': distributed['preparation'].get('budgets', {})})
     adapter_files = tuple(adapter_capability_files(ROOT, h4_raw=True, signal_backend=True,
         early_signal=True, shared_signal_primitives=True)) if early_signal else ()
@@ -133,7 +132,7 @@ def round_template(prior, source, code, inputs, *, preparation_python=None,
 
 def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibration_max_m,
             search_parameters=None, preparation_python=None, preparation_openblas_core=None,
-            early_signal=False):
+            early_signal=False, pbs_round=None):
     if prior['settings']['mode'] != 'independent' or not code.is_absolute() or not remote_assets.is_absolute():
         raise ValueError('Require the independent template and absolute compute-side paths')
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, cwd=ROOT).strip()
@@ -172,7 +171,8 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
                    common_controller=True,
                    path_map={str(ROOT): str(code), str(copied): str(remote_assets)})
     template = round_template(prior, source, code, remote_assets, preparation_python=preparation_python,
-                              preparation_openblas_core=preparation_openblas_core, early_signal=early_signal)
+                              preparation_openblas_core=preparation_openblas_core, early_signal=early_signal,
+                              pbs_round=pbs_round)
     rpe_hchain_scope.apply_new_scoped_pbs_policy(template['executor']['distributed'], offline)
     template_path = output/'ROUND.json'
     template_path.write_bytes(encode(template))
@@ -180,7 +180,7 @@ def prepare(prior, assets, output, code, remote_assets, *, price_paths, calibrat
                   provider_directory=provider.WORKER_DIR, provider_source=source,
                   assets=dict(kind='directory', controller_path=str(copied), files=files),
                   adaptive_kappa=True, adaptive_kappa_planning=True, adaptive_price_calibration=True,
-                  exploratory_cost=True, matched_pr_price=True, pbs_nodes=1)
+                  exploratory_cost=True, matched_pr_price=True)
     if preparation_openblas_core is not None:
         hchain['openblas_coretype'] = preparation_openblas_core
     config = rpe_hchain_scope.new_scoped_pbs_profile(template_path, hchain, offline)
@@ -219,13 +219,16 @@ def main():
     parser.add_argument('--preparation-python', type=Path, help='Use a fixed compute-node interpreter for preparation')
     parser.add_argument('--preparation-openblas-core', help='Pin the OpenBLAS core for the new preparation profile')
     parser.add_argument('--early-signal-selection', action='store_true')
+    parser.add_argument('--pbs-round-template', type=Path, help='ROUND with worker placements for the new PBS RUN')
     args = parser.parse_args()
     prior = json.loads(args.prior_plan.read_bytes())
     choices = json.loads(args.search_parameters.read_bytes()) if args.search_parameters else None
+    pbs_round = json.loads(args.pbs_round_template.read_bytes()) if args.pbs_round_template else None
     prepare(prior, args.assets.resolve(), args.output.resolve(), args.remote_code,
             args.remote_assets, price_paths=args.price_paths, calibration_max_m=args.calibration_max_m,
             search_parameters=choices, preparation_python=args.preparation_python,
-            preparation_openblas_core=args.preparation_openblas_core, early_signal=args.early_signal_selection)
+            preparation_openblas_core=args.preparation_openblas_core, early_signal=args.early_signal_selection,
+            pbs_round=pbs_round)
 
 
 if __name__ == '__main__':

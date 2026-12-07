@@ -509,8 +509,12 @@ def prepare(run, output, remote_packet, remote_script, instruction):
     if not Path(remote_script).is_absolute():
         raise ValueError('Use a fixed absolute compute-site gateway path')
     multi = len(hosts) > 1
+    settings = dict(settings)
     if multi:
-        settings = dict(settings, file_assignment_shared_stop=True)
+        settings['file_assignment_shared_stop'] = True
+    else:
+        settings['packages_per_node'] = 1
+        settings.pop('file_assignment_shared_stop', None)
     if distributed.get('pbs_replacement') or settings.get('retained_pilot'):
         raise ValueError('Use a named reservation or the ordinary managed RUN handoff')
     result = {}

@@ -83,10 +83,37 @@ def new_scoped_pbs_profile(round_path, settings, offline):
     """Register a verified fixed PLAN for a new common independent search."""
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
+    template = json.loads(Path(round_path).read_bytes())
+    workers = template['executor'].get('distributed', {}).get('pbs', {}).get('workers', ())
+    if not workers:
+        raise ValueError('An independent H-chain PBS profile requires at least one worker')
     offline = dict(offline)
     offline.pop('node_q3_cpu_learning', None)
     return dict(entry='method', round=str(round_path), new_scoped_pbs_policy=True,
-                hchain=dict(settings, pbs_offline_search=offline, batch_sizes=dict(SCOPED_BATCH_SIZES)))
+                hchain=dict(settings, pbs_nodes=len(workers), pbs_offline_search=offline,
+                            batch_sizes=dict(SCOPED_BATCH_SIZES)))
+
+
+def scoped_pbs_placement(distributed, pbs_round):
+    """Copy a new worker placement while keeping the source ROUND's search rules."""
+    distributed = deepcopy(distributed)
+    if pbs_round is None:
+        return distributed
+    placement = pbs_round['executor']['distributed']
+    pbs = placement.get('pbs') or {}
+    if not pbs.get('workers') or placement.get('local_worker') or (placement.get('relay') or {}).get('workers'):
+        raise ValueError('The PBS ROUND template requires only PBS workers')
+    distributed['pbs'] = deepcopy(pbs)
+    for key in ('local_worker', 'relay', 'pbs_hold_node', 'preparation_profiles', 'required_hosts',
+                'execution_hosts', 'preparation_provider_hosts', 'preparation_request_hosts',
+                'host_stage_capabilities', 'preparation_host_preference'):
+        distributed.pop(key, None)
+        if key in placement:
+            distributed[key] = deepcopy(placement[key])
+    for key in ('pbs_dispatch_gateway', 'pbs_gateway_storage_launcher', 'pbs_gateway_completion_workers'):
+        if key in placement:
+            distributed[key] = deepcopy(placement[key])
+    return distributed
 
 
 def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest, *,
@@ -94,6 +121,7 @@ def pin_scoped_pbs_runtime(distributed, root, preparation_manifest, q3_manifest,
     """Record the same controller and adapter release in each worker placement."""
     if preparation_python is not None and not Path(preparation_python).is_absolute():
         raise ValueError('Preparation Python must be an absolute compute-node path')
+    distributed.pop('pbs_pinned_settings', None)
     pbs = distributed['pbs']
     pbs.update(transport_root=str(root), transport_source=q3_manifest['commit'])
     distributed['worker_script'] = str(root/'scripts/run_rpe_q3_worker.py')
@@ -361,9 +389,21 @@ def resolve(config, requested):
         configured_preparation = set((distributed.get('preparation_profiles') or {}).keys())
         if "pbs_reservations" in scope:
             from .rpe_pbs import select_named_pbs_reservations
+            configured_hosts = {worker['host_id'] for worker in distributed['pbs']['workers']}
             selected = select_named_pbs_reservations(distributed, scope["pbs_reservations"],
                                                      scope.get("execution_hosts"))
             settings["pbs_nodes"] = len(selected)
+            excluded_hosts = configured_hosts.difference(selected)
+            for key in ('pbs_preparation_resources', 'pbs_q3_measured_memory'):
+                if policy.get(key):
+                    policy[key] = [row for row in policy[key] if row.get('host') not in excluded_hosts]
+            if isinstance(cpu_policies := policy.get('pbs_q3_cpu_policies'), dict):
+                policy['pbs_q3_cpu_policies'] = {
+                    host: value for host, value in cpu_policies.items() if host not in excluded_hosts}
+            memory = policy.get('pbs_q3_memory_learning')
+            if isinstance(memory, dict) and isinstance(preferences := memory.get('preferred_methods_by_host'), dict):
+                memory['preferred_methods_by_host'] = {
+                    host: value for host, value in preferences.items() if host not in excluded_hosts}
         elif "execution_hosts" in scope:
             if settings.get("pbs_nodes", 0) != 0:
                 raise ValueError("Explicit non-PBS host partitions require a non-PBS deployment")
