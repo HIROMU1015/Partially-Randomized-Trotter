@@ -19,7 +19,7 @@ import sys
 import time
 from types import SimpleNamespace
 
-from rpe_hchain_q3 import Q3HistoryInputCache, prepared_case, prepared_signals, request_inputs
+from rpe_hchain_q3 import Q3HistoryInputCache, ScopedSignalInputCache, prepared_case, prepared_signals, request_inputs
 import rpe_hchain_legacy as legacy_io
 from run_rpe_hchain_preparation import planned_inputs, preparation_request, publish_preparation, recover_failed_batch
 from trottertracks import rpe_hchain_scope as scope
@@ -951,6 +951,7 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
         if case['method'] in candidates and cid not in excluded and not rows[cid]['ready']:
             candidates[case['method']].append(case)
     price_cases = set(plan.get('exploratory_price_cases') or ())
+    signal_cache = ScopedSignalInputCache(provider) if publish is not None else None
 
     def install_batch(prepared, *, stream=False):
         published = {}
@@ -984,7 +985,8 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
         stream_chunk = 8
         for case in ready:
             try:
-                entry, route = prepared_signals(provider, run, plan, case, interpreter=sys.executable)
+                entry, route = prepared_signals(provider, run, plan, case, interpreter=sys.executable,
+                                                signal_cache=signal_cache)
                 batch.append((case, entry, route))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 rows[case['id']]['preparation_hold'] = str(error)
@@ -1016,7 +1018,8 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     if log is not None and (changed or elapsed >= 2):
         log(event='HCHAIN_SIGNAL_READY_TIMING', methods=sorted(changed), seconds=elapsed,
             observed_candidates=len(publication_delays),
-            acceptance_to_ready_max=max(publication_delays, default=None))
+            acceptance_to_ready_max=max(publication_delays, default=None),
+            shared_signal_reads_reused=signal_cache.hits if signal_cache is not None else 0)
     return changed
 
 

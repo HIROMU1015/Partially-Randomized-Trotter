@@ -262,6 +262,49 @@ def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):
     assert ex.route('a') is fallback and ex.route('b') is fallback
 
 
+def test_shared_signal_receipt_keeps_exact_route_and_rechecks_changed_file(tmp_path):
+    method = 'FULL_PF'
+    cell = dict(id='same-cell', m=0, q=1, R_outer=1, actual_step=0.1)
+    case = dict(id='a', method=method, formula='2nd', prefix=4, width_over_h=1, rounds=[cell])
+    plan = dict(owner='fixture', binding=dict(system='H8', rank=28), scope=dict(M=0, h=0.1),
+                compiler='test', target=-1.0)
+    folder = tmp_path/'signals'
+    folder.mkdir()
+    receipt = folder/'same-cell.json'
+    original = dict(owner=plan['owner'], candidate=cell, signal=dict(raw=dict(real=0.2, imag=0.3)))
+    write(receipt, original)
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return json.loads(path.read_bytes())
+
+    def retain(path, data):
+        if path.exists():
+            assert read(path) == data
+        else:
+            write(path, data)
+
+    provider = SimpleNamespace(read=read, retain=retain, sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+    baseline = hchain.prepared_signal_inputs(provider, tmp_path, plan, case)
+    old_route = hchain.prepared_route(baseline, None, owner=plan['owner'], target=plan['target'],
+                                     binding=plan['binding'], interpreter=sys.executable)
+    reads.clear()
+    cache = hchain.ScopedSignalInputCache(provider)
+    assert hchain.prepared_signals(provider, tmp_path, plan, case, interpreter=sys.executable,
+                                   signal_cache=cache) == (baseline, old_route)
+    hchain.prepared_signals(provider, tmp_path, plan, dict(case, id='b'), interpreter=sys.executable,
+                           signal_cache=cache)
+    assert reads == [receipt]
+
+    replacement = folder/'replacement.json'
+    write(replacement, dict(original, owner='different'))
+    replacement.replace(receipt)
+    with pytest.raises(ValueError, match='different physical schedule'):
+        hchain.prepared_signals(provider, tmp_path, plan, case, interpreter=sys.executable, signal_cache=cache)
+    assert reads == [receipt, receipt]
+
+
 @pytest.mark.parametrize(('residual','allowance','reason'), [
     (None, None, None),
     (1e-9, 1e-9, None),

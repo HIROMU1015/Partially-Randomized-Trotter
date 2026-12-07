@@ -167,7 +167,8 @@ def supported_binding(binding,contract=None):
     return declared_provider_contract(binding, contract) is not None
 
 
-def prepared_route(entry, price_path, *, owner, target, binding, interpreter, view=None, provider_contract=None):
+def prepared_route(entry, price_path, *, owner, target, binding, interpreter, view=None, provider_contract=None,
+                   retained_bytes=None):
     """Pack one candidate's existing, checksummed configuration and round inputs."""
     documents = {
         "configuration": (Path(entry["configuration"]), entry["configuration_sha256"]),
@@ -177,7 +178,7 @@ def prepared_route(entry, price_path, *, owner, target, binding, interpreter, vi
         documents["registered_prices"] = (Path(price_path), None)
     bundle = {}
     for name, (path, expected) in documents.items():
-        raw = path.read_bytes()
+        raw = retained_bytes[name] if retained_bytes is not None and name in retained_bytes else path.read_bytes()
         checksum = hashlib.sha256(raw).hexdigest()
         if expected is not None and checksum != expected:
             raise ValueError(f"Prepared {name} bytes changed")
@@ -222,15 +223,54 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
     return axes, entry, route
 
 
-def prepared_signals(provider, run, plan, case, *, interpreter):
+class ScopedSignalInputCache:
+    """Reuse decoded receipts shared by candidates in one readiness scan."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.entries = OrderedDict()
+        self.size = 0
+        self.hits = 0
+
+    def read(self, path):
+        identify = INPUTS.ArtifactCache._identity
+        try:
+            identity = identify(path)
+        except ValueError:
+            return self.provider.read(path)  # A legacy reference may be a symlink.
+        previous = self.entries.get(path)
+        if previous is not None and previous[0] == identity:
+            self.entries.move_to_end(path)
+            self.hits += 1
+            return previous[1]
+        receipt = self.provider.read(path)
+        if identify(path) != identity:
+            raise ValueError('Scoped signal receipt changed during verification')
+        if previous is not None:
+            del self.entries[path]
+            self.size -= previous[0][2]
+        size = identity[2]
+        limit = 64 * 1024**2
+        if size <= limit:
+            while self.size + size > limit or len(self.entries) >= 32768:
+                _, (old, _) = self.entries.popitem(last=False)
+                self.size -= old[2]
+            self.entries[path] = (identity, receipt)
+            self.size += size
+        return receipt
+
+
+def prepared_signals(provider, run, plan, case, *, interpreter, signal_cache=None):
     """Publish the fixed signal receipt independently of price preparation."""
-    entry = prepared_signal_inputs(provider, run, plan, case)
+    documents = {}
+    entry = prepared_signal_inputs(provider, run, plan, case, signal_cache=signal_cache, retained_bytes=documents)
     route = prepared_route(entry, None, owner=plan['owner'], target=plan['target'], binding=plan['binding'],
-                           interpreter=interpreter, provider_contract=plan.get('provider_contract'))
+                           interpreter=interpreter, provider_contract=plan.get('provider_contract'),
+                           retained_bytes=documents)
     return entry, route
 
 
-def prepared_signal_inputs(provider, run, plan, case):
+def prepared_signal_inputs(provider, run, plan, case, *, signal_cache=None, retained_bytes=None):
     from trottertracks.rpe_df_closure_screening import recorded_closure
     from trottertracks.rpe_h4_raw_inputs import q3_signal_provenance
     from trottertracks.rpe_method_optimizer import enc
@@ -240,8 +280,9 @@ def prepared_signal_inputs(provider, run, plan, case):
     provider_contract = declared_provider_contract(plan['binding'], plan.get('provider_contract'))
     h = float(exact_price(plan['scope']['h']))
     signals, rounds, closure = [], [], {}
+    read_signal = provider.read if signal_cache is None else signal_cache.read
     for cell in case['rounds']:
-        raw = provider.read(run / 'signals' / (cell['id'] + '.json'))
+        raw = read_signal(run / 'signals' / (cell['id'] + '.json'))
         if raw['owner'] != plan['owner']:
             raise ValueError('Scoped signal belongs to a different physical schedule')
         EVALUATION.validate_prepared_signal(raw, cell)
@@ -266,12 +307,27 @@ def prepared_signal_inputs(provider, run, plan, case):
     width = min(width, exact_price(plan['scope'].get('requested_step_cap', width)))
     evaluation = dict(binding=plan['binding'], M=horizon, formula=case['formula'], L_D=case['prefix'],
                       h=enc(Fraction(h)), delta_pf=enc(width))
-    provider.retain(config, dict(id=cid, spec=evaluation, rounds=rounds))
-    provider.retain(packet, dict(status='SIGNAL_PACKETS_READY', target=plan['target'], h=h, M=horizon,
-                                 compiler=plan['compiler'], run_id=plan['owner'], scope_owner=plan['owner'],
-                                 methods={METHOD_LABELS[method]: signals}))
-    entry = dict(configuration_id=cid, configuration=str(config), configuration_sha256=provider.sha(config),
-                 signal_packet=str(packet), signal_packet_sha256=provider.sha(packet))
+    configuration = dict(id=cid, spec=evaluation, rounds=rounds)
+    signal_packet = dict(status='SIGNAL_PACKETS_READY', target=plan['target'], h=h, M=horizon,
+                         compiler=plan['compiler'], run_id=plan['owner'], scope_owner=plan['owner'],
+                         methods={METHOD_LABELS[method]: signals})
+    entry = dict(configuration_id=cid)
+    for name, path, record in (('configuration', config, configuration), ('signal_packet', packet, signal_packet)):
+        if retained_bytes is None:
+            provider.retain(path, record)
+            checksum = provider.sha(path)
+        else:
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                provider.retain(path, record)
+                raw = path.read_bytes()
+            if json.loads(raw) != record:
+                raise ValueError(f'Frozen H-chain input changed: {path.name}')
+            retained_bytes[name] = raw
+            checksum = hashlib.sha256(raw).hexdigest()
+        entry[name] = str(path)
+        entry[name + '_sha256'] = checksum
     if closure:
         entry['signal_closure'] = closure
     if plan.get('terminal_shot_floor') is True:
