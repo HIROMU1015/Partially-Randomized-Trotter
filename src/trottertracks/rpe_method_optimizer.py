@@ -2227,9 +2227,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
 
             initial_batches.extend(ready_batches(initial_ready, 4 if history_io is not None else 8))
             recheck_initial_index = check_history_index and bool(initial_batches)
-            # Independent PBS already splits late arrivals by candidate. Allow
-            # a second candidate to pass its own history check while the first
-            # is still reading predecessors, using the same bounded pool.
+            recheck_late_index = False
+            late_batch_limit = 4 if check_history_index else 1 if history_io is not None else 8
+            # A second late cohort can pass while the first is still reading.
+            # Keep the batches bounded and within the same possible shot point.
             late_lanes = [('late', i) for i in range(2 if history_io is not None and history_lanes > 1 else 1)]
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
@@ -2329,10 +2330,11 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 ex.ready_pending = ready_pending
 
                 def refresh_ready():
-                    nonlocal recheck_initial_index
+                    nonlocal recheck_initial_index, recheck_late_index
                     if rollover_requested is not None and rollover_requested():
                         return [], {}
                     completed = []
+                    completed_late = False
                     for lane in (*late_lanes, *initial_lanes):
                         future = ready_history.get(lane)
                         if future is not None and future.done():
@@ -2344,6 +2346,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                     ex.log(event='PRIOR_HISTORY_IO_WINDOW', old=change[0], new=change[1], seconds=seconds)
                             del ready_history[lane]
                             completed.append((checked, known, versions))
+                            completed_late |= lane[0] == 'late'
                     if recheck_initial_index and completed:
                         recheck_initial_index = False
                         # The first read can make a cold index current. Leave
@@ -2359,6 +2362,23 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             completed.append((direct, ready_knowledge(direct, None),
                                               dict.fromkeys(no_prior_jobs, 0)))
                             ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs), lane='initial')
+                    if recheck_late_index and completed_late and late_batches:
+                        recheck_late_index = False
+                        # A cold directory index may now prove that many
+                        # queued candidates have no predecessor. The pending
+                        # batches share the READY snapshot of one arrival.
+                        saved_snapshot = late_batches[0][1]
+                        unchecked = [c for batch, _ in late_batches for c in batch]
+                        no_prior_jobs = without_prior_jobs(unchecked)
+                        if no_prior_jobs:
+                            direct = [c for c in unchecked if c['configuration_id'] in no_prior_jobs]
+                            late_batches.clear()
+                            late_batches.extend((batch, saved_snapshot) for batch in ready_batches(
+                                (c for c in unchecked if c['configuration_id'] not in no_prior_jobs), late_batch_limit))
+                            completed.append((direct, ready_knowledge(direct, saved_snapshot),
+                                              {cid: ready_versions[cid] for cid in no_prior_jobs}))
+                            ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs),
+                                   lane='late', after_index=True)
                     # Only the selector installs new routes. A free lane can
                     # check its own snapshot while another finishes an older one.
                     if can_take_ready() and pending_ready():
@@ -2383,8 +2403,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             # flight per lane. Older cohorts cannot occupy the late lane.
                             if finish_small:
                                 arrived.sort(key=history_order)
-                            for batch in ready_batches(arrived, 1 if history_io is not None else 8):
+                            for batch in ready_batches(arrived, late_batch_limit):
                                 late_batches.append((batch, saved_snapshot))
+                            recheck_late_index = check_history_index and len(late_batches) > 1
                     if history_pool is not None:
                         for lane in late_lanes:
                             if lane not in ready_history and late_batches:
@@ -2399,8 +2420,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         ids = {cid for cid, version in versions.items() if ready_versions[cid] == version}
                         added.extend(c for c in checked if c['configuration_id'] in ids)
                         saved.update({key:record for key, record in known.items() if key[0] in ids})
-                    ids = {c['configuration_id'] for c in added}
-                    cands[:] = [c for c in cands if c['configuration_id'] not in ids] + added
+                    if added:
+                        ids = {c['configuration_id'] for c in added}
+                        cands[:] = [c for c in cands if c['configuration_id'] not in ids] + added
                     return added, saved
             log = None
             if executor is not None:

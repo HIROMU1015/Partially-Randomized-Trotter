@@ -29,6 +29,56 @@ TAU = F(S.EPSILON)**2
 METHODS = ['FULL_PF', 'TRUNCATED_PF', 'PR_PAULI', 'PR_DF']
 
 
+def test_late_ready_wave_reuses_the_index_warmed_by_its_first_candidate(tmp_path, monkeypatch):
+    from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
+    from trottertracks.rpe_plan_history_cache import HistoryCache
+
+    method = 'FULL_PF'
+    problem, context, routes = fixture([method], configurations=8)
+    problem['rpe'] = {'M': 0}
+    problem['search'].update(rule=S.RULE, work_conserving_search=True, finish_small_scaled_points=True,
+        exploratory_cost=True, max_steps_per_method=None,
+        scaled_shots=dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False))
+    context['tau'] = TAU
+    context['saved'].table.clear()
+    arrived = context['candidates']
+    for candidate in arrived:
+        candidate['prices'] = [F(1)] * 2
+    context['candidates'] = []
+    pending = [arrived]
+    historical = arrived[0]['configuration_id']
+    checked, launched = [], []
+    previous = tmp_path/'previous'
+    jobs = previous/'jobs'/method
+    (jobs/'saved').mkdir(parents=True)
+    (jobs/'saved'/'REQUEST.json').write_text(json.dumps({'configuration_id': historical}))
+    executor = ConcurrentExecutor(ROOT, tmp_path/'run', routes, {}, problem, budgets={method: None},
+                                  science_approved=True, prior_run_dirs=[previous])
+    executor.optimizer_history_directory = tmp_path/'history'
+
+    def prior(view, candidates):
+        checked.extend(c['configuration_id'] for c in candidates)
+        with HistoryCache(view.optimizer_history_directory/(method+'.sqlite3')) as cache:
+            view.prior_history_inventory.index(jobs, cache)
+        return {(historical, (11, 11)): dict(status=O.PASS, MSE_lower=F(0),
+                MSE_upper=F(0), source='PRIOR_ROUND_JOB', allocation_rule=S.RULE)}, []
+
+    def answer(view, proposal):
+        launched.append(proposal['configuration_id'])
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), source='ARTIFICIAL', calls=1)
+
+    ready_source = SimpleNamespace(subscribe=lambda *args: (lambda: bool(pending), lambda: (pending.pop(), None)),
+                                   has_new=lambda _: bool(pending))
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    monkeypatch.setattr(ConcurrentExecutor, 'prior_records', prior)
+    monkeypatch.setattr(ConcurrentExecutor, 'answer', answer)
+    result = optimize(ROOT, problem, context=context, executor=executor, methods=[method],
+                      max_new={method: 'UNLIMITED'}, ready_source=ready_source)
+    assert checked == [historical]
+    assert sorted(launched) == sorted(c['configuration_id'] for c in arrived[1:])
+    assert result[method]['evaluated_count'] == len(arrived)
+
+
 def test_independent_selector_submits_first_point_before_registering_later_points(monkeypatch):
     method = 'FULL_PF'
     registered = []
