@@ -1,6 +1,6 @@
 """Provide scoped H-chain candidates to the ordinary distributed round."""
 import base64
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
@@ -862,16 +862,21 @@ def install_preparation_priorities(executor, ranks):
         executor.hchain_preparation_priority = ranks
 
 
-def rank_waited_signal_inputs(ranks, waiting, cases, pending, requests):
-    """Prefer pending batches that can unblock the selector's actual frontier."""
-    if not waiting:
-        return ranks
+def pending_signal_outputs(pending, requests):
     producers = {}
-    for job in pending & ranks.keys():
+    for job in pending:
         preparation = requests.get(job, {}).get('preparation', {})
         if preparation.get('stage') == 'signal':
             for output in preparation['outputs']:
                 producers[output] = job
+    return producers
+
+
+def rank_waited_signal_inputs(ranks, waiting, cases, pending, requests):
+    """Prefer pending batches that can unblock the selector's actual frontier."""
+    if not waiting:
+        return ranks
+    producers = pending_signal_outputs(pending & ranks.keys(), requests)
     remaining = {}
     for case in cases:
         if case['id'] not in waiting:
@@ -2058,6 +2063,34 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_owned_watch = float('-inf')
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
+            indexed_cases = None
+            pending_snapshot = None
+            cases_by_signal = None
+            preparing_configurations = frozenset()
+
+            def publish_input_scope():
+                nonlocal indexed_cases, pending_snapshot, cases_by_signal, preparing_configurations
+                if input_wait_updates is None:
+                    return
+                if not pending:
+                    live_source.set_preparing(frozenset())
+                    return
+                if indexed_cases is not cases:
+                    cases_by_signal = None
+                    indexed_cases = cases
+                    pending_snapshot = None
+                if pending != pending_snapshot:
+                    pending_snapshot = pending.copy()
+                    outputs = pending_signal_outputs(pending, requests)
+                    if outputs and cases_by_signal is None:
+                        cases_by_signal = defaultdict(set)
+                        for case in cases:
+                            for cell in case['rounds']:
+                                cases_by_signal[f"signals/{cell['id']}.json"].add(case['id'])
+                    preparing_configurations = frozenset(cid
+                        for output in outputs
+                        for cid in cases_by_signal.get(output, ()))
+                live_source.set_preparing(preparing_configurations)
 
             def publish_executor_routes():
                 executor.routes = {method:optimizer.snapshot_q3_routes(items) for method,items in routes.items()}
@@ -2082,6 +2115,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     live_source = HChainReadySource(executor, rows)
                     if finish_small and not pending and not installing:
                         live_source.finish_registration()
+                    elif not installing:
+                        publish_input_scope()
                     options['ready_source'] = live_source
                     if input_wait_updates is not None:
                         def observe_input_wait(method, ids):
@@ -2129,6 +2164,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 live_source.publish(rows, executor.routes, expected, excluded)
                 if finish_small and not pending:
                     live_source.finish_registration()
+                else:
+                    publish_input_scope()
 
             while not executor._user_stop_requested():
                 signal_order_dirty = False
@@ -2338,6 +2375,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 elif future is not None and live_source is not None and live_source.retry_due():
                     # Recheck a held route without rereading the signal/price tree.
                     live_source.publish(rows, executor.routes, expected, excluded)
+                if future is not None and live_source is not None and not refresh:
+                    publish_input_scope()
                 if future is None and (refresh or initial_ready):
                     # Explicit inherited exact replays use the same ordinary
                     # nonblocking owner reconciliation as schedule searches.

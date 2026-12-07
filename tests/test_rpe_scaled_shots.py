@@ -1877,6 +1877,86 @@ def test_closed_input_registrations_do_not_block_a_ready_higher_point():
     assert next(row for row in result['by_configuration'] if row['configuration_id'] == 'missing')['needs'] == ['SIGNAL']
 
 
+@pytest.mark.parametrize('related', [True, False])
+def test_higher_ready_point_waits_only_for_a_matching_candidate(related):
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False)
+    template = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)])
+    active = dict(template, configuration_id='active', name='active', ready=True, terminal_shot_minimum=12)
+    missing = dict(template, configuration_id='missing', name='missing', ready=False, needs=['SIGNAL'])
+    pending = {'missing' if related else 'unrelated'}
+    order = []
+
+    def await_ready():
+        if not pending:
+            return False
+        order.append('preparation_finished')
+        pending.clear()
+        return True
+
+    def answer(row):
+        order.append('q3_started')
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    result = S.run(method, [active, missing], {}, SimpleNamespace(answer=answer),
+                   dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True),
+                   TAU, None, await_ready=await_ready, input_registrations_pending=lambda: bool(pending),
+                   input_registration_scope=lambda: frozenset(pending))
+    expected = ['preparation_finished', 'q3_started']
+    assert order == (expected if related else expected[::-1])
+    assert next(row for row in result['by_configuration'] if row['configuration_id'] == 'missing')['needs'] == ['SIGNAL']
+
+
+def test_published_history_for_another_candidate_does_not_hold_the_ready_q3(tmp_path, monkeypatch):
+    from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
+    from trottertracks.rpe_preparation_round import ReadySnapshotSource
+
+    method = 'FULL_PF'
+    problem, context, routes = fixture([method], configurations=3)
+    problem['rpe'] = dict(M=0)
+    problem['search'].update(rule=S.RULE, work_conserving_search=True, finish_small_scaled_points=True,
+        exploratory_cost=True, max_steps_per_method=None,
+        scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False))
+    context['saved'].table.clear()
+    context['tau'] = TAU
+    active, missing, late = context['candidates']
+    for candidate in (active, missing, late):
+        candidate['prices'] = [F(1), F(1)]
+    active['terminal_shot_minimum'] = 12
+    missing.update(ready=False, needs=['SIGNAL'])
+    context['candidates'] = [active, missing]
+
+    run = tmp_path/'run'
+    executor = ConcurrentExecutor(ROOT, run, routes, context['expected'], problem, budgets={method: None},
+                                  science_approved=True, prior_run_dirs=[tmp_path/'previous'])
+    executor.optimizer_history_directory = run/'history'
+    source = ReadySnapshotSource(executor, {c['configuration_id']: c for c in context['candidates']})
+    source.finish_registration()
+    source.publish({late['configuration_id']: late}, routes, context['expected'], set())
+    checking, dispatched = threading.Event(), threading.Event()
+    starts = []
+
+    def prior(view, candidates):
+        assert [c['configuration_id'] for c in candidates] == [late['configuration_id']]
+        checking.set()
+        assert dispatched.wait(5), 'Unrelated input blocked the ready Q3'
+        return {}, []
+
+    def answer(view, proposal):
+        assert checking.is_set()
+        starts.append(proposal['configuration_id'])
+        dispatched.set()
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    monkeypatch.setattr(ConcurrentExecutor, 'prior_records', prior)
+    monkeypatch.setattr(ConcurrentExecutor, 'answer', answer)
+    monkeypatch.setattr(executor.prior_history_inventory, 'configurations_without_prior_jobs',
+        lambda directories, ids: set(ids) & {active['configuration_id']})
+    optimize(ROOT, problem, context=context, executor=executor, methods=[method],
+             max_new={method: 'UNLIMITED'}, ready_source=source)
+    assert starts[0] == active['configuration_id']
+
 def test_blocked_method_prefetches_readiness_before_reserving_or_evaluating():
     method = 'FULL_PF'
     candidate = dict(method=method, configuration_id='ready', name='ready', M=0, key={},

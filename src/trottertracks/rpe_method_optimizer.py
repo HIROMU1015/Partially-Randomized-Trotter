@@ -2210,8 +2210,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             from trottertracks import rpe_priority_search as P
             refresh_ready = None
             input_registrations_pending = None
+            input_registration_scope = None
             history_pool = None
             ready_history = {}
+            ready_history_configurations = {}
             from threading import Event
             abandon_history = Event()
             initial_batches = deque()
@@ -2239,6 +2241,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             if ready_source is not None:
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
                 registrations_pending = getattr(ready_source, 'registrations_pending', lambda: False)
+                registration_scope = getattr(ready_source, 'input_registration_scope', None)
                 overlap_late_cohorts = budget is None and len(late_lanes) > 1
                 ready_versions = Counter()
 
@@ -2318,6 +2321,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
 
                     future = history_pool.submit(validate_snapshot)
                     ready_history[lane] = future
+                    ready_history_configurations[lane] = versions.keys()
                     future.add_done_callback(wake_selector)
 
                 def await_ready():
@@ -2335,6 +2339,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def input_registrations_pending():
                     return (registrations_pending() or pending_ready() or bool(late_batches)
                             or any(kind == 'late' for kind, _ in ready_history))
+
+                if registration_scope is not None:
+                    def input_registration_scope():
+                        preparing = registration_scope(name)
+                        if preparing is None:
+                            return None
+                        return preparing.union(
+                            (c['configuration_id'] for batch, _ in late_batches for c in batch),
+                            *(ids for (kind, _), ids in ready_history_configurations.items() if kind == 'late'))
 
                 ex.ready_pending = ready_pending
 
@@ -2360,6 +2373,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                     ex.log(event='PRIOR_HISTORY_IO_WINDOW', lane='late',
                                            old=change[0], new=change[1], seconds=seconds)
                             del ready_history[lane]
+                            del ready_history_configurations[lane]
                             completed.append((checked, known, versions))
                             completed_late |= lane[0] == 'late'
                     if recheck_initial_index and completed:
@@ -2619,6 +2633,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         on_small_point_wait=(lambda detail: ex.log(event='Q3_SMALL_POINT_WAIT', **detail))
                                         if executor is not None and finish_small else None,
                                         input_registrations_pending=input_registrations_pending,
+                                        input_registration_scope=input_registration_scope,
                                         on_preparation_progress=on_preparation_progress,
                                         on_preparation_input_wait=on_preparation_input_wait,
                                         defer_rollover_report=report_can_wait if defer_rollover_report else None)

@@ -71,6 +71,7 @@ class ReadySnapshotSource:
         self.routes = {}
         self.expected = {}
         self.installing = True
+        self.preparing = None
 
     def publish(self, rows, routes, expected, excluded, *, partial=False):
         with self.lock:
@@ -97,13 +98,30 @@ class ReadySnapshotSource:
         with self.lock:
             return self.installing
 
+    def input_registration_scope(self, method):
+        with self.lock:
+            if self.installing and self.preparing is None:
+                return None
+            return (self.preparing or frozenset()) | self.pending.get(method, {}).keys() | self.retry_after.keys()
+
+    def set_preparing(self, configurations):
+        with self.lock:
+            if self.preparing == configurations:
+                return
+            self.preparing = configurations
+        with self.executor.state.cv:
+            self.executor.state.cv.notify_all()
+
     def begin_registration(self):
         with self.lock:
+            if not self.installing:
+                self.preparing = None
             self.installing = True
 
     def finish_registration(self):
         with self.lock:
             self.installing = False
+            self.preparing = frozenset()
         with self.executor.state.cv:
             self.executor.state.cv.notify_all()
 

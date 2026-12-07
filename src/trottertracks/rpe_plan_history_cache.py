@@ -7,6 +7,7 @@ substituted for its original evidence locator or hashes.
 """
 from collections import OrderedDict, defaultdict
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from copy import copy
 import ast
 import multiprocessing
 from dataclasses import dataclass
@@ -1081,21 +1082,44 @@ class HistoryCache:
                 route_contexts[cid] = data
             contexts[cid] = _json(dict(schema=SCHEMA, validator=validator, context=data))
 
-        def read_export_owner(job, export_owners=None):
+        export_jobs = ()
+        export_owners = None
+
+        def read_export_owner(job):
+            nonlocal export_owners
+            if export_owners is None and job in export_jobs:
+                export_owners = {}
+                if len(export_jobs) > 1:
+                    began = time.monotonic()
+                    evidence = batch_exports(export_jobs)
+                    timings['export_owner_seconds'] += time.monotonic() - began
+                    if evidence is not None:
+                        timings['export_owner_batches'] += 1
+                        timings['export_owner_grouped_jobs'] += len(export_jobs)
+                        export_owners = evidence
             if export_owners is not None and job in export_owners:
                 return export_owners[job]
             began = time.monotonic()
             try:
-                return export_reader(job)
+                record = export_reader(job)
             finally:
                 timings['export_owner_seconds'] += time.monotonic() - began
+            if record is not None and export_owners is not None and job in export_jobs:
+                export_owners[job] = record
+            return record
+
+        # Both the route and outcome validators can ask for the owner. Use
+        # the same batch snapshot without changing the live executor.
+        validation_executor = executor
+        if export_reader is not None and batch_exports is not None and inventory is not None and not details:
+            validation_executor = copy(executor)
+            validation_executor.prior_export_record = read_export_owner
 
         def prefetch(batch, headers, signatures):
             pending = {}
             if details or inventory is None:
-                return pending, {}
+                return pending
             began = time.monotonic()
-            export_jobs = []
             configuration_by_context = {}
             for job, _ in batch:
                 if held and resolved_job(job) in held:
@@ -1114,10 +1138,6 @@ class HistoryCache:
                         if cid in ready and cid not in contexts:
                             cache_context(cid)
                         if context == contexts.get(cid):
-                            if batch_exports is not None:
-                                marks = dict(signatures[job])
-                                if marks['OUTCOME.json'] is not None and marks['LAUNCH.json'] is None:
-                                    export_jobs.append(job)
                             continue
                     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
                         pass  # A speculative miss still goes through full validation.
@@ -1132,16 +1152,7 @@ class HistoryCache:
                 except (OSError, RuntimeError):
                     break  # canonical serial read remains available
             timings['prefetch_seconds'] += time.monotonic() - began
-            owners = {}
-            if len(export_jobs) > 1:
-                began = time.monotonic()
-                evidence = batch_exports(export_jobs)
-                timings['export_owner_seconds'] += time.monotonic() - began
-                if evidence is not None:
-                    timings['export_owner_batches'] += 1
-                    timings['export_owner_grouped_jobs'] += len(export_jobs)
-                    owners = {job: evidence.get(job) for job in export_jobs}
-            return pending, owners
+            return pending
         for base in executor.prior_run_dirs:
             if cancelled is not None and cancelled():
                 stats['interrupted'] = True
@@ -1189,7 +1200,13 @@ class HistoryCache:
                     signatures = observe_batch(batch) if inventory is not None else {}
                     headers = read_headers(batch) if inventory is not None else {}
                     payloads = read_payload_batch(batch, headers, signatures) if inventory is not None else {}
-                    pending, export_owners = prefetch(batch, headers, signatures)
+                    export_owners = None
+                    if validation_executor is not executor:
+                        export_jobs = tuple(path for path, _ in batch
+                            if dict(signatures[path])['OUTCOME.json'] is not None
+                            and dict(signatures[path])['LAUNCH.json'] is None
+                            and (not held or resolved_job(path) not in held))
+                    pending = prefetch(batch, headers, signatures)
                 if stopped is not None and stopped():
                     stats['interrupted'] = True
                     break
@@ -1338,7 +1355,7 @@ class HistoryCache:
                             stats['context_changes'][field] = stats['context_changes'].get(field, 0) + 1
                     needs_export = export_reader is not None and 'LAUNCH.json' not in present
                     export_checked = hit and needs_export
-                    exported_owner = read_export_owner(job, export_owners) if export_checked else None
+                    exported_owner = read_export_owner(job) if export_checked else None
                     if hit and cached.get('exported_owner') != exported_owner:
                         hit = False
                     if hit:
@@ -1357,7 +1374,7 @@ class HistoryCache:
                                     refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'))
                                     continue
                             route_matches = (executor.job_dir(proposal).name == job.name
-                                             and executor.prior_same_route(job, cid, request=request))
+                                             and validation_executor.prior_same_route(job, cid, request=request))
                         finally:
                             timings['route_seconds'] += time.monotonic() - began
                         if not route_matches:
@@ -1381,7 +1398,7 @@ class HistoryCache:
                         try:
                             if decoded is not None:
                                 O._PREDECODED_OUTCOME.value = (job, decoded)
-                            record = executor.ingest_prior(job, proposal)
+                            record = validation_executor.ingest_prior(job, proposal)
                         finally:
                             O._PREDECODED_OUTCOME.value = previous
                             timings['validation_seconds'] += time.monotonic() - began

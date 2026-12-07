@@ -544,6 +544,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
+        input_registration_scope=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
@@ -1353,14 +1354,28 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 if published is not None:
                     leverage_evidence = published
             series_dirty = False
+        active_input_waits = ()
         if incremental_small:
             waiting_front = min(waiting_history, default=None)
             inputs_open = (not prioritize_new_work or input_registrations_pending is None
                            or input_registrations_pending())
             if inputs_open and waiting_inputs:
-                input_front = min(waiting_inputs)
-                if waiting_front is None or input_front < waiting_front:
-                    waiting_front = input_front
+                scope = input_registration_scope() if prioritize_new_work and input_registration_scope else None
+                if scope is None:
+                    point = min(waiting_inputs)
+                    if waiting_front is None or point <= waiting_front:
+                        waiting_front, active_input_waits = point, tuple(waiting_inputs[point].values())
+                elif scope:
+                    for point in sorted(waiting_inputs):
+                        if waiting_front is not None and point > waiting_front:
+                            break
+                        active_input_waits = tuple(group for group in waiting_inputs[point].values()
+                            if group['candidate']['configuration_id'] in scope
+                            or (group['candidate'].get('source_configuration_id') in scope
+                                and group['candidate'].get('horizon_preparation', {}).get('source_M', -1) >= point[1]))
+                        if active_input_waits:
+                            waiting_front = point
+                            break
         if pending_initial and (front is None or pending_initial[0][0] <= front):
             # Until the next tier is registered, no selector can pass its
             # lowest possible position in the shared k/M order.
@@ -1373,23 +1388,22 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                              and await_ready is not None and (flagged_stop is None or not flagged_stop()))
         if on_preparation_input_wait is not None:
             input_point = waiting_front if waiting_for_small else None
-            input_wait = (input_point, not incremental_small or inputs_open) if input_point is not None else None
-            if input_wait != last_input_wait or (input_wait is not None and frontier_changed):
-                if input_point is None:
-                    inputs = ()
-                elif incremental_small:
-                    inputs = waiting_inputs.get(input_point, {}).values() if inputs_open else ()
-                else:
-                    inputs = (g for g in groups.values() if g.get('waiting_front') == input_point
-                              and not g['candidate'].get('history_pending'))
-                on_preparation_input_wait(name, frozenset(g['candidate']['configuration_id'] for g in inputs))
+            if input_point is None:
+                inputs = ()
+            elif incremental_small:
+                inputs = active_input_waits
+            else:
+                inputs = (g for g in groups.values() if g.get('waiting_front') == input_point
+                          and not g['candidate'].get('history_pending'))
+            input_ids = frozenset(g['candidate']['configuration_id'] for g in inputs)
+            input_wait = (input_point, input_ids) if input_point is not None else None
+            if input_wait != last_input_wait or (input_point is not None and frontier_changed):
+                on_preparation_input_wait(name, input_ids)
                 last_input_wait = input_wait
         if waiting_for_small:
             if on_small_point_wait is not None and last_wait != (front, waiting_front):
                 if incremental_small:
-                    blockers = tuple(waiting_history.get(waiting_front, {}).values())
-                    if inputs_open:
-                        blockers += tuple(waiting_inputs.get(waiting_front, {}).values())
+                    blockers = (*waiting_history.get(waiting_front, {}).values(), *active_input_waits)
                 else:
                     blockers = [g for g in groups.values() if g.get('waiting_front') == waiting_front]
                 blocked = next(iter(blockers))['candidate']
