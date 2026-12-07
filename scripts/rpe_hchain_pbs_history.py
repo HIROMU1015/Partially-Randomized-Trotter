@@ -351,8 +351,9 @@ def scoped_q3_predecessor(previous, settings, plan, sha256):
     return old
 
 
-def predecessors(settings, plan, worker, *, evaluation_policy=None):
+def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_seed_ids=None):
     """Check ownership, science and the original whole-family checkpoint."""
+    active_seeds = None if selected_seed_ids is None else set(selected_seed_ids)
     seen = set()
     for ref in settings.get('pbs_q3_predecessors', ()):
         part = ended_pbs_preparation_part(ref)
@@ -389,10 +390,13 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None):
         elif (part/'ADAPTIVE_CASES.json').exists():
             raise ValueError('Unexpected adaptive checkpoint in previous PBS package')
         if migrated:
-            selected = {case['id']: case for case in plan['cases']}
-            matching = {case['id']: case['rounds'] for case in seeds if case == selected.get(case['id'])}
+            current_cases = {case['id']: case for case in plan['cases']}
+            selected = current_cases.keys() if active_seeds is None else active_seeds
+            charge_seeds = ids.intersection(selected)
+            matching = {case['id']: case['rounds'] for case in seeds
+                        if case['id'] in charge_seeds and case == current_cases[case['id']]}
             ref = dict(ref, q3_owner=migration['owner'], matching_q3_cases=matching,
-                       q3_evaluation_policy=evaluation_policy)
+                       q3_charge_seed_ids=charge_seeds, q3_evaluation_policy=evaluation_policy)
         elif migration is not None:
             ref = dict(ref, h2_q3_owner=migration['owner'], h2_q3_contract=migration.get('provider_contract'))
         yield ref, part, seeds, adaptive
@@ -424,7 +428,7 @@ def protected_seed_ids(settings, plan, seeds, sources, extra, options):
                 break
     owners = []
     for ref, part, _, old in sources:
-        if old is not None:
+        if old is not None and 'q3_owner' not in ref:
             for wave in old.waves:
                 for case in wave:
                     owner = old.aliases.get(case['id'])
@@ -450,8 +454,10 @@ def restore_adaptive(plan, seeds, worker, path, settings, sources, *, protected_
     families = set(result.families)
     changed = False
     inherited_ids = set()
-    for _, _, _, old in sources:
-        if old is None:
+    for ref, _, _, old in sources:
+        # A new PLAN may reuse accepted evidence for exact fixed cases.
+        # Its adaptive frontier starts from its own declared scope.
+        if old is None or 'q3_owner' in ref:
             continue
         for wave in old.waves:
             missing = []
@@ -987,20 +993,27 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
         charges = Counter()
         matching_cases = ref.get('matching_q3_cases')
         migrated = matching_cases is not None
+        charge_seeds = ref['q3_charge_seed_ids'] if migrated else ()
         for seed_id, request, record, hold, charge in raw_history(
                 part, seeds, adaptive, repaired_attempts=ref.get('repaired_validation_attempts'),
                 input_cache=inputs, **({'transfer_cache':transfer_cache} if transfer_cache is not None else {})):
             charges[seed_id] += charge
             cid, method = request['configuration_id'], request['method']
-            if migrated and cid not in matching_cases:
-                continue
+            if migrated:
+                # PBS divides the remaining budget by fixed seed, including
+                # attempts made on that seed's old adaptive cases.
+                if seed_id in charge_seeds:
+                    spent[method] += charge
+                if cid not in matching_cases:
+                    continue
             if cid in seed_aliases:
                 if migrated:
                     continue
                 raise ValueError('Previous PBS Q3 evidence belongs to an aliased candidate: '+cid)
             if cid not in rows:
                 continue
-            spent[method] += charge
+            if not migrated:
+                spent[method] += charge
             if migrated and request_policy(request) != ref['q3_evaluation_policy']:
                 continue
             if hold is not None:

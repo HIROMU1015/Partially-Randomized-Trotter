@@ -1019,7 +1019,8 @@ def test_scoped_successor_recovers_only_exact_candidates_and_evaluator(tmp_path,
              for cid, route in routes.items() if cid != 'removed'}
     cells['different-step']['actual_step'] = .125
     ref = dict(q3_owner='before', matching_q3_cases={cid: [cell] for cid, cell in cells.items()},
-               q3_evaluation_policy=hchain.EVALUATION.BOUNDED, q3_charges=dict.fromkeys(routes, 1))
+               q3_charge_seed_ids=set(cells), q3_evaluation_policy=hchain.EVALUATION.BOUNDED,
+               q3_charges=dict.fromkeys(routes, 1))
     installed = {'PR_DF': []}
     recovered, holds, charged = history.recover(
         plan, [(ref, tmp_path, (), None)], {cid: {'M': 0} for cid in routes}, installed, {}, [])
@@ -1030,6 +1031,25 @@ def test_scoped_successor_recovers_only_exact_candidates_and_evaluator(tmp_path,
     selected = installed['PR_DF'][0]
     assert selected['scope_owner'] == 'before' and selected['price_independent'] is True
     assert set(selected['configurations']['match']) == {'configuration','signal_packet'}
+
+
+def test_scoped_successor_assigns_history_charges_to_its_selected_seeds(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    cases = [dict(id=cid, method='FULL_PF', rounds=[cid]) for cid in ('local', 'other-node')]
+    binding = dict(system='H8', rank=28)
+    old = dict(owner='before', binding=binding, target=-1, compiler='test', scope=dict(system='H8', h='1/8'), cases=cases)
+    path = tmp_path/'OLD_PLAN.json'
+    sha = write(path, old)
+    source = dict(commit='a'*40, files={})
+    write(tmp_path/'ROUND.json', dict(hchain=dict(plan=dict(path=str(path), sha256=sha), provider_source=source,
+                    case_ids=[case['id'] for case in cases])))
+    monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda _: tmp_path)
+    plan = dict(old, owner='after', q3_predecessor=dict(owner='before', plan_sha256=sha))
+    settings = dict(provider_source=source, pbs_q3_predecessors=[dict(price_independent_plan_sha256=sha)])
+    (ref, _, _, _), = history.predecessors(settings, plan, None, selected_seed_ids=['local'])
+    assert ref['q3_charge_seed_ids'] == {'local'}
+    assert ref['matching_q3_cases'] == {'local': ['local']}
 
 
 @pytest.mark.parametrize('journal', ['checkpointed', 'wal', 'changed-wal'])
@@ -1156,6 +1176,23 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner,
     assert inherited and new.waves==[[dynamic]] and other['id'] not in new.ids
     new,inherited=history.restore_adaptive(plan,seeds[:3],mapper,target,settings,sources)
     assert inherited and new.waves==[[dynamic]]
+    # An independently configured PLAN retains charges against its selected
+    # seed without restoring the predecessor's adaptive case or its result.
+    seed_id = seeds[0]['id']
+    scoped_ref = dict(q3_owner=plan['owner'], q3_charge_seed_ids={seed_id},
+                      q3_charges={seed_id: 2}, matching_q3_cases={seed_id: seeds[0]['rounds']},
+                      q3_evaluation_policy=None)
+    scoped_sources = [(scoped_ref, part, seeds, old)]
+    fresh, _ = history.restore_adaptive(plan, seeds[:3], mapper, tmp_path/'NEW_ADAPTIVE_CASES.json',
+                                        settings, scoped_sources)
+    assert not fresh.waves and cid not in fresh.ids
+    fresh_rows = {seed_id: dict(method='PR_DF', M=0, ready=False)}
+    fresh_routes = {'PR_DF': []}
+    assert history.recover(plan, scoped_sources, fresh_rows, fresh_routes, {}, []) == ([], [], {'PR_DF': 2})
+    assert not fresh_routes['PR_DF']
+    scoped_sources = [(dict(scoped_ref, q3_charge_seed_ids=set(), matching_q3_cases={}), part, seeds, old)]
+    assert history.recover(plan, scoped_sources, {}, {'PR_DF': []}, {}, []) == ([], [], {})
+
     rows={cid:dict(method='PR_DF',M=0,ready=False)}
     routes={'PR_DF':[]};expected={}
     with pytest.raises(ValueError,match='evidence belongs to an aliased candidate'):

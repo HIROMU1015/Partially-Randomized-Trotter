@@ -1624,8 +1624,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='coverage',
                               seconds=round(time.monotonic()-coverage_started, 3))), flush=True)
     if settings.get('pbs_q3_predecessors'):
-        pbs_history = list(pbs_history_io.predecessors(settings, full_plan, worker,
-                           evaluation_policy=spec['executor'].get('q3_evaluation_policy')))
+        pbs_history = list(pbs_history_io.predecessors(
+            settings, full_plan, worker, evaluation_policy=spec['executor'].get('q3_evaluation_policy'),
+            selected_seed_ids=(case['id'] for case in seed_cases)))
         # Earlier RUNs' adopted PASS costs (all packages) may only lower the
         # method ceilings, through the same exact gate as same-RUN peer hints.
         ceilings_started = time.monotonic()
