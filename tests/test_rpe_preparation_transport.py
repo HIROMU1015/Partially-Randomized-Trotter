@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -85,6 +86,10 @@ class PreparationTransportTests(unittest.TestCase):
             path.write_bytes(b'pack contents')
         for path in (old, in_use):
             os.utime(path, (1, 1))
+        with patch.object(Storage.time, 'time', return_value=time.time()+1064):
+            self.assertEqual(set(dict(Storage._abandoned_pack_candidates(packs))), {old, in_use})
+        with patch.object(Storage, 'filesystem_clock', return_value=None):
+            self.assertEqual(list(Storage._abandoned_pack_candidates(packs)), [])
         policy = dict(roots=[str(cache)], sample_path=str(root/'USAGE.json'), limit_bytes=10_000)
         # This fixture owns one artificial spool. Other tasks on the shared
         # host may have an unreadable Git process; production intentionally

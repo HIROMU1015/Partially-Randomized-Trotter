@@ -946,6 +946,13 @@ class ControllerFailures(unittest.TestCase):
         transfer.mkdir(parents=True)
         (transfer/'proof.json.local-transfer').write_bytes(b'interrupted unpublished copy')
         self.assertEqual(executor.rpc('/v1/complete',payload),dict(ok=True,duplicate=False))
+        events = map(json.loads, (self.run/'PROGRESS.jsonl').read_text().splitlines())
+        completion, = [event for event in events if event.get('event') == 'TRANSFER_COMPLETE']
+        timings = completion['ledger_breakdown']
+        self.assertEqual(completion['lock_wait_seconds'], timings['controller_lock_wait'])
+        self.assertEqual(set(timings), {'controller_lock_wait', 'controller_lock_held', 'sqlite_connection',
+                                        'sqlite_begin', 'sqlite_transaction', 'sqlite_commit'})
+        self.assertLessEqual(sum(timings.values()), completion['ledger_seconds'])
         self.assertFalse((transfer/'proof.json.local-transfer').exists())
         self.assertEqual(executor.rpc('/v1/complete',payload),dict(ok=True,duplicate=True))
         row=executor.store.row(task.job.name)

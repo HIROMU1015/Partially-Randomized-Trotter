@@ -8550,6 +8550,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         validation_key = owner._transfer_validation_key(proposal, row['request'])
             verified = time.monotonic()
             with self.state.cv:
+                lock_acquired = time.monotonic()
                 task = self.state.tasks.get(job)
                 if rejection is not None:
                     current = self.store.row(job_id)
@@ -8557,6 +8558,9 @@ class DistributedExecutor(ConcurrentExecutor):
                             current['host_id'], current['attempt_id'], current['request_sha256']):
                         raise ValueError('Execution owner changed during result verification')
                     self._hold_result_transfer(current, task, rejection)
+            lock_released = time.monotonic()
+            ledger_timings = dict(controller_lock_wait=lock_acquired-verified,
+                                  controller_lock_held=lock_released-lock_acquired)
             # complete_hashed checks owner, request and duplicate digest in the
             # write transaction. The per-attempt lock spans staging to publication.
             diagnostic = outcome.get('failure_diagnostic') if preparation else None
@@ -8568,7 +8572,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     retry_options['preparation_retry_reason']=reason
             accepted, duplicate = self.store.complete_hashed(
                 host, job_id, attempt, row['request_sha256'], completion_sha, outcome_status=outcome['status'],
-                failure_phase=failure_phase,**retry_options)
+                failure_phase=failure_phase,timings=ledger_timings,**retry_options)
             committed = time.monotonic()
             # Staging is durable and the attempt lock still owns this publication.
             # An unrelated poll or completion need not wait for file copies.
@@ -8615,8 +8619,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 view.log(event='TRANSFER_COMPLETE', job=job_id, host_id=host,
                     attempt_id=attempt, stage=preparation['stage'] if preparation else 'q3',
                     transfer_seconds=time.monotonic()-started, validation_seconds=verified-started,
-                    lock_wait_seconds=committed-verified, ledger_seconds=committed-verified,
-                    publication_seconds=published-committed, post_publication_seconds=time.monotonic()-published,
+                    lock_wait_seconds=lock_acquired-verified, ledger_seconds=committed-verified,
+                    ledger_breakdown=ledger_timings, publication_seconds=published-committed,
+                    post_publication_seconds=time.monotonic()-published,
                     transfer_bytes=transfer_bytes,
                     worker_transfer_seconds=value.get('transfer_seconds'))
             return dict(ok=True, duplicate=duplicate)

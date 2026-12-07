@@ -139,6 +139,7 @@ class WorkerTests(unittest.TestCase):
                          supervisor_pid=77, clock_id=W.stamp()['clock_id'])
             worker = object.__new__(W.Worker)
             worker.profile = {}
+            worker.stop = W.threading.Event()
             W.exclusive(attempt/W.PBSAttempt.OWNER, owner)
             W.exclusive(attempt/W.AuditPilot.Q3_READY, owner)
             with (patch.object(W.AuditPilot,'unified_binding',return_value=dict(
@@ -150,6 +151,10 @@ class WorkerTests(unittest.TestCase):
                 worker._permit_q3_execute(attempt,identity)
                 self.assertFalse((attempt/W.AuditPilot.Q3_PERMIT).exists())
                 worker.outside_current_run.clear()
+                worker.stop.set()
+                worker._permit_q3_execute(attempt,identity)
+                self.assertFalse((attempt/W.AuditPilot.Q3_PERMIT).exists())
+                worker.stop.clear()
                 worker._permit_q3_execute(attempt,identity)
             self.assertEqual(W.read(attempt/W.AuditPilot.Q3_PERMIT),owner)
             (attempt/W.AuditPilot.Q3_READY).unlink()
@@ -674,6 +679,7 @@ class WorkerTests(unittest.TestCase):
                  patch.object(W.Resources, 'owned_tree_sample', return_value=rss) as sample, \
                  patch.object(worker, '_post', return_value={'eligibility_challenges': [next_job]}) as poll:
                 worker._poll_assignments(True)
+                worker._native_poll_request[0].result(timeout=2)
                 self.assertFalse(pss.done())
                 sample.assert_called_once_with(123)
                 self.assertEqual(poll.call_args.args[1]['host_fingerprints'], {'next': proof})
@@ -688,6 +694,59 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(observation['peak_pss_bytes'], gib)
                 self.assertIsNone(observation['current_pss_bytes'])
                 self.assertEqual(observation['pss_last_attempt']['monotonic'], sampled_at['monotonic'])
+
+    def test_live_q3_permit_can_be_issued_during_one_pending_assignment_poll(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'PBS_JOBID': 'fixture.pbs', 'RPE_PBS_Q3_ALLOCATION_DIR': '/synthetic-allocation',
+                'RPE_PBS_INDEPENDENT_PREPARATION': '1'}):
+            gib = 1024**3
+            profile, assignment = fixture(directory)
+            profile.update(host_id='local', pbs_live_headroom_scheduling=True,
+                           slot_policy=dict(mode='auto', initial_slots=2,
+                                            resource_limits=dict(cpu_count=8, memory_bytes=64*gib)))
+            worker = W.Worker(profile, 'http://127.0.0.1:1')
+            self.addCleanup(worker.close)
+            worker._open_native_lanes()
+            attempt = worker.work/assignment['job_id']/assignment['attempt_id']
+            attempt.mkdir(parents=True)
+            worker.records[attempt] = assignment
+            W.atomic(attempt/'WORKER_PROFILE.json', dict(profile, **{W.AuditPilot.PHASED_Q3: True}))
+            W.save_state(attempt, 'STARTING')
+            owner = {key: assignment[key] for key in W.PBSAttempt.IDENTITY}
+            owner.update(allocation_dir='/synthetic-allocation', pbs_job_id='fixture.pbs',
+                         supervisor_pid=123, clock_id=W.stamp()['clock_id'])
+            W.exclusive(attempt/W.PBSAttempt.OWNER, owner)
+            worker.resource_snapshot = lambda: dict(clock=W.stamp(), allocation_bounds_complete=True,
+                allowed_cpu_count=8, machine_cpu_count=8, allowed_memory_bytes=64*gib,
+                machine_mem_total_bytes=64*gib, machine_mem_available_bytes=32*gib)
+            waiting, unblock = W.threading.Event(), W.threading.Event()
+
+            def controller(endpoint, payload):
+                self.assertEqual(endpoint, '/v1/poll')
+                self.assertEqual(payload['slots'], 0)
+                waiting.set()
+                if not unblock.wait(5):
+                    raise AssertionError('test did not release controller')
+                return dict(stop=True)
+
+            with patch.object(worker, '_post', side_effect=controller) as post, \
+                 patch.object(W, 'process_alive', return_value=True):
+                try:
+                    worker._poll_assignments(True)
+                    self.assertTrue(waiting.wait(2))
+                    request = worker._native_poll_request[0]
+                    W.exclusive(attempt/W.AuditPilot.Q3_READY, owner)
+                    worker._poll_assignments(True)
+                    self.assertEqual(W.read(attempt/W.AuditPilot.Q3_PERMIT), owner)
+                    self.assertFalse(request.done())
+                    post.assert_called_once()
+                finally:
+                    unblock.set()
+                request.result(timeout=2)
+                worker._poll_assignments(True)
+                self.assertTrue(worker.stop.is_set())
+                self.assertIsNone(worker._native_poll_request)
+                post.assert_called_once()
 
     def test_only_an_owned_released_external_exit_qualifies_for_a_new_mixed_trial(self):
         with tempfile.TemporaryDirectory() as directory:

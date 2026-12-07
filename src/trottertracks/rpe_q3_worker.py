@@ -1348,7 +1348,7 @@ class Worker:
             pending[attempt] = (pid, self._native_pss_sampling.submit(self._sample_owned_pss, attempt, pid))
         return previous
 
-    def _resource_offer(self):
+    def _resource_offer(self, *, pending_poll=None):
         if (self.profile.get('slot_policy') or {}).get('mode') != 'auto':
             jobs = []
             for path in self.records:
@@ -1556,7 +1556,7 @@ class Worker:
                 machine_cpus = resources.get('machine_cpu_count') or resources.get('allowed_cpu_count') or 0
                 resources['observed_live_cpu_cores'] = cpu_percent/100*machine_cpus
             permits = AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
-                                              state.get('task_resource_peaks', {}))
+                                              state.get('task_resource_peaks', {}), pending_poll=pending_poll)
             for attempt_id in permits:
                 self._permit_q3_execute(*ready_to_execute[attempt_id])
             if phased_q3:
@@ -1596,7 +1596,11 @@ class Worker:
         return report
 
     def _permit_q3_execute(self, attempt, assignment):
-        if (attempt in getattr(self, 'unowned_attempts', ())
+        part = PBSAttempt.controller_rollover_part()
+        if (self.stop.is_set()
+                or (part is not None and ((part/'STOP_REQUESTED.json').exists()
+                                         or (part.parent.parent/'STOP_REQUESTED.json').exists()))
+                or attempt in getattr(self, 'unowned_attempts', ())
                 or attempt in getattr(self, 'outside_current_run', ())):
             return
         binding = AuditPilot.unified_binding(self.profile)
@@ -2256,11 +2260,20 @@ class Worker:
         return payload
 
     def _poll_assignments(self, acquire):
+        pending = getattr(self, '_native_poll_request', None)
+        if pending is not None:
+            request, payload, timing, short_offer = pending
+            if request.done():
+                self._native_poll_request = pending = None
+                try:
+                    self._finish_assignment_poll(*request.result(), payload, timing, short_offer)
+                except (OSError, ValueError, urllib.error.URLError) as error:
+                    event(self.profile, 'POLL_OFFLINE', reason=str(error))
         started = time.monotonic()
-        report = self._resource_offer()
+        report = self._resource_offer(pending_poll=pending[1]) if pending is not None else self._resource_offer()
         offered_at = time.monotonic()
         active = report['occupied']
-        if acquire and not self.stop.is_set():
+        if pending is None and acquire and not self.stop.is_set():
             cached = self._cached_prefixes()
             try:
                 storage_accepting = report.get('storage', {}).get('accepting_new_jobs', True)
@@ -2306,46 +2319,60 @@ class Worker:
                         report['pbs_live_headroom'].update(jobs=[], wait='LIVE_SAMPLE_EXPIRED')
                     payload.update(slots=0, capacity=active)
                     self.slots = active
-                response = self._post('/v1/poll', payload)
-                replied_at = time.monotonic()
-                self._capacity_feedback(response)
-                self.eligibility_challenges = response.get('eligibility_challenges', [])
-                if not self.inline_readiness_retry:
-                    self._readiness_delivered(response)
-                elif (storage_accepting and not response.get('assignments') and self.eligibility_challenges
-                      and (not short_offer or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
-                    payload.update(self._poll_readiness(report, storage_accepting))
-                    response = self._post('/v1/poll', payload)
-                    self._capacity_feedback(response)
-                    self.eligibility_challenges = response.get('eligibility_challenges', self.eligibility_challenges)
-                assignments = response.get('assignments', [])
-                new_assignments = [a for a in assignments if
-                    self.work / safe_id(a['job_id']) / safe_id(a['attempt_id']) not in self.records]
-                if len(new_assignments) > report['slots']:
-                    raise ValueError('Controller overfilled announced slots')
-                for assignment in assignments:
-                    self._receive_assignment(assignment)
-                if new_assignments and report.get('pbs_overlap_pilot'):
-                    event(self.profile, 'PBS_MEMORY_OVERLAP_ASSIGN', jobs=[
-                        {key: a[key] for key in PBSAttempt.IDENTITY} for a in new_assignments],
-                        offer=report['pbs_overlap_pilot'])
-                if response.get('stop'):
-                    self.stop.set()
-                elif storage_accepting and not self.inline_readiness_retry:
-                    prefetch_offer = report
-                    if ('readiness_headroom_limit' in report
-                            and time.monotonic()-offered_at > Resources.PSS_SAMPLE_MAX_AGE):
-                        prefetch_offer = dict(report, readiness_headroom_limit=1)
-                    self._prefetch_delivered_readiness(response, prefetch_offer, failed=payload.get('readiness_errors', ()))
-                elapsed = time.monotonic()-started
-                if elapsed >= 2:
-                    event(self.profile, 'NATIVE_POLL_TIMING', seconds=elapsed,
-                        offer_seconds=offered_at-started, metadata_seconds=checked_at-offered_at,
-                        rpc_seconds=replied_at-checked_at, acquisition_seconds=time.monotonic()-replied_at,
-                        assignments=len(new_assignments), terminal_attempts=len(self._terminal_resources))
+                timing = (started, offered_at, checked_at)
+                lane = getattr(self, '_native_assignment_poll', None)
+                if lane is not None:
+                    request = lane.submit(self._request_assignments, payload)
+                    self._native_poll_request = (request, payload, timing, short_offer)
+                else:
+                    self._finish_assignment_poll(*self._request_assignments(payload), payload, timing, short_offer)
             except (OSError, ValueError, urllib.error.URLError) as error:
                 event(self.profile, 'POLL_OFFLINE', reason=str(error))
         return active
+
+    def _request_assignments(self, payload):
+        response = self._post('/v1/poll', payload)
+        return response, time.monotonic()
+
+    def _finish_assignment_poll(self, response, replied_at, payload, timing, short_offer):
+        started, offered_at, checked_at = timing
+        report = payload['resource_report']
+        storage_accepting = payload['accepting_new_jobs']
+        self._capacity_feedback(response)
+        self.eligibility_challenges = response.get('eligibility_challenges', [])
+        if not self.inline_readiness_retry:
+            self._readiness_delivered(response)
+        elif (storage_accepting and not response.get('assignments') and self.eligibility_challenges
+              and (not short_offer or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
+            payload.update(self._poll_readiness(report, storage_accepting))
+            response = self._post('/v1/poll', payload)
+            self._capacity_feedback(response)
+            self.eligibility_challenges = response.get('eligibility_challenges', self.eligibility_challenges)
+        assignments = response.get('assignments', [])
+        new_assignments = [a for a in assignments if
+            self.work / safe_id(a['job_id']) / safe_id(a['attempt_id']) not in self.records]
+        if len(new_assignments) > report['slots']:
+            raise ValueError('Controller overfilled announced slots')
+        for assignment in assignments:
+            self._receive_assignment(assignment)
+        if new_assignments and report.get('pbs_overlap_pilot'):
+            event(self.profile, 'PBS_MEMORY_OVERLAP_ASSIGN', jobs=[
+                {key: a[key] for key in PBSAttempt.IDENTITY} for a in new_assignments],
+                offer=report['pbs_overlap_pilot'])
+        if response.get('stop'):
+            self.stop.set()
+        elif storage_accepting and not self.inline_readiness_retry:
+            prefetch_offer = report
+            if ('readiness_headroom_limit' in report
+                    and time.monotonic()-offered_at > Resources.PSS_SAMPLE_MAX_AGE):
+                prefetch_offer = dict(report, readiness_headroom_limit=1)
+            self._prefetch_delivered_readiness(response, prefetch_offer, failed=payload.get('readiness_errors', ()))
+        elapsed = time.monotonic()-started
+        if elapsed >= 2:
+            event(self.profile, 'NATIVE_POLL_TIMING', seconds=elapsed,
+                offer_seconds=offered_at-started, metadata_seconds=checked_at-offered_at,
+                rpc_seconds=replied_at-checked_at, acquisition_seconds=time.monotonic()-replied_at,
+                assignments=len(new_assignments), terminal_attempts=len(self._terminal_resources))
 
     def tick(self, acquire=True):
         self._reap_supervisors()
@@ -2461,10 +2488,12 @@ class Worker:
             self._native_publication_lock = threading.Lock()
             self._native_publications = {}
             self._native_publishing = False
-        if ((self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True
-                and AuditPilot.unified_binding(self.profile) is not None):
-            self._native_pss_sampling = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-pss')
-            self._native_pss_samples = {}
+        if AuditPilot.unified_binding(self.profile) is not None:
+            # Keep node measurements and permits moving while one durable claim is in flight.
+            self._native_assignment_poll = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-assignment')
+            if (self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True:
+                self._native_pss_sampling = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-pss')
+                self._native_pss_samples = {}
         if self.profile.get('parallel_hchain_readiness') is True:
             from .rpe_readiness_io import ReadinessObservationCache
 
@@ -2562,7 +2591,7 @@ class Worker:
             background.close()
             self._background_storage = None
         for name in ('_native_prefetch', '_native_pss_sampling', '_native_readiness', '_native_publication_lane',
-                     '_native_launch', '_native_collection'):
+                     '_native_assignment_poll', '_native_launch', '_native_collection'):
             pool = getattr(self, name, None)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)

@@ -2300,7 +2300,7 @@ def _packed_objects(directory):
 
 
 def _abandoned_pack_candidates(directory):
-    cutoff = time.time() - GIT_TEMP_PACK_MIN_AGE
+    clock = None
     for path in directory.glob('tmp_pack_*'):
         if not re.fullmatch(r'tmp_pack_[A-Za-z0-9]+', path.name):
             continue
@@ -2308,8 +2308,13 @@ def _abandoned_pack_candidates(directory):
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and info.st_uid == os.getuid() and info.st_mtime < cutoff):
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()):
+            continue
+        if clock is None:
+            clock = filesystem_clock(directory)
+            if clock is None:
+                return
+        if info.st_dev == clock[0] and clock[1] - info.st_mtime_ns > GIT_TEMP_PACK_MIN_AGE * 10**9:
             yield path, info
 
 

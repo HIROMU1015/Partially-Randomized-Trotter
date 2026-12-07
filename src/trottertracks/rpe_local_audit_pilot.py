@@ -275,7 +275,7 @@ class LiveSelectionBudget:
             self.launches -= 1
 
 
-def unified_offer(profile, report, jobs, resources, history, peaks):
+def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_poll=None):
     """Replace the reservation offer with a single measured admission decision."""
     occupied = [job for job in jobs if job['state'] in Resources.OCCUPIED]
     count = len(occupied)
@@ -329,6 +329,16 @@ def unified_offer(profile, report, jobs, resources, history, peaks):
     # an existing dry-check converts one owner and does not add to the total.
     admission_budget = max(0, memory_window-len(starting)-len(preflight))
     preflight_budget = max(0, report.get('readiness_headroom_limit', cpus)-len(preflight))
+    if pending_poll and pending_poll['slots']:
+        # The controller may still claim up to the launch/CPU budget it saw.
+        # Reserve it until its reply is reconciled into the local owner list.
+        pending_offer = pending_poll['resource_report'].get('pbs_live_headroom') or {}
+        pending_budget = LiveSelectionBudget.from_offer(pending_offer)
+        if pending_budget is None:
+            budget = 0
+        else:
+            budget = max(0, budget-min(pending_budget.launches, pending_poll['slots']))
+            remaining_cpu -= pending_budget.cpu
     permits = []
     reason = 'LIVE_HEADROOM_READY'
     if len(history) < 2 or not memory_window:

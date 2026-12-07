@@ -277,14 +277,14 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     active = [dict(state='RUNNING', dp_workers=2, launch_observed=True, recent_live_launch=True)]*3
     peaks = {r['class']:dict(peak_rss_bytes=300*Pilot.GIB, dp_workers=r['cpu']) for r in candidates}
     def offer(free, *, jobs=active, used=6, raw_slots=0, observed_free=None, samples=peaks,
-              accepting=True, demand=candidates):
+              accepting=True, demand=candidates, pending=None):
         report = dict(capacity=len(jobs), occupied=len(jobs), slots=raw_slots,
                       limits=dict(memory_slots=len(jobs)), storage=dict(accepting_new_jobs=accepting),
                       feedback=dict(live_headroom_ready=demand))
         previous = free if observed_free is None else observed_free
         report['permits'] = Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=20,
             observed_live_cpu_cores=used, machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
-            clock=dict(monotonic=20, epoch=200)), deque([(19,previous*Pilot.GIB)]), samples)
+            clock=dict(monotonic=20, epoch=200)), deque([(19,previous*Pilot.GIB)]), samples, pending_poll=pending)
         return report
     report = offer(120)
     assert report['pbs_live_headroom']['jobs'] == ['short', 'retry', 'heavy']
@@ -331,6 +331,13 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert budget.launches == 0 and budget.cpu == 2
     assert budget.fit(candidates[1]['class'], 2, phased=False) is None
     assert budget.fit(next_q3['class'], 8, phased=True) == 1
+
+    # The old offer could still claim the last launch. Waiting on its reply
+    # must not give the same launch budget to the ready Q3 owner.
+    pending = dict(slots=1, resource_report=dict(pbs_live_headroom={Pilot.LIVE_SELECTION_BUDGET:
+        dict(cpu=2, launches=1, preflights=0, admissions=1, measured_cpu={})}))
+    assert offer(120, jobs=[starting]*2+[prepared], pending=pending)['permits'] == []
+    assert offer(120, jobs=[starting]+[prepared], pending=pending)['permits'] == ['prepared']
     granted = dict(prepared, **{Pilot.PHASED_Q3: 'permitted'})
     assert offer(120, jobs=[starting]*2+[granted], demand=())['permits'] == []
     assert offer(120, jobs=[prepared], accepting=False, demand=())['permits'] == []

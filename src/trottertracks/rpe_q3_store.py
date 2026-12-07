@@ -1545,9 +1545,9 @@ class JobStore:
         return self.complete_hashed(host_id, job_id, attempt_id, request_sha256, digest(files))
 
     def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None,
-                        failure_phase=None, preparation_retry_reason=None):
+                        failure_phase=None, preparation_retry_reason=None, timings=None):
         """Commit a receipt whose bytes the controller already validated and hashed."""
-        with self._connection(write=True) as db:
+        with self._connection(write=True, claim_timings=timings) as db:
             old = self._owned(db, host_id, job_id, attempt_id)
             if old['request_sha256'] != request_sha256:
                 raise ValueError('Completion request hash mismatch')
