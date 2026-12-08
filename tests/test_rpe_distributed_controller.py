@@ -825,6 +825,9 @@ class ControllerFailures(unittest.TestCase):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
         task = self.enqueue(ex, 'stalled-snapshot')
+        prepared = ex.submit_preparation(dict(method='PR_PAULI', route=dict(kind='preparation'),
+            preparation=dict(stage='compile', artificial=True, command=['ARTIFICIAL_ONLY'], outputs=['receipt.json'])),
+            budget=2, approved=True)
         started, release = threading.Event(), threading.Event()
         snapshot = ex._ready_queue_snapshot
 
@@ -852,8 +855,34 @@ class ControllerFailures(unittest.TestCase):
             finally:
                 release.set()
             ex.native_dispatch_snapshot.result(timeout=3)
-        assignment, = ex.rpc('/v1/poll', offer)['assignments']
+            assert ex.store.row(prepared)['state'] == 'QUEUED'
+            assignment, = ex.rpc('/v1/poll', offer)['assignments']
+            assert pending.call_count == 1  # Reuse the read that outlasted the first offer.
         assert assignment['job_id'] == task.job.name
+
+    def test_cached_native_offer_uses_current_queue_membership_through_claim(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        first = self.enqueue(ex, 'originally-in-native-snapshot')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        snapshot, _, _, _ = ex._native_offer_snapshot((), time.monotonic()+3)
+        assert [task.job.name for task in snapshot[0]] == [first.job.name]
+        load_owner_inputs = ex.store.allocation_owner_inputs
+
+        def register_during_planning(owners):
+            self.enqueue(ex, 'queued-after-native-snapshot')
+            return load_owner_inputs(owners)
+
+        with patch.object(ex.store, 'allocation_owner_inputs', side_effect=register_during_planning):
+            reply = ex.rpc('/v1/poll', offer)
+        assert reply.get('dispatch_deferred') == 'QUEUE_SNAPSHOT_CHANGED'
+        assert not reply['assignments']
+        assert ex.store.row(first.job.name)['attempt_id'] is None
+        with patch.object(ex, '_ready_queue_snapshot', wraps=ex._ready_queue_snapshot) as read:
+            assignment, = ex.rpc('/v1/poll', offer)['assignments']
+            assert read.call_count == 1
+        assert assignment['job_id'] == first.job.name
 
     def test_native_offer_returns_its_committed_owner_after_the_deadline(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])

@@ -6,6 +6,7 @@ expires an assignment; recovery must reconcile the same host and attempt.
 This stores execution state, not evidence of user permission.
 """
 from contextlib import closing, contextmanager, nullcontext
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -500,11 +501,20 @@ class JobStore:
         self._remember_owned_rows(revision, rows)
         return [dict(row) for row in rows]
 
-    def _remember_owned_rows(self, revision, rows):
+    def _remember_owned_rows(self, revision, rows, *, claimed=()):
         # An earlier read may finish after a later claim has committed.
+        new_inputs = {}
+        for row in claimed:
+            profiles = (row['eligibility'] or {}).get('execution_profiles') or {}
+            new_inputs[self.allocation_owner_key(row)] = deepcopy(dict(
+                request=row['request'], eligibility=dict(execution_profiles=profiles)))
         with self._owned_lock:
             if self._owned_snapshot is None or revision>=self._owned_snapshot[0]:
                 self._owned_snapshot=(revision,tuple(rows))
+            current = {self.allocation_owner_key(row) for row in self._owned_snapshot[1]}
+            self._allocation_owner_inputs = {key:value for key,value in self._allocation_owner_inputs.items()
+                                             if key in current}
+            self._allocation_owner_inputs.update((key,value) for key,value in new_inputs.items() if key in current)
 
     def cached_owned_rows(self):
         """Return the last observed owners for advisory planning only."""
@@ -562,7 +572,12 @@ class JobStore:
         # attempt. Its current state, reservation detail and charge always
         # come from the fresh compact owner snapshot, never from this cache.
         with self._owned_lock:
-            self._allocation_owner_inputs = result
+            current = self._owned_snapshot
+            if current is None:
+                self._allocation_owner_inputs = result
+            else:
+                active = {self.allocation_owner_key(row) for row in current[1]}
+                self._allocation_owner_inputs.update((key,value) for key,value in result.items() if key in active)
         return result
 
     def queue_rows_delta(self, job_ids, revision, known):
@@ -1489,7 +1504,7 @@ class JobStore:
             if current_owners is not None:
                 revision = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
         if current_owners is not None:
-            self._remember_owned_rows(revision, (*current_owners, *new_owners))
+            self._remember_owned_rows(revision, (*current_owners, *new_owners), claimed=selected)
         return selected
 
     def _owned(self,db, host_id, job_id, attempt_id):

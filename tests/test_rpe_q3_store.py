@@ -369,6 +369,28 @@ def test_claim_rechecks_owners_and_refreshes_the_advisory_snapshot(tmp_path):
     assert {row['attempt_id'] for row in store.cached_owned_rows()} == {running['attempt_id'], new['attempt_id']}
 
 
+def test_committed_claim_populates_exact_owner_inputs_without_another_read(tmp_path, monkeypatch):
+    from trottertracks.rpe_q3_store import JobStore
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    request = {'route': {'kind': 'artificial'}, 'N_X': [1, 2]}
+    assert store.reserve('PR', 'job', request, 2, True)
+    row, = store.claim('local', 1, expected_owners=store.owned_rows())
+    owner, = store.cached_owned_rows()
+    key = store.allocation_owner_key(owner)
+    assert key == store.allocation_owner_key(row)
+
+    def unexpected_read(*args, **kwargs):
+        raise AssertionError('reloaded the newly committed owner')
+
+    row['request']['N_X'][0] = 3
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store, '_connection', unexpected_read)
+        assert store.allocation_owner_inputs([owner])[key]['request'] == request
+    assert store.complete_hashed('local', 'job', row['attempt_id'], row['request_sha256'], 'complete')
+    assert store.owned_rows() == []
+    assert key not in store._allocation_owner_inputs
+
+
 def test_claim_defers_when_a_standby_owner_starts_consuming_resources(tmp_path):
     store = JobStore(tmp_path/'QUEUE.sqlite3')
     for job in ('standby', 'new'):

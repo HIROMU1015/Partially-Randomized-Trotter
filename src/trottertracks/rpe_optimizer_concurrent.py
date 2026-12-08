@@ -313,6 +313,7 @@ class TaskIndex(dict):
         self.by_status={'QUEUED':{},'RUNNING':{}}
         self.queued_counts=Counter()
         self.queued_supply=Counter()
+        self.queued_revision = 0
 
     def _count_queued(self,task,delta):
         if task.status!='QUEUED':return
@@ -327,21 +328,31 @@ class TaskIndex(dict):
         self.queued_counts[('demand' if demand else 'speculative',method)]+=delta
 
     def set_demand(self,task,demand):
+        if getattr(task, 'demand', None) == demand:
+            return
         if self.get(task.job) is not task:
             task.demand=demand;return
+        if task.status == 'QUEUED':
+            self.queued_revision += 1
         self._count_queued(task,-1)
         task.demand=demand
         self._count_queued(task,1)
 
     def set_supply_hosts(self,task,hosts):
+        if hasattr(task, 'supply_hosts') and task.supply_hosts == hosts:
+            return
         if self.get(task.job) is not task:
             task.supply_hosts=hosts;return
+        if task.status == 'QUEUED':
+            self.queued_revision += 1
         self._count_queued(task,-1)
         task.supply_hosts=hosts
         self._count_queued(task,1)
 
     def __setitem__(self,key,task):
         old=self.get(key)
+        if task.status == 'QUEUED' or (old is not None and old.status == 'QUEUED'):
+            self.queued_revision += 1
         if old is not None:
             self._count_queued(old,-1)
             self.by_status.get(old.status,{}).pop(key,None)
@@ -350,6 +361,8 @@ class TaskIndex(dict):
         self._count_queued(task,1)
 
     def __delitem__(self,key):
+        if self[key].status == 'QUEUED':
+            self.queued_revision += 1
         self._count_queued(self[key],-1)
         self.by_status.get(self[key].status,{}).pop(key,None)
         super().__delitem__(key)
@@ -365,6 +378,8 @@ class TaskIndex(dict):
     def transition(self,task,status):
         current=self.get(task.job) is task
         if current:
+            if task.status != status and 'QUEUED' in (task.status, status):
+                self.queued_revision += 1
             self._count_queued(task,-1)
             self.by_status.get(task.status,{}).pop(task.job,None)
             if status in self.by_status:self.by_status[status][task.job]=task
@@ -3099,44 +3114,75 @@ class DistributedExecutor(ConcurrentExecutor):
         readiness = dict.fromkeys(rows, True)
         return self._ready_queue(rows=rows, readiness=readiness, tasks=tasks), rows
 
+    def _native_queue_version(self):
+        state = self.state
+        if isinstance(state.tasks, TaskIndex):
+            return (state.tasks.queued_revision, state.clock, self.pbs_held_methods,
+                    getattr(self, 'hchain_preparation_priority', None),
+                    getattr(state, 'q3_incumbent_leverage_evidence', None),
+                    getattr(state, 'width_preparation_progress_priority', False))
+        return None
+
     def _native_offer_snapshot(self, offered, deadline):
-        """Allow the worker to reoffer even if a queue read has stalled."""
+        """Finish a mixed-queue read for the next offer, even after expiry."""
+        condition = self.state.cv
         with self.native_dispatch_snapshot_lock:
             pending = self.native_dispatch_snapshot
             if pending is not None and not pending.done():
-                return None, 'QUEUE_SNAPSHOT_PENDING', None
+                return None, 'QUEUE_SNAPSHOT_PENDING', None, None
             remaining = deadline-time.monotonic()
             if remaining <= 0:
-                return None, 'OFFER_EXPIRED', None
+                return None, 'OFFER_EXPIRED', None, None
+            if pending is not None and pending.exception() is None:
+                snapshot, _, version, finished = pending.result()
+                if (snapshot is not None and version is not None
+                        and time.monotonic()-finished <= self.allocation_config['offer_ttl_seconds']
+                        and condition.acquire(blocking=False)):
+                    try:
+                        if version == self._native_queue_version():
+                            queue, rows = snapshot
+                            return (list(queue), dict(rows)), 'QUEUE_LOCK_BUSY', True, version
+                    finally:
+                        condition.release()
             pending = self.native_dispatch_snapshot = Future()
 
         def read_snapshot():
             try:
                 snapshot = self._prepared_offer_snapshot(offered)
                 prepared_cache = snapshot is not None
+                version = None
                 if snapshot is None and time.monotonic() < deadline:
+                    if condition.acquire(blocking=False):
+                        try:
+                            version = self._native_queue_version()
+                        finally:
+                            condition.release()
                     busy_ms = max(1, int((deadline-time.monotonic())*1000))
                     with self.store.bounded_busy_timeout(busy_ms):
                         snapshot = self._ready_queue_snapshot(defer_if_busy=True)
-                pending.set_result((snapshot, prepared_cache))
+                pending.set_result((snapshot, prepared_cache, version, time.monotonic()))
             except Exception as error:
                 pending.set_exception(error)
 
         threading.Thread(target=read_snapshot, name='rpe-dispatch-snapshot', daemon=True).start()
         try:
-            snapshot, prepared_cache = pending.result(timeout=max(0., deadline-time.monotonic()))
+            snapshot, prepared_cache, version, _ = pending.result(timeout=max(0., deadline-time.monotonic()))
         except TimeoutError:
             if pending.done() and pending.exception() is not None:
                 raise
-            return None, 'OFFER_EXPIRED', None
+            return None, 'OFFER_EXPIRED', None, None
         except sqlite3.OperationalError as error:
             if (getattr(error, 'sqlite_errorcode', 0) or 0) & 255 not in (
                     sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL):
                 raise
-            snapshot, prepared_cache = None, False
+            snapshot, prepared_cache, version = None, False, None
         if time.monotonic() >= deadline:
-            return None, 'OFFER_EXPIRED', None
-        return snapshot, 'QUEUE_LOCK_BUSY', prepared_cache
+            return None, 'OFFER_EXPIRED', None, None
+        if snapshot is not None and version is not None:
+            # Eligibility refresh can replace a row in this poll's working copy.
+            queue, rows = snapshot
+            snapshot = list(queue), dict(rows)
+        return snapshot, 'QUEUE_LOCK_BUSY', prepared_cache, None
 
     def _budget_reserved(self):
         cap = self.state.budgets.get(self.method)
@@ -8190,15 +8236,19 @@ class DistributedExecutor(ConcurrentExecutor):
                                           and value.get('native_preparation_prefetch_active') is True
                                           and pilot_profile.get('parallel_hchain_readiness') is True)
 
+        reused_queue_version = None
+
         def dispatch_snapshot():
+            nonlocal reused_queue_version
             if deadline is None:
                 return self._ready_queue_snapshot(defer_if_busy=retryable_offer), 'QUEUE_LOCK_BUSY'
             # The dedicated prefetch lanes refresh missing proofs without
             # relying on the full list in the ordinary poll reply.
             preferred = offered if live_budget is not None and dedicated_preparation_prefetch else ()
-            snapshot, reason, cache_used = self._native_offer_snapshot(preferred, deadline)
+            snapshot, reason, cache_used, reused_queue_version = self._native_offer_snapshot(preferred, deadline)
             if snapshot is not None:
                 claim_timings['queue_snapshot_ready_cache'] = cache_used
+                claim_timings['queue_snapshot_reused'] = reused_queue_version is not None
                 claim_timings['queue_snapshot_rows'] = len(snapshot[1])
             return snapshot, reason
 
@@ -8712,6 +8762,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 return defer_offer('claim', assignments)
             if expired():
                 return defer_offer('claim', assignments, reason='OFFER_EXPIRED')
+            if reused_queue_version is not None and reused_queue_version != self._native_queue_version():
+                return defer_offer('claim', assignments, reason='QUEUE_SNAPSHOT_CHANGED')
             snapshot_started = time.monotonic()
             stopping = self._user_stop_requested() or s.failure or s.closed or getattr(self,'hchain_priority_pending',False)
             stopping = stopping or (self.pbs_manager and pool is not None
