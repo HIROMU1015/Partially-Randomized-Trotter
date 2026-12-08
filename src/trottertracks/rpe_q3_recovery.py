@@ -161,7 +161,8 @@ def potential_scientific_evidence(directory, *, allow_attempt_stop=False):
             return True
         if any(name == 'STOP' or name.endswith('STOP.json') or name in (
                 'RESULT.json', 'RESULT.json.gz', 'ARTIFICIAL_RESULT.json',
-                'HCHAIN_RESULT.json', 'HCHAIN_RESULT.json.gz', 'FINITE_SUPPORT.json', 'FINITE_SUPPORT.json.gz',
+                'HCHAIN_RESULT.json', 'HCHAIN_RESULT.json.gz', 'HCHAIN_RESULT.json.zst',
+                'FINITE_SUPPORT.json', 'FINITE_SUPPORT.json.gz',
                 'COLLECTED_OUTCOME.json') for name in files):
             return True
     return bool(errors)

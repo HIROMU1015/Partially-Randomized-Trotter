@@ -72,11 +72,45 @@ def write_compressed_proof(path, proof):
             pending.unlink(missing_ok=True)
 
 
+ZSTD_PROOF_LEVEL = 3
+
+
+def write_zstd_proof(path, proof):
+    """Write the exact compact JSON stream as one Zstandard frame, never a raw duplicate.
+
+    The transfer digest covers these stored bytes; the proof is not re-encoded later.
+    """
+    raw = (json.dumps(proof, allow_nan=False, separators=(',', ':')) + '\n').encode()
+    compressed = subprocess.run(['zstd', '-q', '-c', f'-{ZSTD_PROOF_LEVEL}'], input=raw,
+                                stdout=subprocess.PIPE, check=True, timeout=600).stdout
+    if decode_zstd(compressed) != raw:
+        raise ValueError('Compressed H-chain proof does not reproduce its JSON')
+    with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(compressed)
+            stream.flush(); os.fsync(stream.fileno())
+            os.link(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def decode_zstd(data):
+    return subprocess.run(['zstd', '-q', '-d', '-c'], input=data, stdout=subprocess.PIPE,
+                          check=True, timeout=600).stdout
+
+
 def read_proof(path):
     if path.suffix=='.gz':
         with gzip.open(path,'rt',encoding='utf-8') as stream:
             return json.load(stream)
+    if path.suffix=='.zst':
+        return json.loads(decode_zstd(path.read_bytes()))
     return read(path)
+
+
+PROOF_NAMES = {None: 'HCHAIN_RESULT.json', 'GZIP_JSON_V1': 'HCHAIN_RESULT.json.gz',
+               'ZSTD_JSON_V1': 'HCHAIN_RESULT.json.zst'}
 
 
 def check_registered_prices(registry, signal_sha, compiler, method, M):
@@ -779,9 +813,9 @@ def run(request, output, mode, *, route_views=None):
         source.update(q3_evaluation_policy=selected_policy,
                       evaluator=kernel.SCHEMA if kernel else 'RPE_COUNT_DP')
     format=request.get('hchain_proof_storage')
-    if format not in (None,'GZIP_JSON_V1'):
+    if format not in PROOF_NAMES:
         raise ValueError('Unknown H-chain proof storage format')
-    proof_path = output / ("HCHAIN_RESULT.json.gz" if format else "HCHAIN_RESULT.json")
+    proof_path = output / PROOF_NAMES[format]
     outcome_path = output / "OUTCOME.json"
     if mode == "collect":
         if not proof_path.is_file():
@@ -808,6 +842,12 @@ def run(request, output, mode, *, route_views=None):
         from trottertracks.rpe_total_dp_parallel import Accelerator
 
         Accelerator(workers=1)
+        if format == 'ZSTD_JSON_V1':
+            # A host without the zstd tool must fail readiness, not the evaluation.
+            probe = b'{"zstd":"probe"}\n'
+            if decode_zstd(subprocess.run(['zstd', '-q', '-c', f'-{ZSTD_PROOF_LEVEL}'], input=probe,
+                                          stdout=subprocess.PIPE, check=True, timeout=60).stdout) != probe:
+                raise ValueError('The zstd tool does not reproduce an H-chain proof')
         report = dict(status="DRY_CHECK_PASS", request_id=request['request_id'], route=KIND, mode='dry-check',
                       source=source, identity=identity, scientific_evaluation_calls=0)
         if 'q3_evaluation_policy' in source:
@@ -827,7 +867,7 @@ def run(request, output, mode, *, route_views=None):
               else finite_support_result(kernel, name, raw_rows, h, target))
     proof = dict(receipt, result=result)
     if format:
-        write_compressed_proof(proof_path,proof)
+        (write_zstd_proof if format == 'ZSTD_JSON_V1' else write_compressed_proof)(proof_path, proof)
     else:
         write(proof_path, proof, compact=True)
     record = outcome(request, proof)

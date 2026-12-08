@@ -4,6 +4,7 @@ import base64
 import errno
 import hashlib
 import json
+import shutil
 import os
 from pathlib import Path
 import sqlite3
@@ -501,6 +502,30 @@ def test_lossless_compressed_proof_and_collect_match_legacy(tmp_path,monkeypatch
     assert json.loads((tmp_path/'OUTCOME.json').read_text())==q.outcome(request,proof)
     assert not (tmp_path/'HCHAIN_RESULT.json').exists()
     assert q.run(request,tmp_path,'collect')==0
+
+@pytest.mark.skipif(shutil.which('zstd') is None, reason='requires the zstd tool of the compute nodes')
+def test_zstd_proof_holds_the_exact_compact_json_and_collects(tmp_path,monkeypatch):
+    import subprocess
+    import rpe_hchain_q3 as q
+    proof=dict(request_id='fixture',source={'fixed':'source'},identity={'id':'fixed'},
+               result=dict(method='Full PF',status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD',
+                           MSE_lower=0,MSE_upper=0,intermediate=[10**1000]*30))
+    old=tmp_path/'plain.json';compressed=tmp_path/'HCHAIN_RESULT.json.zst'
+    q.write(old,proof,compact=True)
+    q.write_zstd_proof(compressed,proof)
+    raw=subprocess.run(['zstd','-qdc',str(compressed)],stdout=subprocess.PIPE,check=True).stdout
+    assert raw==old.read_bytes() and q.read_proof(compressed)==proof
+    assert compressed.stat().st_size<old.stat().st_size/10
+    with pytest.raises(FileExistsError):
+        q.write_zstd_proof(compressed,proof)
+    monkeypatch.setattr(q,'request_inputs',lambda request:('Full PF',[],[],1,0,proof['source'],proof['identity']))
+    request={'request_id':'fixture','hchain_proof_storage':'ZSTD_JSON_V1'}
+    assert q.run(request,tmp_path,'collect')==0
+    assert json.loads((tmp_path/'OUTCOME.json').read_text())==q.outcome(request,proof)
+    assert not (tmp_path/'HCHAIN_RESULT.json').exists() and not (tmp_path/'HCHAIN_RESULT.json.gz').exists()
+    with pytest.raises(ValueError,match='Unknown H-chain proof storage format'):
+        q.run(dict(request,hchain_proof_storage='ZSTD_JSON_V2'),tmp_path,'collect')
+
 
 def test_existing_queue_is_not_treated_as_new_graph(tmp_path):
     executor,plan,settings,run,prior,name,manifest,old,db=fixture(tmp_path)

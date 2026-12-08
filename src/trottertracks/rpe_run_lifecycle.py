@@ -17,7 +17,9 @@ the record waives the hold. Closing a RUN never changes attempt ownership, the
 ledger, STOP receipts or reservations: maintenance only touches settled items.
 """
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -297,3 +299,91 @@ def remove_empty_job_directories(files):
         except OSError:
             continue
     return removed
+
+
+SUPERSEDED_LOG = 'distributed/SUPERSEDED_PROOFS_REMOVED.jsonl'
+
+
+def _proof_names():
+    from .rpe_q3_retention import RESULTS
+    return frozenset(name + suffix for name in RESULTS for suffix in ('', '.gz', '.zst'))
+
+
+def superseded_proofs(part):
+    """[(job_id, attempt_id, [proof paths])] of worker attempts replaced by another accepted attempt.
+
+    A SUPERSEDED attempt completed on its worker but the controller requeued
+    the job (technical requeue or redispatch), and a later attempt of the job
+    was accepted. Its proof was never transferred: only proofs with a single
+    link, from attempts without a transfer directory, are selected.
+    """
+    from .rpe_pbs_ended_handoff import ledger
+
+    part = Path(part)
+    worker = part/'worker'
+    if not worker.is_dir() or worker.is_symlink() or not (part/'distributed/QUEUE.sqlite3').is_file():
+        return []
+    with ledger(part) as db:
+        accepted = {row['job_id']: row['attempt_id']
+                    for row in db.execute("SELECT job_id, attempt_id FROM jobs WHERE state='ACCEPTED'")}
+    names = _proof_names()
+    selected = []
+    for job in sorted(worker.iterdir()):
+        if not re.fullmatch(r'[a-f0-9]{20}', job.name) or job.name not in accepted or job.is_symlink():
+            continue
+        for attempt in sorted(job.iterdir()):
+            if (not re.fullmatch(r'[a-f0-9]{32}', attempt.name) or attempt.name == accepted[job.name]
+                    or attempt.is_symlink() or not attempt.is_dir()
+                    or (part/'distributed/transfers'/job.name/attempt.name).exists()
+                    or (attempt/'workspace').exists() or (attempt/'workspace').is_symlink()):
+                continue  # Ended-RUN source sharing may still read an attempt with a workspace.
+            try:
+                if _read(attempt/'WORKER_STATE.json').get('state') != 'SUPERSEDED':
+                    continue
+            except (OSError, ValueError, AttributeError):
+                continue
+            proofs = [path for path in sorted(attempt.rglob('*')) if path.name in names
+                      and not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1
+                      and path.resolve().is_relative_to(attempt.resolve())]
+            if proofs:
+                selected.append((job.name, attempt.name, proofs))
+    return selected
+
+
+def remove_superseded_proofs(part, items):
+    """Log each proof (name, size, SHA-256, retirement record) durably, then remove it; returns bytes freed."""
+    part = Path(part)
+    log = part/SUPERSEDED_LOG
+    freed = 0
+    directories = set()
+    with log.open('ab') as stream:
+        for job_id, attempt_id, proofs in items:
+            attempt = part/'worker'/job_id/attempt_id
+            state = _read(attempt/'WORKER_STATE.json')
+            if state.get('state') != 'SUPERSEDED':
+                raise ValueError('Worker attempt is no longer SUPERSEDED: '+str(attempt))
+            for path in proofs:
+                before = path.lstat()
+                with path.open('rb') as source:
+                    sha = hashlib.file_digest(source, 'sha256').hexdigest()
+                after = path.lstat()
+                if (after.st_nlink != 1 or (before.st_ino, before.st_size, before.st_mtime_ns)
+                        != (after.st_ino, after.st_size, after.st_mtime_ns)):
+                    raise ValueError('Superseded proof changed: '+str(path))
+                stream.write((json.dumps(dict(
+                    job_id=job_id, attempt_id=attempt_id, path=path.relative_to(part).as_posix(),
+                    bytes=after.st_size, allocated=after.st_blocks*512, sha256=sha,
+                    retired_attempt=(state.get('detail') or {}).get('retired_attempt'),
+                    removed_epoch=time.time()), separators=(',', ':'), default=str)+'\n').encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+                path.unlink()
+                directories.add(path.parent)
+                freed += after.st_blocks*512
+    for directory in sorted(directories):
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    return freed

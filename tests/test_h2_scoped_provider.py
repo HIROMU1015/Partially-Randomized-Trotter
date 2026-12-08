@@ -307,6 +307,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     assert spec['hchain']['exploratory_cost'] is True and spec['hchain']['matched_pr_price'] is True
     assert spec['hchain']['common_price_registration'] is True
     assert spec['hchain']['parallel_price_axes'] is True
+    assert spec['hchain']['compressed_round_reports'] is True
     transport_settings = spec['executor']['distributed']
     assert transport_settings['hchain_cas_inputs'] is True and transport_settings['hchain_compressed_proof'] is True
     assert 'node_q3_cpu_learning' not in spec['hchain']['pbs_offline_search']
@@ -327,6 +328,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     profile = start_spec['executor']['distributed']['pbs']['workers'][0]['profile']
     _, child = part_documents(partition, pbs_units(partition)[0], profile, tmp_path/'part')
     assert child['executor']['distributed']['local_worker']['q3_cpu_policy']['independent_auto'] is True
+    assert child['hchain']['compressed_round_reports'] is True
 
     assert spec['max_steps_per_method'] is None
     assert preview['applied']['search']['max_steps_per_method'] is None
@@ -338,6 +340,7 @@ def test_h2_fleet_scope_preview_adaptation_and_resume(tmp_path, monkeypatch, hor
     assert unchanged['max_steps_per_method'] == 100000
     assert 'common_price_registration' not in unchanged['hchain']
     assert 'parallel_price_axes' not in unchanged['hchain']
+    assert 'compressed_round_reports' not in unchanged['hchain']
     new_profile = config['hchain_profiles']['H2']
     central.write(template, dict(central.load(template), max_steps_per_method=72))
     problem, spec, _ = central.resolve(new_profile, {'action': 'preview', 'scope': {'system': 'H2'}})

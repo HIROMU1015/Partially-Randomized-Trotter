@@ -47,6 +47,47 @@ def report_sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def write_report_archive(path, value):
+    """Save a final report of a new PBS RUN part directly in its archive form.
+
+    The archive holds the bytes the ordinary compact writer would save
+    (`rpe_local0_search.write(compact=True)`), so `restore_report` and every
+    saved-report reader see the same report. The ordinary name, which holds
+    an earlier intermediate projection, is removed once the archive is
+    durable. Returns False when the archive already holds these bytes.
+    """
+    from .rpe_q3_coordinator import _sync_directory
+
+    path = Path(path)
+    if path.name not in ROUND_REPORTS:
+        raise ValueError('Unexpected PBS report path')
+    packed = archive_path(path)
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')) + '\n'
+    checksum = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.round-report-', delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            with gzip.GzipFile(fileobj=output, filename='', mode='wb', mtime=0, compresslevel=3) as stream:
+                step = 4 * 1024**2
+                for start in range(0, len(text), step):
+                    block = text[start:start + step].encode()
+                    checksum.update(block)
+                    stream.write(block)
+            output.flush()
+            os.fsync(output.fileno())
+            changed = not packed.is_file() or report_sha256(packed) != checksum.hexdigest()
+            if changed:
+                os.replace(temporary, packed)
+        finally:
+            temporary.unlink(missing_ok=True)
+    if path.is_file() and not path.is_symlink():
+        path.unlink()
+        changed = True
+    if changed:
+        _sync_directory(path.parent)
+    return changed
+
+
 def compact_report(path, *, prepare=False, check_compatible=None):
     """Verify the original bytes before retiring the ordinary name."""
     from .rpe_q3_coordinator import _sync_directory

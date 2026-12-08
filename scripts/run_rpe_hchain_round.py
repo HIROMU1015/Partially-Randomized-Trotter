@@ -2023,7 +2023,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             document=intermediate_report(document)
         document['methods'] = {**document['methods'], **held_results}
         saved_document = optimizer.jsonable(document)
-        write(result_path, saved_document, compact=True, only_changed=True)
+        if final and partition is None and settings.get("compressed_round_reports") is True:
+            # New PBS RUNs keep only the archive form of a part's final report.
+            # Intermediate reports stay ordinary JSON so the search is not slowed.
+            from trottertracks.rpe_saved_report import write_report_archive
+            write_report_archive(result_path, saved_document)
+        else:
+            write(result_path, saved_document, compact=True, only_changed=True)
         if partition is None:
             publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
     try:

@@ -56,7 +56,7 @@ from trottertracks import rpe_run_lifecycle as lifecycle
 
 SCHEMA = 'RPE_RUN_LIFECYCLE_V1'
 GUARD = 'STORAGE_RUN_LIFECYCLE.lock'
-STEPS = ('q3-zstd', 'attempt-records-pack', 'pf-workspace-pack', 'reports', 'readiness-pack',
+STEPS = ('q3-zstd', 'superseded-proofs', 'attempt-records-pack', 'pf-workspace-pack', 'reports', 'readiness-pack',
          'publication-checks-pack')
 RECORD_BASES = {'readiness-pack': 'distributed/q3-readiness',
                 'publication-checks-pack': 'distributed/publication_checks'}
@@ -247,7 +247,34 @@ def step_settled_records(relative):
     return step
 
 
-STEP_ACTIONS = {'q3-zstd': step_q3, 'attempt-records-pack': step_file_pack('attempt-records-pack'),
+def step_superseded_proofs(part, entry, context, *, attempts_per_batch=256):
+    """Remove proofs of worker attempts replaced by another accepted attempt (logged first).
+
+    Runs before the attempt records are packed, while each attempt's state is readable.
+    """
+    from compact_rpe_pbs_q3_results import hold
+    from trottertracks.rpe_pbs_delivery_retention import require_ended
+    from trottertracks.rpe_worker_storage import historical_storage_mutation
+
+    totals = Counter(entry.get('totals', {}))
+    selected = lifecycle.superseded_proofs(part)
+    for offset in range(0, len(selected), attempts_per_batch):
+        batch = selected[offset:offset+attempts_per_batch]
+        context.before_batch()
+        with ExitStack() as locks:
+            context.hold(locks)
+            hold(locks, part/'OWNER.lock')
+            require_ended(part)
+            with historical_storage_mutation(part):
+                freed = lifecycle.remove_superseded_proofs(part, batch)
+        totals.update(attempts=len(batch), proofs=sum(len(proofs) for *_, proofs in batch), freed_bytes=freed)
+        entry['totals'] = dict(totals)
+        context.tick()
+    entry['totals'] = dict(totals)
+
+
+STEP_ACTIONS = {'q3-zstd': step_q3, 'superseded-proofs': step_superseded_proofs,
+                'attempt-records-pack': step_file_pack('attempt-records-pack'),
                 'pf-workspace-pack': step_file_pack('pf-workspace-pack'), 'reports': step_reports,
                 'readiness-pack': step_settled_records(RECORD_BASES['readiness-pack']),
                 'publication-checks-pack': step_settled_records(RECORD_BASES['publication-checks-pack'])}

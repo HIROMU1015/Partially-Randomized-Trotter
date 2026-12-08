@@ -162,11 +162,12 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
 
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
-    distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True,
+    distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True, hchain_zstd_proof=True,
                        work_conserving_search=True, pbs_ready_buffer=True, pbs_q3_memory_backfill=True,
                        common_preparation_priority=True, finish_small_scaled_points=True,
                        controller_parallel=True, controller_queue_first=True, live_ready_refill=True,
-                       ready_queue_waves=2, live_readiness_max_workers=8, preparation_time_priority=True)
+                       ready_queue_waves=2, live_readiness_max_workers=8, preparation_time_priority=True,
+                       publication_check_index=True, readiness_record_store=True)
     offline.pop('node_q3_cpu_learning', None)
     pbs = distributed['pbs']
     if not hydrogen_chain(system):
@@ -518,6 +519,8 @@ def resolve(config, requested):
             spec['executor']['wait_for_running_jobs'] = False
             settings['common_price_registration'] = True
             settings['parallel_price_axes'] = True
+            # Each PBS part saves its final report only as the lossless archive.
+            settings['compressed_round_reports'] = True
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])

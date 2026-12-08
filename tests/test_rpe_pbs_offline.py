@@ -1751,6 +1751,20 @@ def test_unstarted_partition_fence_replays_and_worker_cannot_restart_after_conta
     assert not read(remote/'independent-search'/'COVERAGE.json')['parts'][unit['id']].get('termination')
 
 
+def test_local_handoff_child_keeps_the_ordinary_report_format(tmp_path):
+    from trottertracks.rpe_pbs_offline import pbs_units, partition_handoff_record, local_handoff_scope
+    plan=independent_fixture(tmp_path/'central')
+    plan['settings'].update(partition_start_requires_contact=True,partition_handoff=True)
+    plan['round']['executor']['distributed']['local_worker']={'host_id':'local','slots':2}
+    plan['round']['hchain']={'pbs_nodes':2,'compressed_round_reports':True}
+    for part in plan['parts']:
+        part['case_ids']=[part['id']]
+    unit=pbs_units(plan)[0]
+    _,spec=local_handoff_scope(plan,partition_handoff_record(plan,unit))
+    assert spec['hchain']['pbs_nodes']==0 and 'compressed_round_reports' not in spec['hchain']
+    assert plan['round']['hchain']['compressed_round_reports'] is True
+
+
 def test_local_handoff_completion_requires_accepted_local_receipt(tmp_path):
     """Artificial queue and files only; no fixed scientific child is launched."""
     import os
@@ -3093,6 +3107,7 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
         fixed['hchain'] = plan['round']['hchain'] = {'case_ids': ['fixed-case']}
         plan['settings']['node_q3_cpu_learning'] = False
         fixed['executor']['distributed']['hchain_compressed_proof'] = True
+        fixed['executor']['distributed']['hchain_zstd_proof'] = True
         monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
 
     part = tmp_path/'part'
@@ -3156,6 +3171,9 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
     assert read(owned) == original
     assert after['max_new_q3_per_method'] == before['max_new_q3_per_method']
     assert read(next((part/'technical-stop-history').glob('ROUND.before-transport-*.json'))) == before
+    # A pinned or storage-bound adapter keeps its own (gzip) proof format.
+    assert 'hchain_zstd_proof' not in before['executor']['distributed']
+    assert 'hchain_zstd_proof' not in after['executor']['distributed']
 
 
 def test_independent_signal_resume_publishes_current_and_predecessor_adapters(tmp_path, monkeypatch):
