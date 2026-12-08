@@ -1129,7 +1129,11 @@ class Worker:
             if getattr(self,'_resource_host',None):
                 feedback=dict(feedback,resource_host=self._resource_host)
             path=self.capacity_state_dir/'CAPACITY_FEEDBACK.json'
-            if not path.is_file() or read(path)!=feedback:diagnostic_atomic(path,feedback)
+            if getattr(self, '_native_assignment_poll', None) is not None:
+                if feedback != getattr(self, '_native_capacity_feedback', None) and diagnostic_atomic(path, feedback):
+                    self._native_capacity_feedback = feedback
+            elif not path.is_file() or read(path)!=feedback:
+                diagnostic_atomic(path,feedback)
 
     def resource_snapshot(self):
         return Resources.resource_snapshot(self.profile)
@@ -1591,10 +1595,12 @@ class Worker:
         preparation_observations.extend(self._terminal_preparation_observations.values())
         feedback_path = self.capacity_state_dir / 'CAPACITY_FEEDBACK.json'
         state_path = self.capacity_state_dir / 'SLOT_STATE.json'
-        feedback = read(feedback_path) if feedback_path.exists() else {}
+        feedback = getattr(self, '_native_capacity_feedback', None)
+        if feedback is None:
+            feedback = read(feedback_path) if feedback_path.exists() else {}
         if getattr(self,'_resource_host',None) and feedback.get('resource_host')!=self._resource_host:
             feedback={}  # wait for the current controller's actual capacity feedback
-        feedback['mixed_task_class_quotas'] = getattr(self, 'mixed_task_class_quotas', False)
+        feedback = dict(feedback, mixed_task_class_quotas=getattr(self, 'mixed_task_class_quotas', False))
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
         profile = self.profile
@@ -2481,7 +2487,8 @@ class Worker:
         started, offered_at, checked_at = timing
         report = payload['resource_report']
         storage_accepting = payload['accepting_new_jobs']
-        self._capacity_feedback(response)
+        if self.inline_readiness_retry:
+            self._capacity_feedback(response)
         deferred = response.get('dispatch_deferred')
         if not deferred:
             self.eligibility_challenges = response.get('eligibility_challenges', [])
@@ -2500,6 +2507,8 @@ class Worker:
             raise ValueError('Controller overfilled announced slots')
         for assignment in assignments:
             self._receive_assignment(assignment)
+        if not self.inline_readiness_retry:
+            self._capacity_feedback(response)
         if new_assignments and report.get('pbs_overlap_pilot'):
             event(self.profile, 'PBS_MEMORY_OVERLAP_ASSIGN', jobs=[
                 {key: a[key] for key in PBSAttempt.IDENTITY} for a in new_assignments],
@@ -2693,11 +2702,12 @@ class Worker:
                 if response.get('stop'):
                     self.stop.set()
                     return
-                self._native_prefetch_active = True
-                self._native_preparation_prefetch_active = response.get('separate_preparation') is True
-                before = len(self._native_probes)
-                self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
-                self._native_prefetch_checks += len(self._native_probes) - before
+                if not response.get('prefetch_deferred'):
+                    self._native_prefetch_active = True
+                    self._native_preparation_prefetch_active = response.get('separate_preparation') is True
+                    before = len(self._native_probes)
+                    self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
+                    self._native_prefetch_checks += len(self._native_probes) - before
         payload['native_prefetch_active'] = self._native_prefetch_active
         if getattr(self, '_native_preparation_prefetch_active', False):
             payload['native_preparation_prefetch_active'] = True

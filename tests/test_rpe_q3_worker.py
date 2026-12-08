@@ -631,6 +631,11 @@ class WorkerTests(unittest.TestCase):
         offer = {}
         worker._prefetch_before_poll(report, offer)
         assert offer['native_preparation_prefetch_active'] is True
+        worker._native_prefetch_request.set_result({'prefetch_deferred': True, 'eligibility_challenges': []})
+        offer = {'host_fingerprints': {}}
+        worker._prefetch_before_poll(report, offer)
+        assert offer['native_preparation_prefetch_active'] is True
+        assert offer['native_prefetch_active'] is True
         worker._native_prefetch_request.set_exception(OSError('fixture disconnect'))
         offer = {'host_fingerprints': {}}
         worker._prefetch_before_poll(report, offer)
@@ -2427,10 +2432,12 @@ def test_native_deferred_poll_preserves_readiness_and_accepts_an_existing_owner(
 
     worker = object.__new__(W.Worker)
     worker.work, worker.records, worker.profile = tmp_path, {}, {}
-    worker._capacity_feedback = Mock()
+    worker.inline_readiness_retry = False
+    actions = Mock()
+    worker._capacity_feedback = actions.capacity_feedback
     worker._readiness_delivered = Mock()
     worker._prefetch_delivered_readiness = Mock()
-    worker._receive_assignment = Mock()
+    worker._receive_assignment = actions.receive_assignment
     worker._native_q3_dispatch_seconds = 6.
     worker._native_q3_completion_times = []
     worker.eligibility_challenges = [{'job_id': 'previous-hint'}]
@@ -2441,11 +2448,29 @@ def test_native_deferred_poll_preserves_readiness_and_accepts_an_existing_owner(
         worker._finish_assignment_poll(response, 2., dict(resource_report={'slots': 1},
                                                            accepting_new_jobs=True), (1., 1., 1.), True)
     worker._receive_assignment.assert_called_once_with(replay)
+    assert [call[0] for call in actions.mock_calls] == ['receive_assignment', 'capacity_feedback']
     worker._readiness_delivered.assert_not_called()
     worker._prefetch_delivered_readiness.assert_not_called()
     assert worker.eligibility_challenges == [{'job_id': 'previous-hint'}]
     assert worker._native_q3_dispatch_seconds == 6.
     assert log.call_args.args[1] == 'NATIVE_POLL_DEFERRED'
+
+
+def test_native_capacity_feedback_reuses_the_published_copy(tmp_path):
+    from unittest.mock import patch
+
+    worker = object.__new__(W.Worker)
+    worker.work = tmp_path
+    worker.profile = {'slot_policy': {'mode': 'auto'}}
+    worker._resource_host = 'node:session'
+    worker._native_assignment_poll = object()
+    feedback = {'measurement_seconds': 1, 'live_headroom_ready': [{'job': 'compile'}]}
+    with (patch.object(W, 'read', side_effect=AssertionError('reread persisted feedback')),
+          patch.object(W, 'diagnostic_atomic', return_value=True) as publish):
+        worker._capacity_feedback({'capacity_feedback': feedback})
+        worker._capacity_feedback({'capacity_feedback': feedback})
+        publish.assert_called_once_with(tmp_path/'CAPACITY_FEEDBACK.json', dict(feedback, resource_host='node:session'))
+    assert worker._native_capacity_feedback == dict(feedback, resource_host='node:session')
 
 
 def test_native_collect_only_retry_reaches_transfer_without_reexecuting(tmp_path, monkeypatch):

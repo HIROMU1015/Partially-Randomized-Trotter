@@ -532,6 +532,79 @@ class EligibilityQueue(unittest.TestCase):
         self.assertEqual(assignment['job_id'], job)
         self.assertTrue(assignment[pilot.UNIFIED])
 
+    def test_native_mixed_offer_keeps_the_grid_and_delivers_claims_during_full_queue_wait(self):
+        from trottertracks import rpe_local_audit_pilot as pilot, rpe_scaled_shots as shots
+
+        allocation = dict(job_id='job.pbs', allocation_dir='/pbs/a', memory_bytes=350*pilot.GIB)
+        local = dict(host_id='local', prefetch_before_poll=True, slots=3,
+                     parallel_hchain_readiness=True, **{pilot.UNIFIED: True, pilot.PBS_POLICY: allocation})
+        ex = self.executor(max_concurrent=3, independent_local_search=True, execution_hosts=['local'],
+                           local_worker=local, local_result_manifest=True)
+        ex.state.budgets['METHOD'] = 'UNLIMITED'
+        ex.state.width_preparation_progress_priority = True
+        view = ex.for_method('METHOD')
+        low, ready = self.proposal('unproved-low'), self.proposal('newly-verified')
+        for proposal, k in ((low, -10), (ready, -9)):
+            proposal['origin'] = dict(kind=shots.RULE, aliases=[dict(kind='GRID', k=k, divisor=4)])
+        facts = self.policy(ex, [(low, ['local']), (ready, ['local'])])
+        low_job, q3_job = [view._enqueue(proposal, demand=True).job.name for proposal in (low, ready)]
+        compile_job, unproved_compile = [ex.submit_preparation(dict(method='METHOD', route=dict(kind='preparation'),
+            preparation=dict(stage='compile', provider='HCHAIN_SCOPED', artificial=True,
+                             command=['ARTIFICIAL_ONLY'], outputs=[name])), budget=8, approved=True)
+            for name in ('ready.json', 'unproved.json')]
+        compile_proof = dict(request_sha256=ex.store.row(compile_job)['request_sha256'])
+        offer = dict(slots=2, capacity=2, source_sha=self.source, host_id='local', native_prefetch_active=True,
+                     native_preparation_prefetch_active=True, native_readiness_checked_at={},
+                     resource_report=dict(mode='AUTO', separate_task_resources=True, **{pilot.PHASED_Q3: True},
+                         pbs_live_headroom=dict(jobs=[compile_job, 'no-longer-queued'], free_bytes=200*pilot.GIB,
+                             guard_bytes=8*pilot.GIB, **{pilot.LIVE_SELECTION_BUDGET: dict(
+                                 cpu=4, launches=2, preflights=0, admissions=2, preflight_replacements=1,
+                                 measured_cpu={})})))
+
+        def publish(job, proof):
+            ex.rpc('/v1/readiness', dict(host_id='local', source_sha=self.source, observations={
+                job: dict(checked_at=time.monotonic(), request_sha256=proof['request_sha256'], facts=proof)}))
+
+        feedback_started, release_feedback = threading.Event(), threading.Event()
+        calculate_feedback = ex._capacity_feedback
+
+        def slow_feedback(*args, **kwargs):
+            feedback_started.set()
+            self.assertTrue(release_feedback.wait(5))
+            return calculate_feedback(*args, **kwargs)
+
+        with (patch.dict(os.environ, PBS_JOBID='job.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/pbs/a'),
+              patch.object(ex, '_schedule_live_ready_feedback'), patch.object(ex, '_timing_queue'),
+              patch.object(ex, '_declared_task_cpu', return_value=1)):
+            ex.rpc('/v1/poll', dict(offer, slots=0, observe_only=True))
+            publish(compile_job, compile_proof)
+            with (ThreadPoolExecutor(max_workers=1) as publisher,
+                  patch.object(ex, '_capacity_feedback', side_effect=slow_feedback),
+                  patch.object(ex, '_native_offer_snapshot', side_effect=AssertionError('waited for full queue'))):
+                feedback = publisher.submit(ex._refresh_live_ready_feedback, 'local')
+                try:
+                    self.assertTrue(feedback_started.wait(2))
+                    # The unproved low Q3 anchors the grid. Unproved
+                    # compile rows stay in dedicated readiness.
+                    self.assertEqual(set(ex.state.live_ready_dispatch_order), {low_job, q3_job, compile_job})
+                    self.assertNotIn(unproved_compile, ex.state.live_ready_queue_rows[1])
+                    publish(q3_job, facts[q3_job]['local'])
+                    response = ex.rpc('/v1/poll', offer)
+                    self.assertEqual([item['job_id'] for item in response['assignments']], [compile_job, q3_job])
+                    self.assertFalse(feedback.done())
+                    # A lost HTTP response must replay the same committed owners.
+                    replay = ex.rpc('/v1/poll', offer)
+                    self.assertEqual({(item['job_id'], item['attempt_id']) for item in replay['assignments']},
+                                     {(item['job_id'], item['attempt_id']) for item in response['assignments']})
+                finally:
+                    release_feedback.set()
+                feedback.result(timeout=3)
+            self.assertEqual(ex.store.row(low_job)['state'], 'QUEUED')
+            self.assertEqual(ex.store.row(unproved_compile)['state'], 'QUEUED')
+            view._enqueue(self.proposal('new-grid-membership'), demand=True)
+            budget = pilot.LiveSelectionBudget.from_offer(offer['resource_report']['pbs_live_headroom'])
+            self.assertIsNone(ex._published_native_offer_snapshot([low_job], budget, {}))
+
     def test_q3_waits_for_host_admission_and_claims_original_request_once(self):
         ex = self.executor(controller_parallel=True, live_q3_readiness=True,
                            local_worker=dict(host_id='local', slots=0))
