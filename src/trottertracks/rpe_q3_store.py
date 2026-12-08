@@ -75,6 +75,11 @@ class QueueConnectionBusy(sqlite3.OperationalError):
 
 
 _CONNECTION_TIMEOUT_SECONDS = 30
+# Idle handles a PBS controller keeps after concurrent use. Opening a handle
+# loads the schema on the shared filesystem, which takes seconds on busy PBS
+# nodes; live H2 profiles showed over 10 controller threads in the queue at
+# once. The cap only bounds idle file handles, not concurrent transactions.
+_IDLE_CONNECTIONS = 16
 
 
 def _open_queue_connection(path, *, reuse, busy):
@@ -142,7 +147,7 @@ class JobStore:
     def __init__(self, path, *, reuse_connections=False):
         self.path = Path(path)
         self._connection_pid = os.getpid() if reuse_connections else None
-        self._idle_db = None
+        self._idle_dbs = []
         self._idle_lock = threading.Lock()
         self._busy_timeout = threading.local()
         self.split_eligibility=False
@@ -217,8 +222,8 @@ class JobStore:
     def close_connections(self):
         with self._idle_lock:
             self._connection_pid = None
-            db, self._idle_db = self._idle_db, None
-        if db is not None:
+            idle, self._idle_dbs = self._idle_dbs, []
+        for db in idle:
             db.close()
 
     @contextmanager
@@ -234,8 +239,8 @@ class JobStore:
 
     @contextmanager
     def _connection(self, *, write=False, snapshot=False, claim_timings=None):
-        # Keep one idle connection per active PBS controller. Concurrent and
-        # nested transactions always use separate handles and SQLite locking.
+        # An active PBS controller keeps idle connections for reuse. Concurrent
+        # and nested transactions always use separate handles and SQLite locking.
         if claim_timings is not None:
             opened = time.monotonic()
         reuse = self._connection_pid == os.getpid()
@@ -243,7 +248,8 @@ class JobStore:
         db = None
         if reuse:
             with self._idle_lock:
-                db, self._idle_db = self._idle_db, None
+                if self._idle_dbs:
+                    db = self._idle_dbs.pop()
         if db is None:
             db = _open_queue_connection(self.path, reuse=reuse, busy=busy)
         clean = False
@@ -264,8 +270,9 @@ class JobStore:
                     clean = False
             if clean and reuse:
                 with self._idle_lock:
-                    if self._idle_db is None and self._connection_pid == os.getpid():
-                        self._idle_db, db = db, None
+                    if len(self._idle_dbs) < _IDLE_CONNECTIONS and self._connection_pid == os.getpid():
+                        self._idle_dbs.append(db)
+                        db = None
             if db is not None:
                 db.close()
 
