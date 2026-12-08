@@ -1460,12 +1460,23 @@ def rewatch_owned_preparations(store, owner, pending, requests, seen_audits, see
     return added
 
 
-def rewatch_preparation_imports(store, owner, pending, requests, seen_audits, seen_signals):
+def rewatch_preparation_imports(store, owner, pending, requests, seen_audits, seen_signals, *, legacy_h4_run=None):
     """Retain the retry lineage of dynamic batches when an adapter changes."""
-    for job, row in store.rows_for(store.failed_preparation_imports()).items():
+    from trottertracks.rpe_preparation_queue import legacy_h4_price_import_failure
+
+    candidates = store.failed_preparation_imports(legacy_h4_owner=owner if legacy_h4_run is not None else None)
+    for job, row in store.rows_for(candidates).items():
         request = row['request']
         if request['original_contract']['scope_owner'] != owner:
             continue
+        if row['detail'].get('failure_phase') == 'PROVIDER_RETURN':
+            path = legacy_h4_run/'jobs'/row['method']/job/'OUTCOME.json'
+            try:
+                outcome = json.loads(path.read_bytes())
+                if not legacy_h4_price_import_failure(request, outcome):
+                    continue
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
         prep = request['preparation']
         command = prep['command']
         targets = json.loads(command[command.index('--targets') + 1])
@@ -1990,7 +2001,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                        for cid, index in targets}
         seen_adaptive_signals = set()
         rewatch_preparation_imports(executor.store, plan['owner'], pending, requests, seen_audits,
-                                    seen_adaptive_signals)
+                                    seen_adaptive_signals,
+                                    legacy_h4_run=run if plan['binding'].get('system') == 'H4' else None)
         dynamic_ranks = {}
         if adaptive is not None:
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,

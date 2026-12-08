@@ -245,30 +245,10 @@ class JobStore:
         try:
             if busy is not None:
                 db.execute('PRAGMA busy_timeout='+str(int(busy)))
-            if write:
-                if claim_timings is None:
-                    db.execute('BEGIN IMMEDIATE')
-                else:
-                    beginning = time.monotonic()
-                    claim_timings['sqlite_connection'] = beginning - opened
-                    try:
-                        db.execute('BEGIN IMMEDIATE')
-                    finally:
-                        writing = time.monotonic()
-                        claim_timings['sqlite_begin'] = writing - beginning
-            elif snapshot:
-                db.execute('BEGIN')
-            yield db
-            if write or snapshot:
-                if claim_timings is None:
-                    db.commit()
-                else:
-                    committing = time.monotonic()
-                    claim_timings['sqlite_transaction'] = committing - writing
-                    try:
-                        db.commit()
-                    finally:
-                        claim_timings['sqlite_commit'] = time.monotonic() - committing
+            if claim_timings is not None:
+                claim_timings['sqlite_connection'] = time.monotonic() - opened
+            with self._transaction(db, write=write, snapshot=snapshot, claim_timings=claim_timings):
+                yield db
             clean = not db.in_transaction
         finally:
             # Closing an unsuccessful handle rolls back its transaction.
@@ -283,6 +263,41 @@ class JobStore:
                         self._idle_db, db = db, None
             if db is not None:
                 db.close()
+
+    @contextmanager
+    def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None):
+        began = None
+        if write:
+            if claim_timings is None:
+                db.execute('BEGIN IMMEDIATE')
+            else:
+                beginning = time.monotonic()
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                finally:
+                    began = time.monotonic()
+                    claim_timings['sqlite_begin'] = began - beginning
+        elif snapshot:
+            db.execute('BEGIN')
+        yield db
+        if write or snapshot:
+            if began is None:
+                db.commit()
+                return
+            committing = time.monotonic()
+            claim_timings['sqlite_transaction'] = committing - began
+            try:
+                db.commit()
+            finally:
+                claim_timings['sqlite_commit'] = time.monotonic() - committing
+
+    @contextmanager
+    def claim_connection(self, timings):
+        """Prepare the SQLite handle before taking the dispatch condition."""
+        started = time.monotonic()
+        with self._connection() as db:
+            timings['sqlite_connection'] = time.monotonic() - started
+            yield db
 
     @staticmethod
     def _decoded(row):
@@ -1122,13 +1137,18 @@ class JobStore:
                 LIMIT 1
             """, (job_id, attempt_id)).fetchone())
 
-    def failed_preparation_imports(self):
+    def failed_preparation_imports(self, *, legacy_h4_owner=None):
         with self._connection() as db:
             return [row[0] for row in db.execute("""
                 SELECT job_id FROM jobs WHERE method LIKE 'PREPARATION:%' AND state='ACCEPTED'
                   AND json_extract(detail,'$.outcome_status')='PREPARATION_FAILED'
-                  AND json_extract(detail,'$.failure_phase')='HCHAIN_PROVIDER_IMPORT'
-            """)]
+                  AND (json_extract(detail,'$.failure_phase')='HCHAIN_PROVIDER_IMPORT'
+                    OR (? IS NOT NULL AND method IN ('PREPARATION:compile','PREPARATION:audit')
+                        AND json_extract(detail,'$.failure_phase')='PROVIDER_RETURN'
+                        AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'
+                        AND json_extract(request,'$.original_contract.binding.system')='H4'
+                        AND json_extract(request,'$.original_contract.scope_owner')=?))
+            """,(legacy_h4_owner, legacy_h4_owner))]
 
     def events(self):
         with self._connection() as db:
@@ -1374,7 +1394,8 @@ class JobStore:
             return True
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *,
-              assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None):
+              assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None,
+              connection=None):
         if not isinstance(host_id, str) or not host_id:
             raise ValueError('Nonempty host_id required')
         if type(slots) is not int or slots < 0:
@@ -1383,7 +1404,9 @@ class JobStore:
             return []
         current_owners = None
         new_owners = []
-        with self._connection(write=True, claim_timings=timings) as db:
+        transaction = (self._connection(write=True, claim_timings=timings) if connection is None
+                       else self._transaction(connection, write=True, claim_timings=timings))
+        with transaction as db:
             if expected_owners is not None:
                 current_owners = [dict(row) for row in db.execute(_OWNED_ROWS_SQL + ' ORDER BY rowid')]
                 if not self._owner_plan_still_fits(current_owners, expected_owners):

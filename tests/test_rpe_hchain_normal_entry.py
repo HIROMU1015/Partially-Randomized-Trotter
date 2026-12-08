@@ -243,7 +243,7 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     executor = SimpleNamespace(
         _user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
         artifact_cache=ArtifactCache(run/"cas"), source_manifest={"commit":"fixture","files":{}},
-        store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda jobs: {}),
+        store=SimpleNamespace(failed_preparation_imports=lambda **_: [], rows_for=lambda jobs: {}),
         finish=lambda: None)
     provider = SimpleNamespace(
         select_cases=lambda plan, cases: dict(plan, cases=cases), price_models=lambda *args, **kwargs: ({}, []),
@@ -1312,7 +1312,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
     executor = SimpleNamespace(_user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
         supports_nonblocking_prefetch=independent, log=lambda **_: None,
         artifact_cache=ArtifactCache(run/'cas'), source_manifest=dict(commit='fixture', files={}),
-        store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda _: {}),
+        store=SimpleNamespace(failed_preparation_imports=lambda **_: [], rows_for=lambda _: {}),
         configure_preparation_graph=register, submit_preparation=submit,
         ready_preparations=lambda jobs, **_: sorted(jobs)[:1], finish=lambda: None)
     monkeypatch.setattr(hchain, 'publish_preparation', receive)
@@ -2731,7 +2731,7 @@ def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_
     monkeypatch.setattr(hchain,'finish_block',lambda *_a,**_k:None)
     reopened=[];discarded=[]
     executor=SimpleNamespace(_user_stop_requested=lambda:False,state=SimpleNamespace(cv=Condition(),failure=None),
-        store=SimpleNamespace(row=lambda *_:None,failed_preparation_imports=lambda:[],rows_for=lambda *_:{},
+        store=SimpleNamespace(row=lambda *_:None,failed_preparation_imports=lambda **_:[],rows_for=lambda *_:{},
                               registered_q3_configurations=lambda _:set()),
         configure_preparation_graph=lambda *_a,**_k:{'fixed-leaf':'leaf'},
         discard_pending_preparation=lambda job:discarded.append(job),

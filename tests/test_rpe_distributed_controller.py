@@ -4,6 +4,7 @@ No adapter is launched: outcomes stand in for already completed artificial jobs.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 import errno
 from fractions import Fraction
@@ -703,6 +704,76 @@ class ControllerFailures(unittest.TestCase):
             assignment, = ex.rpc('/v1/poll', offer)['assignments']
         self.assertEqual(assignment['job_id'], job.job.name)
         self.assertEqual(ex.store.cached_owned_rows()[0]['attempt_id'], assignment['attempt_id'])
+
+    def test_preparation_prefetch_does_not_hold_a_ready_claim(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'parallel_hchain_readiness': True, 'slots': 3}
+        job = self.enqueue(ex, 'ready-during-preparation-prefetch')
+        challenge = {'job_id': 'prep', 'request': {'route': {'kind': 'preparation'}}}
+        building, release = threading.Event(), threading.Event()
+
+        def select(*args, **kwargs):
+            building.set()
+            if not release.wait(5):
+                raise TimeoutError('Fixture did not release the preparation selector')
+            return [challenge]
+
+        common = dict(host_id='local', source_sha=self.source)
+        offer = dict(common, slots=1, capacity=3, native_prefetch_active=True,
+                     native_preparation_prefetch_active=True, native_readiness_checked_at={},
+                     resource_report={'readiness_headroom_limit': 3})
+        with (patch.object(ex, '_pending_preparation_challenges', side_effect=select) as preparation,
+              patch.object(ex, '_timing_queue'), ThreadPoolExecutor(max_workers=2) as pool):
+            background = pool.submit(ex.rpc, '/v1/prefetch', dict(common, limit=2, q3_limit=0,
+                separate_preparation=True, audit_readiness_refresh={'prep': 'fixed'}, accepting_new_jobs=True))
+            try:
+                self.assertTrue(building.wait(2))
+                response = pool.submit(ex.rpc, '/v1/poll', offer).result(timeout=2)
+                assignment, = response['assignments']
+                self.assertEqual(assignment['job_id'], job.job.name)
+                self.assertFalse(background.done())
+            finally:
+                release.set()
+            result = background.result(timeout=2)
+            self.assertIs(result['separate_preparation'], True)
+            self.assertEqual(result['eligibility_challenges'], [challenge])
+            preparation.assert_called_once_with('local', 2, fingerprints={}, inflight={},
+                                                advisory=False, refresh_due={'prep': 'fixed'})
+            response = ex.rpc('/v1/poll', dict(offer, slots=0, native_preparation_prefetch_active=False))
+            self.assertEqual(response['eligibility_challenges'], [challenge])
+
+    def test_opening_a_claim_connection_leaves_the_queue_available(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        job = self.enqueue(ex, 'slow-connection-before-claim')
+        opening, release = threading.Event(), threading.Event()
+        claim_connection = ex.store.claim_connection
+
+        @contextmanager
+        def slow_connection(timings):
+            opening.set()
+            if not release.wait(5):
+                raise TimeoutError('Fixture did not release the claim connection')
+            with claim_connection(timings) as connection:
+                yield connection
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        with (patch.object(ex.store, 'claim_connection', side_effect=slow_connection),
+              patch.object(ex, '_timing_queue'), ThreadPoolExecutor(max_workers=1) as pool):
+            pending = pool.submit(ex.rpc, '/v1/poll', offer)
+            try:
+                self.assertTrue(opening.wait(2))
+                acquired = ex.state.cv.acquire(timeout=1)
+                self.assertTrue(acquired)
+                try:
+                    self.assertIsNone(ex.store.row(job.job.name)['attempt_id'])
+                finally:
+                    ex.state.cv.release()
+            finally:
+                release.set()
+            assignment, = pending.result(timeout=2)['assignments']
+        self.assertEqual(ex.store.row(job.job.name)['attempt_id'], assignment['attempt_id'])
 
     def test_saturated_independent_q3_refreshes_next_proof_even_with_active_q3(self):
         ex=self.executor()

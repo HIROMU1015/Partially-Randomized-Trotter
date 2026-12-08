@@ -6,7 +6,7 @@ launch; running scientific workers are never cancelled to discard lookahead.
 """
 from collections import Counter, defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 from io import BytesIO
 from copy import copy, deepcopy
@@ -7838,8 +7838,12 @@ class DistributedExecutor(ConcurrentExecutor):
         q3_limit = value.get('q3_limit', limit)
         fingerprints = value.get('host_fingerprints') or {}
         inflight = value.get('readiness_inflight') or {}
+        separate_preparation = (value.get('separate_preparation') is True
+                                and profile.get('parallel_hchain_readiness') is True)
+        refresh_due = value.get('audit_readiness_refresh') or {}
         if (type(limit) is not int or limit < 0 or type(q3_limit) is not int or q3_limit < 0
-                or not isinstance(fingerprints, dict) or not isinstance(inflight, dict)):
+                or not isinstance(fingerprints, dict) or not isinstance(inflight, dict)
+                or not isinstance(refresh_due, dict)):
             raise ValueError('Invalid readiness offer')
 
         def stopping():
@@ -7867,11 +7871,13 @@ class DistributedExecutor(ConcurrentExecutor):
                                                             inflight=inflight, tasks=self.prefetch_tasks)
             self.prefetch_q3_challenges[host] = (time.monotonic(), challenges)
             preparation = self._pending_preparation_challenges(host, limit, fingerprints=fingerprints,
-                                                               inflight=inflight, advisory=True)
+                                                               inflight=inflight, advisory=not separate_preparation,
+                                                               **({'refresh_due': refresh_due} if refresh_due else {}))
             challenges = challenges + preparation
         if stopping():
             return dict(stop=True, eligibility_challenges=[])
-        return dict(stop=False, host_admission=admission, eligibility_challenges=challenges)
+        return dict(stop=False, host_admission=admission, eligibility_challenges=challenges,
+                    **({'separate_preparation': True} if separate_preparation else {}))
 
     def _poll(self, host, value):
         started = checkpoint = time.monotonic()
@@ -7954,6 +7960,9 @@ class DistributedExecutor(ConcurrentExecutor):
                         eligibility_challenges=[], capacity_feedback=getattr(s, 'queue_feedback', {}).get(host))
 
         dedicated_q3_prefetch = native_readiness and value.get('native_prefetch_active') is True
+        dedicated_preparation_prefetch = (dedicated_q3_prefetch
+                                          and value.get('native_preparation_prefetch_active') is True
+                                          and pilot_profile.get('parallel_hchain_readiness') is True)
         if native_readiness:
             self._record_native_readiness({
                 job: dict(request_sha256=facts.get('request_sha256'), facts=facts, checked_at=checked_at[job])
@@ -8026,7 +8035,11 @@ class DistributedExecutor(ConcurrentExecutor):
         if may_probe and not getattr(self,'hchain_priority_pending',False):
             self._refresh_resume_q3_rechecks(host)
         mark("resume_q3_rechecks")
-        if may_probe and self._independent_local_host(host):
+        if dedicated_preparation_prefetch:
+            # The worker already receives these challenges through /v1/prefetch.
+            # Ordinary claims still check the current exact proof independently.
+            pending_challenges = []
+        elif may_probe and self._independent_local_host(host):
             refresh_due = value.get('audit_readiness_refresh') or {}
             pending_challenges = self._pending_preparation_challenges(host, probe_slots, fingerprints=fingerprints,
                 inflight=inflight, **({'refresh_due':refresh_due} if isinstance(refresh_due,dict) and refresh_due else {}))
@@ -8412,7 +8425,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 for task in eligible:
                     wait(task, 'SQLITE_QUEUE_BUSY_WAIT')
                 return reply(assignments=assignments, stop=False, probe_rows=challenges, host_admission=admission)
-        with self._advisory_claim_timeout(host) as claim_status, self._rpc_queue_lock(
+        connection = (self.store.claim_connection(claim_timings)
+                      if self._independent_local_host(host) else nullcontext())
+        with self._advisory_claim_timeout(host) as claim_status, connection as db, self._rpc_queue_lock(
                 '/v1/poll', host, claim_timings=claim_timings, phase='claim',
                 defer_if_busy=retryable_offer) as acquired:
             if not acquired:
@@ -8707,7 +8722,8 @@ class DistributedExecutor(ConcurrentExecutor):
                                           if job not in errors and expected[job][0] == facts['request_sha256']}
                 claimed = self.store.claim(host,len(planned),value.get('cached_prefixes', []),list(planned),
                     host_fingerprints=claim_fingerprints,assignment_details=details,expected=expected,
-                    expected_owners=owner_snapshot,timings=claim_timings)
+                    expected_owners=owner_snapshot,timings=claim_timings,
+                    **({'connection': db} if db is not None else {}))
                 if claim_timings.get('ownership_snapshot_changed'):
                     for task in eligible:
                         if task.status == 'QUEUED':

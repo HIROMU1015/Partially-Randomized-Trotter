@@ -180,7 +180,7 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
     return dict(tasks=tasks)
 
 
-def replacement_adapter(distributed, row, spec, failed_commit):
+def replacement_adapter(distributed, row, spec, failed_commit, *, repair_runner=False):
     """Find updated transport that preserves the fixed provider and evaluator."""
     from trottertracks.rpe_preparation_worker import select_preparation_profile
 
@@ -224,6 +224,8 @@ def replacement_adapter(distributed, row, spec, failed_commit):
         if not manifest or not manifest.get('commit') or manifest['commit'] == failed_commit:
             continue
         files = manifest['files']
+        if repair_runner and files.get(runner) == required.get(runner):
+            continue
         if required.keys() <= files.keys() and all(
                 name == runner or files[name] == sha for name, sha in required.items()):
             return dict(commit=manifest['commit'], files={name: files[name] for name in required})
@@ -265,7 +267,8 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
         if (budget == 0 or not executor.state.approved or executor._user_stop_requested()
                 or any((directory / name).exists() for name in spec['outputs'])):
             return None
-        adapter = replacement_adapter(executor.distributed, row, spec, failure['adapter_commit'])
+        adapter = replacement_adapter(executor.distributed, row, spec, failure['adapter_commit'],
+                                      repair_runner=failure.get('repair_runner', False))
         if adapter is None:
             return dict(status='PREPARATION_RETRY_WAITING_FOR_SOURCE', job_id=job_id,
                         adapter_commit=failure['adapter_commit'], reason=failure['reason'])
@@ -841,6 +844,24 @@ def write_startup_failure(output, plan_bytes, stage, field, *, numerical_startup
         print('Startup diagnostic write failed: '+str(error), file=sys.stderr, flush=True)
 
 
+def load_fixed_h4_price_dependencies(provider, stage):
+    if (stage not in ('compile', 'audit') or provider.__name__ != 'h4_scope_worker'
+            or not hasattr(provider, 'prepare_price_prefixes')):
+        return
+    # Older fixed H4 workers import CircuitPieces before registering their
+    # archived provider. Do the registration before any numerical startup.
+    import importlib
+
+    fixed_scripts = Path(provider.__file__).resolve().parent
+    backend = importlib.import_module('h2_scope_backend')
+    if Path(backend.__file__).resolve() != fixed_scripts/'h2_scope_backend.py':
+        raise ValueError('H4 fingerprint loader is outside the fixed provider view')
+    backend.use_archived_fingerprint()
+    circuits = importlib.import_module('h2_df.h2_df_circuits')
+    if Path(circuits.__file__).resolve() != fixed_scripts/'h2_df_circuits.py':
+        raise ValueError('H4 circuit dependencies are outside the fixed provider view')
+
+
 def main():
     os.environ.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       QISKIT_PARALLEL="FALSE", RAYON_NUM_THREADS="1")
@@ -878,6 +899,7 @@ def main():
         h6_scope_worker = importlib.import_module((plan.get('provider_contract') or {}).get('worker_module','h6_scope_worker'))
         if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
             raise ValueError("H-chain preparation worker is outside the fixed provider view")
+        load_fixed_h4_price_dependencies(h6_scope_worker, args.stage)
         if args.stage == 'signal' and 'signal_backend' in plan:
             engine = transport_module('rpe_hchain_signal')
             engine.declared_signal_backend(plan)
