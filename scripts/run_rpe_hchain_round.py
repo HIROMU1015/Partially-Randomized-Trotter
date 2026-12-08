@@ -1951,6 +1951,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='preparation', reused=reused,
                                       seconds=round(time.monotonic()-reuse_started, 3))), flush=True)
         from trottertracks.rpe_preparation_queue import load_preparation_graph
+        from trottertracks.rpe_q3_store import QueueConnectionBusy
         priorities_started = time.monotonic()
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
                  else task_graph(executor, graph_plan, run, worker, settings, budgets)
@@ -2191,11 +2192,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         refresh = priority_dirty = True
                         signal_order_dirty = bool(input_waits)
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
-                    receipt = publish_preparation(executor, job, run)
+                    try:
+                        receipt = publish_preparation(executor, job, run)
+                        if receipt is not None and receipt['status'] == 'PREPARATION_FAILED':
+                            receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
+                    except QueueConnectionBusy:
+                        # Result and retry publication are idempotent. Leave
+                        # this job pending and let other traffic release SQLite.
+                        executor.log(event='PREPARATION_ADOPTION_QUEUE_BUSY', job=job)
+                        break
                     if receipt is None:
                         continue
-                    if receipt['status'] == 'PREPARATION_FAILED':
-                        receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
                     pending.remove(job)
                     if startup_timing:
                         completed_at = time.monotonic()
