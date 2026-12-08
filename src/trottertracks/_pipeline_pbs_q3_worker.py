@@ -9,7 +9,8 @@ from .rpe_q3_timing import stamp, append as timing_append, read_lines as timing_
 from . import rpe_pbs_attempt_control as PBSAttempt
 from . import rpe_q3_resources as Resources
 from . import rpe_worker_storage as Storage
-from .rpe_host_profiles import select_host_profile as _select_q3_profile, validate_adapter_profile, check_runtime_profile
+from .rpe_host_profiles import (select_host_profile as _select_q3_profile, validate_adapter_profile,
+                                check_runtime_profile, fixed_q3_command)
 from . import rpe_preparation_worker as Preparation
 from .rpe_preparation_artifacts import worker_cache, input_manifest, hchain_q3_hashes, resolve_hchain_q3
 import base64
@@ -316,6 +317,7 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
 
 def _adapter_command(profile, attempt, mode, output):
     saved_assignment = Path(attempt) / 'ASSIGNMENT.json'
+    route_kind = None
     if saved_assignment.is_file():
         assignment = read(saved_assignment)
         profile = select_host_profile(profile, assignment)
@@ -326,6 +328,7 @@ def _adapter_command(profile, attempt, mode, output):
             return [profile['interpreter'], '-B', str(root / 'scripts/run_rpe_preparation_job.py'),
                     '--assignment', str(saved_assignment), '--profile', str(Path(attempt)/'WORKER_PROFILE.json'),
                     '--task-root', str(attempt), '--output', str(output), '--mode', mode]
+        route_kind = assignment['request']['route']['kind']
     adapter = validate_adapter_profile(profile)
     if profile.get('runtime_checks') and check_runtime_profile(profile)['status'] != 'PASS':
         raise ValueError('Fixed execution runtime AST guard did not pass')
@@ -345,6 +348,8 @@ def _adapter_command(profile, attempt, mode, output):
             raise ValueError('Assigned adapter manifest changed')
         if not record.exists():
             atomic(record, adapter)
+    if transport_root := os.environ.get('RPE_PBS_TRANSPORT_ROOT'):
+        return fixed_q3_command(command, mode, adapter, transport_root=Path(transport_root), route_kind=route_kind)
     return command
 
 

@@ -50,17 +50,20 @@ def check_compact_q3_runtime(interpreter, code=COMPACT_Q3_RUNTIME_PROBE):
     return result.stdout
 
 
-def fixed_q3_command(command, mode, adapter, *, transport_root):
-    """Dispatch a manifest-bound Q3 adapter through the active PBS release."""
+def fixed_q3_command(command, mode, adapter, *, transport_root, route_kind=None):
+    """Dispatch a manifest-bound Q3 adapter through the active release."""
     entry_name = 'scripts/run_rpe_optimizer_q3_job.py'
+    scoped = (route_kind == 'hchain_scoped_q3' and adapter
+              and 'scripts/rpe_hchain_q3.py' in adapter['files'])
     if (mode not in ('dry-check', 'execute', 'collect') or not adapter
-            or entry_name not in adapter['files'] or not os.environ.get('PBS_JOBID')):
+            or entry_name not in adapter['files'] or not (scoped or os.environ.get('PBS_JOBID'))):
         return command
     entry = Path(adapter['root']) / entry_name
     operational = Path(transport_root) / entry_name
     if entry == operational or len(command) < 3 or command[2] != str(entry) or not operational.is_file():
         return command
-    return [*command[:2], str(operational), '--fixed-adapter', adapter['commit'], *command[2:]]
+    flags = ['--scoped-roundoff'] if scoped else []
+    return [*command[:2], str(operational), '--fixed-adapter', adapter['commit'], command[2], *flags, *command[3:]]
 
 
 def digest(value):

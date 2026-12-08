@@ -124,7 +124,8 @@ def main():
                 sha256=adapter['files']['scripts/run_rpe_optimizer_q3_job.py'], manifest=adapter,
                 original_assignment_manifest_rewritten=False)
         command = profiles.fixed_q3_command(
-            command, 'dry-check', adapter, transport_root=Path(__file__).resolve().parents[1])
+            command, 'dry-check', adapter, transport_root=Path(__file__).resolve().parents[1],
+            route_kind=request['route']['kind'])
         result['command'] = command
         with (output / 'ADAPTER.log').open('w') as log:
             process = subprocess.run(command, cwd=adapter_root,

@@ -479,6 +479,7 @@ def host_fingerprints(profile, challenges, *, q3_parallel=1, preparation_paralle
 
 def _adapter_command(profile, attempt, mode, output):
     saved_assignment = Path(attempt) / 'ASSIGNMENT.json'
+    route_kind = None
     if saved_assignment.is_file():
         assignment = read(saved_assignment)
         profile = select_host_profile(profile, assignment)
@@ -489,6 +490,7 @@ def _adapter_command(profile, attempt, mode, output):
             return [profile['interpreter'], '-B', str(root / 'scripts/run_rpe_preparation_job.py'),
                     '--assignment', str(saved_assignment), '--profile', str(Path(attempt)/'WORKER_PROFILE.json'),
                     '--task-root', str(attempt), '--output', str(output), '--mode', mode]
+        route_kind = assignment['request']['route']['kind']
     cache_options = {}
     if directory := os.environ.get(Q3_READINESS_CACHE_ENV):
         from .rpe_readiness_io import ReadinessObservationCache
@@ -515,7 +517,8 @@ def _adapter_command(profile, attempt, mode, output):
         if not record.exists():
             atomic(record, adapter)
     # A keeper can retain its original transport root after rollover.
-    return fixed_q3_command(command, mode, adapter, transport_root=Path(__file__).resolve().parents[2])
+    return fixed_q3_command(command, mode, adapter, transport_root=Path(__file__).resolve().parents[2],
+                            route_kind=route_kind)
 
 
 def _run_adapter(profile, attempt, mode, output):

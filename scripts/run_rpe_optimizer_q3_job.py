@@ -1149,7 +1149,10 @@ def run_fixed_adapter(commit, entry, args):
     prdf = commit in ('06c50ce3628d7ce8b98c0cd04a54eb0c749557c8',
                       'f67a86291a8a0247f99bd952d7ea0b41ab1a14b9')
     inline_h6 = commit == transport['H6_INLINE_STORAGE_ADAPTER']
-    if prdf or inline_h6:
+    scoped = args[:1] == ['--scoped-roundoff']
+    if scoped:
+        args = args[1:]
+    if prdf or inline_h6 or scoped:
         parser = argparse.ArgumentParser(add_help=False)
         parser.add_argument('--request', type=Path, required=True)
         options, _ = parser.parse_known_args(args)
@@ -1161,24 +1164,37 @@ def run_fixed_adapter(commit, entry, args):
                 and route.get('input_storage') == transport['HCHAIN_CAS_INPUTS']):
             if EVALUATION.request_policy(request) is not None or route.get('price_independent'):
                 raise ValueError('The fixed H6 adapter requires its original evaluation and price contract')
-            return run_pinned_hchain_cas(entry, args, transport['inline_hchain_q3'](request))
+            return run_pinned_hchain(entry, args, transport['inline_hchain_q3'](request))
+        if scoped:
+            if route['kind'] != 'hchain_scoped_q3':
+                raise ValueError('Shared endpoint policy requires a scoped Q3 request')
+            return run_pinned_hchain(entry, args, request)
     os.execv(sys.executable, [sys.executable, '-B', entry, *args])
 
 
-def run_pinned_hchain_cas(entry, args, request):
-    """Decode transport only; let the original H6 adapter evaluate and write proofs."""
-    import runpy
-
+def run_pinned_hchain(entry, args, request):
+    """Use the fixed scoped evaluator with the shared input endpoint policy."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--mode', choices=('execute', 'dry-check', 'collect'), required=True)
+    parser.add_argument('--route-views', type=Path)
     options, _ = parser.parse_known_args(args)
     scoped = Path(entry).resolve(strict=True).with_name('rpe_hchain_q3.py')
     sys.path[0] = str(scoped.parent)
+    sys.argv = [str(scoped), *args]
+    spec = importlib.util.spec_from_file_location('_rpe_fixed_scoped_q3', scoped)
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+    roundoff = EVALUATION.bind_scoped_roundoff(vars(runner))
     output = options.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    stage(output, 'JOB_START', mode=options.mode, kind='hchain_scoped_q3', pid=os.getpid())
-    return runpy.run_path(str(scoped))['run'](request, output, options.mode)
+    stage(output, 'JOB_START', mode=options.mode, kind='hchain_scoped_q3', pid=os.getpid(),
+          **({'raw_mean_roundoff': True} if roundoff else {}))
+    views = {}
+    if options.route_views and 'route_views' in inspect.signature(runner.run).parameters:
+        views['route_views'] = json.loads(options.route_views.read_bytes())
+    return runner.run(request, output, options.mode, **views)
 
 
 if __name__ == '__main__':

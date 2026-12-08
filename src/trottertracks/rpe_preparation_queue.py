@@ -47,23 +47,30 @@ _LEGACY_H4_PRICE_RUNNER_SHA256 = '98a7274c38fc0f213b3dd21e001170d3cb3dc9217eafbd
 _HCHAIN_PREPARATION_RUNNER = 'scripts/run_rpe_hchain_preparation.py'
 
 
+def fixed_hchain_preparation_entry(request):
+    prep = request['preparation']
+    return (prep.get('provider') == 'HCHAIN_SCOPED'
+            and (prep.get('command') or [])[2:4] == ['@TRANSPORT@/'+_HCHAIN_PREPARATION_RUNNER, '--provider'])
+
+
 def fixed_h4_price_request(request):
     prep = request['preparation']
     return (request.get('original_contract', {}).get('binding', {}).get('system') == 'H4'
-            and prep.get('provider') == 'HCHAIN_SCOPED' and prep.get('stage') in ('compile', 'audit')
-            and (prep.get('command') or [])[2:5] == ['@TRANSPORT@/'+_HCHAIN_PREPARATION_RUNNER,
-                                                   '--provider', '@SOURCE@/scripts/h2_df'])
+            and fixed_hchain_preparation_entry(request) and prep.get('stage') in ('compile', 'audit')
+            and prep['command'][4:5] == ['@SOURCE@/scripts/h2_df'])
 
 
 def needs_fixed_h4_price_bootstrap(request, profile):
-    if not fixed_h4_price_request(request):
-        return False
     prep = request['preparation']
-    if prep['source']['files'].get('scripts/h2_df/h4_scope_worker.py') == ARCHIVED_H4_PRICE_PROVIDER_SHA256:
+    if not fixed_hchain_preparation_entry(request) or prep.get('stage') not in ('compile', 'audit'):
+        return False
+    if (prep['command'][4:5] == ['@SOURCE@/scripts/h2_df']
+            and prep['source']['files'].get('scripts/h2_df/h4_scope_worker.py') == ARCHIVED_H4_PRICE_PROVIDER_SHA256):
         return True
     required = prep.get('required_adapter_files') or {}
     files = (profile.get('preparation_adapter_manifest') or {}).get('files', {})
-    return (required.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256
+    return (fixed_h4_price_request(request)
+            and required.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256
             and files.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256)
 
 

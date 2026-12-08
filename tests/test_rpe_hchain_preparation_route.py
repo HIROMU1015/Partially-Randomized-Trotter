@@ -468,6 +468,77 @@ def test_fixed_h4_price_entry_preloads_archive_then_runs_the_pinned_script(tmp_p
     assert result.stdout.strip() == 'fixed entry'
 
 
+@pytest.mark.parametrize('has_leaf_validator', [True, False])
+def test_fixed_signal_entry_keeps_raw_evidence_and_the_original_fork_pool(tmp_path, has_leaf_validator):
+    import hashlib
+    import math
+    import subprocess
+
+    scripts = tmp_path/'scripts'
+    scripts.mkdir()
+    entry = scripts/'run_rpe_hchain_preparation.py'
+    source = """
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+from types import SimpleNamespace
+import json
+import math
+import sys
+
+def exact(value):
+    return all(-1 <= component <= 1 for component in value.values())
+
+def validate(value, cell):
+    if value['candidate'] != cell or not evaluation.valid_raw_mean(value['signal']['raw']):
+        raise ValueError('RAW_OUTCOME_RANGE')
+
+evaluation = SimpleNamespace(valid_raw_mean=exact, validate_prepared_signal=validate)
+package_evaluation = SimpleNamespace(__package__='pinned', valid_raw_mean=exact)
+
+def transport_module(name):
+    assert name == 'rpe_q3_evaluation'
+    return evaluation
+
+def transport_package_module(name):
+    return package_evaluation if name == 'rpe_q3_evaluation' else SimpleNamespace(__package__='pinned')
+
+def run(cell):
+    transport_package_module('fixed_signal_input')
+    adjacent = math.nextafter(1., math.inf)
+    raw = {'real': adjacent, 'imag': -adjacent}
+    assert package_evaluation.valid_raw_mean(raw)
+    pair = {'candidate': cell, 'signal': {'raw': raw}}
+    check = transport_module('rpe_q3_evaluation').validate_prepared_signal
+    check(pair, cell)
+    try:
+        check({'candidate': cell, 'signal': {'raw': {'real': math.nextafter(adjacent, math.inf), 'imag': 0}}}, cell)
+    except ValueError as error:
+        assert str(error) == 'RAW_OUTCOME_RANGE'
+    else:
+        raise AssertionError('two steps outside the endpoint were accepted')
+    return pair
+
+def signal_results(provider, cells):
+    with ProcessPoolExecutor(max_workers=2, mp_context=get_context('fork')) as pools:
+        yield from pools.map(run, cells)
+
+def main():
+    assert __file__ == sys.argv[0]
+    cells = [{'system': system} for system in ('H2', 'H4', 'H6', 'H8')]
+    print(json.dumps(list(signal_results(None, cells))))
+"""
+    entry.write_text(source + ('\nvalidate_signal_leaf = validate\n' if has_leaf_validator else ''))
+    before = hashlib.sha256(entry.read_bytes()).hexdigest()
+    process = subprocess.run([sys.executable, '-B', str(hchain.__file__), '--fixed-signal-entry',
+                              str(entry), '--stage', 'signal'], capture_output=True, text=True)
+    assert process.returncode == 0, process.stderr
+    rows = json.loads(process.stdout)
+    edge = math.nextafter(1., math.inf)
+    assert [row['candidate']['system'] for row in rows] == ['H2', 'H4', 'H6', 'H8']
+    assert all(row['signal']['raw'] == {'real': edge, 'imag': -edge} for row in rows)
+    assert hashlib.sha256(entry.read_bytes()).hexdigest() == before
+
+
 @pytest.mark.parametrize('stage', ['compile', 'audit'])
 def test_archived_price_entry_uses_common_roundoff_policy(tmp_path, monkeypatch, stage):
     from contextlib import nullcontext
@@ -492,7 +563,7 @@ def test_archived_price_entry_uses_common_roundoff_policy(tmp_path, monkeypatch,
         provider='HCHAIN_SCOPED', stage=stage, command=['python', '-B',
             '@TRANSPORT@/scripts/run_rpe_hchain_preparation.py', '--provider', '@SOURCE@/scripts/h2_df']))
     assert queue.needs_fixed_h4_price_bootstrap(request, {})
-    assert not queue.needs_fixed_h4_price_bootstrap(dict(request, original_contract={'binding': {'system': 'H8'}}), {})
+    assert queue.needs_fixed_h4_price_bootstrap(dict(request, original_contract={'binding': {'system': 'H8'}}), {})
     assert not queue.needs_fixed_h4_price_bootstrap(dict(request, preparation=dict(request['preparation'], stage='signal')), {})
 
     entry = scripts/'run_rpe_hchain_preparation.py'
