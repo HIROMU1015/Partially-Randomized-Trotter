@@ -133,8 +133,14 @@ ZSTD_SCOPES = ('transfers', 'archives', 'all')
 
 
 def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
-        job_id=None, after_job_id=None, selected_jobs=None, before_batch=None, zstd_scope='transfers'):
-    """With zstd, scope selects gzipped transfer proofs, older gzip archives or both."""
+        job_id=None, after_job_id=None, selected_jobs=None, before_batch=None, zstd_scope='transfers',
+        batch_size=None):
+    """With zstd, scope selects gzipped transfer proofs, older gzip archives or both.
+
+    A Zstandard batch is prepared before `before_batch` is consulted: preparation
+    only reads the ended part and writes node-local scratch, so a live gate that
+    keeps writes out of storage scans no longer idles the sweep during them.
+    """
     if zstd and restore:
         raise ValueError('Select either Zstandard compaction or restoration')
     if zstd_scope not in ZSTD_SCOPES:
@@ -220,10 +226,13 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
     totals = dict(archived=0, reclaimed_bytes=0, retained_bytes=0, restored_paths=0, failures=0)
     if limit is not None:
         rows = rows[:limit]
-    batch_size = 8 if zstd else 32
+    if batch_size is None:
+        batch_size = 8 if zstd else 32
+    if batch_size < 1:
+        raise ValueError('Batch size must be positive')
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for offset in range(0, len(rows), batch_size):
-            if before_batch is not None:
+            if before_batch is not None and not zstd:
                 before_batch()
             selection = rows[offset:offset+batch_size]
             with ExitStack() as scratch:
@@ -231,6 +240,9 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                     local = Path(scratch.enter_context(tempfile.TemporaryDirectory(
                         prefix='rpe-q3-zstd-', dir='/tmp')))
                     batch = list(pool.map(lambda row: process(row, local), selection))
+                    # Publications re-check each transfer signature under the locks.
+                    if before_batch is not None and any('publication' in result for result in batch):
+                        before_batch()
                 if not zstd or any('publication' in result for result in batch):
                     with ExitStack() as locks:
                         hold_maintenance(locks, storage_lock, before_batch)

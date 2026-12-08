@@ -300,6 +300,36 @@ def test_zstd_archive_keeps_prior_cache_and_restores_exact_gzip(ended_gzip_proof
     assert verified_staged_result(stage, job, completion)
 
 
+def test_zstd_batches_are_prepared_before_the_live_gate_is_consulted(ended_gzip_proof, monkeypatch):
+    part, storage_lock, stage, job, source, completion = ended_gzip_proof
+    calls = []
+    prepare = rpe_q3_retention.prepare_zstd_proof
+
+    def recording(*args):
+        calls.append('prepare')
+        return prepare(*args)
+
+    def closed():
+        calls.append('gate')
+        raise TimeoutError('live storage scan')
+
+    monkeypatch.setattr(rpe_q3_retention, 'prepare_zstd_proof', recording)
+    with pytest.raises(TimeoutError):
+        compact(part, storage_lock, zstd=True, before_batch=closed, batch_size=64)
+    # A closed gate only discards node-local preparation; the ended part is untouched.
+    assert calls == ['prepare', 'gate'] and source.exists() and not retained_proofs(stage, job)
+    calls.clear()
+    stats = compact(part, storage_lock, zstd=True, before_batch=lambda: calls.append('gate'), batch_size=64)
+    assert stats['archived'] == 1 and calls == ['prepare', 'gate']
+    assert verified_staged_result(stage, job, completion, use_archive=True)
+    calls.clear()
+    # Nothing left to publish: the sweep does not wait for the live gate.
+    assert compact(part, storage_lock, zstd=True, before_batch=lambda: calls.append('gate'))['archived'] == 0
+    assert 'gate' not in calls
+    with pytest.raises(ValueError, match='Batch size'):
+        compact(part, storage_lock, zstd=True, batch_size=0)
+
+
 def test_zstd_archive_keeps_original_on_encoder_or_input_change(ended_gzip_proof, monkeypatch):
     part, storage_lock, stage, job, source, completion = ended_gzip_proof
     original = source.read_bytes()

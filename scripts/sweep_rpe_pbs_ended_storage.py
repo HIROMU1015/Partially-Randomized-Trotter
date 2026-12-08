@@ -319,6 +319,8 @@ def main():
     parser.add_argument('--job-id')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--batch', type=int,
+                        help='q3-zstd: attempts prepared off the gate and published under one lock hold (default 8)')
     parser.add_argument('--wait-timeout', type=int, default=3600)
     parser.add_argument('--sample-patience', type=int, default=0,
                         help='Seconds a live storage sample may run before batches yield (0: always yield)')
@@ -375,7 +377,7 @@ def main():
     from compact_rpe_pbs_q3_results import run
     totals = run(part, args.storage_lock, zstd=True, zstd_scope=args.zstd_scope, limit=args.limit,
                  workers=args.workers, job_id=args.job_id, after_job_id=args.after_job_id,
-                 before_batch=before_batch)
+                 before_batch=before_batch, batch_size=args.batch)
     emit('FINISHED', part=str(part), operation=args.operation, **totals)
     return 1 if totals['failures'] else 0
 
