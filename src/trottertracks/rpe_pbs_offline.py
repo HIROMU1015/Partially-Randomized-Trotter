@@ -2519,7 +2519,7 @@ class OfflineSearch:
         if overlay['base_source'] != self.plan['settings']['source']:
             raise ValueError('PBS controller overlay belongs to another fixed optimizer')
         files = overlay['modules']
-        order = ('rpe_q3_timing', 'rpe_host_profiles', 'rpe_q3_resources', 'rpe_q3_recovery', 'rpe_q3_store',
+        order = ('rpe_lock_profile', 'rpe_q3_timing', 'rpe_host_profiles', 'rpe_q3_resources', 'rpe_q3_recovery', 'rpe_q3_store',
                  'rpe_pbs_attempt_control', 'rpe_q3_coordinator', 'rpe_pbs_ended_handoff',
                  'rpe_preparation_artifacts', 'rpe_worker_storage', 'rpe_preparation_bridge',
                  'rpe_q3_memory', 'rpe_pbs', 'rpe_readiness_io', 'rpe_live_q3_readiness', 'rpe_plan_history_cache', 'rpe_optimizer_concurrent')

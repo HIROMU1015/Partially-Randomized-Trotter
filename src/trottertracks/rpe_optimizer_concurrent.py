@@ -32,6 +32,7 @@ import stat
 
 from . import rpe_method_optimizer as O
 from .rpe_q3_timing import stamp, compact_queue_reasons, q3_count_cells, q3_horizon_lane
+from .rpe_lock_profile import ProfiledRLock, SharedLockProfile
 try:
     from .rpe_readiness_io import NATIVE_READINESS_SECONDS
 except ImportError:  # A controller-only overlay can retain the older fixed module.
@@ -290,10 +291,23 @@ def _tree_rss(pid):
     return total
 
 
+# Seconds between SHARED_LOCK_PROFILE summaries of the shared condition.
+SHARED_LOCK_PROFILE_SECONDS = 60
+
+
 class RevisionCondition(threading.Condition):
-    """A notification revision prevents lost wakeups around advisory off-lock work."""
+    """A notification revision prevents lost wakeups around advisory off-lock work.
+
+    The reentrant lock records per-site wait and hold times unless
+    ``RPE_SHARED_LOCK_PROFILE=0``; the monitor drains them periodically.
+    """
     def __init__(self):
-        super().__init__(threading.RLock())
+        if os.environ.get('RPE_SHARED_LOCK_PROFILE') == '0':
+            self.lock_profile = None
+            super().__init__(threading.RLock())
+        else:
+            self.lock_profile = SharedLockProfile(helpers=('_rpc_queue_lock',))
+            super().__init__(ProfiledRLock(self.lock_profile))
         self.revision=0
 
     def notify(self,n=1):
@@ -1557,6 +1571,7 @@ class ConcurrentExecutor(O.Executor):
         s=self.state
         check_owners = getattr(self, '_check_worker_contact', None)
         next_check = 0
+        next_lock_report = time.monotonic() + SHARED_LOCK_PROFILE_SECONDS
         while True:
             with s.cv:
                 pids=list(s.pids.values());closed=s.closed;external=list(s.external.items())
@@ -1575,7 +1590,20 @@ class ConcurrentExecutor(O.Executor):
                 if getattr(self, '_worker_services_ready', False):
                     self._supervise_worker_services()
                 next_check = time.monotonic() + 5
+            if time.monotonic() >= next_lock_report:
+                self._report_shared_lock_profile()
+                next_lock_report = time.monotonic() + SHARED_LOCK_PROFILE_SECONDS
             s.monitor_stop.wait(.1)
+
+    def _report_shared_lock_profile(self):
+        """Log where the shared condition was held or awaited since the last report."""
+        profile = getattr(self.state.cv, 'lock_profile', None)
+        summary = None if profile is None else profile.drain()
+        if summary is not None:
+            try:
+                self.log(event='SHARED_LOCK_PROFILE', **summary)
+            except (OSError, TypeError, ValueError):
+                pass  # Diagnostics never stop the owned-process monitor.
 
     def has_spare_slot(self, *, allow_queued_speculation=False):
         with self.state.cv:
@@ -2693,16 +2721,30 @@ class DistributedExecutor(ConcurrentExecutor):
                 or (json.loads(row['detail']).get('resource_released') is True
                     and json.loads(row['detail']).get('automatic_retry') is False)))]
 
+    def _worker_contact_check_due(self):
+        state = self.state
+        if state.closed or not tasks_with_status(state,'RUNNING'):
+            return False
+        if not hasattr(state, 'allocation_epoch'):
+            return False  # DistributedExecutor startup has not reached the worker setup.
+        # The poller drains on purpose during a rollover. The successor owns reconciliation.
+        return not self._controller_rollover_requested()
+
     def _check_worker_contact(self):
         """Yield waiters after lost contact while keeping the queue attempt owned."""
         state = self.state
         with state.cv:
-            if state.closed or not tasks_with_status(state,'RUNNING'):
+            if not self._worker_contact_check_due():
                 return
-            if not hasattr(state, 'allocation_epoch'):
-                return  # DistributedExecutor startup has not reached the worker setup.
-            if self._controller_rollover_requested():
-                return  # The poller is draining on purpose. The successor owns reconciliation.
+        # Read the durable owners without the shared condition: this check
+        # runs every few seconds and usually finds no lost contact. A row
+        # that looks lost is confirmed by the locked read below. An owner
+        # committed after this read carries a fresh assignment epoch; any
+        # other change is seen by the next check, well within the grace.
+        advisory = self.store.owned_rows() if hasattr(self.store, 'owned_rows') else None
+        with state.cv:
+            if not self._worker_contact_check_due():
+                return
             now = time.time()
             relay = self.distributed.get('relay') or {}
             pbs = self.distributed.get('pbs') or {}
@@ -2711,15 +2753,21 @@ class DistributedExecutor(ConcurrentExecutor):
                             self.allocation_config.get('remote_offer_ttl_seconds', 0))
             with self.worker_contact_lock:
                 recent = self.worker_contact.copy()
-            for row in self._owned_attempts():
-                job = self.run_dir/'jobs'/row['method']/row['job_id']
-                task = state.tasks.get(job)
+            def lost(row):
+                task = state.tasks.get(self.run_dir/'jobs'/row['method']/row['job_id'])
                 if task is None or task.status != 'RUNNING':
-                    continue
+                    return None
                 observed = self.hosts.get(row['host_id'], {}).get('epoch', state.allocation_epoch)
-                assigned = row['assigned_epoch']
-                if now - max(observed, assigned, recent.get(row['host_id'], 0)) <= grace:
+                if now - max(observed, row['assigned_epoch'], recent.get(row['host_id'], 0)) <= grace:
+                    return None
+                return task
+            if advisory is not None and not any(lost(row) for row in self._owned_attempts(advisory)):
+                return
+            for row in self._owned_attempts():
+                task = lost(row)
+                if task is None:
                     continue
+                assigned = row['assigned_epoch']
                 task.error = 'WORKER_CONTACT_LOST'
                 self._finished(task, None, assigned)
                 task.view.log(event='WORKER_CONTACT_LOST', job=row['job_id'], host_id=row['host_id'],
@@ -3795,9 +3843,17 @@ class DistributedExecutor(ConcurrentExecutor):
             before = self.state.metrics['submitted']
         while True:
             with self.state.cv:
+                fillable = getattr(self, 'standby', None) is standby and self._standby_can_fill()
+            if not fillable:
+                break
+            # The STOP and handoff checks read shared-filesystem markers.
+            # Keep them outside the shared condition; a STOP that arrives
+            # afterwards is seen on the next proposal.
+            stopping = self._user_stop_requested()
+            with self.state.cv:
                 if getattr(self, 'standby', None) is not standby or not self._standby_can_fill():
                     break
-                if self._budget_reserved() or self._user_stop_requested():
+                if self._budget_reserved() or stopping:
                     self.standby.clear()
                     waiting.clear()
                     break
@@ -7592,6 +7648,8 @@ class DistributedExecutor(ConcurrentExecutor):
         marker=self.run_dir/'STOP_REQUESTED.json'
         try:
             return json.loads(marker.read_bytes()).get('reason') == 'PBS_BLOCK_HANDOFF'
+        except FileNotFoundError:
+            return False  # The ordinary case; no second shared-filesystem lookup.
         except (OSError, ValueError, AttributeError):
             # A transient shared-FS read of a stop marker must stop intake
             # without destructively interpreting it as a permanent user STOP.
