@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import multiprocessing
 import os
 from pathlib import Path
@@ -22,6 +23,104 @@ spec = importlib.util.spec_from_file_location('_synthetic_compact_q3_adapter', R
 A = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(A)
 E = A.EVIDENCE
+
+
+@pytest.mark.parametrize('mode,system', [('dry-check', 'H2'), ('execute', 'H4'), ('collect', 'H6'), ('execute', 'H8')])
+def test_fixed_scoped_adapter_bounds_only_verified_evaluation_rows(tmp_path, mode, system):
+    from trottertracks.rpe_host_profiles import fixed_q3_command
+
+    scripts = tmp_path/'scripts'
+    scripts.mkdir()
+    entry = scripts/'run_rpe_optimizer_q3_job.py'
+    entry.write_text('raise AssertionError("Expected the scoped adapter")\n')
+    scoped = scripts/'rpe_hchain_q3.py'
+    scoped.write_text("""
+import hashlib
+import json
+
+def validate_raw_mean(raw):
+    if not all(-1 <= value <= 1 for value in raw.values()):
+        raise ValueError('strict legacy bound')
+
+def request_inputs(request):
+    packet = request['packet']
+    assert hashlib.sha256(packet['json'].encode()).hexdigest() == packet['sha256']
+    signals = json.loads(packet['json'])
+    for row in signals:
+        validate_raw_mean(row['signal']['raw'])
+    return 'fixture', signals, packet['sha256']
+
+def run(request, output, mode, *, route_views=None):
+    _, rows, sha = request_inputs(request)
+    (output/'SEEN.json').write_text(json.dumps(dict(rows=rows, sha=sha, mode=mode, views=route_views)))
+    return 0
+""")
+    request = tmp_path/'RESOLVED_REQUEST.json'
+    views = tmp_path/'ROUTE_VIEWS.json'
+    views.write_text('{"fixed":"fixed-view"}')
+    output = tmp_path/'out'
+    edge = math.nextafter(1., math.inf)
+
+    def write_request(observed):
+        raw = dict(real=observed, imag=-edge)
+        packet = json.dumps([dict(m=0, signal=dict(raw=raw), candidate=dict(system=system))])
+        sha = hashlib.sha256(packet.encode()).hexdigest()
+        request.write_text(json.dumps(dict(route={'kind': 'hchain_scoped_q3'}, packet=dict(json=packet, sha256=sha))))
+        return sha
+
+    sha = write_request(edge)
+    original = request.read_bytes()
+    files = {str(path.relative_to(tmp_path)): hashlib.sha256(path.read_bytes()).hexdigest() for path in (entry, scoped)}
+    original_command = [sys.executable, '-B', str(entry), '--request', str(request), '--mode', mode,
+                        '--output', str(output), '--route-views', str(views)]
+    command = fixed_q3_command(original_command, mode, dict(root=str(tmp_path), commit='a'*40, files=files),
+                               transport_root=ROOT, route_kind='hchain_scoped_q3')
+    assert command[3:7] == ['--fixed-adapter', 'a'*40, str(entry), '--scoped-roundoff']
+    process = subprocess.run(command, capture_output=True, text=True)
+    assert process.returncode == 0, process.stderr
+    assert json.loads((output/'SEEN.json').read_text()) == dict(
+        rows=[dict(m=0, signal=dict(raw=dict(real=1.0, imag=-1.0)), candidate=dict(system=system))],
+        sha=sha, mode=mode, views={'fixed': 'fixed-view'})
+    assert request.read_bytes() == original
+    assert files == {str(path.relative_to(tmp_path)): hashlib.sha256(path.read_bytes()).hexdigest() for path in (entry, scoped)}
+    write_request(math.nextafter(edge, math.inf))
+    (output/'SEEN.json').unlink()
+    process = subprocess.run(command, capture_output=True, text=True)
+    assert process.returncode != 0 and 'Invalid binary64 raw measurement mean' in process.stderr
+    assert not (output/'SEEN.json').exists()
+
+
+@pytest.mark.parametrize('storage', ['text', 'inline-bytes', 'cas'])
+def test_older_scoped_adapter_keeps_the_packet_checksum(storage):
+    namespace = {}
+    exec("""
+import hashlib
+import json
+METHOD_LABELS = {'PR_DF': 'fixture'}
+def request_inputs(request):
+    packet = request['route']['configurations']['fixture']['signal_packet']
+    raw = request['cached'] if 'json' not in packet else packet['json']
+    if request['storage'] == 'inline-bytes':
+        raw = raw.encode('utf-8')
+    assert hashlib.sha256(raw.encode() if isinstance(raw, str) else raw).hexdigest() == packet['sha256']
+    rows = json.loads(raw)['methods']['fixture']
+    assert all(-1 <= value <= 1 for value in rows[0]['signal']['raw'].values())
+    return rows, packet['sha256']
+""", namespace)
+    edge = math.nextafter(1., math.inf)
+    raw = json.dumps(dict(methods={'fixture': [dict(signal=dict(raw=dict(real=edge, imag=-edge)))]}))
+    sha = hashlib.sha256(raw.encode()).hexdigest()
+    packet = dict(sha256=sha) if storage == 'cas' else dict(json=raw, sha256=sha)
+    original = dict(packet)
+    request = dict(configuration_id='fixture', method='PR_DF', storage=storage, cached=raw.encode('utf-8'),
+                   route=dict(configurations={'fixture': dict(signal_packet=packet)}))
+    assert A.EVALUATION.bind_scoped_roundoff(namespace)
+    assert namespace['request_inputs'](request) == ([dict(signal=dict(raw=dict(real=1., imag=-1.)))], sha)
+    assert packet == original
+    assert namespace['json'] is json
+    packet['sha256'] = '0'*64
+    with pytest.raises(AssertionError):
+        namespace['request_inputs'](request)
 
 
 def test_prdf_intake_reuses_only_exact_canonical_binding():

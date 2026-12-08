@@ -956,10 +956,11 @@ def load_fixed_h4_price_dependencies(provider, stage):
     circuits = importlib.import_module('h2_df.h2_df_circuits')
     if Path(circuits.__file__).resolve() != fixed_scripts/'h2_df_circuits.py':
         raise ValueError('H4 circuit dependencies are outside the fixed provider view')
+    return circuits
 
 
 def run_fixed_price_entry():
-    """Initialize imports, then run the exact entry pinned by the worker profile."""
+    """Run the pinned entry with the supported archived-provider compatibility fixes."""
     import importlib
     import runpy
 
@@ -977,7 +978,20 @@ def run_fixed_price_entry():
         provider = importlib.import_module('h4_scope_worker')
         if Path(provider.__file__).resolve().parent != provider_path:
             raise ValueError('H4 preparation worker is outside the fixed provider view')
-        load_fixed_h4_price_dependencies(provider, stage)
+        circuits = load_fixed_h4_price_dependencies(provider, stage)
+        prices = transport_package_module('rpe_hchain_price_lowering')
+        if hashlib.sha256(Path(provider.__file__).read_bytes()).hexdigest() == prices.ARCHIVED_H4_PRICE_PROVIDER_SHA256:
+            original_price = provider.price
+
+            def price(cell, index, cohort):
+                if cell['method'] != 'PR':
+                    return original_price(cell, index, cohort)
+                state = provider.STATE
+                provider.prepare_price_prefixes(state, (cell['prefix'],))
+                return prices.price_fixed_pr(state, cell, index, cohort, native_price=provider.native_price,
+                                             lowering=provider.controlled_zz(circuits))
+
+            provider.price = price
     except ImportError:
         write_startup_failure(output, plan_bytes, stage, 'provider_import', numerical_startup=False)
         raise
@@ -985,11 +999,63 @@ def run_fixed_price_entry():
     runpy.run_path(str(entry), run_name='__main__')
 
 
+def run_fixed_signal_entry():
+    """Apply the common signal receipt checks in the selected old runner."""
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    entry = Path(sys.argv[2]).resolve(strict=True)
+    args = sys.argv[3:]
+    if entry.name != Path(__file__).name or args[args.index('--stage')+1] != 'signal':
+        raise ValueError('Fixed signal bootstrap requires a scoped signal entry')
+    evaluation = transport_module('rpe_q3_evaluation')
+    sys.path[0] = str(entry.parent)
+    sys.argv = [str(entry), *args]
+    spec = spec_from_file_location('_rpe_fixed_signal_entry', entry)
+    runner = module_from_spec(spec)
+    # The fixed runner sends named functions through its fork pool.
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+    fixed = vars(runner)
+    load_transport = fixed.get('transport_module')
+    if load_transport is not None:
+        def load(name):
+            if name == 'rpe_q3_evaluation':
+                module = load_transport(name)
+                module.valid_raw_mean = evaluation.valid_raw_mean
+                return module
+            return load_transport(name)
+
+        fixed['transport_module'] = load
+    load_package = fixed.get('transport_package_module')
+    if load_package is not None:
+        def load_scoped_package(name):
+            module = load_package(name)
+            # A fixed producer can import the validator in its package before
+            # it creates a receipt. Keep that check aligned with the leaf check.
+            if module.__package__ and name != 'rpe_q3_evaluation':
+                package_evaluation = load_package('rpe_q3_evaluation')
+                if module.__package__ == package_evaluation.__package__:
+                    package_evaluation.valid_raw_mean = evaluation.valid_raw_mean
+            return module
+
+        fixed['transport_package_module'] = load_scoped_package
+    if 'validate_signal_leaf' not in fixed and (signal_results := fixed.get('signal_results')) is not None:
+        def validated_results(provider, cells, *args, **kwargs):
+            for cell, value in zip(cells, signal_results(provider, cells, *args, **kwargs), strict=True):
+                evaluation.validate_prepared_signal(value, cell)
+                yield value
+
+        fixed['signal_results'] = validated_results
+    return runner.main()
+
+
 def main():
     os.environ.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       QISKIT_PARALLEL="FALSE", RAYON_NUM_THREADS="1")
     if sys.argv[1:2] == ['--fixed-price-entry']:
         return run_fixed_price_entry()
+    if sys.argv[1:2] == ['--fixed-signal-entry']:
+        return run_fixed_signal_entry()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", type=Path, required=True)
     parser.add_argument("--assets", type=Path, required=True)

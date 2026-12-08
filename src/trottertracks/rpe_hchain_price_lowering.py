@@ -1,11 +1,47 @@
 """Fixed controlled-ZZ lowering for new scoped PR-DF price observations."""
 from contextlib import contextmanager
+from fractions import Fraction
 import hashlib
+import struct
 import sys
 from unittest.mock import patch
 
 
 CONTROLLED_ZZ = 'CONTROLLED_ZZ_CX_CRZ_CX_V1'
+ARCHIVED_H4_PRICE_PROVIDER_SHA256 = '92d0158ccfd3103550df9b8562038ec7ddbc789ace09403eb14c795d80e5754d'
+
+
+def require_tail_lambda(saved, observed, *, reason, allow_roundoff=False):
+    """Compare saved metadata exactly and allow roundoff for recomputed values."""
+    from .rpe_q3_evaluation import within_roundoff
+
+    if isinstance(saved, dict):
+        saved = Fraction(saved['numerator'], saved['denominator'])
+    a, b = float(saved), float(observed)
+    if a.hex() != b.hex() and not (allow_roundoff and within_roundoff(a, b)):
+        def bits(value):
+            return struct.unpack('>Q', struct.pack('>d', value))[0]
+
+        distance = abs(bits(a) - bits(b)) if a >= 0 and b >= 0 else None
+        policy = 'ABSOLUTE_ROUNDOFF_1E-16' if allow_roundoff else 'EXACT_BINARY64'
+        raise ValueError(f'{reason}: saved={a.hex()}, observed={b.hex()}, positive_ulp_distance={distance}, policy={policy}')
+
+
+def price_fixed_pr(state, cell, index, cohort, *, native_price, lowering):
+    """Validate the rebuilt tail and pass the fixed scalar to the compiler."""
+    from .rpe_q3_evaluation import within_roundoff
+
+    prefix = cell['prefix']
+    prep = state.preparations[prefix]
+    saved = state.tails[str(prefix)]
+    require_tail_lambda(saved['lambda_R'], prep.rte_preparation.symbolic_tail.lambda_r,
+                        reason='Native H4 tail differs from the fixed signal/price input', allow_roundoff=True)
+    tail = saved['scalar']
+    if not within_roundoff(tail, prep.extracted_identity_coefficient):
+        raise ValueError('Native H4 tail scalar differs from the fixed phase input')
+    with lowering:
+        receipt = native_price(state, cell, index, cohort, state.ham.constant + tail)
+    return dict(receipt, price_input_source=state.prices[str(prefix)])
 
 
 def selected(plan):

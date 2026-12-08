@@ -16,7 +16,6 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import time
@@ -49,14 +48,9 @@ def dec(x):return Fraction(x['numerator'],x['denominator'])if isinstance(x,dict)
 
 def require_tail_lambda(saved, observed, *, reason, allow_roundoff=False):
     """Compare fixed metadata exactly and allow roundoff for recomputed values."""
-    from trottertracks.rpe_q3_evaluation import within_roundoff
+    from trottertracks.rpe_hchain_price_lowering import require_tail_lambda as compare
 
-    a,b=float(dec(saved)),float(observed)
-    if a.hex()!=b.hex() and not (allow_roundoff and within_roundoff(a, b)):
-        bits=lambda value:struct.unpack('>Q',struct.pack('>d',value))[0]
-        distance=abs(bits(a)-bits(b)) if a>=0 and b>=0 else None
-        policy = 'ABSOLUTE_ROUNDOFF_1E-16' if allow_roundoff else 'EXACT_BINARY64'
-        raise ValueError(f'{reason}: saved={a.hex()}, observed={b.hex()}, positive_ulp_distance={distance}, policy={policy}')
+    compare(saved, observed, reason=reason, allow_roundoff=allow_roundoff)
 def write(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     with path.open('x')as f:json.dump(value,f,indent=2,ensure_ascii=False,allow_nan=False);f.write('\n')

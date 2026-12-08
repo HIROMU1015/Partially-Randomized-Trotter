@@ -61,6 +61,57 @@ def bounded_raw_mean(mean):
     return {axis: min(1., max(-1., value)) for axis, value in mean.items()}
 
 
+def bounded_signal_row(row):
+    signal = row['signal']
+    raw = bounded_raw_mean(signal['raw'])
+    return row if raw is signal['raw'] else dict(row, signal=dict(signal, raw=raw))
+
+
+def bind_scoped_roundoff(adapter):
+    """Use the shared endpoint policy in an older scoped adapter process."""
+    read_inputs = adapter.get('request_inputs')
+    if not callable(read_inputs) or hasattr(adapter.get('EVALUATION'), 'bounded_raw_mean'):
+        return False
+    if callable(adapter.get('validate_raw_mean')):
+        def request_inputs(*args, **kwargs):
+            name, rows, *facts = read_inputs(*args, **kwargs)
+            return name, [bounded_signal_row(row) for row in rows], *facts
+
+        # Only the rows returned for evaluation use physical endpoints.
+        adapter['validate_raw_mean'] = bounded_raw_mean
+    elif 'METHOD_LABELS' in adapter and 'json' in adapter:
+        original_json = adapter['json']
+
+        def request_inputs(request):
+            from hashlib import sha256
+            from types import SimpleNamespace
+
+            packet = request['route']['configurations'][request['configuration_id']]['signal_packet']
+            inline = packet.get('json')
+            encoded = inline.encode('utf-8') if inline is not None else None
+            method = adapter['METHOD_LABELS'][request['method']]
+
+            def loads(raw, *args, **kwargs):
+                document = original_json.loads(raw, *args, **kwargs)
+                if (raw is inline or raw == encoded or (inline is None and isinstance(raw, bytes)
+                                                       and sha256(raw).hexdigest() == packet['sha256'])):
+                    rows = document['methods'][method]
+                    document['methods'][method] = [bounded_signal_row(row) for row in rows]
+                return document
+
+            # This older reader verifies the original bytes, then decodes the
+            # packet and checks the interval in the same function.
+            adapter['json'] = SimpleNamespace(**{**vars(original_json), 'loads': loads})
+            try:
+                return read_inputs(request)
+            finally:
+                adapter['json'] = original_json
+    else:
+        return False
+    adapter['request_inputs'] = request_inputs
+    return True
+
+
 def validate_prepared_signal(value, cell):
     if value.get('candidate') != cell:
         raise ValueError('Scoped signal receipt differs from the selected round')
