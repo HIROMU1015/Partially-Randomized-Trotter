@@ -912,36 +912,74 @@ class Worker:
         else:
             saved_index=self._read_terminal_index() if metadata_fast and not self._indexed_spool else {}
             paths=(sorted((self.work/name/'ASSIGNMENT.json' for name in self._indexed_active))
-                   if self._indexed_spool and metadata_fast else sorted(self.work.glob('*/*/ASSIGNMENT.json')))
-        for path in paths:
-            if not path.is_file():continue # index publication precedes assignment publication
-            if mailbox_attempt is None and self._indexed_spool and str(path.parent.relative_to(self.work)) not in self._indexed_active and metadata_fast:
-                continue
-            entry=saved_index.get(str(path.parent.relative_to(self.work)))
-            cached_job = entry.get('job') if entry else None
-            try:
-                reusable = (isinstance(cached_job, dict) and cached_job.get('state') == 'TRANSFERRED'
-                            and entry.get('identity') == self._terminal_identity(path.parent))
-            except OSError:
-                reusable = False  # use the authoritative files if the hint cannot be checked
-            if reusable:
-                self._cache_terminal_summary(path.parent,cached_job,entry.get('prefix'),entry.get('observation'))
-                continue
-            assignment = read(path)
-            if assignment.get('host_id', self.host_id) != self.host_id:
-                self.lock.close();raise ValueError('Spool belongs to another host ID')
-            if mailbox_attempt is not None and (assignment['job_id'],assignment['attempt_id'])!=mailbox_attempt:
-                self.lock.close();raise ValueError('Mailbox completion owner differs')
-            if independent_terminal and cached_job and cached_job.get('state') == 'TRANSFERRED':
-                try:
-                    if read(path.parent/'WORKER_STATE.json')['state'] == 'TRANSFERRED':
-                        self._terminal_rebuild.appendleft((path.parent, assignment))
-                        continue
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass  # Reconcile uncertain states through the normal spool path.
-            self.records[path.parent] = assignment
+                   if self._indexed_spool and metadata_fast else self.work.glob('*/*/ASSIGNMENT.json'))
+        try:
+            if independent_terminal:
+                self._restore_native_spool(saved_index)
+            else:
+                for path in sorted(paths):
+                    self._restore_spool_record(
+                        path, self._read_spool_record(path, saved_index, mailbox_attempt=mailbox_attempt))
+        except BaseException:
+            self.lock.close()
+            raise
         if controller!='http://127.0.0.1:1':  # one-shot mailbox is not a daemon start
             event(self.profile, 'WORKER_START', source_sha=self.source_sha, slots=self.slots)
+
+    def _restore_native_spool(self, saved_index):
+        # Each job has its own directory on the shared filesystem. Overlap
+        # those reads, but restore in path order under the original spool
+        # lock. This must finish before poll can assign or launch anything.
+        with os.scandir(self.work) as entries:
+            jobs = sorted(self.work / entry.name for entry in entries if entry.is_dir())
+
+        def read_job(job):
+            return [(path, self._read_spool_record(path, saved_index, defer_terminal=True))
+                    for path in sorted(job.glob('*/ASSIGNMENT.json'))]
+
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix='rpe-spool-restore') as pool:
+            for start in range(0, len(jobs), 128):
+                for records in pool.map(read_job, jobs[start:start + 128]):
+                    for path, record in records:
+                        self._restore_spool_record(path, record)
+
+    def _read_spool_record(self, path, saved_index, *, defer_terminal=False, mailbox_attempt=None):
+        if not path.is_file():  # an indexed path may precede assignment publication
+            return None, None, False
+        entry = saved_index.get(str(path.parent.relative_to(self.work)))
+        cached_job = entry.get('job') if entry else None
+        cached_terminal = isinstance(cached_job, dict) and cached_job.get('state') == 'TRANSFERRED'
+        identity = entry.get('identity') if cached_terminal else None
+        # Old release or measurement versions cannot match. Avoid nine
+        # filesystem lookups for each of those advisory entries.
+        if isinstance(identity, list) and identity[:2] == [self._terminal_profile_key, self.source_sha]:
+            try:
+                if identity == self._terminal_identity(path.parent):
+                    return entry, None, False
+            except OSError:
+                pass  # use the authoritative files if the hint cannot be checked
+        assignment = read(path)
+        if assignment.get('host_id', self.host_id) != self.host_id:
+            raise ValueError('Spool belongs to another host ID')
+        if mailbox_attempt is not None and (assignment['job_id'], assignment['attempt_id']) != mailbox_attempt:
+            raise ValueError('Mailbox completion owner differs')
+        if defer_terminal and cached_terminal:
+            try:
+                if read(path.parent/'WORKER_STATE.json')['state'] == 'TRANSFERRED':
+                    return None, assignment, True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # Reconcile uncertain states through the normal spool path.
+        return None, assignment, False
+
+    def _restore_spool_record(self, path, record):
+        entry, assignment, rebuild = record
+        attempt = path.parent
+        if entry is not None:
+            self._cache_terminal_summary(attempt, entry['job'], entry.get('prefix'), entry.get('observation'))
+        elif rebuild:
+            self._terminal_rebuild.appendleft((attempt, assignment))
+        elif assignment is not None:
+            self.records[attempt] = assignment
 
     def _open_indexed_spool(self,path):
         """Recover the advisory index under the existing exclusive writer lock."""

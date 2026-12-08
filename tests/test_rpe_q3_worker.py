@@ -2111,7 +2111,8 @@ def test_native_pbs_stale_terminal_measurements_do_not_block_first_poll(tmp_path
     finally:
         old.close()
 
-    worker = W.Worker(profile, 'http://unused')
+    with patch.object(W.Worker, '_terminal_identity', side_effect=AssertionError('stale index cannot match')):
+        worker = W.Worker(profile, 'http://unused')
     try:
         assert not worker.records and not worker.pending()
         assert worker._resource_offer()['occupied'] == 0

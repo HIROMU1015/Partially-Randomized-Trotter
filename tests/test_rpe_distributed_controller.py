@@ -959,6 +959,53 @@ class ControllerFailures(unittest.TestCase):
             request_sha256=assignment['request_sha256'],
             files={name: base64.b64encode(json.dumps(value).encode()).decode() for name, value in files.items()})
 
+    def test_independent_q3_reservation_does_not_hold_dispatch_lock(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ready = self.enqueue(ex, 'ready-before-slow-reservation')
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('slow-reservation')
+        job = view.job_dir(proposal)
+        reserve = ex.store.reserve_row
+        committed, release = threading.Event(), threading.Event()
+
+        def slow_reserve(**item):
+            row = reserve(**item)
+            committed.set()
+            self.assertTrue(release.wait(5))
+            return row
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(ex.store, 'reserve_row', slow_reserve):
+            pending = pool.submit(view._enqueue, proposal)
+            try:
+                self.assertTrue(committed.wait(3))
+                poll = pool.submit(ex.rpc, '/v1/poll', dict(host_id='local', slots=2, source_sha=self.source))
+                assigned, = poll.result(timeout=3)['assignments']
+                self.assertEqual(assigned['job_id'], ready.job.name)
+                self.assertEqual(ex.store.row(job.name)['state'], 'QUEUED')
+                self.assertFalse((job/'LAUNCH.json').exists())
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=3).job, job)
+        self.assertTrue((job/'REQUEST.json').is_file())
+
+    def test_independent_q3_reservation_respects_stop_before_publication(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('stop-during-reservation')
+        job = view.job_dir(proposal)
+        reserve = ex.store.reserve_row
+
+        def stop_after_commit(**item):
+            row = reserve(**item)
+            (ex.run_dir/'STOP_REQUESTED.json').write_text('{"reason":"USER_REQUESTED_STOP"}')
+            return row
+
+        with patch.object(ex.store, 'reserve_row', stop_after_commit):
+            self.assertIs(view._enqueue(proposal), False)
+        self.assertEqual(ex.store.row(job.name)['state'], 'CANCELLED')
+        self.assertNotIn(job, ex.state.tasks)
+        self.assertFalse((job/'LAUNCH.json').exists())
+
     def test_independent_q3_receipts_share_one_commit_before_acknowledgement(self):
         ex = self.executor(capacity=4, independent_local_search=True, execution_hosts=['local'])
         for i in range(4):

@@ -6911,6 +6911,18 @@ class DistributedExecutor(ConcurrentExecutor):
                 with s.cv:
                     s.cv.wait_for(lambda: s.closed or s.failure, timeout=.25)
 
+        native = self._independent_local_host('local')
+
+        def publish_task(reserved):
+            if reserved is None:
+                return False
+            task = self._restore_task(reserved, proposal, demand)
+            s.metrics['submitted'] += 1
+            self.log(event='ENQUEUE', job=job.name, configuration=proposal['configuration_id'], demand=demand,
+                     origin=proposal.get('origin', {}).get('kind'))
+            s.cv.notify_all()
+            return task
+
         def publish():
             nonlocal eligibility
             with self._defer_progress(), self._rpc_queue_lock('q3_enqueue', 'controller'):
@@ -6958,20 +6970,54 @@ class DistributedExecutor(ConcurrentExecutor):
                 if row and row['state'] == 'QUEUED':
                     self.store.set_eligibility(job.name, eligibility)
                     return self._restore_task(self.store.row(job.name), proposal, demand)
-                reserved = self.store.reserve_row(
+                reservation = dict(
                     method=self.method, job_id=job.name, request=request, budget=s.budgets.get(self.method),
                     approved=s.approved, contract=dict(evaluation=self.contract, prefix_key=prefix_key(request)),
                     eligibility=eligibility)
-                if reserved is None:
-                    return False
-                task = self._restore_task(reserved, proposal, demand)
-                s.metrics['submitted'] += 1
-                self.log(event='ENQUEUE', job=job.name, configuration=proposal['configuration_id'], demand=demand,
-                         origin=proposal.get('origin', {}).get('kind'))
-                s.cv.notify_all()
-                return task
+                if not native:
+                    return publish_task(self.store.reserve_row(**reservation))
 
-        if not self._independent_local_host('local'):
+            # The SQLite transaction checks the exact request, budget, and
+            # existing row. Native dispatch only claims published tasks, so
+            # this unowned reservation cannot enter the worker's queue yet.
+            reserved = self.store.reserve_row(**reservation)
+            if reserved is None:
+                return False
+            with self._defer_progress(), self._rpc_queue_lock('q3_enqueue_publish', 'controller'):
+                stopping = self._user_stop_requested()
+                task = s.tasks.get(job)
+                if task and task.status != 'CANCELLED' and not stopping and not s.failure:
+                    set_task_demand(s, task, task.demand or demand)
+                    s.cv.notify_all()
+                    return task
+                owner = self.store.attempt_owners([job.name]).get(job.name)
+                if owner is None or owner['state'] == 'CANCELLED':
+                    return False
+                if owner['state'] == 'ACCEPTED':
+                    return None
+                held = proposal['configuration_id'] in self.execution_holds.get(self.method, {})
+                if stopping or s.closed or s.failure or held:
+                    if owner['state'] == 'QUEUED' and self._queue_handoff_reason() is None:
+                        row = self.store.row(job.name)
+                        if row and not row['detail'].get('prelaunch_recovery'):
+                            reason = 'CANDIDATE_EXECUTION_HOLD'
+                            if stopping:
+                                reason = 'USER_STOP_REQUESTED'
+                            elif s.failure:
+                                reason = 'EXECUTOR_FAILURE'
+                            elif s.closed:
+                                reason = 'EXECUTOR_CLOSE'
+                            self.store.cancel(self.method, job.name, cancellation=dict(reason=reason))
+                    if s.failure:
+                        raise RuntimeError('Executor persistence failure: ' + s.failure)
+                    return None if held else False
+                if owner['state'] != 'QUEUED':
+                    return self._restore_task(self.store.row(job.name), proposal, demand)
+                if reserved['state'] != 'QUEUED':
+                    reserved = self.store.row(job.name)
+                return publish_task(reserved)
+
+        if not native:
             return publish()
         # A busy SQLite writer should not hold up /v1/poll. Retry with the
         # original ownership and STOP checks and the normal overall deadline.
