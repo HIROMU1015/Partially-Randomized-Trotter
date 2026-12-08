@@ -190,8 +190,10 @@ def step_reports(part, entry, context):
     context.before_batch()
     rows = compact_reports(part, context.lock, hold_storage=context.hold, report=lambda row: None)
     totals = Counter(entry.get('totals', {}))
-    totals.update(reports=len(rows), original_bytes=sum(row['original_bytes'] for row in rows),
-                  archive_bytes=sum(row['archive_bytes'] for row in rows))
+    compacted = [row for row in rows if 'original_bytes' in row]
+    totals.update(reports=len(compacted), original_bytes=sum(row['original_bytes'] for row in compacted),
+                  archive_bytes=sum(row['archive_bytes'] for row in compacted),
+                  previous_archives=sum(1 for row in rows if 'previous' in row))
     entry['totals'] = dict(totals)
 
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
 from .rpe_q3_retention import _identity, _publish_compressed, _regular
 
@@ -88,8 +89,67 @@ def write_report_archive(path, value):
     return changed
 
 
+PREVIOUS_LOG = 'ROUND_REPORTS_PREVIOUS.jsonl'
+
+
+def previous_archive_path(path, content_sha256):
+    """A name no saved-report reader opens, keyed by the archived report's content."""
+    return path.with_name(f'{path.stem}.previous-{content_sha256[:16]}.json.gz')
+
+
+def retire_previous_archive(path, *, current_sha256=None):
+    """Keep an archive that differs from the ordinary report under a previous-version name.
+
+    Readers open the ordinary name whenever it exists, so the ordinary report
+    is the current one and the archive is from before the part rewrote it.
+    The archive is logged (`ROUND_REPORTS_PREVIOUS.jsonl` beside it: name,
+    size, SHA-256 of its bytes and content, mtime) and renamed, never removed;
+    the ordinary report is untouched. Returns the log row, or None when there
+    is no differing archive.
+    """
+    from .rpe_q3_coordinator import _sync_directory
+
+    path = Path(path)
+    if path.name not in ROUND_REPORTS or path.resolve() != path:
+        raise ValueError('Unexpected PBS report path')
+    packed = archive_path(path)
+    if not path.exists() or not (packed.exists() or packed.is_symlink()):
+        return None
+    current_info = _regular(path)
+    before = _regular(packed)
+    content = report_sha256(packed)
+    current = current_sha256 or report_sha256(path)
+    if content == current:
+        return None
+    with packed.open('rb') as source:
+        stored = hashlib.file_digest(source, 'sha256').hexdigest()
+    if _identity(_regular(packed)) != _identity(before) or _identity(_regular(path)) != _identity(current_info):
+        raise ValueError('PBS report changed while retiring its previous archive')
+    target = previous_archive_path(path, content)
+    if (target.exists() or target.is_symlink()) and not (
+            _regular(target) and os.path.samefile(target, packed)):
+        raise ValueError('Another previous PBS report archive has this name: ' + str(target))
+    row = dict(report=path.name, previous=target.name, archive_sha256=stored, content_sha256=content,
+               bytes=before.st_size, allocated=before.st_blocks * 512, mtime_ns=before.st_mtime_ns,
+               current_sha256=current, current_mtime_ns=current_info.st_mtime_ns, retired_epoch=time.time())
+    with (path.parent / PREVIOUS_LOG).open('ab') as log:
+        log.write((json.dumps(row, separators=(',', ':')) + '\n').encode())
+        log.flush()
+        os.fsync(log.fileno())
+    if not target.exists():
+        os.link(packed, target)
+    _sync_directory(path.parent)
+    packed.unlink()
+    _sync_directory(path.parent)
+    return row
+
+
 def compact_report(path, *, prepare=False, check_compatible=None):
-    """Verify the original bytes before retiring the ordinary name."""
+    """Verify the original bytes before retiring the ordinary name.
+
+    An existing archive with other content is from before the part rewrote
+    the ordinary report; it is kept under a previous-version name first.
+    """
     from .rpe_q3_coordinator import _sync_directory
 
     if path.name not in ROUND_REPORTS or path.resolve() != path:
@@ -100,13 +160,17 @@ def compact_report(path, *, prepare=False, check_compatible=None):
     if original.st_nlink != 1:
         return None
     packed = archive_path(path)
+    previous = None
     if packed.exists() or packed.is_symlink():
         _regular(packed)
         expected = report_sha256(path)
+        previous = retire_previous_archive(path, current_sha256=expected)
+    if packed.exists() or packed.is_symlink():
+        _regular(packed)
     else:
         result = _publish_compressed(path, packed)
         if result is None:
-            return None
+            return None if previous is None else dict(previous=previous)
         expected, copied = result
         if _identity(copied) != _identity(original):
             raise ValueError('PBS report changed before compression')
@@ -115,7 +179,7 @@ def compact_report(path, *, prepare=False, check_compatible=None):
     storage = _regular(packed)
     retained = storage.st_blocks * 512
     if retained >= original.st_blocks * 512:
-        return None
+        return None if previous is None else dict(previous=previous)
     if storage.st_mtime_ns != original.st_mtime_ns or storage.st_mode != original.st_mode:
         os.chmod(packed, original.st_mode & 0o7777)
         os.utime(packed, ns=(original.st_atime_ns, original.st_mtime_ns))
@@ -126,8 +190,11 @@ def compact_report(path, *, prepare=False, check_compatible=None):
             check_compatible()
         path.unlink()
         _sync_directory(path.parent)
-    return dict(original_sha256=expected, original_bytes=original.st_blocks * 512,
+    data = dict(original_sha256=expected, original_bytes=original.st_blocks * 512,
                 archive_bytes=retained, prepared=prepare)
+    if previous is not None:
+        data['previous'] = previous
+    return data
 
 
 def restore_report(path):

@@ -8,8 +8,8 @@ import pytest
 from trottertracks import rpe_accepted_history, rpe_method_optimizer, rpe_q3_worker
 from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_saved_report import (
-    archive_path, compact_report, read_saved_report, report_sha256, restore_report, saved_report_path,
-    write_report_archive,
+    PREVIOUS_LOG, archive_path, compact_report, previous_archive_path, read_saved_report, report_sha256,
+    restore_report, retire_previous_archive, saved_report_path, write_report_archive,
 )
 
 
@@ -40,14 +40,54 @@ def test_closed_report_roundtrip_preserves_raw_json_and_metadata(tmp_path):
     assert report.stat().st_mtime_ns == timestamp_ns
 
 
-def test_existing_archive_of_different_report_cannot_retire_raw_path(tmp_path):
+def test_existing_archive_of_different_report_is_kept_as_a_previous_version(tmp_path):
     report = tmp_path / 'ROUND_RESULT.json'
-    report.write_text(json.dumps(dict(methods={}, value='x' * 100_000)))
+    earlier = (json.dumps(dict(methods={}, value='x' * 100_000)) + '\n').encode()
+    report.write_bytes(earlier)
     compact_report(report, prepare=True)
-    report.write_text('{}')
-    with pytest.raises(ValueError, match='differs'):
+    packed = archive_path(report)
+    old_bytes, old_mtime = packed.read_bytes(), packed.stat().st_mtime_ns
+    current = (json.dumps(dict(methods={'FULL_PF': {}}, value='y' * 100_000)) + '\n').encode()
+    report.write_bytes(current)
+    assert read_saved_report(report) == json.loads(current)  # readers open the ordinary name first
+
+    data = compact_report(report)
+    previous = data['previous']
+    kept = tmp_path / previous['previous']
+    assert kept == previous_archive_path(report, hashlib.sha256(earlier).hexdigest())
+    assert kept.name.startswith('ROUND_RESULT.previous-') and kept.name.endswith('.json.gz')
+    assert kept.read_bytes() == old_bytes and kept.stat().st_mtime_ns == old_mtime
+    assert gzip.decompress(kept.read_bytes()) == earlier
+    assert previous['archive_sha256'] == hashlib.sha256(old_bytes).hexdigest()
+    assert previous['current_sha256'] == data['original_sha256'] == hashlib.sha256(current).hexdigest()
+    logged, = [json.loads(line) for line in (tmp_path / PREVIOUS_LOG).read_text().splitlines()]
+    assert logged == previous
+    assert not report.exists() and gzip.decompress(packed.read_bytes()) == current
+    assert read_saved_report(report) == json.loads(current)
+    assert saved_report_path(report) == packed
+
+
+def test_retiring_a_previous_archive_resumes_and_refuses_a_name_collision(tmp_path):
+    report = tmp_path / 'ROUND_RESULT.json'
+    report.write_text(json.dumps(dict(value='x' * 50_000)))
+    compact_report(report, prepare=True)
+    packed = archive_path(report)
+    earlier = report_sha256(packed)
+    report.write_text(json.dumps(dict(value='y' * 50_000)))
+    kept = previous_archive_path(report, earlier)
+    os.link(packed, kept)  # stopped after linking the previous name
+    assert retire_previous_archive(report)['previous'] == kept.name
+    assert kept.exists() and not packed.exists()
+    assert retire_previous_archive(report) is None  # nothing left to retire
+    assert compact_report(report, prepare=True)['prepared']
+    assert retire_previous_archive(report) is None  # the archive now holds the ordinary report
+
+    report.write_text(json.dumps(dict(value='z' * 50_000)))
+    occupied = previous_archive_path(report, report_sha256(packed))
+    occupied.write_bytes(b'another file')
+    with pytest.raises(ValueError, match='Another previous'):
         compact_report(report)
-    assert report.read_text() == '{}'
+    assert packed.exists() and report.exists() and occupied.read_bytes() == b'another file'
 
 
 def test_final_report_archive_matches_the_ordinary_compact_report(tmp_path):

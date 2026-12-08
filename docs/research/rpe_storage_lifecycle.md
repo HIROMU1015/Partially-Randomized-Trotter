@@ -106,7 +106,7 @@
 | `superseded-proofs` | 置き換えられた試行の証跡を削除（2段目で追加。下記） | `rpe_run_lifecycle.superseded_proofs` |
 | `attempt-records-pack` | 確定した試行のworker側記録をパック | `file_pack_sweep` |
 | `pf-workspace-pack` | 旧PF候補の作業領域をパック | `file_pack_sweep` |
-| `reports` | partの `ROUND_RESULT.json` をgzipへ（元のバイト列を照合） | `compact_rpe_pbs_reports.run` |
+| `reports` | partの `ROUND_RESULT.json` をgzipへ（元のバイト列を照合）。中身の違う古い圧縮があれば、先に別名で残す（下記） | `compact_rpe_pbs_reports.run` |
 | `readiness-pack` | 採用済み（ACCEPTED）jobのdry-check受領記録をパック | `rpe_pbs_file_pack` |
 | `publication-checks-pack` | 採用済みjobの公開確認の記録をパック | `rpe_pbs_file_pack` |
 
@@ -124,6 +124,14 @@
   - Q3証跡：`compact_rpe_pbs_q3_results.py --restore`
   - パック（試行記録・PF作業領域・受領記録・公開確認）：`sweep_rpe_pbs_ended_storage.py --operation file-pack-restore [--base distributed/q3-readiness]`
   - ROUND_RESULT：`compact_rpe_pbs_reports.py --restore`
+  - 別名で残した古い圧縮（`ROUND_RESULT.previous-<中身のSHA-256の先頭16桁>.json.gz`）：記録（`ROUND_REPORTS_PREVIOUS.jsonl`）を確かめ、手で元の名前に戻す。通常のJSONがあるうちは、読み手は通常のJSONを読む。
+
+### 古い圧縮ROUND_RESULTを別名で残す（2026-12-09）
+
+- partを圧縮した後にpartがレポートを書き直すと、古い `ROUND_RESULT.json.gz` と新しい `ROUND_RESULT.json` が並ぶ。読み手は通常のJSONがあればそれを開くので、新しいJSONが現在の結果で、古い圧縮は書き直す前の版である。通常のJSONが無くなると、古い版が現在の結果として読まれてしまう。
+- レポートの圧縮（`compact_report`、RUN終了時の `reports` 手順）は、中身の違う古い圧縮を見つけると、読み手が開かない名前 `ROUND_RESULT.previous-<中身のSHA-256の先頭16桁>.json.gz` に移してから、現在のJSONを通常どおり圧縮する。古い圧縮は消さない。
+- 移す前に、同じディレクトリの `ROUND_REPORTS_PREVIOUS.jsonl` に、元の名前・新しい名前・圧縮のバイト列と中身のSHA-256・サイズ・更新時刻・現在のJSONのSHA-256を書いて同期する。名前の変更はハードリンクと削除で行い、途中で止まっても次の回に続きから行う。同じ名前に別のファイルがあれば止まる。
+- 別名に移すだけの操作 `compact_rpe_pbs_reports.py --retire-previous` もある。通常のJSONを変えないので、終了の判定（`require_ended`）は求めない（保守ロックとpartの `OWNER.lock` は取る）。稼働セッションが前のRUNとして参照しているpartにも使える。
 
 ### 稼働版への反映
 
@@ -173,8 +181,9 @@
   - 制御側の集約が、ゲートウェイ経由でこの名前の要約（`compact_block_report`）を読む。制御側とPBS側の版の組合せごとに動作を確かめる必要があるため、今回は実装していない。
 - RUNごとのSOURCE作業ツリーを持たないこと：効果が小さく、固定SOURCEの確認に関わるので見送った。
 - 終了partに古い `ROUND_RESULT.json.gz` と新しい `ROUND_RESULT.json` が並ぶ件（H6 e992、H8 590bの2part）
-  - `reports` 手順が「Packed PBS report differs」で止まる原因である。
-  - H8 590bでは、新しい最終版（226 MB・625 MB）が古い最終版の圧縮（681 MB・541 MB、展開すると数GB）より小さく、新しい版が古い版の内容を含むとは限らない。古い圧縮を新しい版で置き換えると内容を失うおそれがあるので、扱いを変えていない（ユーザー判断事項）。
+  - `reports` 手順が「Packed PBS report differs」で止まる原因だった。
+  - H8 590bでは、新しい最終版（通常のJSONで226 MB・625 MB）が古い最終版の中身（圧縮で681 MB・541 MB、展開すると数GB）より小さく、新しい版が古い版の内容を含むとは限らない。
+  - ユーザーの判断（12/9）により、古い圧縮は消さずに別名で残す（上の「古い圧縮ROUND_RESULTを別名で残す」）。中身を比べて古い圧縮を消すかは、必要になったときに判断する。
 
 ## 3段目：封印と計測（予定）
 
