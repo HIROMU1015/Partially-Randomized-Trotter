@@ -3221,12 +3221,12 @@ class WidthDriver:
             if policy.get('parent_compute_sample') != str(sample):
                 raise ValueError('PBS startup storage sample is not the local worker sample')
             began = time.monotonic()
-            # Planning, saved evidence, and route checks above are metadata.
-            # Starting the executor or a preparation producer remains fenced.
-            while (storage := parent_compute_storage_report(policy)) is not None and not storage['accepting_new_jobs']:
-                if user_stopped():
-                    return None
-                time.sleep(0.5)
+            # A retained gateway may still pass this legacy startup option.
+            if controller_context is None or not controller_context.independent_pbs():
+                while (storage := parent_compute_storage_report(policy)) is not None and not storage['accepting_new_jobs']:
+                    if user_stopped():
+                        return None
+                    time.sleep(0.5)
             if user_stopped():
                 return None
             self.log(event='PBS_WIDTH_STARTUP_TIMING', stage='storage_admission_wait',

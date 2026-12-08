@@ -1896,6 +1896,17 @@ class DistributedExecutor(ConcurrentExecutor):
         self.pbs_held_methods = frozenset(distributed.get('pbs_held_methods', ()))
         self.local_pbs_horizon = json.loads(os.environ.get('RPE_PBS_LOCAL_HORIZON', 'null'))
         local = self.distributed.get('local_worker') or {}
+        if local.get('host_id') == 'local' and self._independent_local_host('local'):
+            from . import rpe_controller_context
+
+            if rpe_controller_context.independent_pbs():
+                # A retained gateway can still write a ROUND with the old
+                # admission policy. The common controller owns local intake.
+                preparation = (self.distributed.get('preparation_profiles') or {}).get('local')
+                for profile in (local, preparation):
+                    if isinstance(profile, dict) and (policy := profile.get('storage_limit')):
+                        policy.pop('admission_filesystem_only', None)
+                        policy['admission_without_storage'] = True
         if (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
                 and local.get('host_id') == 'local' and self._independent_local_host('local')
                 and local.get('parallel_hchain_readiness') is True):

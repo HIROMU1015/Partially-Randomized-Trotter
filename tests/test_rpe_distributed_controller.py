@@ -648,6 +648,38 @@ class ControllerFailures(unittest.TestCase):
         self.assertTrue(json.loads(profile_path.read_bytes())['prefetch_before_poll'])
         self.assertNotIn('prefetch_before_poll', older)
 
+    def test_common_rollover_detaches_intake_from_the_retained_gateway_sample(self):
+        from trottertracks import rpe_controller_context, rpe_worker_storage as storage
+        from trottertracks.rpe_q3_worker import Worker
+
+        sample = self.run/'STORAGE_USAGE_GATEWAY.json'
+        older_policy = dict(limit_bytes=100*1024**3, roots=[str(self.run)],
+                            sample_path=str(self.run/'STORAGE_SAMPLE.json'), parent_compute_sample=str(sample))
+        older = dict(host_id='local', slots=1, interpreter=sys.executable, storage_limit=older_policy)
+        preparation = dict(older, storage_limit=dict(older_policy, admission_filesystem_only=True))
+        env = dict(RPE_PBS_INDEPENDENT_PREPARATION='1', RPE_PBS_Q3_ALLOCATION_DIR=str(self.run),
+                   PBS_JOBID='fixture.pbs')
+        with (patch.dict(os.environ, env),
+              patch.object(rpe_controller_context, 'release_source', self.source),
+              patch.object(DistributedExecutor, '_start_local_worker') as start):
+            ex = self.executor(independent_local_search=True, execution_hosts=['local'],
+                               local_worker=older, preparation_profiles={'local': preparation})
+        profile_path, = start.call_args.args
+        worker_profile = json.loads(profile_path.read_bytes())
+        expected = dict(older_policy, admission_without_storage=True)
+        self.assertEqual(worker_profile['storage_limit'], expected)
+        self.assertEqual(ex.distributed['preparation_profiles']['local']['storage_limit'], expected)
+        self.assertNotIn('admission_without_storage', older_policy)
+        self.assertTrue(preparation['storage_limit']['admission_filesystem_only'])
+
+        worker = SimpleNamespace(profile=worker_profile, work=self.run/'worker')
+        with patch.object(storage, 'allocation_storage_report',
+                          return_value=dict(accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE')) as read:
+            self.assertEqual(Worker._storage_offer(worker, {'slots': 3}), {'slots': 3})
+            read.assert_not_called()
+            self.assertFalse(storage.report(expected, measurement_only=True)['accepting_new_jobs'])
+            read.assert_called_once()
+
     def test_independent_prefetch_q3_allowance_leaves_preparation_window_available(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 8}
