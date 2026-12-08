@@ -1,4 +1,5 @@
 import fcntl
+import gzip
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ from trottertracks import rpe_worker_storage as S
 from trottertracks.rpe_pbs_delivery_retention import require_ended
 from trottertracks.rpe_q3_coordinator import digest, staged_result_digest, verified_staged_result
 from trottertracks.rpe_q3_retention import retained_proofs
-from trottertracks.rpe_saved_report import read_saved_report
+from trottertracks.rpe_saved_report import PREVIOUS_LOG, archive_path, read_saved_report
 
 PHYSICAL = 'a'*32
 NAME = '1'*20
@@ -289,6 +290,45 @@ def test_lifecycle_pass_compacts_settled_storage_and_restores_exactly(ended_mole
     assert {path: path.read_bytes() for path in case.records} == case.records
     row, = M.status(case.molecule)[:1]
     assert row['run'] == NAME and row['complete'] and row['recorded']
+
+
+def test_lifecycle_reports_step_keeps_an_earlier_archive_as_a_previous_version(ended_molecule):
+    case = ended_molecule
+    report = case.part/'ROUND_RESULT.json'
+    current = report.read_bytes()
+    earlier = json.dumps(dict(rows=[dict(value=n % 5) for n in range(30000)])).encode()
+    archive_path(report).write_bytes(gzip.compress(earlier))  # compacted, then the part rewrote its report
+    assert read_saved_report(report) == case.report
+    result = M.lifecycle_pass(case.molecule, case.lock)
+    assert result['status'] == 'COMPLETE'
+    entry = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())['parts']['example']['reports']
+    assert 'error' not in entry and entry['totals']['previous_archives'] == 1 and entry['totals']['reports'] == 1
+    kept, = case.part.glob('ROUND_RESULT.previous-*.json.gz')
+    assert gzip.decompress(kept.read_bytes()) == earlier
+    assert not report.exists() and gzip.decompress(archive_path(report).read_bytes()) == current
+    assert read_saved_report(report) == case.report
+    logged, = [json.loads(line) for line in (case.part/PREVIOUS_LOG).read_bytes().splitlines()]
+    assert logged['previous'] == kept.name
+
+
+def test_retiring_a_previous_report_archive_does_not_need_an_ended_part(tmp_path, storage_lock):
+    import compact_rpe_pbs_reports as reports
+
+    run = tmp_path/'runs'/'H4'/NAME
+    session(run, 'w'*8)  # still open
+    part = make_part(run)
+    report = part/'ROUND_RESULT.json'
+    report.write_text(json.dumps(dict(value='current')))
+    archive_path(report).write_bytes(gzip.compress(json.dumps(dict(value='earlier')).encode()))
+    with pytest.raises((OSError, ValueError)):
+        require_ended(part)
+    with pytest.raises((OSError, ValueError)):
+        reports.run(part, storage_lock, report=lambda row: None)  # compaction needs an ended part
+    row, = reports.run(part, storage_lock, retire=True, report=lambda row: None)
+    assert row['previous']['previous'].startswith('ROUND_RESULT.previous-')
+    assert report.read_text() == json.dumps(dict(value='current'))  # the ordinary report is not changed
+    assert not archive_path(report).exists()
+    assert reports.run(part, storage_lock, retire=True, report=lambda row: None) == []
 
 
 def test_lifecycle_pass_resumes_after_its_budget_and_finishes_partial_packs(ended_molecule, monkeypatch):
