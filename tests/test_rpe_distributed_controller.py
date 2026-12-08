@@ -418,9 +418,9 @@ class ControllerFailures(unittest.TestCase):
                 release.set()
             self.assertEqual(completion.result(timeout=3), dict(ok=True, duplicate=False))
 
-    def executor(self, capacity=2, **distributed):
+    def executor(self, capacity=2, q3_budget=8, **distributed):
         result = DistributedExecutor(ROOT, self.run, self.routes, {}, self.problem,
-            optimizer_source=self.source, max_concurrent=capacity, budgets={'PR_PAULI': 8},
+            optimizer_source=self.source, max_concurrent=capacity, budgets={'PR_PAULI': q3_budget},
             distributed=dict(port=0, affinity_wait_seconds=0, **distributed))
         self.executors.append(result)
         return result
@@ -1734,6 +1734,38 @@ class ControllerFailures(unittest.TestCase):
                     receiver.join(5)
         self.assertIsNone(executor.store.row(view.job_dir(waiting).name))
         self.assertEqual(executor.store.row(assignment['job_id'])['state'], 'ACCEPTED')
+
+    def test_independent_standby_is_dispatchable_during_optional_q3_input_scan(self):
+        ex = self.executor(capacity=1, q3_budget='UNLIMITED', independent_local_search=True,
+            execution_hosts=['local'], work_conserving_search=True, controller_parallel=True,
+            live_q3_readiness=True)
+        view = ex.for_method('PR_PAULI')
+        choice = self.proposal('selected-first')
+        alternatives = [self.proposal(f'optional-{i}') for i in range(10)]
+        started, release = threading.Event(), threading.Event()
+        checked = []
+
+        def slow_optional_inputs(candidates):
+            checked.extend(candidates)
+            started.set()
+            self.assertTrue(release.wait(5))
+
+        with patch.object(view, '_prefetch_input_readiness', side_effect=slow_optional_inputs), \
+             patch.object(view, '_live_readiness_window', return_value=2), \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            submission = pool.submit(view.prefetch_standby, choice, alternatives)
+            try:
+                self.assertTrue(started.wait(2))
+                assignment, = ex.rpc('/v1/poll',
+                    dict(host_id='local', slots=1, cached_prefixes=[], source_sha=self.source))['assignments']
+                self.assertEqual(assignment['job_id'], view.job_dir(choice).name)
+                self.assertLessEqual(len(checked), 2)
+                self.assertNotIn(choice, checked)
+                ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+                self.assertFalse(submission.done())
+            finally:
+                release.set()
+            submission.result(timeout=3)
 
     def test_slow_prior_lookup_does_not_block_independent_completion(self):
         executor = self.executor()
