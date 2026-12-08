@@ -6,6 +6,12 @@ while the pause file exists or a gated live session is not accepting new
 jobs (or its storage sample has been running unusually long). It refuses a
 target namespace that any live session of any molecule still names in its
 SPEC, PROFILE, offline PLAN or part ROUND, and re-checks that periodically.
+
+Operations: `q3-zstd` (Zstandard Q3 proof tiers), `pf-workspace-pack` and
+`attempt-records-pack` (lossless file packs of PF candidate work areas and of
+settled worker-only attempt records), `file-pack-restore` (all packs, one
+`--base`, or the pack holding `--attempt`) and `attempt-records-show` (copy
+one attempt's packed records to `--to` without touching the part).
 """
 
 import argparse
@@ -135,8 +141,9 @@ def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=N
 
 
 def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, limit=None, base=None,
-                    batch_size=16):
-    """Pack (or restore) PF candidate work areas of one ended part in locked batches."""
+                    attempt=None, batch_size=16):
+    """Pack PF candidate work areas or settled worker attempt records of one ended part, or
+    restore packs (all, one base directory, or the pack holding one attempt), in locked batches."""
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
@@ -148,28 +155,43 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
     from trottertracks.rpe_worker_storage import historical_storage_mutation
 
     require_ended(part)
-    packed = {}
+    packed, held, packed_records = {}, set(), set()
     for manifest in packs.manifests(part):
-        packed[packs.read_manifest(part, manifest)[1]] = manifest
+        data, path, _ = packs.read_manifest(part, manifest)
+        packed[(path, data.get('label'))] = manifest
+        attempts = packs.packed_attempts(data)
+        packed_records |= attempts
+        if attempt is None or any(pair[1] == attempt for pair in attempts):
+            held.add(manifest)
+    # Items are ((base, label), manifest or None, files or None).
     if operation == 'file-pack-restore':
-        items = [(path, manifest) for path, manifest in sorted(packed.items())
-                 if base is None or path == part/base]
+        items = [(key, manifest, None) for key, manifest in sorted(packed.items(), key=lambda item: str(item[0]))
+                 if (base is None or key[0] == part/base) and manifest in held]
+    elif operation == 'attempt-records-pack':
+        # Finish interrupted publications first; their attempts are never selected again.
+        items = [(key, manifest, None) for key, manifest in sorted(packed.items(), key=lambda item: str(item[0]))
+                 if str(key[1]).startswith(packs.RECORDS)]
+        items += [((part/'worker', label), None, files)
+                  for label, files in packs.worker_record_batches(part, exclude=packed_records)]
     else:
-        items = [(path, packed.get(path)) for path in packs.pf_workspace_bases(part)
+        items = [((path, None), packed.get((path, None)), None) for path in packs.pf_workspace_bases(part)
                  if base is None or path == part/base]
     if limit is not None:
         items = items[:limit]
+    if operation == 'attempt-records-pack':
+        batch_size = min(batch_size, 2)  # Each pack retires thousands of small files under the locks.
     totals = Counter(scanned=0, packed=0, finished=0, restored_files=0, reclaimed_bytes=0, retained_bytes=0,
                      failures=0)
 
     def prepare(item, scratch):
-        path, manifest = item
+        (path, label), manifest, files = item
         if manifest is not None or operation == 'file-pack-restore':
             return item, None, None
         try:
-            directory = scratch/packs._key(part, path)[0]
+            directory = scratch/packs._key(part, path, label)[0]
             directory.mkdir()
-            return item, packs.prepare_pack(part, path, packs.pf_workspace_files(path), directory), None
+            files = packs.pf_workspace_files(path) if files is None else files
+            return item, packs.prepare_pack(part, path, files, directory, label=label), None
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return item, None, error
 
@@ -188,7 +210,7 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
                         hold(locks, part/'OWNER.lock')
                         require_ended(part)
                         with historical_storage_mutation(part):
-                            for (path, manifest), prepared, _ in pending:
+                            for (key, manifest, files), prepared, _ in pending:
                                 try:
                                     if operation == 'file-pack-restore':
                                         totals['restored_files'] += packs.restore_pack(part, manifest)
@@ -199,14 +221,15 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
                                         reclaimed = packs.finish_pack(part, manifest)
                                         totals.update(finished=1 if reclaimed else 0, reclaimed_bytes=reclaimed)
                                 except (OSError, ValueError, subprocess.SubprocessError) as error:
-                                    results.append(((path, manifest), None, error))
-            for (path, _), _, error in results:
+                                    results.append(((key, manifest, files), None, error))
+            for ((path, label), _, _), _, error in results:
                 if error is not None:
                     totals['failures'] += 1
-                    emit('DEFERRED', base=path.relative_to(part).as_posix(), error=type(error).__name__,
-                         detail=str(error)[:200])
+                    emit('DEFERRED', base=path.relative_to(part).as_posix(), label=label,
+                         error=type(error).__name__, detail=str(error)[:200])
             totals['scanned'] = offset+len(batch)
-            emit('PROGRESS', last_base=batch[-1][0].relative_to(part).as_posix(), **totals)
+            (path, label), _, _ = batch[-1]
+            emit('PROGRESS', last_base=path.relative_to(part).as_posix(), last_label=label, **totals)
     return dict(totals)
 
 
@@ -214,9 +237,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--part', type=Path, required=True)
     parser.add_argument('--storage-lock', type=Path, required=True)
-    parser.add_argument('--operation', choices=('q3-zstd', 'pf-workspace-pack', 'file-pack-restore'),
-                        required=True)
+    parser.add_argument('--operation', choices=('q3-zstd', 'pf-workspace-pack', 'attempt-records-pack',
+                                                'file-pack-restore', 'attempt-records-show'), required=True)
     parser.add_argument('--base', help='Restrict a file-pack operation to this part-relative directory')
+    parser.add_argument('--attempt', help='Attempt ID: restore the pack holding it, or show its records')
+    parser.add_argument('--to', type=Path, help='Empty directory receiving attempt-records-show output')
     parser.add_argument('--zstd-scope', choices=('transfers', 'archives', 'all'), default='archives')
     parser.add_argument('--gate-session', type=Path, action='append', default=[],
                         help='Live allocation whose admission and storage sampling take priority')
@@ -236,6 +261,11 @@ def main():
     if any(value is not None and not re.fullmatch(r'[a-f0-9]{20}', value)
            for value in (args.job_id, args.after_job_id)):
         parser.error('Expected a 20-digit hexadecimal job ID')
+    if args.attempt is not None and not re.fullmatch(r'[a-f0-9]{32}', args.attempt):
+        parser.error('Expected a 32-digit hexadecimal attempt ID')
+    if args.operation == 'attempt-records-show' and (args.attempt is None or args.to is None
+                                                     or not args.to.is_absolute()):
+        parser.error('attempt-records-show needs --attempt and an absolute --to directory')
     part = args.part
     if part.parent.name != 'parts' or part.parent.parent.name != 'independent-search':
         parser.error('Expected <molecule>/<namespace>/independent-search/parts/<part>')
@@ -243,6 +273,15 @@ def main():
     from rpe_pbs_file_assignment import on_compute_node
     on_compute_node()
     os.nice(10)
+    if args.operation == 'attempt-records-show':
+        # Read-only for the part: no locks, no reader gate.
+        from trottertracks.rpe_pbs_file_pack import extract_attempt_records
+        if args.to.exists() and any(args.to.iterdir()):
+            parser.error('--to must be empty or absent')
+        manifest, written = extract_attempt_records(part, args.attempt, args.to)
+        emit('ATTEMPT_RECORDS', attempt=args.attempt, manifest=str(manifest),
+             files=[str(path.relative_to(args.to)) for path in written])
+        return 0
     schemas = operation_schemas(args.operation, args.zstd_scope)
     checked, found = live_references(molecules, namespace, schemas)
     emit('READER_CHECK', namespace=namespace, live_sessions=checked, referencing=found, written_schemas=schemas)
@@ -254,7 +293,7 @@ def main():
                         lock=args.storage_lock, schemas=schemas)
     if args.operation != 'q3-zstd':
         totals = file_pack_sweep(part, args.storage_lock, operation=args.operation, before_batch=before_batch,
-                                 workers=args.workers, limit=args.limit, base=args.base)
+                                 workers=args.workers, limit=args.limit, base=args.base, attempt=args.attempt)
         emit('FINISHED', part=str(part), operation=args.operation, **totals)
         return 1 if totals['failures'] else 0
     from compact_rpe_pbs_q3_results import run

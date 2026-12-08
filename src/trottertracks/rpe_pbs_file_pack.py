@@ -8,6 +8,10 @@ caller's locks, and the originals are removed only after the manifest is
 durable. `restore_pack` recreates every original path with its exact bytes,
 mode and mtime, verifies each SHA-256, and then retires the pack.
 
+A base directory may hold several packs told apart by a label; worker
+attempt records use one labelled pack per group of settled attempts so that
+the records of one attempt ID can be found, extracted or restored.
+
 Older readers do not know packs: use them only for parts no live session
 reads, and restore before such a part is read again.
 """
@@ -34,6 +38,13 @@ PF_DATA_NAMES = frozenset(('PLAN.json', 'D_PLAN.json', 'PF_SIGNALS.INPUT.json', 
                            'CONFIGURATION.json', 'REQUEST.json', 'ORIGINAL_OWNER_REQUEST.json'))
 PF_AREAS = ('pf_auto/candidates/*', 'pf_auto/price-recovery/candidates/*',
             'pf_auto/price-recovery/*/candidates/*')
+# Worker-local attempt records (assignment, original request, profile, state
+# and supervisor receipts) once the job is ACCEPTED and the worker reported the
+# attempt TRANSFERRED or SUPERSEDED. Readers that act on unfinished attempts
+# (ended hand-off of UNKNOWN attempts, quiescence checks) never select these.
+RECORDS = 'worker-attempts:'
+RECORD_STATES = frozenset(('TRANSFERRED', 'SUPERSEDED'))
+RECORD_REQUIRED = ('ASSIGNMENT.json', 'WORKER_STATE.json')
 
 
 def _identity(info):
@@ -55,11 +66,14 @@ def _sync(directory):
         os.close(descriptor)
 
 
-def _key(part, base):
+def _key(part, base, label=None):
     relative = base.relative_to(part).as_posix()
     if base.resolve() != base or relative.startswith('..') or relative in ('', '.'):
         raise ValueError('Unexpected file pack base: '+str(base))
-    return hashlib.sha256(relative.encode()).hexdigest()[:32], relative
+    if label is not None and (not isinstance(label, str) or not label or '\0' in label):
+        raise ValueError('Unexpected file pack label')
+    name = relative if label is None else relative+'\0'+label
+    return hashlib.sha256(name.encode()).hexdigest()[:32], relative
 
 
 def pf_workspace_bases(part):
@@ -85,6 +99,68 @@ def pf_workspace_files(base, *, minimum=16384):
             if name in PF_DATA_NAMES or relative == '.git/index' or relative.endswith('/.git/index'):
                 selected.append(path)
     return selected
+
+
+def _proof_like(relative):
+    from .rpe_q3_retention import ARCHIVE, NAMES
+    parts = relative.split('/')
+    return parts[-1] in NAMES or parts[-1].endswith(('.gz', '.zst')) or ARCHIVE in parts
+
+
+def worker_record_attempts(part, *, exclude=()):
+    """[(job_id, attempt_id, files)] of settled attempts whose worker-only records can be packed."""
+    from .rpe_pbs_ended_handoff import ledger
+    worker = part/'worker'
+    if not worker.is_dir() or worker.is_symlink():
+        return []
+    with ledger(part) as db:
+        accepted = {row['job_id'] for row in db.execute("SELECT job_id FROM jobs WHERE state='ACCEPTED'")}
+    selected = []
+    for job in sorted(worker.iterdir()):
+        if not re.fullmatch(r'[a-f0-9]{20}', job.name) or job.name not in accepted or job.is_symlink():
+            continue
+        for attempt in sorted(job.iterdir()):
+            if (not re.fullmatch(r'[a-f0-9]{32}', attempt.name) or attempt.is_symlink() or not attempt.is_dir()
+                    or (job.name, attempt.name) in exclude):
+                continue
+            try:
+                state = json.loads((attempt/'WORKER_STATE.json').read_bytes()).get('state')
+            except (OSError, ValueError, AttributeError):
+                continue
+            if state not in RECORD_STATES:
+                continue
+            files = []
+            # Records sit in the attempt directory and its per-job subdirectory;
+            # workspaces, Git trees, artifacts and proof archives are not records.
+            for directory in (attempt, attempt/job.name):
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                for path in sorted(directory.iterdir()):
+                    info = path.lstat()
+                    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_blocks
+                            and not _proof_like(path.relative_to(attempt).as_posix())):
+                        files.append(path)
+            # The assignment and its state stay together for the readers that glob them.
+            if all(attempt/name in files for name in RECORD_REQUIRED):
+                selected.append((job.name, attempt.name, files))
+    return selected
+
+
+def worker_record_batches(part, *, attempts=256, exclude=()):
+    """[(label, files)] grouping settled attempts; the label names the first attempt."""
+    selected = worker_record_attempts(part, exclude=exclude)
+    batches = []
+    for offset in range(0, len(selected), attempts):
+        group = selected[offset:offset+attempts]
+        batches.append((RECORDS+group[0][0]+'/'+group[0][1], [path for *_, files in group for path in files]))
+    return batches
+
+
+def packed_attempts(data):
+    """(job_id, attempt_id) pairs held by a worker-record manifest."""
+    if not str(data.get('label', '')).startswith(RECORDS):
+        return set()
+    return {tuple(member['path'].split('/')[:2]) for member in data['members']}
 
 
 class _Hashing:
@@ -129,9 +205,9 @@ def _check_members(archive, members):
         raise ValueError('File pack is incomplete: '+str(archive))
 
 
-def prepare_pack(part, base, files, scratch, *, level=LEVEL):
+def prepare_pack(part, base, files, scratch, *, level=LEVEL, label=None):
     """Write and verify one pack in compute-local scratch; nothing shared changes."""
-    key, relative = _key(part, base)
+    key, relative = _key(part, base, label)
     if not files:
         return None
     members, identities, allocated = [], {}, 0
@@ -162,7 +238,7 @@ def prepare_pack(part, base, files, scratch, *, level=LEVEL):
     _check_members(archive, members)
     with archive.open('rb') as stream:
         archive_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
-    return dict(key=key, base=relative, members=members, identities=identities, archive=archive,
+    return dict(key=key, base=relative, label=label, members=members, identities=identities, archive=archive,
                 archive_sha256=archive_sha, level=level, allocated=allocated)
 
 
@@ -171,7 +247,8 @@ def publish_pack(part, prepared):
     from .rpe_q3_coordinator import atomic_json
 
     base = part/prepared['base']
-    if _key(part, base)[0] != prepared['key']:
+    label = prepared.get('label')
+    if _key(part, base, label)[0] != prepared['key']:
         raise ValueError('Unexpected file pack key')
     store = part/STORE
     store.mkdir(mode=0o700, exist_ok=True)
@@ -197,9 +274,9 @@ def publish_pack(part, prepared):
         os.link(output.name, archive)
     _sync(store)
     _sync(part)
-    atomic_json(manifest, dict(schema=SCHEMA, base=prepared['base'], archive=archive.name,
-                               archive_sha256=prepared['archive_sha256'], zstd_level=prepared['level'],
-                               members=prepared['members']))
+    atomic_json(manifest, dict(schema=SCHEMA, base=prepared['base'], **({} if label is None else dict(label=label)),
+                               archive=archive.name, archive_sha256=prepared['archive_sha256'],
+                               zstd_level=prepared['level'], members=prepared['members']))
     reclaimed = finish_pack(part, manifest, identities=prepared['identities'])
     return reclaimed, archive.stat().st_blocks*512 + manifest.stat().st_blocks*512
 
@@ -210,7 +287,7 @@ def read_manifest(part, manifest):
             or not data['members'] or not isinstance(data.get('base'), str)):
         raise ValueError('Invalid file pack manifest: '+str(manifest))
     base = part/data['base']
-    key, _ = _key(part, base)
+    key, _ = _key(part, base, data.get('label'))
     if manifest != _manifest(part/STORE, key)[0] or data.get('archive') != key+'.tar.zst':
         raise ValueError('File pack manifest does not match its directory: '+str(manifest))
     for member in data['members']:
@@ -310,6 +387,50 @@ def restore_pack(part, manifest):
     archive.unlink(missing_ok=True)
     _sync(manifest.parent)
     return restored
+
+
+def extract_attempt_records(part, attempt_id, destination):
+    """Copy one attempt's packed worker records to destination/<job>/<attempt>/, verified.
+
+    The part is only read, so this needs no locks and works while packs stay in place.
+    Returns (manifest, written paths).
+    """
+    for manifest in manifests(part):
+        data, _, archive = read_manifest(part, manifest)
+        jobs = [job for job, attempt in packed_attempts(data) if attempt == attempt_id]
+        if not jobs:
+            continue
+        prefix = jobs[0]+'/'+attempt_id+'/'
+        members = {member['path']: member for member in data['members'] if member['path'].startswith(prefix)}
+        if _digest(archive) != data['archive_sha256']:
+            raise ValueError('File pack archive differs from its manifest: '+str(archive))
+        written = []
+        process = subprocess.Popen(['zstd', '-qdc', '--', str(archive)], stdout=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=process.stdout, mode='r|') as tar:
+                for info in tar:
+                    member = members.get(info.name)
+                    if member is None:
+                        continue
+                    target = Path(destination)/info.name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open('xb') as output:
+                        stream = _Hashing(tar.extractfile(info))
+                        while chunk := stream.read(1024**2):
+                            output.write(chunk)
+                    if (stream.size, stream.sha.hexdigest()) != (member['size'], member['sha256']):
+                        raise ValueError('Extracted record differs from its file pack: '+info.name)
+                    os.chmod(target, member['mode'])
+                    os.utime(target, ns=(member['mtime_ns'], member['mtime_ns']))
+                    written.append(target)
+        finally:
+            process.stdout.close()
+            if process.wait(timeout=600) != 0:
+                raise ValueError('Cannot decode file pack '+str(archive))
+        if len(written) != len(members):
+            raise ValueError('File pack is missing records of attempt '+attempt_id)
+        return manifest, written
+    raise FileNotFoundError('No worker-record pack holds attempt '+attempt_id)
 
 
 def manifests(part):

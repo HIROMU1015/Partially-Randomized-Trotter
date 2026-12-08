@@ -1703,6 +1703,26 @@ H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が
     - `--gate-session` のセッションが新規受付を止めているとき
     - そのセッションの容量計測が205秒以上続いているとき
   - 参照の確認は180秒ごとに繰り返す。
+  - 保守用ロック（`STORAGE_COPY_RECLAIM.lock`）は、稼働中の容量計測と整理が優先する。取れないときは一時停止条件の確認を挟んで取り直す。
+
+終了済みpartのファイルパック（`RPE_PBS_FILE_PACK_V1`、`trottertracks/rpe_pbs_file_pack.py`）は、上のsweepの `--operation` で扱う。
+- `pf-workspace-pack`：旧PF候補作業領域ごとに、単独リンクの計画・信号/compile入力・依頼・Git indexをZstandard（水準10）のtarにまとめる。
+  - 所有・進捗のマーカー（STATUS/STOP/STARTED/RESULTなど）は残す。
+- `attempt-records-pack`：受理済み（`ACCEPTED`）のjobのうち、workerの状態が `TRANSFERRED` か `SUPERSEDED` の試行を対象に、worker側だけにある記録をまとめる。
+  - 対象の記録：割当、元の依頼、プロファイル、状態、監督記録など。
+  - 1パックに最大256試行を入れる。ラベルは先頭の試行名にする。
+  - 次のものは残す：
+    - jobs・transfersとハードリンクを共有する記録（受理済み転送digestの対象）
+    - Q3証跡の名前
+    - 作業領域・Git・artifacts配下のファイル（試行ディレクトリ直下と `<job_id>/` 直下だけを見る）
+    - 空ファイル
+    - 割当と状態が一緒に移せない試行
+- 共通の手順：
+  - パックとマニフェスト（各メンバーのパス・サイズ・SHA-256・mode・mtime）を計算ノードの一時領域で作り、全メンバーを照合する。その後、ロックの下で公開してから元ファイルを消す。中断した場合は、次回の実行で後始末する。
+- 取り出し方：
+  - `file-pack-restore` は、すべてのパック、`--base` で指定したもの、または `--attempt ID` を含むパックを、元のパス・mode・mtimeへ戻す。
+  - `attempt-records-show --attempt ID --to DIR` は、1試行の記録を別ディレクトリに照合しながら取り出す。partには書き込まない。
+- 旧版はこの形式を読めないので、どのライブセッションも参照していない終了済みRUNにだけ適用する。再び読む前に復元する。
 
 配送cacheのreaderはcatalogの候補パスだけを保持し、存在しなかったcatalogを恒久的な不在とはしない。実ファイルがないSHAについて、既知catalogのrevisionを照合し、見つからない場合だけ新規catalogを探す。候補の親dirとcatalogのstatは1回の複数SHA照会につきそれぞれ一度まで共有し、同一revisionのreceipt索引は再利用する。稼働中にmkdirされた `archives/preparation-inputs` / `archives/delivery-cache` も次回の照会で認識し、原SHAを検証して復元する。通常CAS hitではcatalog走査を行わない。
 
