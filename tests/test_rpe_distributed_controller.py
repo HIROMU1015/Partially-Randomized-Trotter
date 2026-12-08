@@ -1584,6 +1584,61 @@ class ControllerFailures(unittest.TestCase):
                     ex.state.cv.release()
             self.assertEqual(queued.result(timeout=3).status, 'QUEUED')
 
+    def test_native_q3_recovery_opens_its_connection_outside_the_queue_lock(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('recover-owner-with-slow-connection')
+        task = view._enqueue(proposal, demand=True)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        with ex.state.cv:
+            ex.state.tasks.pop(task.job)
+            ex.state.active -= 1
+        snapshot_read = threading.Event()
+        opening, release = threading.Event(), threading.Event()
+        original_row = ex.store.row
+        original_connection = ex.store._connection
+
+        def row(job_id):
+            result = original_row(job_id)
+            snapshot_read.set()
+            return result
+
+        @contextmanager
+        def slow_connection(**kwargs):
+            if snapshot_read.is_set() and not opening.is_set():
+                opening.set()
+                assert release.wait(5)
+            with original_connection(**kwargs) as database:
+                yield database
+
+        with (patch.object(ex.store, 'row', side_effect=row),
+              patch.object(ex.store, '_connection', side_effect=slow_connection),
+              ThreadPoolExecutor(1) as pool):
+            future = pool.submit(view._enqueue, proposal, True)
+            try:
+                self.assertTrue(opening.wait(3))
+                self.assertTrue(ex.state.cv.acquire(timeout=1))
+                ex.state.cv.release()
+            finally:
+                release.set()
+            self.assertEqual(future.result(timeout=3).status, 'RUNNING')
+        self.assertEqual(ex.store.row(task.job.name)['attempt_id'], assignment['attempt_id'])
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+
+    def test_native_q3_does_not_reconcile_the_owner_of_an_adopted_verdict(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('previously-adopted-verdict')
+        task = view._enqueue(proposal, demand=True)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        self.assertEqual(view.answer(proposal)['status'], O.PASS)
+        self.assertIsNotNone(ex.store.row(task.job.name)['adopted_epoch'])
+        with ex.state.cv:
+            ex.state.tasks.pop(task.job, None)
+        with patch.object(ex.store, 'attempt_owner', side_effect=AssertionError('read a settled owner')):
+            self.assertIsNone(view._enqueue(proposal, demand=True))
+
     def test_local_manifest_completion_shares_inode_and_keeps_legacy_digest(self):
         from trottertracks.rpe_q3_worker import local_result_manifest
         executor=self.executor(local_result_manifest=True)

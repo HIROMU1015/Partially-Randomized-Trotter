@@ -7323,14 +7323,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 return True, task
             return False, None
 
-        def current_job(row, *, request_saved=False):
+        def current_job(row, *, request_saved=False, connection=None):
             resolved, task = current_task()
             if resolved:
                 return True, task, None
             if native:
                 # Read/decode the fixed request outside the intake lock.
                 # This narrow read still checks the current durable owner.
-                owner = self.store.attempt_owner(job.name)
+                owner = self.store.attempt_owner(job.name, connection=connection)
                 if (owner is None) != (row is None) or (
                         owner is not None and any(row.get(key) != value for key, value in owner.items())):
                     return True, row_changed, None
@@ -7354,13 +7354,22 @@ class DistributedExecutor(ConcurrentExecutor):
         # recovery or actual registration rechecks the row under the lock.
         while True:
             row = self.store.row(job.name)
+            if (native and row and row['state'] == 'ACCEPTED' and row['adopted_epoch'] is not None
+                    and row['detail'].get('outcome_status') in (
+                        O.PASS, O.FAIL, 'INCONCLUSIVE')):
+                # An adopted scientific verdict cannot be technically
+                # requeued. A current waiter can still own its local reply.
+                with s.cv:
+                    _, task = current_task()
+                return task
             if (s.closed or (row and row['state'] not in ('QUEUED', 'CANCELLED'))
                     or proposal['configuration_id'] in self.execution_holds.get(self.method, {})):
                 request_saved = bool(native and row and row['state'] not in ('QUEUED', 'CANCELLED', 'ACCEPTED'))
                 if request_saved:
                     self._materialize_task_request(row)
-                with self._defer_progress(), self._rpc_queue_lock('q3_enqueue_recovery', 'controller'):
-                    resolved, task, row = current_job(row, request_saved=request_saved)
+                connection = self.store._connection() if native else nullcontext()
+                with connection as db, self._defer_progress(), self._rpc_queue_lock('q3_enqueue_recovery', 'controller'):
+                    resolved, task, row = current_job(row, request_saved=request_saved, connection=db)
                 if task is row_changed:
                     continue
                 if resolved:
@@ -7426,8 +7435,9 @@ class DistributedExecutor(ConcurrentExecutor):
         def publish():
             nonlocal eligibility
             row = self.store.row(job.name) if native else None
-            with self._defer_progress(), self._rpc_queue_lock('q3_enqueue', 'controller'):
-                resolved, task, row = current_job(row)
+            connection = self.store._connection() if native else nullcontext()
+            with connection as db, self._defer_progress(), self._rpc_queue_lock('q3_enqueue', 'controller'):
+                resolved, task, row = current_job(row, connection=db)
                 if resolved:
                     return task
                 if row and row['request'] != request:
@@ -7485,14 +7495,15 @@ class DistributedExecutor(ConcurrentExecutor):
                 return False
             if reserved['state'] == 'QUEUED':
                 self._materialize_task_request(reserved)
-            with self._defer_progress(), self._rpc_queue_lock('q3_enqueue_publish', 'controller'):
+            with (self.store._connection() as db, self._defer_progress(),
+                  self._rpc_queue_lock('q3_enqueue_publish', 'controller')):
                 stopping = self._user_stop_requested()
                 task = s.tasks.get(job)
                 if task and task.status != 'CANCELLED' and not stopping and not s.failure:
                     set_task_demand(s, task, task.demand or demand)
                     s.cv.notify_all()
                     return task
-                owner = self.store.attempt_owners([job.name]).get(job.name)
+                owner = self.store.attempt_owner(job.name, connection=db)
                 if owner is None or owner['state'] == 'CANCELLED':
                     return False
                 if owner['state'] == 'ACCEPTED':

@@ -371,8 +371,8 @@ class JobStore:
             finally:
                 db.set_progress_handler(None, 0)
 
-    def attempt_owner(self, job_id):
-        return self.attempt_owners([job_id]).get(job_id)
+    def attempt_owner(self, job_id, *, connection=None):
+        return self.attempt_owners([job_id], connection=connection).get(job_id)
 
     def retired_attempt(self, job, host, attempt, request_sha):
         """Only an explicit redispatch transaction retires an old owner."""
@@ -430,10 +430,10 @@ class JobStore:
                     result[host][2]=(result[host][2] or 0)+totals[job]
         return {host:tuple(values) for host,values in result.items()}
 
-    def attempt_owners(self, job_ids):
+    def attempt_owners(self, job_ids, *, connection=None):
         ids = list(dict.fromkeys(job_ids))
         owners = {}
-        with self._connection() as database:
+        with (self._connection() if connection is None else nullcontext(connection)) as database:
             for start in range(0, len(ids), 500):
                 block = ids[start:start+500]
                 placeholders = ','.join('?' for _ in block)
