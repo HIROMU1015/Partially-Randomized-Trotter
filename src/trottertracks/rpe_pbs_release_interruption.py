@@ -104,6 +104,32 @@ def owned_attempt(part, row, root, sessions):
     return worker, job, transfer, owner
 
 
+def release_prelaunch_proof(worker, row, allocation):
+    """Recognize a phased Q3 that left a release drain before adapter launch."""
+    if (row['state'] != 'UNKNOWN' or row['method'].startswith('PREPARATION:')
+            or row.get('completion_sha256') is not None):
+        return None
+    detail = row['detail']
+    proof = detail.get('pbs_attempt_exit') or {}
+    if (detail.get('reason') != 'OPERATOR_PBS_ATTEMPT_STOP'
+            or detail.get('collection_retry_pending') or detail.get('resource_released') is not True
+            or proof.get('session_ended') is not True or proof.get('operator_stop') is not True):
+        return None
+    owner = optional(worker/attempt_control.OWNER) or {}
+    stop = optional(worker/attempt_control.INTERRUPTED) or {}
+    state = optional(worker/'WORKER_STATE.json') or {}
+    if (not owner or any(owner.get(key) != row[key] for key in attempt_control.IDENTITY)
+            or owner.get('allocation_dir') != str(allocation) or owner.get('token') != allocation.name
+            or any(proof.get(key) != value or stop.get(key) != value for key,value in owner.items())
+            or stop.get('action') != 'BEFORE_ADAPTER_LAUNCH' or stop.get('reason') != 'RUN_STOP_REQUESTED'
+            or state.get('state') != 'UNKNOWN' or state.get('detail', {}).get('pbs_attempt_exit') != proof
+            or any((worker/name).exists() or (worker/name).is_symlink() for name in (
+                RELEASE_RETRY, attempt_control.REQUEST, 'SCIENTIFIC_STARTING.json', 'WORKER_LAUNCH.json',
+                'WORKER_EXECUTE.log', 'WORKER_EXECUTE_RETURN.json', 'PROCESS_RETURN.json', 'OUTCOME.json'))):
+        return None
+    return dict(proof, reason='PBS_RELEASE_DRAIN_BEFORE_Q3_LAUNCH', scientific_execution_started=False)
+
+
 def release_marker(owner, update, preserve_signal_leaves=False):
     value = dict(owner=owner, release_update=update)
     if preserve_signal_leaves:

@@ -28,7 +28,7 @@ from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interr
 from trottertracks.rpe_q3_store import JobStore
 from trottertracks.rpe_pbs_release_interruption import (
     RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions,
-    release_compile, release_signal, release_budget, release_marker)
+    release_compile, release_signal, release_budget, release_marker, release_prelaunch_proof)
 
 def optional(path):
     try:
@@ -154,6 +154,33 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
                scientific_execution_started=True)
     if not user_resume:retry['release_update']=update
     return row,retry,count,versions
+
+
+def retry_release_prelaunch(store, part, row, root, sessions, update, round_spec):
+    worker, job, transfer, owner = owned_attempt(part,row,root,sessions)
+    allocation = root/'allocations'/owner['token']
+    control = read(allocation/'CONTROL.json')
+    if (control.get('stop') is not True or control.get('transport_release_update') != update
+            or any((part/name).exists() for name in ('SEARCH_TERMINATION.json', 'STOP', 'STOP.json'))):
+        return False
+    proof = release_prelaunch_proof(worker,row,allocation)
+    if not proof or any(potential_scientific_evidence(path,allow_attempt_stop=path==worker)
+                        or any((path/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
+                        for path in (worker,job,transfer)):
+        return False
+    versions = {}
+    if retry_blocked_by_saved_evidence((worker,job,transfer),historical=True,versions=versions):
+        return False
+    with store._connection() as db:
+        claim = db.execute("SELECT max(sequence) FROM events WHERE job_id=? AND event='ASSIGN'",
+                           (row['job_id'],)).fetchone()[0]
+        if claim is None or db.execute("SELECT 1 FROM events WHERE job_id=? AND sequence>? "
+                                      "AND event IN ('RUNNING','COMPLETED_PENDING_TRANSFER','ACCEPT') LIMIT 1",
+                                      (row['job_id'],claim)).fetchone():
+            return False
+        count = db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",
+                           (row['job_id'],)).fetchone()[0]
+    return store.commit_technical_q3_retry((row,proof,count,versions),release_budget(round_spec,row),job)
 
 
 def release_preparation_retry_plan(store, part, row, root, sessions, update, inventory, *, user_resume=False):
@@ -424,6 +451,10 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                             attempt_user_resume=True
                             attempt_sessions,attempt_inventory=sessions,inventory
                         else:
+                            if (not row['method'].startswith('PREPARATION:')
+                                    and retry_release_prelaunch(store,part,row,root,sessions,update,round_spec)):
+                                restored.append(dict(package=package['id'],
+                                                     **{k:row[k] for k in attempt_control.IDENTITY}))
                             continue
                         if row['method'].startswith('PREPARATION:'):
                             row=record_detached_signal_exit(store,part,row,root,attempt_sessions,original_update)

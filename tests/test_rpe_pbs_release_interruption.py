@@ -11,7 +11,7 @@ def put(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_bytes(encode(value))
 
-def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=None,outputs=None):
+def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=None,outputs=None,starting=False):
     monkeypatch.setattr(release,'on_compute_node',lambda:None)
     monkeypatch.setattr(local_release,'live_supervisor',lambda *a:True)
     root=tmp_path/'run';token='a'*32;host='pbs'
@@ -39,7 +39,8 @@ def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=No
              if stage else dict(request_id='job',method='PR_DF',route=dict(kind='artificial')))
     assert store.reserve(method,'job',request,budget,True)
     row,=store.claim('local',1)
-    store.update('local','job',row['attempt_id'],'RUNNING')
+    state = 'STARTING' if starting else 'RUNNING'
+    store.update('local','job',row['attempt_id'],state)
     row=store.row('job')
     worker,job,_=(release.preparation_interruption_paths(part,row) if stage else release.locations(part,row))
     owner=dict({k:row[k] for k in release.attempt_control.IDENTITY},
@@ -48,7 +49,7 @@ def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=No
     put(worker/'PBS_ATTEMPT_OWNER.json',owner)
     put(worker/'ASSIGNMENT.json',dict({k:row[k] for k in release.attempt_control.IDENTITY},request=request,method=method))
     put(worker/'SUPERVISOR_STARTED.json',dict(pid=123))
-    put(worker/'WORKER_STATE.json',dict(state='RUNNING',detail={}))
+    put(worker/'WORKER_STATE.json',dict(state=state,detail={}))
     put(job/'REQUEST.json',request)
     (worker/'WORKER_PROCESS.lock').touch()
     return path,sessions,update,root,allocation,part,store,worker,job,owner
@@ -87,6 +88,34 @@ def test_release_only_stop_requeues_exact_charged_attempt(tmp_path,monkeypatch,s
     assert release.read(worker/'PBS_ATTEMPT_INTERRUPTED.json')['action']=='SIGNAL_ADAPTER_GROUP'
     assert store.events()[-1]['detail']['original']['attempt_id']==owner['attempt_id']
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
+
+@pytest.mark.parametrize('fault', [None, 'scientific_start', 'running_event', 'attempt_stop', 'saved_result'])
+def test_release_drain_requeues_only_unstarted_q3_without_charge(tmp_path,monkeypatch,fault):
+    f = fixture(tmp_path,monkeypatch,budget=1,starting=fault != 'running_event')
+    path,sessions,update,root,allocation,part,store,worker,job,owner = f
+    inventory = ended(f)
+    put(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='BEFORE_ADAPTER_LAUNCH',
+        reason='RUN_STOP_REQUESTED',stopped_epoch=1))
+    (worker/'PROCESS_RETURN.json').unlink()
+    if fault == 'scientific_start':
+        put(worker/'SCIENTIFIC_STARTING.json',dict(epoch=1))
+    if fault == 'attempt_stop':
+        put(worker/'PBS_ATTEMPT_STOP_REQUEST.json',owner)
+    if fault == 'saved_result':
+        put(job/'OUTCOME.json',dict(status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'))
+
+    restored = release.reconcile_interruptions(path,sessions,update,inventory)
+    assert bool(restored) == (fault is None)
+    row = store.row('job')
+    assert store.technical_retry_charges('PR_DF') == 0
+    if fault is None:
+        assert row['state'] == 'QUEUED' and row['attempt_id'] is None
+        assert store.events()[-1]['detail']['retry']['scientific_execution_started'] is False
+        assert release.read(worker/'PBS_ATTEMPT_INTERRUPTED.json')['action'] == 'BEFORE_ADAPTER_LAUNCH'
+        assert not release.reconcile_interruptions(path,sessions,update,inventory)
+    else:
+        assert row['state'] == 'UNKNOWN' and row['attempt_id'] == owner['attempt_id']
+
 
 @pytest.mark.parametrize('fault',['permanent','result','science_stop','bad_exit','shell_without_marker','live_owner','no_budget','run_stop'])
 def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_path,monkeypatch,fault):
