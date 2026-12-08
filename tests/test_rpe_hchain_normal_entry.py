@@ -2139,6 +2139,40 @@ def test_hchain_relay_unattended_resume_retains_existing_one_shot(tmp_path):
     assert len(fixture.calls) == 1
 
 
+
+def test_matched_price_work_can_queue_before_selector_finishes(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from run_rpe_hchain_round import matched_price_wave
+    from trottertracks import rpe_hchain_adaptive_price as pricing, rpe_hchain_matched_price as matched
+
+    cell = dict(id='target', m=0, R_outer=4, actual_step='1')
+    compile_cell = dict(cell, id='compile')
+    audit_cell = dict(cell, id='audit')
+    case = dict(id='candidate', rounds=[cell])
+    plan = dict(cases=[case])
+    axis = dict(kind='MODEL', m=0, axis='X', unit_price_RZ=6)
+    rows = {'candidate': dict(M=0, price_axes=[axis], prices=[6])}
+    results = {'PR_DF': {'scaled_shots': {'estimated_order': [
+        dict(M=0, configuration_id='candidate', leads_horizon=True)]}}}
+    monkeypatch.setattr(pricing, 'matched_designs', lambda *a, **k: {('circuit', 4):
+                        dict(holdout=audit_cell, matched_R=4)})
+    monkeypatch.setattr(matched, 'progress', lambda *a, **k: (
+        dict(status='WAITING_FOR_VALIDATION'), [('compile', compile_cell, 0), ('audit', audit_cell, 0)]))
+    import run_rpe_hchain_round as round_runner
+    monkeypatch.setattr(round_runner, 'batch_definition', lambda _ex, _plan, batch, _settings, budget:
+                        dict(request={'stage': batch[0][0]}, budget=budget[batch[0][0]], contract={}))
+    executor = SimpleNamespace(_user_stop_requested=lambda: False,
+                               submit_preparation=lambda request, **_: request['stage'])
+    worker = SimpleNamespace(group_key=lambda _: 'circuit')
+    before = deepcopy(rows)
+    seen, pending, requests = set(), set(), {}
+    assert matched_price_wave(executor, plan, plan, tmp_path, None, worker, {},
+                              {'compile': 'UNLIMITED', 'audit': 'UNLIMITED'}, results, rows,
+                              seen, pending, requests, {}, prepare_only=True) is False
+    assert pending == {'compile', 'audit'}
+    assert rows == before
+
+
 @pytest.mark.parametrize('with_relay', [True, False], ids=['relay', 'native-only'])
 def test_hchain_resume_reuses_live_relay_and_worker_on_original_dynamic_port(tmp_path, with_relay):
     import fcntl

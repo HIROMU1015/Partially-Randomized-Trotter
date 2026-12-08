@@ -3,6 +3,7 @@ from collections import deque
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from hashlib import sha256
+from itertools import chain
 import json
 from time import monotonic
 
@@ -1134,7 +1135,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     # Between two series recomputations, rows, statuses and priorities are
     # fixed. Each choice of a waiting cycle reuses the same dispatch keys,
     # references and lookahead layers instead of rebuilding them (P5).
-    order_cache, standby_pool = {}, None
+    order_cache, standby_pool, ready_backfill = {}, None, None
 
     def dispatch_key(row):
         key = order_cache.get(id(row))
@@ -1176,20 +1177,33 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def lookahead_key(row):
         return row['configuration_id'], row['vector']
 
+    defer_standby_adoption = (finish_small and exploratory and budget is None and step_limit is None
+                              and submit_standby is not None
+                              and search.get('q3_execute_during_input_wait') is True)
+
     def offer_standby(choice, standby):
-        """Early lower steps always follow every ordinary standby row."""
-        nonlocal last_standby, offered_lookaheads
+        """Keep selection order while offering independent ready work to the queue."""
+        nonlocal last_standby, offered_lookaheads, ready_backfill
         if finish_small:
             standby = [row for row in standby if point_order(row) == front]
+        if defer_standby_adoption:
+            # The ready index already contains the next eligible allocation of
+            # each independently verified series, including later grid points.
+            if ready_backfill is None:
+                ready = (chain.from_iterable(bucket.values() for bucket in ready_heads.values())
+                         if incremental_small else (rows[0] for rows in series))
+                later = (row for row in ready if row['status'] == 'PENDING' and not row.get('recovery_job_id'))
+                ready_backfill = [dict(row, origin=dict(row['origin'], defer_until_selected=True))
+                                  for row in sorted(later, key=lambda row: (point_order(row), dispatch_key(row)))]
+            ordinary = {lookahead_key(row) for row in standby}
+            if choice is not None:
+                ordinary.add(lookahead_key(choice))
+            standby.extend(row for row in ready_backfill if lookahead_key(row) not in ordinary)
         last_standby = standby
         extra = [r for r in lookaheads if lookahead_key(r) not in registered] if science_approved else []
         offered_lookaheads = {lookahead_key(r) for r in extra}
         speculated.update(offered_lookaheads)
         submit_standby(choice, standby + extra)
-
-    defer_standby_adoption = (finish_small and exploratory and budget is None and step_limit is None
-                              and submit_standby is not None
-                              and search.get('q3_execute_during_input_wait') is True)
 
     def offer_waiting_standby(ready):
         if not defer_standby_adoption:
@@ -1197,8 +1211,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             return
         # Offer only already verified heads of independent series. Their
         # completion stays unadopted until the ordinary selector requests it.
+        eligible = (row for row in ready if not row.get('recovery_job_id') and row['status'] == 'PENDING')
         pending = [dict(row, origin=dict(row['origin'], defer_until_selected=True))
-                   for row in ready if not row.get('recovery_job_id') and row['status'] == 'PENDING']
+                   for row in sorted(eligible, key=dispatch_key)]
         offer_standby(None, pending)
 
     # Only the fixed unlimited selector can interleave the allocation table
@@ -1304,7 +1319,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             changed_groups.clear()
             front = min(ready_heads, default=None)
             heads = list(ready_heads.get(front, {}).values())
-            order_cache, standby_pool = {}, None
+            order_cache, standby_pool, ready_backfill = {}, None, None
             series_dirty = False
         if series_dirty:
             # A pending dispatch does not change any series. Recompute a group's
@@ -1349,7 +1364,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 heads = [row for row in heads if point_order(row) == front]
                 waiting_front = min((value for group in groups.values()
                     if (value := group.get('waiting_front')) is not None), default=None)
-            order_cache, standby_pool = {}, None
+            order_cache, standby_pool, ready_backfill = {}, None, None
             if walk is not None:
                 lookaheads = sorted((g['boundary_lookahead'] for g in groups.values() if g.get('boundary_lookahead')),
                                     key=allocation_order)
@@ -1458,7 +1473,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 if (handoff := register_next_point()) is not None:
                     return handoff
                 continue
-            if lookaheads and {lookahead_key(r) for r in lookaheads} - offered_lookaheads:
+            if defer_standby_adoption:
+                offer_waiting_standby(heads)
+            elif lookaheads and {lookahead_key(r) for r in lookaheads} - offered_lookaheads:
                 offer_standby(None, last_standby)
             woke = await_dispatch(tuple(deferred.values())) if await_dispatch is not None else False
             # Re-answering an unchanged deferral only matters where a choice
@@ -1492,7 +1509,6 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if work_slice is not None and completed_steps >= work_slice:
             can_continue = slice_mode == 'refill' and budget is None and submit_standby is not None
             if slice_mode == 'drain' and budget is None and free is not None:
-                from itertools import chain
                 # Yield to the adaptive outer planner after the reservations.
                 proposals = [row for row in chain(proposals, references) if free(row)]
                 references = []

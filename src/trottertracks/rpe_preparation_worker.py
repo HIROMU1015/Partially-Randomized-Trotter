@@ -1207,6 +1207,8 @@ def execute(assignment, base_profile, directory):
 
             signal_mode_record = directory/SIGNAL_MODE_FILE
             env[SIGNAL_MODE_ENV] = str(signal_mode_record)
+            if profile.get('host_id') == 'local' and env.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+                env['RPE_HCHAIN_SIGNAL_PROGRESS'] = str(directory/'HCHAIN_SIGNAL_PROGRESS.json')
         if spec['stage'] == 'audit':
             from .rpe_local_audit_pilot import PRICE_PROGRESS, PRICE_PROGRESS_ENV
 

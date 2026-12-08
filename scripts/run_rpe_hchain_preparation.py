@@ -1,7 +1,7 @@
 """Run a batch of planned H-chain preparation leaves via the common worker."""
 import argparse
 from collections import Counter, deque
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from contextlib import contextmanager
 from functools import lru_cache, partial
 import multiprocessing as mp
@@ -339,6 +339,106 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
     return dict(status='TECHNICAL_RETRY_PENDING', job_id=replacement, request=request)
 
 
+SIGNAL_PROGRESS_FILE = 'HCHAIN_SIGNAL_PROGRESS.json'
+SIGNAL_PROGRESS_ENV = 'RPE_HCHAIN_SIGNAL_PROGRESS'
+
+
+def signal_progress(output, selected):
+    progress = os.environ.get(SIGNAL_PROGRESS_ENV)
+    if not progress:
+        return None
+    targets = {output / name: name for _, _, name in selected}
+    completed = {}
+    transport = transport_package_module('rpe_preparation_worker')
+
+    def saved(path):
+        if path not in targets:
+            return
+        try:
+            completed[targets[path]] = transport.file_digest(path)
+            transport.put(progress, completed)
+        except OSError:
+            # Terminal result handling still captures every declared output.
+            pass
+
+    return saved
+
+
+def publish_live_signals(executor, run, requests, seen):
+    """Expose individually checked signals from active local PBS attempts."""
+    if executor._user_stop_requested():
+        return ()
+    transport = transport_package_module('rpe_preparation_worker')
+    check = transport_module('rpe_q3_evaluation').validate_prepared_signal
+    spool = Path((executor.distributed.get('local_worker') or {}).get('work_dir') or run/'worker')
+    owners = [row for row in executor.store.owned_rows() if row['host_id'] == 'local'
+              and row['state'] == 'RUNNING' and row['method'] == 'PREPARATION:signal'
+              and row['attempt_id'] and row['job_id'] in requests]
+    current = {(row['job_id'], row['attempt_id']) for row in owners}
+    for key in seen.keys() - current:
+        del seen[key]
+    published = []
+    for row in owners:
+        job, attempt = key = row['job_id'], row['attempt_id']
+        request = requests[job]['preparation']
+        if request['provider'] != 'HCHAIN_SCOPED':
+            continue
+        directory = spool/job/attempt
+        accepted = seen.setdefault(key, set())
+        try:
+            progress = json.loads((directory/SIGNAL_PROGRESS_FILE).read_bytes())
+            if not isinstance(progress, dict):
+                continue
+            pending = progress.keys() - accepted
+            if not pending or not progress.keys() <= set(request['outputs']):
+                continue
+            assignment = transport.read(directory/'ASSIGNMENT.json')
+            if (not isinstance(assignment, dict) or assignment.get('job_id') != job
+                    or assignment.get('attempt_id') != attempt
+                    or assignment.get('request_sha256') != row['request_sha256']):
+                continue
+            plan = json.loads(executor.artifact_cache.read_verified_bytes(request['inputs']['PLAN.json']))
+            command = request['command']
+            targets = json.loads(command[command.index('--targets')+1])
+            selected = {name: cell for cell, _, name in leaves(plan, 'signal', targets)}
+        except (OSError, KeyError, ValueError, TypeError):
+            continue  # An unfinished or retired producer is still handled by the normal terminal path.
+        manifest = {}
+        for name in pending:
+            try:
+                checksum = progress[name]
+                source = directory/name
+                if source.is_symlink() or not source.resolve().is_relative_to(directory.resolve()):
+                    continue
+                raw = source.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != checksum:
+                    continue
+                value = json.loads(raw)
+                if not isinstance(value, dict) or value.get('owner') != plan['owner']:
+                    continue
+                check(value, selected[name])
+                executor.artifact_cache.put_stream(checksum, lambda output: output.write(raw))
+                manifest[name] = checksum
+            except (OSError, KeyError, ValueError, TypeError):
+                continue
+        if not manifest or executor._user_stop_requested():
+            continue
+        owner = executor.store.attempt_owner(job)
+        if not owner or any(owner[field] != row[field] for field in
+                            ('host_id', 'attempt_id', 'request_sha256', 'state')):
+            continue
+        for name, checksum in sorted(manifest.items()):
+            try:
+                already_published = (run/name).is_file()
+                executor.artifact_cache.materialize({name: checksum}, run, immutable=True)
+            except OSError:
+                continue  # Keep retrying transient I/O; immutable conflicts still fail closed.
+            accepted.add(name)
+            if not already_published:
+                published.append(name)
+    return tuple(published)
+
+
 def publish_preparation(executor, job_id, directory, *, wait=False):
     """Expose an accepted batch to the existing scoped candidate assembler."""
     result = executor.preparation_result(job_id, wait=wait, adopt=False)
@@ -463,12 +563,13 @@ def signal_memory_headroom():
     return min(observed, default=0) // 2
 
 
-def mixed_signal_results(pool, cells, cpus, power, memory_headroom):
+def mixed_signal_results(pool, cells, cpus, power, memory_headroom, *, indexed=False):
     ordinary = deque(index for index in range(len(cells)) if index not in power)
     powered = sorted(power, key=lambda i: power[i][2], reverse=True)
     active, finished = {}, {}
     next_result = 0
-    while next_result < len(cells):
+    remaining = len(cells)
+    while remaining:
         idle = cpus - sum(width for _, width, _ in active.values())
         extra_bytes = (memory_headroom() - sum(size for _, _, size in active.values())) if powered else 0
         while idle and (ordinary or powered):
@@ -502,13 +603,18 @@ def mixed_signal_results(pool, cells, cpus, power, memory_headroom):
         completed, _ = wait(active, return_when=FIRST_COMPLETED)
         for result in completed:
             index, _, _ = active.pop(result)
-            finished[index] = result.result()
+            value = result.result()
+            if indexed:
+                yield index, value
+            else:
+                finished[index] = value
+            remaining -= 1
         while next_result in finished:
             yield finished.pop(next_result)
             next_result += 1
 
 
-def signal_results(provider, cells, cpus, *, evaluate=None, memory_headroom=None):
+def signal_results(provider, cells, cpus, *, evaluate=None, memory_headroom=None, indexed=False):
     global _SIGNAL_EVALUATOR
     signal = provider.signal if evaluate is None else evaluate
     workers = min(cpus, len(cells))
@@ -517,7 +623,8 @@ def signal_results(provider, cells, cpus, *, evaluate=None, memory_headroom=None
     power = ({index: need for index, cell in enumerate(cells)
               if (need := requirements(cell, limit)) is not None} if requirements is not None else {})
     if workers <= 1 and not power:
-        yield from map(signal, cells)
+        values = map(signal, cells)
+        yield from (enumerate(values) if indexed else values)
         return
     previous = _SIGNAL_EVALUATOR
     _SIGNAL_EVALUATOR = signal
@@ -525,10 +632,13 @@ def signal_results(provider, cells, cpus, *, evaluate=None, memory_headroom=None
         with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
             if power:
                 yield from mixed_signal_results(pool, cells, cpus, power,
-                                                memory_headroom or signal_memory_headroom)
-                return
-            # Ordered results keep the original target/output association.
-            yield from pool.map(_signal_leaf, cells)
+                                                memory_headroom or signal_memory_headroom, indexed=indexed)
+            elif indexed:
+                futures = {pool.submit(_signal_leaf, cell): index for index, cell in enumerate(cells)}
+                for future in as_completed(futures):
+                    yield futures[future], future.result()
+            else:
+                yield from pool.map(_signal_leaf, cells)
     finally:
         _SIGNAL_EVALUATOR = previous
 
@@ -878,15 +988,20 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
                                legacy=plan['preparation_validation'] == validation.LEGACY)
             if hasattr(original, 'outer_resources'):
                 evaluate.outer_resources = original.outer_resources
-        values = signal_results(provider, cells, cpus, evaluate=evaluate)
+        progress = signal_progress(output, selected)
+        values = signal_results(provider, cells, cpus, evaluate=evaluate, indexed=progress is not None)
+        indexed_values = values if progress is not None else enumerate(values)
         held = []
-        for (_, _, name), value in zip(selected, values, strict=True):
+        for index, value in indexed_values:
+            _, _, name = selected[index]
             if validation is not None and value is None:
                 held.append(name)
                 continue
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)
             provider.write(path, dict(value, owner=owner))
+            if progress is not None:
+                progress(path)
         if held:
             output.mkdir(parents=True, exist_ok=True)
             provider.write(output / validation.SIGNAL_RANGE_HOLD, held)
@@ -1045,6 +1160,23 @@ def run_fixed_signal_entry():
                 yield value
 
         fixed['signal_results'] = validated_results
+    if os.environ.get(SIGNAL_PROGRESS_ENV) and (fixed_run := fixed.get('run')) is not None:
+        def run_with_progress(plan, stage, targets, assets, output, provider, **kwargs):
+            progress = signal_progress(output, leaves(plan, stage, targets))
+            write = provider.write
+
+            def write_signal(path, value, **options):
+                result = write(path, value, **options)
+                progress(path)
+                return result
+
+            provider.write = write_signal
+            try:
+                return fixed_run(plan, stage, targets, assets, output, provider, **kwargs)
+            finally:
+                provider.write = write
+
+        fixed['run'] = run_with_progress
     return runner.main()
 
 

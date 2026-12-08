@@ -1941,6 +1941,41 @@ def test_ready_standby_can_run_during_earlier_input_wait_without_adoption():
     assert events == [('offer', 'active'), ('prepared', 'missing'), ('adopt', 'active')]
 
 
+
+def test_ready_independent_series_refill_across_horizons_in_priority_order():
+    method = 'FULL_PF'
+    policy = dict(M=[0, 1, 2], grid=dict(min_k=0, max_k=1, divisor=1), compare_paper=False)
+    template = dict(method=method, key={}, terminal_shot_minimum=1)
+    ready = [dict(template, configuration_id=f'ready-{M}', name=f'ready-{M}',
+                  ready=True, needs=[], prices=[F(1)]*(2*(M+1)), M=M) for M in (2, 1)]
+    missing = dict(template, configuration_id='missing', name='missing', ready=False,
+                   needs=['SIGNAL'], prices=[F(1)]*2, M=0)
+    pending, offered, adopted = {'missing'}, [], []
+
+    def standby(choice, proposals):
+        if choice is None and pending:
+            offered.append([(row['configuration_id'], row['origin'].get('defer_until_selected'))
+                            for row in proposals])
+
+    def await_ready():
+        was_pending = bool(pending)
+        pending.clear()
+        return was_pending
+
+    def answer(row):
+        adopted.append(row['configuration_id'])
+        assert 'defer_until_selected' not in row['origin']
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    S.run(method, [*ready, missing], {}, SimpleNamespace(answer=answer),
+          dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True,
+               q3_execute_during_input_wait=True), TAU, None, await_ready=await_ready,
+          input_registrations_pending=lambda: bool(pending), input_registration_scope=lambda: frozenset(pending),
+          submit_standby=standby)
+    assert offered[0] == [('ready-1', True), ('ready-2', True)]
+    assert adopted == ['ready-1', 'ready-2']
+
+
 def test_prior_history_requires_adoption_for_a_deferred_result(tmp_path):
     import sqlite3
 
