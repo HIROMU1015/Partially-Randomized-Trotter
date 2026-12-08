@@ -851,6 +851,90 @@ def test_h6_spectral_tail_preserves_dense_head_and_low_count_fallback(tmp_path, 
     assert saved == dict(actual, owner=plan['owner'])
 
 
+@pytest.mark.parametrize('weights,counts,q,symmetric', [
+    ((1.,), (73,), 65, True),
+    ((.6, -.2, .6), (62, 41, 62), 29, True),
+    ((.6, -.2, .6), (62, 41, 63), 29, False),
+])
+def test_shared_signal_speeds_fixed_signed_stages_without_changing_the_mean(weights, counts, q, symmetric):
+    import numpy as np
+    from scipy.sparse import csr_matrix
+    from trottertracks.rpe_hchain_signal import raw_signal_normalizer
+    from trottertracks import rpe_hchain_signal_primitives as kernel
+
+    class SpinPrimitive:
+        def __init__(self, rotation, energies):
+            self.side = 2
+            self.flat = np.array([2, 0, 3, 1])
+            self.signs = np.array([1, -1, -1, 1])
+            self.vectors = rotation
+            self.energies = energies[:, None] + energies[None, :]
+
+        def __call__(self, vector, time):
+            reordered = np.empty_like(vector)
+            reordered[self.flat] = self.signs * vector
+            grid = reordered.reshape(2, 2)
+            u = self.vectors
+            transformed = u @ ((u.T @ grid @ u) * np.exp(-1j * time * self.energies)) @ u.T
+            return self.signs * transformed.ravel()[self.flat]
+
+    initial = np.array([1., 1j, 1., -1j]) / 2
+    tail = np.diag([.2, -.1, .02, .11]) + .03
+    rotation = np.array([[.8, -.6], [.6, .8]])
+    state = SimpleNamespace(state=initial, tails={1: csr_matrix(tail)}, lambdas={1: .7},
+        actions=(SpinPrimitive(np.eye(2), np.array([.1, -.23])),
+                 SpinPrimitive(rotation, np.array([.07, .16]))),
+        tail_normalizer=raw_signal_normalizer,
+        helpers={'core': SimpleNamespace(weights=lambda _: weights, allocation=lambda *_: counts)})
+    cell = dict(id='test', method='PR', prefix=1, T=.73, q=q, K=2, formula='fixed', R_outer=sum(counts))
+    reference = kernel.signal(state, cell, .03)
+    assert kernel.spectral_candidate(state, cell)
+    kernel.prepare_tail_spectra(state, [cell])
+    resource = kernel.outer_power_resources(state, cell, 2)
+    assert (resource is not None) is symmetric
+    spectral = kernel.signal(state, cell, .03)
+    assert spectral['signal']['raw'] == pytest.approx(reference['signal']['raw'], abs=1e-11)
+    if symmetric:
+        powered = kernel.signal(state, cell, .03, outer_threads=2)
+        assert powered['signal_kernel'] == 'hchain_spin_outer_power_v1'
+        assert powered['signal']['raw'] == pytest.approx(spectral['signal']['raw'], abs=1e-12)
+
+
+def test_mixed_signal_dispatch_preserves_cpu_memory_and_output_order(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    ordinary_started, powered_started = Event(), Event()
+    lock = Lock()
+    active = {}
+    cells = [dict(id=i, q=20+i, R_outer=2) for i in range(5)]
+
+    def evaluate(cell, *, outer_threads=1):
+        key = cell['id']
+        with lock:
+            active[key] = outer_threads
+            assert sum(active.values()) <= 6
+            assert sum(width > 1 for width in active.values()) <= 1
+        if key == 0:
+            ordinary_started.set()
+            assert powered_started.wait(5)
+        if outer_threads > 1:
+            assert ordinary_started.wait(5)
+            powered_started.set()
+        with lock:
+            del active[key]
+        return key
+
+    monkeypatch.setattr(hchain, '_SIGNAL_EVALUATOR', evaluate)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(hchain.mixed_signal_results(pool, cells, 6, {1: (2, 70, 2), 3: (2, 70, 3)}, lambda: 100))
+    assert results == list(range(5))
+
+    monkeypatch.setattr(hchain, '_SIGNAL_EVALUATOR', lambda cell:cell['id'])
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        assert list(hchain.mixed_signal_results(pool, cells, 6, {1: (2, 70, 2)}, lambda: 0)) == list(range(5))
+
+
 @pytest.mark.parametrize('system', ['first-fixture', 'second-fixture'])
 @pytest.mark.parametrize('native_actions,mode,expected', [
     (False, 'auto', 'hchain_dense_v1'), (False, 'dense', 'hchain_dense_v1'),

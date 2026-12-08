@@ -27,13 +27,14 @@ PLAN_FIELDS=("owner","binding","target","compiler","scope","price_cohort","pr_df
              "preparation_validation","startup_git_inputs","signal_backend")
 
 # Accepted signals retain their original bytes and fixed scientific SOURCE.
-# These digests cover the diagnostic and sparse startup changes. Bind the
+# These digests cover diagnostic, sparse startup and propagation changes. Bind the
 # destination as well so a later revision must establish its own compatibility.
 SIGNAL_ADAPTER_COMPATIBLE_DIGESTS = {
     SIGNAL_ENGINE_FILE: (
         '6119c51d47283e758e1351a0f3a58dec25af1a25b00230f9f6a903ade33ccd25',
         '5c8fac6e9f79f0f141c113af98f80f008a940d8ddfd0ae851151bb167672a1a6',
         'fd0b85ffe8016da30a3f694fc8cd434553ba8b83c2fa90da643b9dcafe2594ce',
+        '691cbf5ee64f82ca6f5c2b5aa8128300f08aa1f32eb814651fd21c12ce945c2f',
     ),
     # V1 keeps the fixed budget; packets with a V2 policy are compared separately.
     EARLY_SIGNAL_STARTUP_FILE: (
@@ -43,6 +44,7 @@ SIGNAL_ADAPTER_COMPATIBLE_DIGESTS = {
     SIGNAL_PRIMITIVES_FILE: (
         '58e8e1c8a2c832a1ec24fa218faf19e0a535a66934eadf9a591bda7d15472117',
         '168cdf11edf7c3a74158fa89e99cdd2f12a207e71575aac77fd3b03923097ab7',
+        '463916236c99e4ae88d2088f48b0097e85f8997a5e6a363a43aa5e770e64489c',
     ),
     'src/trottertracks/pr_rpe_signal_provider.py': (
         '6b12ac3b5700b8487fb3bf379dd4ccbde865ae896139547d77d7183ae719fadc',

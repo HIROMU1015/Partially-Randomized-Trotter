@@ -235,20 +235,36 @@ def state_vector_signal(provider, state, cells, backend, *, spectral, manage_pha
         manage_phase_cache = any(isinstance(getattr(action, 'phases', None), MutableMapping)
                                  for action in actions)
     # Decide before forking so a finished spectrum never changes another cell's route.
-    accelerated = [cell for cell in cells if spectral and cell['R_outer'] is not None
-                   and backend.spectral_work(cell, backend.signal_stages(direct, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL]
+    candidate = getattr(backend, 'spectral_candidate', None)
+    if candidate is None:
+        def candidate(context, cell):
+            return (cell['R_outer'] is not None and
+                    backend.spectral_work(cell, backend.signal_stages(context, cell)) >= backend.SPECTRAL_COLD_MIN_TOTAL)
+    accelerated = [cell for cell in cells if spectral and candidate(direct, cell)]
     use_spectra = {cell['id'] for cell in accelerated}
     with_spectra = SimpleNamespace(**vars(direct))
     if accelerated:
         backend.prepare_tail_spectra(with_spectra, accelerated)
 
-    def evaluate(cell):
+    def evaluate(cell, *, outer_threads=1):
         use_spectrum = cell['id'] in use_spectra
         context = with_spectra if use_spectrum else direct
         if manage_phase_cache:
             prune_native_phase_caches(context, cell, backend.signal_stages(context, cell))
-        return dict(backend.signal(context, cell, provider.scalar(cell)),
-                    signal_kernel='hchain_state_vector_spectral_v1' if use_spectrum else 'hchain_state_vector_v1')
+        if outer_threads > 1 and use_spectrum:
+            result = backend.signal(context, cell, provider.scalar(cell), outer_threads=outer_threads)
+        else:
+            result = backend.signal(context, cell, provider.scalar(cell))
+        result.setdefault('signal_kernel', 'hchain_state_vector_spectral_v1' if use_spectrum else 'hchain_state_vector_v1')
+        return result
+
+    outer_resources = getattr(backend, 'outer_power_resources', None)
+    if accelerated and outer_resources is not None:
+        def available_outer_resources(cell, cpus):
+            if cell['id'] in use_spectra:
+                return outer_resources(with_spectra, cell, cpus)
+
+        evaluate.outer_resources = available_outer_resources
 
     return evaluate
 

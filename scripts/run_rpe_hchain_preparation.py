@@ -1,7 +1,7 @@
 """Run a batch of planned H-chain preparation leaves via the common worker."""
 import argparse
-from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from functools import lru_cache, partial
 import multiprocessing as mp
@@ -443,13 +443,72 @@ def publish_partial_signals(executor, job_id, directory, result):
 # The provider's fixed state (including H8 shared TailSpectrum buffers) is
 # initialized once before fork. Each child computes only its assigned leaf.
 _SIGNAL_EVALUATOR = None
+# The measured dense scale-up used up to four single-BLAS worker threads.
+MAX_OUTER_POWER_THREADS = 4
 
 
 def _signal_leaf(cell):
     return _SIGNAL_EVALUATOR(cell)
 
 
-def signal_results(provider, cells, cpus, *, evaluate=None):
+def _powered_signal_leaf(cell, threads):
+    return _SIGNAL_EVALUATOR(cell, outer_threads=threads)
+
+
+def signal_memory_headroom():
+    resources = transport_package_module('rpe_q3_resources').resource_snapshot({})
+    observed = [resources[key] for key in ('machine_mem_available_bytes', 'remaining_group_memory_bytes')
+                if resources.get(key) is not None]
+    # Share node headroom with other attempts and the ordinary signal workers.
+    return min(observed, default=0) // 2
+
+
+def mixed_signal_results(pool, cells, cpus, power, memory_headroom):
+    ordinary = deque(index for index in range(len(cells)) if index not in power)
+    powered = sorted(power, key=lambda i: power[i][2], reverse=True)
+    active, finished = {}, {}
+    next_result = 0
+    while next_result < len(cells):
+        idle = cpus - sum(width for _, width, _ in active.values())
+        extra_bytes = (memory_headroom() - sum(size for _, _, size in active.values())) if powered else 0
+        while idle and (ordinary or powered):
+            # Start an ordinary candidate alongside the dense work whenever
+            # the batch contains both. The following offers can refill either.
+            index = threads = size = None
+            if not ordinary or any(width == 1 for _, width, _ in active.values()):
+                for candidate in powered:
+                    required, scratch, _ = power[candidate]
+                    if required <= idle and scratch <= extra_bytes:
+                        index, threads, size = candidate, min(idle, MAX_OUTER_POWER_THREADS), scratch
+                        powered.remove(candidate)
+                        break
+            if index is None:
+                if ordinary:
+                    index = ordinary.popleft()
+                elif not active or all(power[i][1] > extra_bytes for i in powered):
+                    # No credible memory fit. Keep feeding the ordinary
+                    # evaluator instead of waiting for optional acceleration.
+                    index = powered.pop(0)
+                else:
+                    break
+                threads, size = 1, 0
+            if threads == 1:
+                dispatched = pool.submit(_signal_leaf, cells[index])
+            else:
+                dispatched = pool.submit(_powered_signal_leaf, cells[index], threads)
+            active[dispatched] = (index, threads, size)
+            idle -= threads
+            extra_bytes -= size
+        completed, _ = wait(active, return_when=FIRST_COMPLETED)
+        for result in completed:
+            index, _, _ = active.pop(result)
+            finished[index] = result.result()
+        while next_result in finished:
+            yield finished.pop(next_result)
+            next_result += 1
+
+
+def signal_results(provider, cells, cpus, *, evaluate=None, memory_headroom=None):
     global _SIGNAL_EVALUATOR
     signal = provider.signal if evaluate is None else evaluate
     workers = min(cpus, len(cells))
@@ -460,6 +519,15 @@ def signal_results(provider, cells, cpus, *, evaluate=None):
     _SIGNAL_EVALUATOR = signal
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
+            requirements = getattr(signal, 'outer_resources', None)
+            if requirements is not None:
+                limit = min(cpus, MAX_OUTER_POWER_THREADS)
+                power = {index: need for index, cell in enumerate(cells)
+                         if (need := requirements(cell, limit)) is not None}
+                if power:
+                    yield from mixed_signal_results(pool, cells, cpus, power,
+                                                    memory_headroom or signal_memory_headroom)
+                    return
             # Ordered results keep the original target/output association.
             yield from pool.map(_signal_leaf, cells)
     finally:
@@ -488,10 +556,10 @@ def declared_signal(provider, contract, inputs, cell, *, propagation=None):
         raise ValueError('RAW_OUTCOME_RANGE') from error
 
 
-def validate_signal_leaf(evaluate, system, cell, *, legacy=False):
+def validate_signal_leaf(evaluate, system, cell, *, legacy=False, outer_threads=1):
     """Keep a range failure local while other errors still fail the batch."""
     try:
-        value = evaluate(cell)
+        value = evaluate(cell, outer_threads=outer_threads) if outer_threads > 1 else evaluate(cell)
         transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
         return value
     except (ValueError, FloatingPointError) as error:
@@ -758,6 +826,12 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             if getattr(state, 'tail', None) is not None and getattr(state, 'actions', None) is None:
                 import h8_scope_backend
                 evaluate = transport_module('rpe_hchain_signal').dense_spectral_signal(provider, state, cells, h8_scope_backend)
+            elif getattr(state, 'actions', None) is not None and callable(getattr(provider, 'scalar', None)):
+                # Legacy spectral PLANs already select this Taylor law. The
+                # common transport accelerates it without altering the PLAN.
+                engine = transport_module('rpe_hchain_signal')
+                evaluate = engine.state_vector_signal(provider, state, cells,
+                    transport_module('rpe_hchain_signal_primitives'), spectral=True, manage_phase_cache=None)
             else:
                 prepare_spectra(state, iter(cells))
         fixed_evaluator = None
@@ -800,8 +874,11 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         elif fixed_evaluator is not None:
             evaluate = fixed_evaluator
         if validation is not None:
-            evaluate = partial(validate_signal_leaf, evaluate or provider.signal, plan['scope'].get('system'),
+            original = evaluate or provider.signal
+            evaluate = partial(validate_signal_leaf, original, plan['scope'].get('system'),
                                legacy=plan['preparation_validation'] == validation.LEGACY)
+            if hasattr(original, 'outer_resources'):
+                evaluate.outer_resources = original.outer_resources
         values = signal_results(provider, cells, cpus, evaluate=evaluate)
         held = []
         for (_, _, name), value in zip(selected, values, strict=True):
