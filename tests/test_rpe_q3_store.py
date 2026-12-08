@@ -880,3 +880,92 @@ def test_connection_setup_retries_only_sqlite_contention(tmp_path, monkeypatch):
     with pytest.raises(store_module.QueueConnectionBusy):
         store.row('job')
     assert len(opened) == 6 and closed == opened
+
+
+def _artificial(store, job):
+    assert store.reserve('M', job, dict(request_id=job, route={'kind': 'artificial'}), 'UNLIMITED', True)
+
+
+def test_change_journal_names_only_rows_this_process_wrote_after_the_revision(tmp_path):
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    _artificial(store, 'claimed')
+    _artificial(store, 'cancelled')
+    _artificial(store, 'untouched')
+    revision = store.change_revision()
+    assert all(store.unchanged_since(job, revision) for job in ('claimed', 'cancelled', 'untouched', 'absent'))
+    claimed, = store.claim('local', 1, allowed_jobs=['claimed'])
+    assert claimed['job_id'] == 'claimed'
+    assert store.cancel('M', 'cancelled')
+    assert not store.unchanged_since('claimed', revision)
+    assert not store.unchanged_since('cancelled', revision)
+    assert store.unchanged_since('untouched', revision)
+    # A later revision vouches for the earlier writes again.
+    assert store.unchanged_since('claimed', store.change_revision())
+    # Another store of the same queue file in this process shares the record.
+    other = JobStore(tmp_path/'QUEUE.sqlite3')
+    assert not other.unchanged_since('cancelled', revision)
+    later = other.change_revision()
+    _artificial(other, 'new')
+    assert not store.unchanged_since('new', later)
+    store.close_connections()
+
+
+def test_change_journal_marks_a_row_before_its_write_commits(tmp_path):
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    _artificial(store, 'job')
+    revision = store.change_revision()
+    with store._connection(write=True) as db:
+        store._event(db, 'job', 'ASSIGN')
+        # Readers on other connections still see the old row: the pending
+        # write must already count as a change.
+        assert not store.unchanged_since('job', revision)
+        assert store.change_revision() == revision
+    assert store.change_revision() > revision
+    assert not store.unchanged_since('job', revision)
+    store.close_connections()
+
+
+def test_change_journal_counts_a_rolled_back_write(tmp_path):
+    import pytest
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    _artificial(store, 'job')
+    revision = store.change_revision()
+    with pytest.raises(RuntimeError):
+        with store._connection(write=True) as db:
+            store._event(db, 'job', 'ASSIGN')
+            raise RuntimeError('abort')
+    assert store.row('job')['state'] == 'QUEUED'
+    assert not store.unchanged_since('job', revision)
+    # The rolled back handle is not left open in the journal.
+    assert store.unchanged_since('job', store.change_revision())
+    store.close_connections()
+
+
+def test_change_journal_bounds_its_record_and_then_names_every_older_revision(tmp_path, monkeypatch):
+    from trottertracks import rpe_q3_store as store_module
+    monkeypatch.setattr(store_module._QueueChangeJournal, '_LIMIT', 2)
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    _artificial(store, 'first')
+    revision = store.change_revision()
+    for job in ('a', 'b', 'c'):
+        _artificial(store, job)
+    # The record was cleared; an older revision can no longer vouch for any row.
+    assert not store.unchanged_since('first', revision)
+    recent = store.change_revision()
+    assert store.unchanged_since('first', recent)
+    _artificial(store, 'd')
+    assert not store.unchanged_since('d', recent)
+
+
+def test_change_journal_refuses_to_vouch_after_an_untracked_transaction(tmp_path):
+    import sqlite3
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    _artificial(store, 'job')
+    revision = store.change_revision()
+    db = sqlite3.connect(tmp_path/'QUEUE.sqlite3', isolation_level=None)
+    try:
+        store._event(db, 'other', 'ASSIGN')
+    finally:
+        db.close()
+    assert not store.unchanged_since('job', store.change_revision())
+    assert not store.unchanged_since('job', revision)

@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -136,6 +137,78 @@ def proven_prelaunch_exit(row):
                 and all(row.get(key) is None for key in ('completion_sha256','completed_epoch','adopted_epoch')))
 
 
+class _QueueChangeJournal:
+    """Jobs whose rows this process changed after a revision was taken.
+
+    Every write to a row's owner fields emits an event in the same SQLite
+    transaction (see JobStore.owned_rows). The event marks its job as changing
+    before the commit. When the transaction commits or rolls back, the job
+    gets a new revision. Other processes' writes are not recorded.
+    """
+
+    # Bounds the committed entries; an older revision is then always changed.
+    _LIMIT = 8192
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.revision = 0
+        self.floor = 0
+        self.changed = {}
+        self.changing = {}
+        self.open = {}
+
+    def begin(self, db):
+        with self.lock:
+            self.open[id(db)] = []
+
+    def mark(self, db, job_id):
+        with self.lock:
+            jobs = self.open.get(id(db))
+            if jobs is None:
+                # A transaction outside JobStore._connection cannot be tracked.
+                self.floor = math.inf
+                return
+            jobs.append(job_id)
+            self.changing[job_id] = self.changing.get(job_id, 0) + 1
+
+    def end(self, db):
+        # Call after the commit or rollback and before the handle is reused.
+        with self.lock:
+            jobs = self.open.pop(id(db), None)
+            if not jobs:
+                return
+            self.revision += 1
+            for job_id in jobs:
+                remaining = self.changing[job_id] - 1
+                if remaining:
+                    self.changing[job_id] = remaining
+                else:
+                    del self.changing[job_id]
+                self.changed[job_id] = self.revision
+            if len(self.changed) > self._LIMIT:
+                self.changed.clear()
+                self.floor = max(self.floor, self.revision)
+
+    def current(self):
+        with self.lock:
+            return self.revision
+
+    def unchanged_since(self, job_id, revision):
+        with self.lock:
+            return (revision >= self.floor and job_id not in self.changing
+                    and self.changed.get(job_id, 0) <= revision)
+
+
+_CHANGE_JOURNALS = {}
+_CHANGE_JOURNALS_LOCK = threading.Lock()
+
+
+def _queue_change_journal(path):
+    # Shared by every JobStore of one queue file in this process.
+    with _CHANGE_JOURNALS_LOCK:
+        return _CHANGE_JOURNALS.setdefault(os.path.realpath(path), _QueueChangeJournal())
+
+
 class JobStore:
     """One local database per controller run; safe across threads/processes.
 
@@ -146,6 +219,7 @@ class JobStore:
 
     def __init__(self, path, *, reuse_connections=False):
         self.path = Path(path)
+        self._journal = _queue_change_journal(self.path)
         self._connection_pid = os.getpid() if reuse_connections else None
         self._idle_dbs = []
         self._idle_lock = threading.Lock()
@@ -252,6 +326,8 @@ class JobStore:
                     db = self._idle_dbs.pop()
         if db is None:
             db = _open_queue_connection(self.path, reuse=reuse, busy=busy)
+        handle = db
+        self._journal.begin(handle)
         clean = False
         try:
             if busy is not None:
@@ -268,6 +344,9 @@ class JobStore:
                     db.execute('PRAGMA busy_timeout='+str(int(_CONNECTION_TIMEOUT_SECONDS*1000)))
                 except sqlite3.Error:
                     clean = False
+            if clean:
+                # Committed. Record it before another thread can take the handle.
+                self._journal.end(handle)
             if clean and reuse:
                 with self._idle_lock:
                     if len(self._idle_dbs) < _IDLE_CONNECTIONS and self._connection_pid == os.getpid():
@@ -275,6 +354,8 @@ class JobStore:
                         db = None
             if db is not None:
                 db.close()
+            if not clean:
+                self._journal.end(handle)
 
     @contextmanager
     def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None):
@@ -332,8 +413,8 @@ class JobStore:
         if transient is None:db.execute('DELETE FROM eligibility_ephemeral WHERE job_id=?',(job,))
         else:db.execute('INSERT INTO eligibility_ephemeral VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET value=excluded.value',(job,transient))
 
-    @staticmethod
-    def _event(db, job_id, event, detail=None):
+    def _event(self, db, job_id, event, detail=None):
+        self._journal.mark(db, job_id)
         db.execute('INSERT INTO events(job_id,event,epoch,detail) VALUES(?,?,?,?)',
                    (job_id, event, time.time(), canonical(dict(stamp(), **(detail or {})))))
 
@@ -380,6 +461,19 @@ class JobStore:
 
     def attempt_owner(self, job_id, *, connection=None):
         return self.attempt_owners([job_id], connection=connection).get(job_id)
+
+    def change_revision(self):
+        """Take before a read that unchanged_since will later vouch for."""
+        return self._journal.current()
+
+    def unchanged_since(self, job_id, revision):
+        """True if no write by this process to job_id's row began or committed after revision.
+
+        Writes by other processes are not seen. A caller may reuse a row read
+        after taking the revision only where that read could already have
+        been followed at once by another process's write.
+        """
+        return self._journal.unchanged_since(job_id, revision)
 
     def retired_attempt(self, job, host, attempt, request_sha):
         """Only an explicit redispatch transaction retires an old owner."""
