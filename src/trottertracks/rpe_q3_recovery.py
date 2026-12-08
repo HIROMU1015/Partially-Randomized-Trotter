@@ -1,5 +1,6 @@
 """Operational Q3 retry classification. No scientific STOP is a retry reason."""
 import json
+import os
 import re
 from pathlib import Path
 
@@ -8,6 +9,7 @@ IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
 LEGACY_REASONS = frozenset(('PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME',
                             'USER_INTERRUPTED_AT_RUN_SWITCH'))
 PREPARATION_HORIZON_HOLD = 'PBS_PREPARATION_HORIZON_REJECTED_BEFORE_EXECUTION'
+PREPARATION_WORKDIR_HOLD = 'PBS_PREPARATION_WORKDIR_MISSING_BEFORE_EXECUTION'
 PF_CACHE_READ_ONLY_HOLD = 'PBS_PF_CACHE_READ_ONLY_BEFORE_EXECUTION'
 SUPERVISOR_HORIZON_REASON = 'ValueError: PBS allocation has insufficient remaining time before execution'
 
@@ -715,6 +717,30 @@ def coverage_holds(directory, db):
 PREPARATION_OPERATOR_STOP = 'OPERATOR_PBS_ATTEMPT_STOP'
 
 
+def missing_preparation_workdir(worker, identity, request, log):
+    """Confirm a preparation supervisor could not start on the original node."""
+    assignment = read(worker/'ASSIGNMENT.json') or {}
+    profile = read(worker/'WORKER_PROFILE.json') or {}
+    state = read(worker/'WORKER_STATE.json') or {}
+    cwd = profile.get('root')
+    if (any(assignment.get(k) != v for k, v in identity.items())
+            or profile.get('host_id') != 'local' or assignment.get('request') != request
+            or read(worker/'ORIGINAL_REQUEST.json') != request
+            or state.get('state') != 'UNKNOWN' or (state.get('detail') or {}).get('reason') != UNCERTAIN_LAUNCH
+            or not isinstance(cwd, str) or not Path(cwd).is_absolute() or Path(cwd).exists()):
+        return False
+    # The supervisor must write its start record and process lock before it
+    # can run either the dry check or the scientific command.
+    if not {p.name for p in worker.iterdir()} <= {
+        'ASSIGNMENT.json', 'ORIGINAL_REQUEST.json', 'OWNED_RESOURCES.json', 'TRANSPORT_TIMING.jsonl',
+        'WORKER_PROFILE.json', 'WORKER_STATE.json', 'WORKER_SUPERVISOR.log',
+    } or (worker/'WORKER_SUPERVISOR.log').stat().st_size:
+        return False
+    error = 'FileNotFoundError: [Errno 2] No such file or directory: ' + repr(cwd)
+    return any('in _launch\n' in trace and 'cwd=profile[\'root\']' in trace and error in trace.splitlines()
+               for trace in log.split('Traceback (most recent call last):'))
+
+
 def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None,
                             same_run_interrupted_only=False, retry_release_signal=False, preserve_signal_leaves=False):
     """Classify strictly proved, uncollected H-chain preparation exits.
@@ -734,13 +760,18 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                 if (r.get('session_end') or {}).get('reason') == 'WORKER_EXIT'
                 and r['session_end'].get('returncode') == 0}
     query=(
-            "SELECT job_id,method,attempt_id,request_sha256,request,detail,completion_sha256 "
+            "SELECT job_id,method,attempt_id,request_sha256,request,detail,completion_sha256,started_epoch "
             "FROM jobs WHERE state='UNKNOWN' AND method LIKE 'PREPARATION:%'")
     args=()
     if held_attempt is not None:
         query += ' AND job_id=? AND attempt_id=?'
         args=(held_attempt.parent.name,held_attempt.name)
-    for jid, method, attempt, sha, raw, detail_raw, completion in db.execute(query,args):
+    local_job = os.environ.get('PBS_JOBID')
+    local_session = next(iter(terminal.values())) if len(sessions) == len(terminal) == 1 else None
+    if local_session and (local_session.get('session_start') or {}).get('job_id') != local_job:
+        local_session = None
+    worker_log = None
+    for jid, method, attempt, sha, raw, detail_raw, completion, started in db.execute(query,args):
         try:
             if held_attempt is not None and part/'worker'/str(jid)/str(attempt) != held_attempt:
                 continue
@@ -749,8 +780,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                 continue
             request, detail = json.loads(raw), json.loads(detail_raw)
             prep = request['preparation']
-            if (detail.get('resource_released') is not True
-                    or detail.get('automatic_retry') is not False or detail.get('collection_retry_pending')
+            if (detail.get('automatic_retry') is not False or detail.get('collection_retry_pending')
                     or digest(request) != sha or request.get('request_id') != jid
                     or method != 'PREPARATION:'+prep['stage']):
                 continue
@@ -764,6 +794,23 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
             job = part/'jobs'/method/jid
             transfer = part/'distributed/transfers'/jid/attempt
             if worker.resolve()!=worker or job.resolve()!=job or transfer.resolve()!=transfer:
+                continue
+            if (local_session and not legacy_pf and not same_run_interrupted_only and started is None
+                    and detail.get('reason') == UNCERTAIN_LAUNCH and not transfer.exists()):
+                if worker_log is None:
+                    log_path = part/'distributed/LOCAL_WORKER.log'
+                    with log_path.open('rb') as stream:
+                        stream.seek(max(0, log_path.stat().st_size - 65536))
+                        worker_log = stream.read(65536).decode(errors='replace')
+                identity = dict(job_id=jid, attempt_id=attempt, request_sha256=sha)
+                if (missing_preparation_workdir(worker, identity, request, worker_log)
+                        and not any(potential_scientific_evidence(path)
+                                    for path in (job, part/'jobs'/method.replace(':', '-')/jid))):
+                    yield dict(identity, method=method, state='UNKNOWN', reason=PREPARATION_WORKDIR_HOLD,
+                               session_ended=True, resource_released=True, session=local_session['session'],
+                               pbs_job=local_job)
+                    continue
+            if detail.get('resource_released') is not True:
                 continue
             owner, assignment, receipt, state = (read(worker/name) for name in (
                 'PBS_ATTEMPT_OWNER.json','ASSIGNMENT.json','PROCESS_RETURN.json','WORKER_STATE.json'))
@@ -890,7 +937,8 @@ def unsettled_coverage(coverage):
                     or not row.get('session') or not row.get('pbs_job')
                     or row.get('reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9',
                                                  'WORKER_ABNORMAL_SIGNAL_15', PREPARATION_HORIZON_HOLD,
-                                                 PF_CACHE_READ_ONLY_HOLD, PREPARATION_OPERATOR_STOP)
+                                                 PF_CACHE_READ_ONLY_HOLD, PREPARATION_OPERATOR_STOP,
+                                                 PREPARATION_WORKDIR_HOLD)
                     or (row.get('reason') == PF_CACHE_READ_ONLY_HOLD and key[0] != 'PREPARATION:signal')
                     or (row.get('reason') == PREPARATION_OPERATOR_STOP and key[0] != 'PREPARATION:compile')
                     or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):
