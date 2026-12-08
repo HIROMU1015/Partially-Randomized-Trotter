@@ -315,6 +315,17 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'],original['attempt_id'])
         self.assertEqual(ex.store.technical_retry_charges('PR_PAULI'),0)
 
+    def test_recovery_scheduling_skips_busy_condition_until_next_poll(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], local_result_manifest=True)
+        with (patch.object(ex, '_recover_technical_q3') as recover,
+              ThreadPoolExecutor(max_workers=1) as peer):
+            with ex.state.cv:
+                peer.submit(ex._schedule_local_technical_q3_recovery).result(timeout=2)
+                recover.assert_not_called()
+            ex._schedule_local_technical_q3_recovery()
+            ex.state.technical_q3_recovery_future.result(timeout=2)
+            recover.assert_called_once_with()
+
     def test_unknown_only_requeues_after_release_when_all_slots_are_occupied(self):
         ex=self.executor(capacity=1)
         task=self.enqueue(ex,'uncertain-exit')
@@ -809,6 +820,64 @@ class ControllerFailures(unittest.TestCase):
         assignment, = response['assignments']
         self.assertEqual(assignment['job_id'], task.job.name)
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'], assignment['attempt_id'])
+
+    def test_native_offer_returns_before_a_stalled_snapshot_and_keeps_the_job(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'stalled-snapshot')
+        started, release = threading.Event(), threading.Event()
+        snapshot = ex._ready_queue_snapshot
+
+        def wait_before_snapshot(**kwargs):
+            started.set()
+            assert release.wait(5)
+            return snapshot(**kwargs)
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        with (patch('trottertracks.rpe_optimizer_concurrent._DIRECT_OFFER_SECONDS', .85),
+              patch.object(ex, '_ready_queue_snapshot', side_effect=wait_before_snapshot) as pending,
+              ThreadPoolExecutor(max_workers=1) as poller):
+            try:
+                reply = poller.submit(ex.rpc, '/v1/poll', offer)
+                assert started.wait(2)
+                response = reply.result(timeout=2)
+                assert response['dispatch_deferred'] == 'OFFER_EXPIRED'
+                assert response['deferred_phase'] == 'queue_snapshot'
+                assert response['assignments'] == []
+                assert ex.store.row(task.job.name)['attempt_id'] is None
+                retry = ex.rpc('/v1/poll', offer)
+                assert retry['dispatch_deferred'] == 'QUEUE_SNAPSHOT_PENDING'
+                assert pending.call_count == 1
+            finally:
+                release.set()
+            ex.native_dispatch_snapshot.result(timeout=3)
+        assignment, = ex.rpc('/v1/poll', offer)['assignments']
+        assert assignment['job_id'] == task.job.name
+
+    def test_native_offer_returns_its_committed_owner_after_the_deadline(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'committed-before-deadline')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        publish = ex._publish_launch_marker
+        elapsed = 0
+
+        def publish_after_deadline(row):
+            nonlocal elapsed
+            elapsed = 11
+            return publish(row)
+
+        with (patch('trottertracks.rpe_optimizer_concurrent.time', wraps=time) as clock,
+              patch.object(ex, '_publish_launch_marker', side_effect=publish_after_deadline)):
+            clock.monotonic.side_effect = lambda: time.monotonic() + elapsed
+            reply = ex.rpc('/v1/poll', offer)
+
+        assert 'dispatch_deferred' not in reply
+        assignment, = reply['assignments']
+        assert assignment['job_id'] == task.job.name
+        assert assignment['attempt_id'] == ex.store.row(task.job.name)['attempt_id']
 
     def test_native_claim_deferral_delivers_existing_owner_without_assigning_again(self):
         ex = self.executor(capacity=2, independent_local_search=True, execution_hosts=['local'])

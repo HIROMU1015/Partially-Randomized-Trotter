@@ -1405,7 +1405,7 @@ class JobStore:
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *,
               assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None,
-              connection=None):
+              connection=None, offer_deadline=None):
         if not isinstance(host_id, str) or not host_id:
             raise ValueError('Nonempty host_id required')
         if type(slots) is not int or slots < 0:
@@ -1417,6 +1417,9 @@ class JobStore:
         transaction = (self._connection(write=True, claim_timings=timings) if connection is None
                        else self._transaction(connection, write=True, claim_timings=timings))
         with transaction as db:
+            if offer_deadline is not None and time.monotonic() >= offer_deadline:
+                # BEGIN may have waited behind another SQLite writer.
+                return []
             if expected_owners is not None:
                 current_owners = [dict(row) for row in db.execute(_OWNED_ROWS_SQL + ' ORDER BY rowid')]
                 if not self._owner_plan_still_fits(current_owners, expected_owners):
@@ -1436,6 +1439,8 @@ class JobStore:
                     (json.dumps(order),))}
             selected = []
             for job_id in order:
+                if offer_deadline is not None and time.monotonic() >= offer_deadline:
+                    break
                 if job_id not in queued:
                     continue
                 row = self._decoded(queued[job_id])
@@ -1465,6 +1470,8 @@ class JobStore:
                         or detail.get(AuditPilot.NORMAL_RETRY) or self._audit_pressure_requeued(db, job_id)):
                     continue
                 serialized_detail = canonical(detail)
+                if offer_deadline is not None and time.monotonic() >= offer_deadline:
+                    break  # Any earlier selections still commit with their owners.
                 db.execute("UPDATE jobs SET state='ASSIGNED',host_id=?,attempt_id=?,assigned_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
                            (host_id, attempt, now, now, serialized_detail, job_id))
                 self._event(db, job_id, 'ASSIGN', dict(host_id=host_id, attempt_id=attempt))

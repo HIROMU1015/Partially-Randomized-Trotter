@@ -60,6 +60,31 @@ def test_unclaimed_speculative_cancellation_records_explicit_reason(tmp_path):
     assert store.row('fixture')['detail']['cancellation']=={'reason':'UNSTARTED_RESERVATION_RETIRED'}
     assert store.events()[-1]['detail']['cancellation']=={'reason':'UNSTARTED_RESERVATION_RETIRED'}
 
+def test_expired_offer_cannot_claim_after_opening_the_write_transaction(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from trottertracks import rpe_q3_store as queue
+
+    store = JobStore(tmp_path/'queue.sqlite3')
+    assert store.reserve('PR_DF', 'ready',
+                         dict(request_id='ready', method='PR_DF', route={'kind': 'artificial'}), 1, True)
+    now = 1.
+    real_transaction = store._transaction
+
+    @contextmanager
+    def late_transaction(*args, **kwargs):
+        nonlocal now
+        with real_transaction(*args, **kwargs) as connection:
+            now = 12.
+            yield connection
+
+    with monkeypatch.context() as clock:
+        clock.setattr(queue.time, 'monotonic', lambda: now)
+        clock.setattr(store, '_transaction', late_transaction)
+        assert store.claim('local', 1, allowed_jobs=['ready'], offer_deadline=11.) == []
+    assert store.row('ready')['state'] == 'QUEUED'
+    assert store.row('ready')['attempt_id'] is None
+    assert [r['job_id'] for r in store.claim('local', 1, allowed_jobs=['ready'])] == ['ready']
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
