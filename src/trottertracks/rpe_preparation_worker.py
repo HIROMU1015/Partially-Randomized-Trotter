@@ -1208,7 +1208,11 @@ def execute(assignment, base_profile, directory):
             signal_mode_record = directory/SIGNAL_MODE_FILE
             env[SIGNAL_MODE_ENV] = str(signal_mode_record)
             if profile.get('host_id') == 'local' and env.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
+                from .rpe_pbs_attempt_control import independent_worker_part
+
                 env['RPE_HCHAIN_SIGNAL_PROGRESS'] = str(directory/'HCHAIN_SIGNAL_PROGRESS.json')
+                if part := independent_worker_part(directory.resolve().parents[1]):
+                    env['RPE_HCHAIN_SIGNAL_REUSE_ROOT'] = str(part)
         if spec['stage'] == 'audit':
             from .rpe_local_audit_pilot import PRICE_PROGRESS, PRICE_PROGRESS_ENV
 
@@ -1279,6 +1283,9 @@ def execute(assignment, base_profile, directory):
     if signal_mode_record is not None and signal_mode_record.is_file():
         receipt['signal_startup'] = read(signal_mode_record)
         outcome['signal_startup'] = receipt['signal_startup']
+    if (spec.get('provider') == 'HCHAIN_SCOPED' and spec['stage'] == 'signal'
+            and (reused_signals := directory/'HCHAIN_REUSED_SIGNALS.json').is_file()):
+        receipt['reused_signals'] = read(reused_signals)
     if measurement['samples']:
         measurement.update(scope='OWNED_PROCESS_TREE_SAMPLED_NOT_UPPER_BOUND',sample_period_seconds=.25,
                            task_cpu_count=profile.get('task_cpu_count'),provider=spec.get('provider'),
