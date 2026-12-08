@@ -651,26 +651,111 @@ def test_allocation_owner_inputs_reuse_exact_attempt_across_state_updates(tmp_pa
     assert store.allocation_owner_inputs([dict(owner, attempt_id='another-attempt')]) == {}
 
 
-def test_controller_reuses_idle_connection_without_sharing_transactions(tmp_path):
+def _count_queue_opens(monkeypatch):
+    from trottertracks import rpe_q3_store as store_module
+    opened = []
+    open_connection = store_module._open_queue_connection
+
+    def counted(*args, **kwargs):
+        opened.append(True)
+        return open_connection(*args, **kwargs)
+
+    monkeypatch.setattr(store_module, '_open_queue_connection', counted)
+    return opened
+
+
+def _is_closed(db):
+    import sqlite3
+    try:
+        db.execute('SELECT 1')
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
+def test_controller_reuses_idle_connections_without_sharing_transactions(tmp_path, monkeypatch):
     import sqlite3
     import pytest
     store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    opened = _count_queue_opens(monkeypatch)
     with store._connection() as first:
         with store._connection() as concurrent:
             assert first is not concurrent
+    assert len(opened) == 1
+    # Both handles stay idle, so the next concurrent use opens nothing.
     with store._connection(write=True) as reused:
-        assert reused is concurrent
-        assert reused.execute('PRAGMA synchronous').fetchone()[0] == 2
+        with store._connection() as nested:
+            assert reused is not nested
+            assert {id(reused), id(nested)} == {id(first), id(concurrent)}
+            assert reused.execute('PRAGMA synchronous').fetchone()[0] == 2
+    assert len(opened) == 1
     with pytest.raises(RuntimeError):
         with store._connection(write=True) as broken:
             broken.execute("INSERT INTO events(job_id,event,epoch,detail) VALUES ('job','test',0,'{}')")
             raise RuntimeError('lost update')
     assert store.events() == []
-    with store._connection() as last:
-        assert last is not broken
+    assert _is_closed(broken)
+    with store._connection() as last, store._connection() as other:
+        assert last is not broken and other is not broken
     store.close_connections()
+    assert all(_is_closed(db) for db in (first, concurrent, last, other))
+    with store._connection() as unpooled:
+        pass
     with pytest.raises(sqlite3.ProgrammingError):
-        last.execute('SELECT 1')
+        unpooled.execute('SELECT 1')
+
+
+def test_controller_keeps_concurrent_connections_up_to_the_idle_limit(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from trottertracks import rpe_q3_store as store_module
+    monkeypatch.setattr(store_module, '_IDLE_CONNECTIONS', 2)
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    with ExitStack() as stack:
+        handles = [stack.enter_context(store._connection()) for _ in range(4)]
+    assert len({id(db) for db in handles}) == 4
+    kept = [db for db in handles if not _is_closed(db)]
+    assert len(kept) == 2
+    with store._connection() as a, store._connection() as b:
+        assert {id(a), id(b)} == {id(db) for db in kept}
+    store.close_connections()
+
+
+def test_concurrent_controller_threads_reuse_idle_connections(tmp_path, monkeypatch):
+    import threading
+    from trottertracks import rpe_q3_store as store_module
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    opened = _count_queue_opens(monkeypatch)
+    threads = 8
+    assert threads <= store_module._IDLE_CONNECTIONS
+
+    def burst():
+        barrier = threading.Barrier(threads, timeout=10)
+        used, errors = [], []
+
+        def read():
+            try:
+                with store._connection() as db:
+                    db.execute('SELECT count(*) FROM jobs').fetchone()
+                    used.append(id(db))
+                    barrier.wait()
+            except BaseException as error:
+                errors.append(error)
+
+        workers = [threading.Thread(target=read) for _ in range(threads)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        assert errors == []
+        # Every simultaneous reader holds its own handle.
+        assert len(set(used)) == threads
+        return set(used)
+
+    first = burst()
+    assert len(opened) == threads - 1
+    assert burst() == first
+    assert len(opened) == threads - 1
+    store.close_connections()
 
 
 def test_snapshot_reads_return_connection_to_idle_pool(tmp_path):
