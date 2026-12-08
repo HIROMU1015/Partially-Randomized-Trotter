@@ -970,6 +970,43 @@ class ControllerFailures(unittest.TestCase):
             assert [item.job.name for item in result[0]] == [task.job.name]
             assert pending.call_count == 1
 
+    def test_native_ready_offer_uses_the_pending_snapshot_without_another_read(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        task = self.enqueue(ex, 'waiting-for-live-ready-snapshot')
+        started, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        snapshot = ex._ready_queue_snapshot
+
+        def delayed_read(**kwargs):
+            started.set()
+            assert release.wait(5)
+            return snapshot(**kwargs)
+
+        with (patch.object(ex, '_ready_queue_snapshot', side_effect=delayed_read) as read,
+              ThreadPoolExecutor(max_workers=1) as poller):
+            try:
+                first = ex._native_offer_snapshot((), time.monotonic()+5, background=True)
+                assert first[1] == 'QUEUE_SNAPSHOT_PENDING'
+                assert started.wait(2)
+                pending = ex.native_dispatch_snapshot
+                result = pending.result
+
+                def wait_for_read(*, timeout):
+                    assert 0 < timeout <= ex.allocation_config['offer_ttl_seconds']
+                    waiting.set()
+                    return result(timeout=timeout)
+
+                with patch.object(pending, 'result', side_effect=wait_for_read):
+                    ready = poller.submit(ex._native_offer_snapshot, (task.job.name,), time.monotonic()+5,
+                                          background=True, wait_for_ready=True)
+                    assert waiting.wait(1)
+                    release.set()
+                    rows, _, _, version = ready.result(timeout=3)
+                assert version == ex._native_queue_version()
+                assert [item.job.name for item in rows[0]] == [task.job.name]
+                assert read.call_count == 1
+            finally:
+                release.set()
+
     def test_native_offer_returns_before_a_stalled_snapshot_and_keeps_the_job(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}

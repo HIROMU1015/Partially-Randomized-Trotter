@@ -3176,19 +3176,20 @@ class DistributedExecutor(ConcurrentExecutor):
                     getattr(state, 'width_preparation_progress_priority', False))
         return None
 
-    def _native_offer_snapshot(self, offered, deadline, *, background=False):
+    def _native_offer_snapshot(self, offered, deadline, *, background=False, wait_for_ready=False):
         """Refresh the mixed queue without holding up the published-work path."""
         condition = self.state.cv
         if background and (snapshot := self._prepared_offer_snapshot(offered)) is not None:
             return snapshot, 'QUEUE_LOCK_BUSY', True, None
         with self.native_dispatch_snapshot_lock:
             pending = self.native_dispatch_snapshot
-            if pending is not None and not pending.done():
+            reading = pending is not None and not pending.done()
+            if reading and not (background and wait_for_ready):
                 return None, 'QUEUE_SNAPSHOT_PENDING', None, None
             remaining = deadline-time.monotonic()
             if remaining <= 0:
                 return None, 'OFFER_EXPIRED', None, None
-            if pending is not None and pending.exception() is None:
+            if pending is not None and not reading and pending.exception() is None:
                 snapshot, _, version, finished = pending.result()
                 if (snapshot is not None and version is not None
                         and time.monotonic()-finished <= self.allocation_config['offer_ttl_seconds']
@@ -3199,7 +3200,8 @@ class DistributedExecutor(ConcurrentExecutor):
                             return (list(queue), dict(rows)), 'QUEUE_LOCK_BUSY', True, version
                     finally:
                         condition.release()
-            pending = self.native_dispatch_snapshot = Future()
+            if not reading:
+                pending = self.native_dispatch_snapshot = Future()
 
         def read_snapshot():
             try:
@@ -3221,15 +3223,23 @@ class DistributedExecutor(ConcurrentExecutor):
                 if background:
                     self.log(event='NATIVE_QUEUE_SNAPSHOT_READ_FAILED', reason=str(error))
 
-        threading.Thread(target=read_snapshot, name='rpe-dispatch-snapshot', daemon=True).start()
-        if background:
+        if not reading:
+            threading.Thread(target=read_snapshot, name='rpe-dispatch-snapshot', daemon=True).start()
+        if background and not wait_for_ready:
             return None, 'QUEUE_SNAPSHOT_PENDING', None, None
+        wait = max(0., deadline-time.monotonic())
+        if background:
+            # A current offer for proved work can use the read already in
+            # flight. Keep idle discovery asynchronous and use the existing
+            # dispatch snapshot freshness window as the wait bound.
+            wait = min(wait, self.allocation_config['offer_ttl_seconds'])
         try:
-            snapshot, prepared_cache, version, _ = pending.result(timeout=max(0., deadline-time.monotonic()))
+            snapshot, prepared_cache, version, _ = pending.result(timeout=wait)
         except TimeoutError:
             if pending.done() and pending.exception() is not None:
                 raise
-            return None, 'OFFER_EXPIRED', None, None
+            reason = 'QUEUE_SNAPSHOT_PENDING' if background and time.monotonic() < deadline else 'OFFER_EXPIRED'
+            return None, reason, None, None
         except sqlite3.OperationalError as error:
             if (getattr(error, 'sqlite_errorcode', 0) or 0) & 255 not in (
                     sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL):
@@ -8557,7 +8567,8 @@ class DistributedExecutor(ConcurrentExecutor):
             # relying on the full list in the ordinary poll reply.
             preferred = offered if live_budget is not None and dedicated_preparation_prefetch else ()
             snapshot, reason, cache_used, dispatch_queue_version = self._native_offer_snapshot(
-                preferred, deadline, background=published_dispatch)
+                preferred, deadline, background=published_dispatch,
+                wait_for_ready=published_dispatch and any(job in fingerprints for job in preferred))
             if snapshot is not None:
                 claim_timings['queue_snapshot_scope'] = (
                     'REUSED_FULL' if dispatch_queue_version is not None and cache_used
