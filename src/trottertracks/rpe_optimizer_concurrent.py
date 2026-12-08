@@ -5940,11 +5940,23 @@ class DistributedExecutor(ConcurrentExecutor):
         prior_checked = prior_reused = 0
 
         def publish_reservations(reservations, reserved_rows, deferred, *, stopping=False):
+            owners = {}
+            if native:
+                committed_ids = [row['job_id'] for row in reserved_rows if isinstance(row, dict)]
+                if committed_ids:
+                    # Request files were materialized off-lock. A reservation
+                    # may have been retired or acquired before publication.
+                    with self.store.bounded_busy_timeout(100):
+                        owners = self.store.attempt_owners(committed_ids)
             self.state.metrics['preparation_reservation_batch_items'] += len(reserved_rows)
             self.state.metrics['preparation_reservation_batch_commits'] += 1
             for item, row in zip(reservations, reserved_rows):
                 job_id = item['job_id']
                 record, old, decision, changed = deferred[job_id]
+                if native and isinstance(row, dict):
+                    owner = owners.get(job_id)
+                    if owner is None or any(row.get(key) != value for key, value in owner.items()):
+                        continue
                 if stopping:
                     if (row is not None and not isinstance(row, Exception)
                             and row['state'] == 'QUEUED' and row['attempt_id'] is None
@@ -5954,7 +5966,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.store.cancel(item['method'], job_id, cancellation=dict(reason=reason))
                     continue
                 if native and (self.preparation_pending.get(job_id) is not record
-                               or not report_current(job_id)):
+                               or record['decision'] is not decision or not report_current(job_id)):
                     # A committed reservation is still unowned. The next
                     # valid proof may publish it, without reserving it again.
                     continue
@@ -6093,7 +6105,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 # As for independent Q3, the worker only claims published
                 # tasks. The exact reservation and budget commit can wait on
                 # SQLite without holding the controller's allocation lock.
-                reserved_rows = self.store.reserve_many(reservations, current=current_report)
+                def current_reservation(job):
+                    record, _, decision, _ = deferred[job]
+                    return current_report(job) and record['decision'] is decision
+
+                reserved_rows = self.store.reserve_many(reservations, current=current_reservation)
                 for index, row in enumerate(reserved_rows):
                     if row is not None and not isinstance(row, Exception) and row['state'] != 'ACCEPTED':
                         try:

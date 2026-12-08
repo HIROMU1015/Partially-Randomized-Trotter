@@ -1583,8 +1583,9 @@ class Worker:
                                 and type(epoch) in (int, float) and age >= 0)
                 if owned_launch:
                     launch_records[attempt] = launch
-                job['launch_observed'] = bool(sample['rss_bytes'] and age >= PBSAttempt.STOP_GRACE_SECONDS)
-                job['recent_live_launch'] = 0 <= age < 3*PBSAttempt.STOP_GRACE_SECONDS
+                job['launch_observed'] = bool(owned_launch and sample['rss_bytes'] and
+                                              age >= PBSAttempt.STOP_GRACE_SECONDS)
+                job['recent_live_launch'] = owned_launch and age < 3*PBSAttempt.STOP_GRACE_SECONDS
                 if (owned_launch and age < PBSAttempt.STOP_GRACE_SECONDS
                         and sample['rss_bytes'] > 0 and sample.get('cpu_sample_consistent') is True):
                     identity = (pid, launch['pid'], epoch, observed['clock_id'])

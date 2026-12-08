@@ -1775,6 +1775,37 @@ def test_prior_keeper_session_end_releases_resources_without_retry(tmp_path):
     assert control.exit_evidence(attempt, dict(assignment, attempt_id='different'), profile, lambda *_:False) is None
 
 
+def test_live_launch_window_ignores_another_supervisors_marker(tmp_path, monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'fixture.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/synthetic-allocation')
+    profile, assignment = fixture(tmp_path)
+    profile.update(host_id='local', slot_policy=dict(mode='auto'),
+                   **{W.AuditPilot.UNIFIED: True, W.AuditPilot.PBS_POLICY: dict(
+                       job_id='fixture.pbs', allocation_dir='/synthetic-allocation',
+                       memory_bytes=350*W.AuditPilot.GIB)})
+    worker = W.Worker(profile, 'http://127.0.0.1:1')
+    try:
+        attempt = worker.work/assignment['job_id']/assignment['attempt_id']
+        attempt.mkdir(parents=True)
+        worker.records[attempt] = assignment
+        W.atomic(attempt/'WORKER_PROFILE.json', profile)
+        W.save_state(attempt, 'RUNNING')
+        W.atomic(attempt/'WORKER_LAUNCH.json', dict(pid=501, supervisor_pid=500,
+            epoch=time.time()-W.PBSAttempt.STOP_GRACE_SECONDS-1))
+        monkeypatch.setattr(W, 'process_alive', lambda pid, path: True)
+        monkeypatch.setattr(W.Resources, 'owned_tree_sample', lambda pid: dict(rss_bytes=1000, cpu_seconds=0))
+        with (patch.object(W.Resources, 'decide_slots', wraps=W.Resources.decide_slots) as decide,
+              patch.object(W, 'launch_pids', return_value=(500,)) as owned):
+            worker._resource_offer()
+            assert decide.call_args.args[3][0]['launch_observed'] is True
+            owned.return_value = (502,)
+            worker._resource_offer()
+            assert decide.call_args.args[3][0]['launch_observed'] is False
+            assert not worker._live_launch_records
+    finally:
+        worker.close()
+
+
 def test_live_startup_rss_requires_a_body_and_two_current_samples(tmp_path):
     assignment = {'request': {'route': {'kind': 'preparation'}}}
     rss = {'sampled_pids': 3, 'rss_bytes': 1000}

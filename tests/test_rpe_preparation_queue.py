@@ -291,7 +291,8 @@ class PreparationQueue(Base.ControllerFailures):
         from unittest.mock import patch
         from trottertracks.rpe_preparation_artifacts import read_preparation_readiness
 
-        for change in ('none', 'new-proof', 'stop', 'slow-request', 'slow-readiness-save'):
+        for change in ('none', 'new-proof', 'stop', 'slow-request', 'slow-readiness-save',
+                       'retired-during-request-write'):
             with self.subTest(change=change):
                 self.run = Path(self.tmp.name)/f'commit-{change}'
                 ex = self.executor(independent_local_search=True, execution_hosts=['local'])
@@ -313,12 +314,12 @@ class PreparationQueue(Base.ControllerFailures):
                 def paused_commit(*args, **kwargs):
                     assert not ex.state.cv._is_owned()
                     rows = commit(*args, **kwargs)
-                    if change not in ('slow-request', 'slow-readiness-save'):
+                    if change in ('none', 'new-proof', 'stop'):
                         pause()
                     return rows
 
                 def paused_request(row):
-                    if change == 'slow-request' and row['job_id'] == job:
+                    if change in ('slow-request', 'retired-during-request-write') and row['job_id'] == job:
                         pause()
                     materialize(row)
 
@@ -349,20 +350,25 @@ class PreparationQueue(Base.ControllerFailures):
                             (ex.run_dir/'STOP_REQUESTED.json').touch()
                         elif change == 'slow-readiness-save':
                             ex.discard_pending_preparation(job)
+                        elif change == 'retired-during-request-write':
+                            with ex.state.cv:
+                                assert ex.store.cancel('PREPARATION:compile', job)
                     finally:
                         release.set()
                     publication.result(timeout=3)
                 row = ex.store.row(job)
                 assert row['attempt_id'] is None
-                if change == 'stop':
+                if change in ('stop', 'retired-during-request-write'):
                     assert row['state'] == 'CANCELLED'
+                    assert not any(task.job.name == job and task.status == 'QUEUED'
+                                   for task in ex.state.tasks.values())
                 elif change == 'new-proof':
                     assert not any(task.job.name == job for task in ex.state.tasks.values())
                     with patch.object(ex, '_preparation_probe_targets', return_value=['local']):
                         ex._refresh_pending_preparation('local', reports, poll_started=None,
                                                        report_current=lambda job: True)
                     assert ex.store.preparation_reservations() == {'compile': 1}
-                if change != 'stop':
+                if change not in ('stop', 'retired-during-request-write'):
                     assert any(task.job.name == job and task.status == 'QUEUED' for task in ex.state.tasks.values())
                 if change == 'slow-readiness-save':
                     assert job not in read_preparation_readiness(ex.run_dir/'distributed')
