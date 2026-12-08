@@ -178,6 +178,10 @@ class JobStore:
                 CREATE INDEX IF NOT EXISTS host_state_queue ON jobs(host_id, state, enqueued_epoch, job_id);
                 CREATE INDEX IF NOT EXISTS host_completion ON jobs(host_id, completed_epoch);
                 CREATE INDEX IF NOT EXISTS host_adoption ON jobs(host_id, adopted_epoch);
+                CREATE INDEX IF NOT EXISTS preparation_attempt_successor ON jobs (
+                    json_extract(request,'$.preparation.supersedes_preparation.job_id'),
+                    json_extract(request,'$.preparation.supersedes_preparation.attempt_id')
+                ) WHERE method LIKE 'PREPARATION:%';
                 CREATE TABLE IF NOT EXISTS events (
                     sequence INTEGER PRIMARY KEY,
                     job_id TEXT NOT NULL,
