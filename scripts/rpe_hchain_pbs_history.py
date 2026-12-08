@@ -550,7 +550,7 @@ class AdoptedReceiptMemo:
 # The optional Zstandard tiers (gzipped transfers and per-member archives)
 # preserve the exact existing completion bytes, so they do not change the
 # acceptance rules or stale an existing seal.
-HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v10'
+HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v11'
 
 
 class PredecessorHistorySeal:
@@ -882,9 +882,9 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
         else:
             query = f'SELECT {columns},NULL,{adopted} FROM jobs j ' + scoped
 
-        # An unchanged ended ledger with a seal from an earlier strict import
-        # needs no receipt reread. Old ledgers without ADOPT events and
-        # repaired validations always take the strict path.
+        # A seal from an earlier strict import can replace receipt rereads.
+        # Imported verdicts require ADOPT summaries. Repaired validations
+        # always take the strict path.
         seal = getattr(transfer_cache, 'sealed', None)
         seal_key = None
         if seal is not None and with_adoption and not repaired_attempts:
@@ -905,17 +905,16 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 if (cid not in by_id or by_id[cid]['method'] != method or request['method'] != method
                         or digest(request) != sha or request['request_id'] != jid or Path(jid).name != jid):
                     raise ValueError('Previous PBS Q3 request outside its exact package')
-                if (state == 'ACCEPTED' and jid not in holds and adopted_epoch is None
-                        and (request.get('origin') or {}).get('defer_until_selected') is True):
-                    continue
+                deferred = (adopted_epoch is None
+                            and (request.get('origin') or {}).get('defer_until_selected') is True)
                 seed_id = cid if cid in seed_ids else seed_by_family[family_key(by_id[cid])]
                 folder = part/'jobs'/method/jid
-                yield seed_id, request, folder, state, attempt, completion, charge, jid, adopted_raw, sha
+                yield seed_id, request, folder, state, attempt, completion, charge, jid, adopted_raw, sha, deferred
         def sealed_receipts(rows):
             for row in rows:
                 state, attempt, completion, jid = row[3], row[4], row[5], row[7]
                 summary = None
-                if state == 'ACCEPTED' and attempt and completion and jid not in holds:
+                if state == 'ACCEPTED' and attempt and completion and jid not in holds and not row[-1]:
                     summary = _adopted_summary(row[8])
                     if summary is None:
                         raise ValueError('Sealed PBS Q3 history lost its ADOPT summary: '+jid)
@@ -924,7 +923,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
         resolved = {}
         receipts = sealed_receipts(rows()) if sealed else _ordered_receipts(rows(), part, holds, transfer_cache)
         for row, outcome in receipts:
-            seed_id, request, folder, state, attempt, completion, charge, jid = row[:8]
+            seed_id, request, folder, state, attempt, completion, charge, jid, adopted_raw, _, deferred = row
             cid = request['configuration_id']
             if state in ('QUEUED', 'CANCELLED') and attempt is None and completion is None:
                 if read(folder/'REQUEST.json') != request:
@@ -965,6 +964,9 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                                          for name, item in refs.items()}
                     route.pop('input_storage')
                     route['configurations'] = {cid: resolved[key]}
+                if deferred:
+                    yield seed_id, dict(request, route=route), None, None, 1+charge
+                    continue
                 record = dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],
                               status=outcome['status'],MSE_lower=outcome['MSE_lower'],MSE_upper=outcome['MSE_upper'],
                               source='ACCEPTED_CENTRAL_SUMMARY',job=str(folder),technical_retry_charges=charge)
@@ -996,10 +998,15 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 identity_matches = outcome.get('identity') == expected_identity
             if outcome.get('route') != route['kind'] or not identity_matches:
                 raise ValueError('Previous PBS Q3 accepted identity differs')
+            if deferred:
+                # Preserve every executed attempt in the successor's budget.
+                # The completed verdict stays outside its selection history.
+                yield seed_id, exact, None, None, 1+charge
+                continue
             if sealable:
                 # Seal only results whose verified bounds are the ledger's
                 # own ADOPT summary, so a sealed import yields identical records.
-                summary = _adopted_summary(row[8])
+                summary = _adopted_summary(adopted_raw)
                 sealable = (summary is not None and all(outcome[k] == summary[k]
                                                         for k in ('status', 'MSE_lower', 'MSE_upper')))
             record = dict(configuration_id=cid,N_X=request['N_X'],N_Y=request['N_Y'],

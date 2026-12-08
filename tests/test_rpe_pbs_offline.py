@@ -3158,6 +3158,42 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
     assert read(next((part/'technical-stop-history').glob('ROUND.before-transport-*.json'))) == before
 
 
+def test_independent_signal_resume_publishes_current_and_predecessor_adapters(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as offline
+
+    plan = independent_fixture(tmp_path/'run')
+    unit = offline.pbs_units(plan)[0]
+    fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
+    fixed['hchain'] = plan['round']['hchain'] = {'case_ids':['fixed-case']}
+    monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
+    part = tmp_path/'independent-search/parts'/unit['id']
+    part.mkdir(parents=True)
+    speedup = dict(stage='signal', provider='HCHAIN_SCOPED', profile=dict(host_id='pbs0',
+        preparation_adapter_manifest={'commit':'f'*40,'files':{}}))
+    profile = dict(host_id='pbs0', slots=4, dp_workers=2, root='/fixed', slot_policy={}, preparation_profiles=[speedup],
+                   pbs={'worker_root':str(ROOT),'worker_source':'a'*40})
+    offline.select_common_controller(profile)
+    search = object.__new__(offline.OfflineSearch)
+    search.plan, search.profile, search.independent, search.claim = plan, profile, True, None
+    search.environment = {}
+    search._entry = lambda: tmp_path/'entry.py'
+    search._recover_fixed_input_failure = lambda *_: None
+    search._controller_command = lambda _: ['artificial']
+    search.popen = lambda *args, **kwargs: SimpleNamespace()
+
+    assert search._start_part(part, unit, 4)
+    for version in ['b','c','c']:
+        profile['pbs']['worker_source'] = version*40
+        assert search._start_part(part, unit, 4)
+    saved = read(part/'ROUND.json')['executor']['distributed']
+    for worker in (saved['local_worker'], saved['preparation_profiles']['local']):
+        manifest = worker['common_signal_adapter']['preparation_adapter_manifest']
+        assert manifest['commit'] == 'c'*40
+        assert [row['preparation_adapter_manifest']['commit'] for row in worker['previous_common_signal_adapters']] == ['a'*40,'b'*40]
+    assert len(list((part/'technical-stop-history').glob('ROUND.before-transport-*.json'))) == 2
+
+
 def test_independent_common_hchain_start_selects_only_sibling_peer_resources(tmp_path,monkeypatch):
     from copy import deepcopy
     from trottertracks import rpe_pbs_offline as O

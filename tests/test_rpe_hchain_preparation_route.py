@@ -1082,6 +1082,16 @@ def test_mixed_signal_dispatch_preserves_cpu_memory_and_output_order(monkeypatch
         assert list(hchain.mixed_signal_results(pool, cells, 6, {1: (2, 70, 2)}, lambda: 0)) == list(range(5))
 
 
+@pytest.mark.parametrize('cpus,free,expected_width', [(2, 70, 2), (2, 69, 1), (1, 100, 1)])
+def test_single_signal_uses_outer_power_only_with_cpu_and_memory_headroom(cpus, free, expected_width):
+    def evaluate(cell, *, outer_threads=1):
+        return cell['id'], outer_threads
+
+    evaluate.outer_resources = lambda cell, limit: (2, 70, 1)
+    assert list(hchain.signal_results(SimpleNamespace(), [{'id':'one'}], cpus,
+                                    evaluate=evaluate, memory_headroom=lambda:free)) == [('one', expected_width)]
+
+
 @pytest.mark.parametrize('system', ['first-fixture', 'second-fixture'])
 @pytest.mark.parametrize('native_actions,mode,expected', [
     (False, 'auto', 'hchain_dense_v1'), (False, 'dense', 'hchain_dense_v1'),

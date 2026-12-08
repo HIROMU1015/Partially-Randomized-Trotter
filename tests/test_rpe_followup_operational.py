@@ -167,6 +167,34 @@ def test_legacy_spectral_signal_uses_common_adapter_only_for_new_ownership():
     assert executor._preparation_runtime_readiness_update(request, saved)['eligible_host_ids'] == []
 
 
+def test_claimed_spectral_signal_can_be_redelivered_after_two_release_changes():
+    _, _, fixed = h8_profiles()
+    fixed['preparation_profiles'][0]['profile'].update(task_cpu_count=2,
+        preparation_adapter_root='/historic', preparation_adapter_manifest={'commit':'a'*40, 'files':{}})
+    root = Path(__file__).resolve().parents[1]
+    request = dict(preparation=dict(provider='HCHAIN_SCOPED', stage='signal',
+        source={'commit':P._H8_PARALLEL_PRICE_SOURCE}, command=['--spectral-signals','--targets','["a"]']))
+    profiles = [dict(deepcopy(fixed), common_signal_adapter=P.common_signal_adapter(root, version*40))
+                for version in 'bcd']
+    selected = select_preparation_profile(profiles[0], {'request':request})
+    bound = preparation_profile_core(selected)
+    claimed = dict(request=request, attempt_id='existing', host_execution_profile=bound,
+                   host_execution_profile_sha256=digest(bound))
+    for old, new in zip(profiles, profiles[1:]):
+        P.inherit_common_signal_adapters(old, new)
+    newest = profiles[-1]
+    assert select_preparation_profile(newest, {'request':request})['preparation_adapter_manifest']['commit'] == 'd'*40
+    replay = select_preparation_profile(newest, claimed)
+    assert preparation_profile_core(replay) == bound
+    assert preparation_profile_core(select_preparation_profile(replay, claimed)) == bound
+    with pytest.raises(ValueError, match='another verified stage profile'):
+        select_preparation_profile(newest, dict(claimed, attempt_id=None))
+    different = dict(bound, preparation_adapter_root='/unregistered')
+    with pytest.raises(ValueError, match='another verified stage profile'):
+        select_preparation_profile(newest, dict(claimed, host_execution_profile=different,
+                                               host_execution_profile_sha256=digest(different)))
+
+
 def test_q3_headroom_for_existing_pending_proof_has_bounded_grace():
     ex=object.__new__(O.DistributedExecutor);ex.state=SimpleNamespace(preparation_q3_headroom_waits={})
     ex._independent_hchain_host=lambda h:True
