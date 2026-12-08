@@ -1403,6 +1403,54 @@ def test_ended_pbs_history_keeps_charges_without_shared_sqlite_locks(tmp_path, m
         assert (queue.read_bytes(), wal.read_bytes()) == original
 
 
+def test_pbs_successor_charges_completed_standby_before_adoption(tmp_path, monkeypatch):
+    import sqlite3
+    import rpe_hchain_pbs_history as history
+    from trottertracks.rpe_q3_store import digest
+
+    seed = dict(id='standby-case', method='PR_DF', formula='S2', prefix=1, width_over_h='1')
+    route = prepared(tmp_path, seed['id'])
+    request = dict(request_id='standby', method='PR_DF', configuration_id=seed['id'], N_X=[1], N_Y=[1],
+                   cost=20, expected=dict(configuration_id=seed['id'],M=0), route=route,
+                   origin={'defer_until_selected':True})
+    stage = tmp_path/'distributed/transfers/standby/attempt'
+    stage.mkdir(parents=True)
+    job = tmp_path/'jobs/PR_DF/standby'
+    job.mkdir(parents=True)
+    write(job/'REQUEST.json', request)
+    write(stage/'PROCESS_RETURN.json', dict(returncode=0, signal=None))
+    write(stage/'OUTCOME.json', dict(request_id='standby', route=route['kind'], status=optimizer.PASS,
+                                    MSE_lower=0, MSE_upper=0, identity=hchain.request_inputs(request)[-1]))
+    for name in ('PROCESS_RETURN.json','OUTCOME.json'):
+        (job/name).hardlink_to(stage/name)
+    queue = tmp_path/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(queue) as db:
+        db.execute('CREATE TABLE jobs(method,job_id,state,request,request_sha256,attempt_id,completion_sha256,detail,host_id,adopted_epoch)')
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,NULL)', ('PR_DF','standby','ACCEPTED',json.dumps(request),
+                   digest(request),'attempt',digest(worker.result_bundle(stage)),'{}','pbs-old'))
+        db.execute('CREATE TABLE events(job_id,event,detail)')
+        db.execute('INSERT INTO events VALUES(?,?,?)', ('standby','Q3_TECHNICAL_REQUEUED','{"charged":1}'))
+    expected = [(seed['id'], request, None, None, 2)]
+    sources = [({}, tmp_path, [seed], None)]
+    successor = tmp_path/'successor'
+    successor.mkdir()
+    cache = history.predecessor_transfer_cache(successor, sources)
+    assert list(history.raw_history(tmp_path, [seed], None, transfer_cache=cache)) == expected
+    cache.save()
+    sealed = history.predecessor_transfer_cache(successor, sources)
+    with monkeypatch.context() as patches:
+        def unexpected_receipt(*args, **kwargs):
+            raise AssertionError('sealed standby receipt reopened')
+
+        patches.setattr(history, '_accepted_receipt', unexpected_receipt)
+        assert list(history.raw_history(tmp_path, [seed], None, transfer_cache=sealed)) == expected
+    assert sealed.sealed.hits == 1
+    with sqlite3.connect(queue) as db:
+        db.execute('UPDATE jobs SET adopted_epoch=200')
+    (_, _, record, hold, charge), = history.raw_history(tmp_path, [seed], None)
+    assert record['status'] == optimizer.PASS and hold is None and charge == 2
+
+
 @pytest.mark.parametrize('cas',[False, True])
 @pytest.mark.parametrize('legacy_owner',[False, True])
 @pytest.mark.parametrize('price_independent',[False, True])
@@ -1626,6 +1674,6 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              coordinator.staged_result_digest, retention.retained_proofs, retention._proof_paths,
              retention._blob_path, retention._legacy_gzip_header, retention.RetainedProof.open, optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v10': '2e3983f7c30581139bb888d9a64662d966d63a5f9d44e91bf219f58c340ec1ba'}
+    pinned = {'hchain-pbs-history-seal-v11': '865eb295c178f46a90d0472af0377bf6cc648e7acd82ebd7bc3372f6ecab9bb4'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

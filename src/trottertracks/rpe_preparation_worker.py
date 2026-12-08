@@ -84,7 +84,7 @@ def bind_df_signal_workers(command, workers):
 def preparation_profile_core(profile):
     excluded={'work_dir','slots','slot_policy','route_profiles','preparation_profiles','artifact_cache_directory',
               'preparation_metadata_cache_directory','prior_artifact_cache_directories','prefix_cache_budget_bytes',
-              'pbs','deployment','task_deployments','common_signal_adapter'}
+              'pbs','deployment','task_deployments','common_signal_adapter','previous_common_signal_adapters'}
     return {key:deepcopy(value) for key,value in profile.items() if key not in excluded}
 
 
@@ -94,8 +94,10 @@ def select_preparation_profile(base, assignment):
         rule.get('stage')==spec.get('stage') and rule.get('provider')==spec.get('provider') and
         (not rule.get('source_commit') or rule['source_commit']==spec['source']['commit'])]
     if len(matches)>1:raise ValueError('Ambiguous preparation stage/provider profile')
+    scoped_profile = (not matches and base.get('preparation_stage') == spec.get('stage')
+                      and base.get('preparation_provider') == spec.get('provider'))
     if matches:selected=deepcopy(matches[0]['profile'])
-    elif base.get('preparation_stage')==spec.get('stage') and base.get('preparation_provider')==spec.get('provider'):selected=deepcopy(base)
+    elif scoped_profile:selected=deepcopy(base)
     elif spec.get('artificial') is True:selected=deepcopy(base)
     else:raise ValueError('No verified preparation profile for stage/provider')
     if selected.get('host_id')!=base.get('host_id'):raise ValueError('Preparation profile belongs to another host')
@@ -109,14 +111,21 @@ def select_preparation_profile(base, assignment):
     selected['preparation_stage']=spec.get('stage');selected['preparation_provider']=spec.get('provider')
     bound=assignment.get('host_execution_profile')
     common_signal = base.get('common_signal_adapter')
-    use_common_signal = (common_signal and spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
+    assigned = assignment.get('attempt_id') and isinstance(bound, dict)
+    adapter = None
+    if (common_signal and spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
             and '--spectral-signals' in spec.get('command', ())
-            and not spec.get('required_adapter_files') and not spec.get('required_adapter_commit')
-            and (bound is None or all(bound.get(key) == value for key, value in common_signal.items())))
-    if use_common_signal:
+            and not spec.get('required_adapter_files') and not spec.get('required_adapter_commit')):
+        if bound is None:
+            adapter = common_signal
+        elif isinstance(bound, dict):
+            alternatives = base.get('previous_common_signal_adapters', ()) if assigned else ()
+            adapter = next((option for option in (common_signal, *alternatives)
+                            if all(bound.get(key) == value for key, value in option.items())), None)
+    if adapter is not None:
         # Legacy spectral requests retain their exact scientific provider and
         # input hashes. Only unpinned transport may select the common runner.
-        selected.update(deepcopy(common_signal))
+        selected.update(deepcopy(adapter))
     if spec.get('provider') == 'HCHAIN_SCOPED' and (selected.get('task_cpu_count') or 1) > 1:
         # Signal leaves and the two price axes are the usable parallel work.
         # Clamp new work to the worker's actual node allocation as well.
@@ -125,7 +134,8 @@ def select_preparation_profile(base, assignment):
             target_count = len(json.loads(command[command.index('--targets')+1]))
             if target_count < 1:
                 raise ValueError('H-chain signal batch has no fixed targets')
-            if not use_common_signal:
+            # A worker-spool profile already records the exact reserved width.
+            if adapter is None and not (scoped_profile and assigned):
                 selected['task_cpu_count'] = min(selected['task_cpu_count'], target_count)
         elif spec['stage'] in ('compile', 'audit'):
             selected['task_cpu_count'] = min(selected['task_cpu_count'], 2)
@@ -134,7 +144,7 @@ def select_preparation_profile(base, assignment):
             selected['task_cpu_count'] = min(selected['task_cpu_count'], cpus)
         # Preserve a durable attempt's exact width if the node can still
         # provide it. This also supports a previously one-CPU compile.
-        if assignment.get('attempt_id') and isinstance(bound, dict):
+        if assigned:
             previous = bound.get('task_cpu_count')
             if type(previous) is int and 1 <= previous <= selected['task_cpu_count']:
                 selected['task_cpu_count'] = previous

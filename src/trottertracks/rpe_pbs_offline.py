@@ -1193,6 +1193,19 @@ def common_signal_adapter(root, source):
                 preparation_adapter_manifest=dict(commit=source, files=files))
 
 
+def inherit_common_signal_adapters(previous, current):
+    """Keep the fixed transports needed to redeliver already claimed signals."""
+    active = current.get('common_signal_adapter')
+    if active is None:
+        return
+    history = [adapter for adapter in previous.get('previous_common_signal_adapters', ()) if adapter != active]
+    retired = previous.get('common_signal_adapter')
+    if retired and retired != active and retired not in history:
+        history.append(retired)
+    if history:
+        current['previous_common_signal_adapters'] = deepcopy(history)
+
+
 def part_documents(plan, part, profile, path):
     settings = plan['settings']
     substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
@@ -2588,8 +2601,16 @@ class OfflineSearch:
                 raise ValueError('PBS width startup needs the allocation storage sampler')
         for name, data in (('PROBLEM.json', problem), ('ROUND.json', spec)):
             file = path/name
-            if file.exists() and read(file) != data:
-                previous = read(file)
+            saved = file.exists()
+            previous = read(file) if saved else None
+            if saved and self.independent and name == 'ROUND.json' and isinstance(previous, dict):
+                after = data['executor']['distributed']
+                if after['local_worker'].get('common_signal_adapter'):
+                    before = previous['executor']['distributed']
+                    for old_profile, new_profile in ((before['local_worker'], after['local_worker']),
+                            (before['preparation_profiles']['local'], after['preparation_profiles']['local'])):
+                        inherit_common_signal_adapters(old_profile, new_profile)
+            if saved and previous != data:
                 # Existing blocks may have been created before live local
                 # readiness was connected. This changes no physical inputs.
                 if self.independent and name == 'ROUND.json':
@@ -2628,10 +2649,11 @@ class OfflineSearch:
                         migrate_shared_cache_fields(old_profile,new_profile)
                         if common_controller_root(self.plan,self.profile):
                             migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
-                            if 'common_signal_adapter' in new_profile:
-                                old_profile['common_signal_adapter'] = deepcopy(new_profile['common_signal_adapter'])
-                            else:
-                                old_profile.pop('common_signal_adapter', None)
+                            for field in ('common_signal_adapter', 'previous_common_signal_adapters'):
+                                if field in new_profile:
+                                    old_profile[field] = deepcopy(new_profile[field])
+                                else:
+                                    old_profile.pop(field, None)
                             migrate_parallel_hchain_compile_profile(old_profile, new_profile,
                                 source=_parallel_compile_source(problem, spec))
                             if new_profile.get('parallel_hchain_readiness') is True:
@@ -2726,7 +2748,7 @@ class OfflineSearch:
                         raise ValueError('PBS continuation part inputs changed')
                 else:
                     raise ValueError('PBS continuation part inputs changed')
-            if not file.exists():
+            if not saved:
                 atomic(file, data)
         marker = path/'STOP_REQUESTED.json'
         stopped = marker.exists()

@@ -512,22 +512,21 @@ def signal_results(provider, cells, cpus, *, evaluate=None, memory_headroom=None
     global _SIGNAL_EVALUATOR
     signal = provider.signal if evaluate is None else evaluate
     workers = min(cpus, len(cells))
-    if workers <= 1:
+    limit = min(cpus, MAX_OUTER_POWER_THREADS)
+    requirements = getattr(signal, 'outer_resources', None) if limit > 1 else None
+    power = ({index: need for index, cell in enumerate(cells)
+              if (need := requirements(cell, limit)) is not None} if requirements is not None else {})
+    if workers <= 1 and not power:
         yield from map(signal, cells)
         return
     previous = _SIGNAL_EVALUATOR
     _SIGNAL_EVALUATOR = signal
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
-            requirements = getattr(signal, 'outer_resources', None)
-            if requirements is not None:
-                limit = min(cpus, MAX_OUTER_POWER_THREADS)
-                power = {index: need for index, cell in enumerate(cells)
-                         if (need := requirements(cell, limit)) is not None}
-                if power:
-                    yield from mixed_signal_results(pool, cells, cpus, power,
-                                                    memory_headroom or signal_memory_headroom)
-                    return
+            if power:
+                yield from mixed_signal_results(pool, cells, cpus, power,
+                                                memory_headroom or signal_memory_headroom)
+                return
             # Ordered results keep the original target/output association.
             yield from pool.map(_signal_leaf, cells)
     finally:
