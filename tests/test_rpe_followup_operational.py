@@ -167,6 +167,70 @@ def test_legacy_spectral_signal_uses_common_adapter_only_for_new_ownership():
     assert executor._preparation_runtime_readiness_update(request, saved)['eligible_host_ids'] == []
 
 
+@pytest.mark.parametrize('legacy', [True, False])
+@pytest.mark.parametrize('node_cpus', [3, 96])
+def test_common_outer_power_cpu_budget_follows_preparation_assignment(tmp_path, legacy, node_cpus):
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_q3_resources import runtime_cpu_footprint
+
+    _, _, base = h8_profiles()
+    profile = base['preparation_profiles'][0]['profile']
+    root = Path(__file__).resolve().parents[1]
+    common = base['common_signal_adapter'] = P.common_signal_adapter(root, 'b'*40)
+    profile.update(task_cpu_count=2)
+    profile.update(
+        dict(preparation_adapter_root='/old', preparation_adapter_manifest={'commit':'a'*40, 'files':{}})
+        if legacy else common)
+    base['slot_policy']['resource_limits']['cpu_count'] = node_cpus
+    cache = ArtifactCache(tmp_path/'cas')
+    path = tmp_path/'PLAN.json'
+    plan = dict(cases=[dict(rounds=[
+        dict(id='long', q=4096, R_outer=1259),
+        dict(id='short', q=8, R_outer=1259),
+        dict(id='full', q=4096, R_outer=None),
+    ])])
+    if not legacy:
+        plan.update(signal_backend=dict(mode='auto', spectral_tail=True, shared_primitives=True))
+    path.write_text(json.dumps(plan))
+    sha = cache.put_file(path)
+    prep = dict(provider='HCHAIN_SCOPED', stage='signal', source={'commit':P._H8_PARALLEL_PRICE_SOURCE},
+                inputs={'PLAN.json':sha})
+    if not legacy:
+        prep['required_adapter_files'] = common['preparation_adapter_manifest']['files']
+
+    def request(*cells):
+        command = ['--targets', json.dumps([[cell, 0] for cell in cells])]
+        if legacy:
+            command.append('--spectral-signals')
+        return dict(request_id='fixture', preparation=dict(prep, command=command))
+
+    executor = object.__new__(O.DistributedExecutor)
+    executor.artifact_cache = cache
+    executor._independent_local_host = lambda host: host == 'local'
+    executor._configured_preparation_profile = lambda host: base
+    executor._task_release = lambda req, host: None
+    req = request('long')
+    previous = preparation_profile_core(select_preparation_profile(
+        dict(base, common_signal_adapter=None) if legacy else base, {'request':req}))
+    # A queued release retry gets a fresh proof for the wider profile.
+    saved = dict(execution_profiles={'local':previous}, eligible_host_ids=['local'])
+    assert executor._preparation_runtime_readiness_update(req, saved)['eligible_host_ids'] == []
+    assignment = executor._pending_preparation_assignment({'request':req}, 'local')
+    bound = assignment['host_execution_profile']
+    assert bound['preparation_adapter_manifest']['commit'] == 'b'*40
+    assert runtime_cpu_footprint(bound, request=req) == min(node_cpus, 4)
+    # Metadata check and the worker spool both preserve the width without
+    # opening a PLAN packet while accepting an assignment.
+    selected = select_preparation_profile(base, assignment)
+    assert preparation_profile_core(selected) == bound
+    claimed = dict(assignment, attempt_id='fresh')
+    assert preparation_profile_core(select_preparation_profile(selected, claimed)) == bound
+    assert preparation_profile_core(select_preparation_profile(base, dict(claimed,
+        host_execution_profile=previous, host_execution_profile_sha256=digest(previous)))) == previous
+    light = executor._pending_preparation_assignment({'request':request('short', 'full')}, 'local')
+    assert light['host_execution_profile']['task_cpu_count'] == 2
+
+
 def test_claimed_spectral_signal_can_be_redelivered_after_two_release_changes():
     _, _, fixed = h8_profiles()
     fixed['preparation_profiles'][0]['profile'].update(task_cpu_count=2,
