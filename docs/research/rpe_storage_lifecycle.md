@@ -175,15 +175,142 @@
 ### 見送ったもの・判断待ち
 
 - 1試行のファイルを3つ程度にまとめること（証跡・OUTCOME・試行記録）と、`jobs/`・`transfers/`・`worker/` の3つの名前を1つにすること
-  - H4の稼働part（52,147試行）では、1試行あたり約20個の小さなファイル（各4 KiB以上）が並び、合計で約4 GBになる。3つの名前は同じファイル（ハードリンク）なので、名前を減らしても容量はほとんど減らない。
-  - ファイルの数を減らすには、worker・adapterの出力と、転送の束・完了digest・回収の判定・履歴の再利用など、名前で読む多くの箇所を同時に変える必要がある。誤ると採用の判定に関わるので、今回は実装していない。
-- `reports/<part>/` の複製をやめること
-  - 制御側の集約が、ゲートウェイ経由でこの名前の要約（`compact_block_report`）を読む。制御側とPBS側の版の組合せごとに動作を確かめる必要があるため、今回は実装していない。
+  - 3つの名前は同じファイル（ハードリンク）なので、名前を減らしても容量はほとんど減らない。効くのはファイルの数である。
+  - ファイルの数を減らすには、名前で読む多くの箇所を同時に変える必要がある。誤ると採用の判定に関わるので、実装していない。設計案は下の「残りの設計案」。
+- `reports/<part>/` の複製をやめること：設計案は下の「残りの設計案」。
 - RUNごとのSOURCE作業ツリーを持たないこと：効果が小さく、固定SOURCEの確認に関わるので見送った。
 - 終了partに古い `ROUND_RESULT.json.gz` と新しい `ROUND_RESULT.json` が並ぶ件（H6 e992、H8 590bの2part）
   - `reports` 手順が「Packed PBS report differs」で止まる原因だった。
   - H8 590bでは、新しい最終版（通常のJSONで226 MB・625 MB）が古い最終版の中身（圧縮で681 MB・541 MB、展開すると数GB）より小さく、新しい版が古い版の内容を含むとは限らない。
   - ユーザーの判断（12/9）により、古い圧縮は消さずに別名で残す（上の「古い圧縮ROUND_RESULTを別名で残す」）。中身を比べて古い圧縮を消すかは、必要になったときに判断する。
+
+### 残りの設計案（2026-12-09、未承認）
+
+承認された方針のうち、次の3つの設計案である。どれも、実装する前に承認を得る。
+
+- 1試行のファイルを3つ程度にまとめる（試行確定時に記録をまとめる）
+- 置き場所を1か所にする
+- `reports/<part>/` の複製をやめる
+
+#### 実測（12/9、読むだけ。各partから80jobを無作為に抜き取り）
+
+| part | 転送済みjob | 1jobのファイル数 | 証跡以外の小さいファイル（1jobあたり） | うち転送側と共有 / worker側だけ / jobs側だけ | 証跡（Q3 1jobあたり） | partの小さいファイルの見込み |
+| --- | --- | --- | --- | --- | --- | --- |
+| H4 `01ce` / `dbd9` | 53,115 | 約33 | 約189 KB | 約86 / 約97 / 約6 KB | 約500 KB（gzip） | 約10 GB |
+| H6 `ff16` / `dbd9` | 68,893 | 約31 | 約141 KB | 約87 / 約50 / 約4 KB | 約460 KB（gzip） | 約9.7 GB |
+| H8 `667e` / `e9c8` | 15,447 | 約36 | 約224 KB | 約131 / 約80 / 約13 KB | 約300 KB（gzip） | 約3.5 GB |
+
+- 容量はファイルごとの実割当（`st_blocks`）で、同じファイル（同じinode）は1回だけ数えた。小さいファイルは中身が数百バイトでも、1つあたり平均約6 KBの割当になる。
+- 1試行の小さいファイルを1つのtar＋zstd（レベル3）にまとめると、実割当の約1〜1.5割になった（40jobの抜き取り。H4：約195 KB→約22 KB、H8：約181 KB→約27 KB）。
+
+#### 今の構成
+
+- 3つの名前のうち、転送の束（H-chainのQ3で約19ファイル）は同じファイル（ハードリンク）である。容量は1つ分しか使わない。
+  - workerの作業場所から `distributed/transfers/<job>/<attempt>/` へのリンクは、受付の前の受け渡し（`install_local_result`）で作る。
+  - そこから `jobs/<method>/<job>/` へのリンクは、受付の後の公開（`publish_staged_files`）で作る。
+  - ほかに、PBS側の書き出し（`independent-search/jobs/<method>/<job>/` の REQUEST・OUTCOME・PROCESS_RETURN）もリンクである。中央はゲートウェイ経由でこの3つを取りに来る。
+- worker側だけのファイルが約10個ある。`ASSIGNMENT.json`、`WORKER_PROFILE.json`、`ORIGINAL_REQUEST.json`、`WORKER_STATE.json`、`SUPERVISOR_*`、`WORKER_LAUNCH.json`、`SCIENTIFIC_STARTING.json`、`PBS_ATTEMPT_OWNER.json`、ロックとログである。準備jobでは、worker側のファイルは転送側と別のファイル（コピー）になる。
+- 既にある整理は次の2つで、今回の案はこれらを広げる。
+  - 稼働中の保存側の保守（`reclaim_transferred_attempt`）：転送の後に `_dry_check` と準備の複製を消し、1つしかリンクの無い複製を `jobs/` へのリンクに置き換える。
+  - RUN終了時の `attempt-records-pack`：worker側だけの記録を256試行ずつパックする。
+
+#### 名前で読む箇所（変更が要る範囲）
+
+- 受付後の試行のファイルを名前で読む箇所：
+  - 制御側の取込み：OUTCOME・REQUEST
+  - 再開時のCPU・メモリの学習：`Q3_EXECUTION_RESOURCES.json`・`PROCESS_RETURN.json`・`OWNED_RESOURCES.json`
+  - 時間の集計：`JOB_STAGES.jsonl`・`TRANSPORT_TIMING.jsonl`・`LAUNCH.json`
+  - 回収と再試行の判定：jobのディレクトリ、転送ディレクトリ、`attempt-history`
+  - PBS側の書き出しと、ゲートウェイ経由の中央への取込み
+  - 前のRUNの履歴の再利用（`rpe_hchain_pbs_history.py`）：転送ディレクトリから完了digestを再計算して照合する
+  - 準備成果の再利用
+  - 保守ツール：証跡のzstd化は、3つの名前（`st_nlink == 3`）を前提にしている
+- 完了digestを再計算する箇所：
+  - worker
+  - 受付（HTTPの束とローカルの一覧）
+  - 保存側の受領確認
+  - PBS側の書き出しの確認：起動用に同梱した複製のコードを使う
+  - 証跡の保存形式の変換
+  - 履歴の再利用
+  - 停止したRUNの回収
+- workerの再起動：全試行の `ASSIGNMENT.json` を探し、`WORKER_STATE.json` を読む。終端の目印には `WORKER_PROFILE.json` などの9つの名前の属性を使う（一致しなければ、従来どおり記録を読み直す）。
+- worker・受付・台帳・制御側のコード（W・C・ST・OC）は、バイト列で版が固定されている（`source_manifest`）。変えるには新しい版を配布する必要がある。PBSの起動用には、workerと受付の複製（`_collection_q3_worker`・`_pipeline_q3_coordinator`）も同梱している。
+
+#### 案A：受付後の試行のworker側記録を、稼働中にまとめる（稼働中のRUNにも効く）
+
+- 対象：次の条件をすべて満たす試行。
+  - 台帳で採用済み（ACCEPTED）
+  - workerの状態が転送済み（TRANSFERRED）
+  - 作業領域が無い
+  - 受付から一定時間（例：30分）たった
+- まとめ方：既存のファイルパックの形式（zstd tar＋各ファイルのSHA-256のマニフェスト）で、256試行ずつまとめる。元に戻すには、既存の `file-pack-restore` を使う。
+- 行う場所：保存側の保守スレッド。最適化本体の処理経路には入れない。RUN終了時の `attempt-records-pack` は、残ったファイルを従来どおりまとめる（パック済みの試行を飛ばす仕組みは既にある）。
+- 2段階に分ける。
+
+| | A1：保守の変更だけ | A2：workerの変更も行う |
+| --- | --- | --- |
+| まとめるもの | 受付後に稼働中のコードが読まないworker側だけのファイル：`ORIGINAL_REQUEST.json`、`SUPERVISOR_LAUNCH.json`、`SUPERVISOR_STARTED.json`、`SCIENTIFIC_STARTING.json`、`WORKER_LAUNCH.json`、`PBS_ATTEMPT_OWNER.json` | A1に加えて、workerの再起動が読む `WORKER_PROFILE.json`・`ASSIGNMENT.json` など |
+| 残すもの | workerの再起動が読むファイル（`ASSIGNMENT.json`、`WORKER_STATE.json`、`WORKER_PROFILE.json`、`PREPARATION_OBSERVATION_ACK.json`）と、転送側と共有のファイル | `WORKER_STATE.json` と、終端の試行の小さな要約 |
+| 変える箇所 | `rpe_pbs_file_pack.worker_record_attempts`（稼働中用の選び方）、保守スレッド（`run_rpe_pbs_storage_worker.py`） | A1に加えて、workerの再起動（終端の試行を要約から読む）。workerは版が固定されているので、新しい版の配布が要る |
+| 効果の見込み（パックの分を引いた値） | H4 `dbd9` で約1.4 GB、H6 `ff16` で約1.5 GB、H8 `e9c8` で約0.35 GB | A1に加えて、H4で約1.7 GB、H6で約1.1 GB、H8で約0.3 GB |
+| 危険度 | 低い | 中 |
+
+- 1jobあたりの内訳（実割当、80jobの平均）：
+  - H4：`WORKER_PROFILE.json` 約20 KB、`ASSIGNMENT.json` 約17 KB、`ORIGINAL_REQUEST.json` 約10 KB、ほかの4 KBのファイルが6つ
+  - H6・H8も同じ構成で、`WORKER_PROFILE.json` と `ASSIGNMENT.json` がやや小さい
+- 稼働中の読み手の確認：
+  - workerの再起動は、全試行の `ASSIGNMENT.json` と `WORKER_STATE.json` を読む。自動の割当方式では、転送済みの試行についても `WORKER_PROFILE.json` を読む（`_terminal_summary`）。
+  - 終端の目印には9つの名前の属性を使う。そのうちworker側だけのものが4つある（上の「残すもの」）。
+  - A1でまとめる6つのファイルは、調べた範囲では、受付後に稼働中のコードが開かない。実装の前に、稼働中の版でworkerの再起動と制御側の再開の試験を行って確かめる。
+- 稼働中のRUNに効かせるには、保存側の保守の版を切り替える必要がある（切替はユーザー／Codexの判断）。
+
+#### 案B：受付後は1試行を3つにまとめる（新しいRUNだけ）
+
+- 受付と公開が済んだ後の形：
+  - `jobs/<method>/<job>/` に、REQUEST.json・OUTCOME.json・証跡を通常のファイルで残す。
+  - ほかのファイルは、転送側と共有の診断ファイルもworker側の記録も、1つの試行記録（例：`ATTEMPT_RECORD.<attempt>.tar.zst`、各ファイルのSHA-256付き）にまとめる。
+  - `distributed/transfers/<job>/<attempt>/` と `worker/<job>/<attempt>/` の名前を消す。
+  - 転送中の受け渡しの手順は変えない。
+- 台帳から参照：台帳の `detail` に試行記録の名前とSHA-256を書く。台帳の列は増やさない。
+- 読み方：
+  - 試行のファイルを名前で読む箇所（上の一覧）をすべて、通常のファイルと試行記録の両方を読む1つの関数に置き換える。
+  - 完了digestは、試行記録の各ファイルのバイト列から同じ値を再計算できる。
+  - 3つの名前を前提にした保守ツールも、新しい形に対応させる。
+- 版の組合せ：
+  - W・C・ST・OCと、起動用の複製を新しい版にする。
+  - 新しい設定（例：`distributed.attempt_record_v1`）をRUN作成時に入れ、依頼にも刻む（`hchain_proof_storage` と同じ）。そのため、古い版で再開しようとすると依頼の不一致として拒否される。
+  - 新しい形のRUNを前のRUNとして読むセッションも、新しい版である必要がある。古い版のセッションが新しい形のRUNを名指ししたら止める確認を入れる。
+- 効果の見込み（案A1・A2に加えて）：H4で約3 GB、H6で約4 GB、H8で約1.6 GB。
+- 危険度：高い。採用の判定・回収・履歴の再利用に関わり、変える箇所が多い。
+
+#### 案C：`reports/<part>/` の複製
+
+- 今の扱い：
+  - これは単なる複製ではない。PBS側の書き出し（`_block_reports`）が、partのROUND_RESULTから集約用の縮小版（`compact_block_report`。`resume_records` を除く）を作って書く。
+  - 制御側は、ゲートウェイ（ログインノード）経由でこれを取りに来る。改訂番号が変わると取り直す。
+  - 稼働partでは、H6 `ff16` で1.67 GB、H4 `01ce` で680 MBある。
+- 制御側がpartのROUND_RESULTを直接読む形（複製をやめる）は勧めない。理由は次のとおり。
+  - partの全体版は大きく、中間版はウェーブごとに書き直されるので、転送が増える。
+  - 縮小を制御側かゲートウェイ（ログインノード）で行う必要がある。
+  - PBS側のパスが中央の `resume_records` に入らないようにする変更も要る。
+- 代わりの案：縮小版を圧縮して書く。
+  - H4 `01ce` の縮小版の先頭256 MBで測ると、gzip（レベル3）で元の約22%（約9秒）、zstd（レベル3）で約21%（約1秒）になった。H6 `ff16` なら、1.67 GBが約0.36 GBになる見込みである。
+  - 書くたびに圧縮するので、探索を遅くしないようzstdを使う。`block_report_format` を3に上げる。
+  - ゲートウェイは圧縮したバイト列をそのまま渡し、制御側が展開する。ログインノードでは圧縮・展開をしない。
+  - 変える箇所：
+    - PBS側の書き出しと、`COVERAGE.json` の大きさ
+    - ゲートウェイの `offline_report` の許可名
+    - 制御側の取得と、`rpe_pbs_file_assignment.py` の複写
+  - 版の組合せ：形式3は、新しい制御側とゲートウェイでしか読めない。そのため、ゲートウェイの版を確かめて、古い組合せでは形式2のまま書く。
+- 後で行う案：RUN終了後、制御側が最終版を取り込んだことをPBS側で確かめられるようにしてから、複製を消す。
+
+#### 勧める順序
+
+1. 案A1：保守の変更だけで済み、稼働中のRUNにも効く。
+2. 案C：PBS側・ゲートウェイ・制御側の小さな変更で済む。
+3. 案A2と案B：workerや受付の版を変える必要がある。案Bは新しいRUNだけに効き、変更が大きい。案A1・案Cの結果を見てから判断する。
+
+「置き場所を1か所にする」は、案Bで受付後に実現する。転送中の受け渡しの名前は、受付の照合に使うので残す。
 
 ## 3段目：封印と計測（予定）
 
