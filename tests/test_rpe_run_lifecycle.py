@@ -445,12 +445,14 @@ def test_superseded_proofs_select_only_untransferred_replaced_attempts(tmp_path)
     linked = superseded_attempt(part, jid, 'c'*32)
     os.link(linked, tmp_path/'kept-elsewhere')
     other = superseded_attempt(part, '9'*20, 'f'*32)  # its job is not accepted
+    shared = superseded_attempt(part, jid, '7'*32)
+    (part/'worker'/jid/('7'*32)/'workspace').mkdir()  # ended-RUN source sharing may read it
     write_ledger(part, [row, ('PR_DF', '9'*20, 'QUEUED', None, None, 'y')])
     selected = L.superseded_proofs(part)
     assert selected == [(jid, 'f'*32, [lost])]
     freed = L.remove_superseded_proofs(part, selected)
     assert freed > 0 and not lost.exists()
-    assert all(path.exists() for path in (running, staged, linked, other, source))
+    assert all(path.exists() for path in (running, staged, linked, other, shared, source))
     assert L.superseded_proofs(part) == []
     (part/'worker'/jid/('f'*32)/'WORKER_STATE.json').write_text(json.dumps(dict(state='TRANSFERRED')))
     with pytest.raises(ValueError, match='no longer SUPERSEDED'):
