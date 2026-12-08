@@ -314,6 +314,7 @@ class TaskIndex(dict):
         self.queued_counts=Counter()
         self.queued_supply=Counter()
         self.queued_revision = 0
+        self.queued_q3_revision = 0
 
     def _count_queued(self,task,delta):
         if task.status!='QUEUED':return
@@ -321,6 +322,7 @@ class TaskIndex(dict):
         self.queued_counts['all']+=delta
         if demand:self.queued_counts['demand']+=delta
         if getattr(task,'rule',{}).get('kind')=='preparation':return
+        self.queued_q3_revision += 1
         self.queued_counts['q3']+=delta
         hosts=getattr(task,'supply_hosts',None)
         for host in ((None,) if hosts is None else hosts):self.queued_supply[host]+=delta
@@ -3154,7 +3156,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 # ordered queue, including unproven preparation work.
                 return None
             queue = [queued[job] for job in order if job in selected]
-            return queue, {task.job.name: cached[task.job.name] for task in queue}
+            rows = {task.job.name: cached[task.job.name] for task in queue}
+            return (queue, rows), getattr(state.tasks, 'queued_q3_revision', None)
         finally:
             state.cv.release()
 
@@ -8307,15 +8310,17 @@ class DistributedExecutor(ConcurrentExecutor):
         published_dispatch = (live_budget is not None and dedicated_preparation_prefetch
                               and self.pbs_manager is None and self._independent_local_host(host))
         using_published_queue = False
+        published_q3_revision = None
         reused_queue_version = None
 
         def dispatch_snapshot():
-            nonlocal reused_queue_version, using_published_queue
+            nonlocal reused_queue_version, using_published_queue, published_q3_revision
             if deadline is None:
                 return self._ready_queue_snapshot(defer_if_busy=retryable_offer), 'QUEUE_LOCK_BUSY'
             if published_dispatch:
-                snapshot = self._published_native_offer_snapshot(offered, live_budget, errors)
-                if snapshot is not None:
+                published = self._published_native_offer_snapshot(offered, live_budget, errors)
+                if published is not None:
+                    snapshot, published_q3_revision = published
                     using_published_queue = True
                     claim_timings.update(queue_snapshot_scope='PUBLISHED_READY',
                                          queue_snapshot_rows=len(snapshot[1]))
@@ -8866,6 +8871,12 @@ class DistributedExecutor(ConcurrentExecutor):
             if expired():
                 return defer_offer('claim', assignments, reason='OFFER_EXPIRED')
             if reused_queue_version is not None and reused_queue_version != self._native_queue_version():
+                return defer_offer('claim', assignments, reason='QUEUE_SNAPSHOT_CHANGED')
+            if (published_q3_revision is not None and published_q3_revision != s.tasks.queued_q3_revision
+                    and any(task.rule['kind'] != 'preparation' for task in eligible)):
+                # A newly queued or reclassified Q3 may have moved the
+                # grid front after planning. Unrelated preparation changes
+                # do not invalidate the Q3 order.
                 return defer_offer('claim', assignments, reason='QUEUE_SNAPSHOT_CHANGED')
             snapshot_started = time.monotonic()
             stopping = self._user_stop_requested() or s.failure or s.closed or getattr(self,'hchain_priority_pending',False)

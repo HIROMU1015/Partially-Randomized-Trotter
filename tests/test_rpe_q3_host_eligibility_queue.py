@@ -605,6 +605,76 @@ class EligibilityQueue(unittest.TestCase):
             budget = pilot.LiveSelectionBudget.from_offer(offer['resource_report']['pbs_live_headroom'])
             self.assertIsNone(ex._published_native_offer_snapshot([low_job], budget, {}))
 
+    def test_published_offer_rechecks_new_q3_front_without_waiting_for_unrelated_compile(self):
+        from trottertracks import rpe_local_audit_pilot as pilot, rpe_scaled_shots as shots
+
+        allocation = dict(job_id='job.pbs', allocation_dir='/pbs/a', memory_bytes=350*pilot.GIB)
+        local = dict(host_id='local', prefetch_before_poll=True, slots=2, parallel_hchain_readiness=True,
+                     **{pilot.UNIFIED: True, pilot.PBS_POLICY: allocation})
+        ex = self.executor(max_concurrent=2, independent_local_search=True, execution_hosts=['local'],
+                           local_worker=local, local_result_manifest=True)
+        ex.state.budgets['METHOD'] = 'UNLIMITED'
+        view = ex.for_method('METHOD')
+        low, far = self.proposal('new-small-grid-point'), self.proposal('previous-grid-head')
+        for proposal, k in ((low, -12), (far, -4)):
+            proposal['origin'] = dict(kind=shots.RULE, aliases=[dict(kind='GRID', k=k, divisor=4)])
+        facts = self.policy(ex, [(far, ['local']), (low, ['local'])])
+        far_id = view._enqueue(far, demand=True).job.name
+        low_id = view.job_dir(low).name
+        poll = dict(host_id='local', source_sha=self.source, slots=1, capacity=2, native_prefetch_active=True,
+                    native_preparation_prefetch_active=True, native_readiness_checked_at={},
+                    resource_report=dict(mode='AUTO', separate_task_resources=True, **{pilot.PHASED_Q3: True},
+                        pbs_live_headroom=dict(jobs=['finished-compile'], free_bytes=200*pilot.GIB,
+                            guard_bytes=8*pilot.GIB, **{pilot.LIVE_SELECTION_BUDGET: dict(
+                                cpu=2, launches=1, preflights=0, admissions=1, preflight_replacements=1,
+                                measured_cpu={})})))
+
+        def publish(job):
+            proof = facts[job]['local']
+            ex._record_native_readiness({job: dict(checked_at=time.monotonic(), request_sha256=proof['request_sha256'],
+                                                   facts=proof)})
+
+        owner_inputs = ex.store.allocation_owner_inputs
+
+        def insert_q3(owners):
+            view._enqueue(low, demand=True)
+            publish(low_id)
+            return owner_inputs(owners)
+
+        def insert_compile(owners):
+            ex.submit_preparation(dict(method='METHOD', route=dict(kind='preparation'),
+                preparation=dict(stage='compile', artificial=True, command=['ARTIFICIAL_ONLY'], outputs=['ready.json'])),
+                budget=8, approved=True)
+            return owner_inputs(owners)
+
+        def revoke_during_resource_plan(*_):
+            ex._record_native_readiness({far_id: dict(checked_at=time.monotonic(),
+                request_sha256=facts[far_id]['local']['request_sha256'], facts=None)})
+            return 1
+
+        with (patch.dict(os.environ, PBS_JOBID='job.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/pbs/a'),
+              patch.object(ex, '_schedule_live_ready_feedback'), patch.object(ex, '_timing_queue'),
+              patch.object(ex, '_declared_task_cpu', return_value=1)):
+            ex.rpc('/v1/poll', dict(poll, slots=0, observe_only=True))
+            publish(far_id)
+            ex._refresh_live_ready_feedback('local')
+            with (patch.object(ex, '_native_offer_snapshot', side_effect=AssertionError('read the full queue')),
+                  patch.object(ex, '_declared_task_cpu', side_effect=revoke_during_resource_plan) as revoke):
+                self.assertEqual(ex.rpc('/v1/poll', poll)['assignments'], [])
+                revoke.assert_called()
+            self.assertIsNone(ex.store.row(far_id)['attempt_id'])
+            publish(far_id)
+            with patch.object(ex.store, 'allocation_owner_inputs', side_effect=insert_q3):
+                initial = ex.rpc('/v1/poll', poll)
+            self.assertEqual(initial.get('dispatch_deferred'), 'QUEUE_SNAPSHOT_CHANGED')
+            self.assertEqual(initial['assignments'], [])
+            self.assertIsNone(ex.store.row(far_id)['attempt_id'])
+            ex._refresh_live_ready_feedback('local')
+            with (patch.object(ex, '_native_offer_snapshot', side_effect=AssertionError('read the full queue')),
+                  patch.object(ex.store, 'allocation_owner_inputs', side_effect=insert_compile)):
+                assignment, = ex.rpc('/v1/poll', poll)['assignments']
+            self.assertEqual(assignment['job_id'], low_id)
+
     def test_q3_waits_for_host_admission_and_claims_original_request_once(self):
         ex = self.executor(controller_parallel=True, live_q3_readiness=True,
                            local_worker=dict(host_id='local', slots=0))
