@@ -20,6 +20,21 @@ def write(path, value):
     path.write_text(json.dumps(value))
 
 
+def test_restart_recovers_original_capacity_clock_from_timeout(tmp_path):
+    from run_rpe_pbs_storage_worker import saved_storage_capacity
+
+    sample = tmp_path/'STORAGE_SAMPLE.json'
+    clock = dict(clock_id='same-node', epoch=100, monotonic=10)
+    previous = dict(policy='quota', sampled_epoch=100, sample_clock=clock,
+                    report=dict(accepting_new_jobs=True, reason=None, admission_sample=True))
+    timeout = dict(policy='quota', report=dict(reason='STORAGE_USAGE_UNAVAILABLE'), last_good=previous)
+    write(sample, timeout)
+    assert saved_storage_capacity(sample, 'quota', dict(clock, epoch=600, monotonic=510)) == previous
+    assert saved_storage_capacity(sample, 'quota', dict(clock, clock_id='other-boot')) is None
+    write(sample, dict(timeout, report=dict(reason='FILESYSTEM_SPACE_LOW')))
+    assert saved_storage_capacity(sample, 'quota', clock) is None
+
+
 def independent_attempt(part, *, state='ACCEPTED', adopted=1, different=False, worker_state='TRANSFERRED'):
     spool = part/'worker'; job, attempt = 'job123','attempt123'; directory=spool/job/attempt
     write(directory/'WORKER_STATE.json',{'state':worker_state})

@@ -908,6 +908,8 @@ class HistoryCache:
         return _DirectoryIndex.build(version, names)
 
     def prior_records(self, executor, candidates, *, details=True):
+        from .rpe_accepted_history import can_import_q3_history
+
         started = time.monotonic()
         ready = {c['configuration_id']: c for c in candidates
                  if c['ready'] and c['configuration_id']}
@@ -1329,6 +1331,8 @@ class HistoryCache:
                     refused.append(dict(job=str(job), reason=unavailable_reason(cid)))
                     continue
                 try:
+                    if not can_import_q3_history(job, request):
+                        continue
                     if cid not in contexts:
                         cache_context(cid)
                     context = contexts[cid]

@@ -88,6 +88,31 @@ def unavailable_storage_report(policy, failure=None):
     return report
 
 
+def saved_storage_capacity(path, identity, clock):
+    """Recover the last measured capacity without renewing its sample clock."""
+    try:
+        record = json.loads(Path(path).read_bytes())
+        if record['policy'] != identity:
+            return None
+        report = record['report']
+        if report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE' and not report.get('persist_error'):
+            record = record.get('last_good') or {}
+            report = record.get('report') or {}
+        observed = record.get('local_observation_clock') or record.get('sample_clock') or {}
+        if (record.get('policy') != identity or report.get('accepting_new_jobs') is not True
+                or report.get('reason') is not None or report.get('admission_sample') is not True
+                or observed.get('clock_id') != clock['clock_id']
+                or type(observed.get('monotonic')) not in (int, float)
+                or not 0 <= observed['monotonic'] <= clock['monotonic']
+                or observed.get('epoch') != record.get('sampled_epoch')):
+            return None
+        return {key: record[key] for key in
+                ('policy', 'sampled_epoch', 'report', 'sample_clock', 'local_observation_clock')
+                if key in record}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def historical_renewal_scan_age(record, *, sample_seconds):
     """Sample age at which the ended-run subtotal enters its renewal lead.
 
@@ -394,7 +419,7 @@ def configure_allocation_worker(profile, launcher):
             members = set(package.namelist())
         # Same-name modules in the fixed checkout must not shadow an
         # explicitly packaged operational update.
-        for name in ('rpe_pbs_offline','rpe_dry_check_recovery','rpe_pbs_attempt_control'):
+        for name in ('rpe_hchain_mapper', 'rpe_pbs_offline', 'rpe_dry_check_recovery', 'rpe_pbs_attempt_control'):
             if 'trottertracks/'+name+'.py' in members:
                 load_bundled_module(launcher, name)
     from trottertracks import rpe_pbs_worker as pbs
@@ -912,9 +937,9 @@ def main():
             active_generation = None
             local_retry_at = 0
             next_ended_renewal = 0
-            last_good = None
             first_scan = True
             low_water_seconds = getattr(implementation, 'INDEPENDENT_LOW_WATER_SECONDS', 0) if cleanup_on_completion else 0
+            last_good = saved_storage_capacity(sample, initial_identity, stamp()) if low_water_seconds else None
             renew_ended = getattr(implementation, 'renew_ended_storage_subtotals', None) if low_water_seconds else None
             renewal_stop = SimpleNamespace(is_set=lambda: stop_sampling.is_set()
                                           or rescan_due.is_set() or joint_history_due.is_set())
@@ -925,13 +950,14 @@ def main():
                 if low_water_seconds:
                     record['independent_low_water_seconds'] = low_water_seconds
                     report = record['report']
-                    if report.get('accepting_new_jobs') is True and report.get('reason') is None:
+                    if (report.get('accepting_new_jobs') is True and report.get('reason') is None
+                            and report.get('admission_sample') is True):
                         last_good = {key:record[key] for key in
                                      ('policy','sampled_epoch','report','sample_clock','local_observation_clock') if key in record}
                     elif report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                         if last_good and last_good['policy'] == record['policy']:
                             record['last_good'] = last_good
-                    else:
+                    elif report.get('accepting_new_jobs') is not True:
                         last_good = None  # A measured quota/physical-space hold supersedes the old estimate.
                 return record
 

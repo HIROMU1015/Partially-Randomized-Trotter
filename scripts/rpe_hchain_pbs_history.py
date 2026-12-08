@@ -550,7 +550,7 @@ class AdoptedReceiptMemo:
 # The optional Zstandard tiers (gzipped transfers and per-member archives)
 # preserve the exact existing completion bytes, so they do not change the
 # acceptance rules or stale an existing seal.
-HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v9'
+HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v10'
 
 
 class PredecessorHistorySeal:
@@ -868,14 +868,19 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
         memo = getattr(transfer_cache, 'adopted', None)
         with_adoption = memo is not None and memo.validator is not None and db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
-        query = ("SELECT method,job_id,state,request,request_sha256,attempt_id,completion_sha256 FROM jobs "
-                 f"WHERE rowid IN (SELECT rowid FROM jobs WHERE method IN ({Q3_LEDGER_METHODS})) ORDER BY rowid")
+        adopted = ('j.adopted_epoch' if any(c[1] == 'adopted_epoch' for c in db.execute('PRAGMA table_info(jobs)'))
+                   else 'NULL')
+        columns = 'j.method,j.job_id,j.state,j.request,j.request_sha256,j.attempt_id,j.completion_sha256'
+        scoped = f"WHERE j.rowid IN (SELECT rowid FROM jobs WHERE method IN ({Q3_LEDGER_METHODS})) ORDER BY j.rowid"
         if with_adoption:
             query = ("WITH adopted AS (SELECT job_id,max(rowid) AS event_row FROM events "
                      "WHERE event='ADOPT' GROUP BY job_id) "
-                     "SELECT j.method,j.job_id,j.state,j.request,j.request_sha256,j.attempt_id,j.completion_sha256,e.detail "
+                     f"SELECT {columns},e.detail,{adopted} "
                      "FROM jobs j LEFT JOIN adopted a ON j.job_id=a.job_id LEFT JOIN events e ON e.rowid=a.event_row "
-                     f"WHERE j.rowid IN (SELECT rowid FROM jobs WHERE method IN ({Q3_LEDGER_METHODS})) ORDER BY j.rowid")
+                     + scoped)
+
+        else:
+            query = f'SELECT {columns},NULL,{adopted} FROM jobs j ' + scoped
 
         # An unchanged ended ledger with a seal from an earlier strict import
         # needs no receipt reread. Old ledgers without ADOPT events and
@@ -891,7 +896,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
         def rows():
             for fields in db.execute(query):
                 method, jid, state, data, sha, attempt, completion = fields[:7]
-                adopted_raw = fields[7] if with_adoption else None
+                adopted_raw, adopted_epoch = fields[7:]
                 charge = retry.get(jid, 0)
                 if state in ('QUEUED','CANCELLED') and not charge and not attempt:
                     continue
@@ -900,6 +905,9 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 if (cid not in by_id or by_id[cid]['method'] != method or request['method'] != method
                         or digest(request) != sha or request['request_id'] != jid or Path(jid).name != jid):
                     raise ValueError('Previous PBS Q3 request outside its exact package')
+                if (state == 'ACCEPTED' and jid not in holds and adopted_epoch is None
+                        and (request.get('origin') or {}).get('defer_until_selected') is True):
+                    continue
                 seed_id = cid if cid in seed_ids else seed_by_family[family_key(by_id[cid])]
                 folder = part/'jobs'/method/jid
                 yield seed_id, request, folder, state, attempt, completion, charge, jid, adopted_raw, sha

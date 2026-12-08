@@ -12,6 +12,22 @@ import sqlite3
 from .rpe_saved_report import read_saved_report, saved_report_path
 
 
+def can_import_q3_history(job, request):
+    """A completed standby remains available for exact lookup at selection."""
+    if (request.get('origin') or {}).get('defer_until_selected') is not True:
+        return True
+    from .rpe_q3_store import digest
+
+    database = job.parents[2]/'distributed/QUEUE.sqlite3'
+    try:
+        with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=1) as db:
+            row = db.execute("SELECT request_sha256,adopted_epoch FROM jobs WHERE job_id=? AND state='ACCEPTED'",
+                             (job.name,)).fetchone()
+        return row is not None and row[1] is not None and row[0] == digest(request)
+    except (OSError, sqlite3.Error):
+        return False
+
+
 def _identity(path):
     stat = path.stat()
     return stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns

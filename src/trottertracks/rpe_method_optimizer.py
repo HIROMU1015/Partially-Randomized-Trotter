@@ -1157,6 +1157,7 @@ class Executor:
         ready = {c['configuration_id']: c for c in candidates if c['ready'] and c['configuration_id']}
         declared = {c['configuration_id'] for c in candidates if c.get('configuration_id')}
         known, refused = {}, []
+        from .rpe_accepted_history import can_import_q3_history
         from .rpe_q3_recovery import prior_history_holds
         held_jobs = prior_history_holds(getattr(self, 'prior_q3_holds', ()))
         for base in self.prior_run_dirs:
@@ -1187,6 +1188,8 @@ class Executor:
                 if c is None:
                     refused.append(dict(job=str(job), reason='CONFIGURATION_PREPARATION_PENDING'
                                         if cid in declared else 'CONFIGURATION_NOT_IN_THIS_ROUND'));continue
+                if not can_import_q3_history(job, q):
+                    continue
                 proposal = dict(configuration_id=c['configuration_id'], vector=interleave(q['N_X'], q['N_Y']))
                 if self.job_dir(proposal).name != job.name or not self.prior_same_route(job, c['configuration_id'], request=q):
                     refused.append(dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE'));continue
@@ -2044,6 +2047,9 @@ def execution_search_policy(search, executor):
                       progressive_scaled_q3=True)
         if getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True:
             search['finish_small_scaled_points'] = True
+        if (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                and getattr(executor, 'distributed', {}).get('work_conserving_search') is True):
+            search['q3_execute_during_input_wait'] = True
         if getattr(executor, 'adaptive_kappa_required', False):
             search['adaptive_kappa'] = True
     return search

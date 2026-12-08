@@ -1187,6 +1187,20 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         speculated.update(offered_lookaheads)
         submit_standby(choice, standby + extra)
 
+    defer_standby_adoption = (finish_small and exploratory and budget is None and step_limit is None
+                              and submit_standby is not None
+                              and search.get('q3_execute_during_input_wait') is True)
+
+    def offer_waiting_standby(ready):
+        if not defer_standby_adoption:
+            offer_standby(None, [])
+            return
+        # Offer only already verified heads of independent series. Their
+        # completion stays unadopted until the ordinary selector requests it.
+        pending = [dict(row, origin=dict(row['origin'], defer_until_selected=True))
+                   for row in ready if not row.get('recovery_job_id') and row['status'] == 'PENDING']
+        offer_standby(None, pending)
+
     # Only the fixed unlimited selector can interleave the allocation table
     # with dispatch. Its per-series decisions do not depend on later groups.
     staged_inputs = (prioritize_new_work and incremental_small and allocation_owners is not None
@@ -1419,7 +1433,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if small_point_admission is not None:
                 small_point_admission(waiting_front, wait=False)
             if submit_standby is not None:
-                offer_standby(None, [])
+                offer_waiting_standby(heads)
             if pending_initial:
                 if (handoff := register_next_point()) is not None:
                     return handoff
@@ -1495,6 +1509,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         or now - last_readiness_probe[1] >= 1):
                     prefetch_readiness(proposals)
                     last_readiness_probe = front, now
+            if defer_standby_adoption:
+                offer_waiting_standby(proposals)
             if pending_initial and (handoff := register_next_point()) is not None:
                 return handoff
             continue

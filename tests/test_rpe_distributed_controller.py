@@ -3390,6 +3390,28 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual((timing['adopted'], timing['restored'], timing['offered']), (1, 0, 1))
         self.assertGreaterEqual(timing['seconds'], 0)
 
+    def test_deferred_standby_completion_waits_for_the_normal_selector_after_resume(self):
+        executor = self.executor()
+        view = executor.for_method('PR_PAULI')
+        proposal = dict(self.proposal('deferred-standby'), origin=dict(kind=S.RULE, M=1))
+        standby = dict(proposal, origin=dict(proposal['origin'], defer_until_selected=True))
+        task = view._enqueue(standby)
+        assignment, = self.poll(executor)['assignments']
+        self.assertTrue(assignment['request']['origin']['defer_until_selected'])
+        executor.rpc('/v1/complete', self.completion(assignment))
+        self.close_one(executor)
+
+        resumed = self.executor()
+        view = resumed.for_method('PR_PAULI')
+        view.recover_scaled_completions()
+        self.assertEqual(list(view.read_scaled_completions(lambda key: proposal)), [])
+        self.assertEqual(list(view.read_scaled_completions(None,
+            boundary_proposals={task.job: proposal}, stopped=lambda: False)), [])
+        self.assertIsNone(resumed.store.row(task.job.name)['adopted_epoch'])
+        view.answer(proposal)
+        self.assertIsNotNone(resumed.store.row(task.job.name)['adopted_epoch'])
+        self.assertEqual(resumed.store.counts('PR_PAULI'), 1)
+
     def test_width_boundary_adopts_arrival_and_replays_same_attempt_after_restart(self):
         executor = self.executor()
         executor.state.width_boundary_adoption = True

@@ -22,6 +22,7 @@ MODULES = {
 # Update every operational member already supported by the base package.
 # A frozen provider checkout is separate from this transport.
 OPTIONAL_MODULES = {
+    'trottertracks/rpe_hchain_mapper.py': 'src/trottertracks/rpe_hchain_mapper.py',
     'trottertracks/_pipeline_q3_coordinator.py': 'src/trottertracks/rpe_q3_coordinator.py',
     'trottertracks/_pipeline_q3_resources.py': 'src/trottertracks/rpe_q3_resources.py',
     'trottertracks/_pipeline_host_profiles.py': 'src/trottertracks/rpe_host_profiles.py',
@@ -63,7 +64,8 @@ def refresh(base, output, root=ROOT):
                 if entry.filename.endswith('.py'):
                     compile(data,entry.filename,'exec')
                 new.writestr(entry, data)
-            for name in ('trottertracks/rpe_pbs_offline.py','trottertracks/rpe_pbs_attempt_control.py',
+            for name in ('trottertracks/rpe_pbs_offline.py','trottertracks/rpe_hchain_mapper.py',
+                         'trottertracks/rpe_pbs_attempt_control.py',
                          'trottertracks/rpe_process_tags.py',
                          'trottertracks/rpe_pbs_release_interruption.py',
                          'trottertracks/_pipeline_host_profiles.py',
