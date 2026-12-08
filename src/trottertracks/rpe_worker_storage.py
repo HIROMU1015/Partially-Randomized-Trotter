@@ -2743,8 +2743,8 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
         lease = data.get('independent_low_water_seconds', 0)
         if type(lease) is int and 0 < lease <= INDEPENDENT_LOW_WATER_SECONDS:
             failed = report.get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
-            prior = (data.get('last_good') if report.get('measurement_error') in ('TimeoutExpired','TimeoutError')
-                     else None) if failed else data
+            timed_out = report.get('measurement_error') in ('TimeoutExpired', 'TimeoutError', 'StorageChildExitPending')
+            prior = (data.get('last_good') if timed_out and not report.get('persist_error') else None) if failed else data
             if (isinstance(prior, dict) and prior.get('policy') == identity
                     and prior.get('report', {}).get('accepting_new_jobs') is True
                     and (age > max_age or prior is not data)):

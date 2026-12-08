@@ -67,6 +67,27 @@ def storage_retry_delay(report):
     return max(60, min(900, seconds))
 
 
+def unavailable_storage_report(policy, failure=None):
+    """Preserve a confirmed timeout when a sweep produced no shared receipt."""
+    limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
+    report = dict(limit_bytes=limit, used_bytes=None, accepting_new_jobs=False,
+                  reason='STORAGE_USAGE_UNAVAILABLE')
+    if isinstance(failure, subprocess.TimeoutExpired):
+        timeout = failure.timeout
+        if type(timeout) in (int, float) and 0 < timeout <= MAX_STORAGE_SWEEP_SECONDS:
+            report.update(measurement_error=type(failure).__name__,
+                          measurement_seconds=timeout, measurement_timeout_seconds=timeout)
+    elif isinstance(failure, dict) and not failure.get('persist_error'):
+        if failure.get('reason') in ('STORAGE_LIMIT_REACHED', 'FILESYSTEM_SPACE_LOW'):
+            return dict(failure, accepting_new_jobs=False)
+        if (failure.get('reason') == report['reason']
+                and failure.get('measurement_error') in ('TimeoutExpired', 'TimeoutError', 'StorageChildExitPending')):
+            report.update({key: failure[key] for key in
+                           ('measurement_error', 'measurement_seconds', 'measurement_timeout_seconds')
+                           if key in failure})
+    return report
+
+
 def historical_renewal_scan_age(record, *, sample_seconds):
     """Sample age at which the ended-run subtotal enters its renewal lead.
 
@@ -929,12 +950,10 @@ def main():
                         maintenance_due.set()
                 return record
 
-            def unavailable():
-                limit = None if policy.get('filesystem_only') is True else policy['limit_bytes']
+            def unavailable(failure=None):
                 clock=stamp()
                 storage.atomic_json(sample, local_receipt(dict(policy=observer.policy_fingerprint(policy),
-                    sampled_epoch=clock['epoch'],sample_clock=clock,report=dict(limit_bytes=limit,
-                    used_bytes=None, accepting_new_jobs=False, reason='STORAGE_USAGE_UNAVAILABLE'))))
+                    sampled_epoch=clock['epoch'],sample_clock=clock,report=unavailable_storage_report(policy, failure))))
 
             while not stop_sampling.is_set():
                 try:
@@ -1028,8 +1047,7 @@ def main():
                                     prior = published
                                     publish()
                                     if published == prior:
-                                        # No new durable capacity measurement.
-                                        unavailable()
+                                        unavailable(result)
                                     if result.get('reclaim_pending'):
                                         maintenance_due.set()
                                 finally:
@@ -1058,7 +1076,7 @@ def main():
                     if isinstance(error, subprocess.TimeoutExpired):
                         timeout = min(MAX_STORAGE_SWEEP_SECONDS, 2*full_storage_sweep_timeout(timeout, policy))
                     try:
-                        unavailable()
+                        unavailable(error)
                         marker.unlink(missing_ok=True)
                     except OSError:
                         pass  # old sample ages out; next scan retries

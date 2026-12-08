@@ -1183,8 +1183,9 @@ def test_independent_low_water_lease_is_bounded_and_fails_closed(tmp_path):
         assert not gateway.report(policy)['accepting_new_jobs']
 
 
-def test_independent_timeout_preserves_positive_bounded_storage_estimate(tmp_path):
-    from run_rpe_pbs_storage_worker import storage_retry_delay
+@pytest.mark.parametrize('kind', ['TimeoutExpired', 'StorageChildExitPending', 'raised'])
+def test_independent_timeout_preserves_positive_bounded_storage_estimate(tmp_path, kind):
+    from run_rpe_pbs_storage_worker import storage_retry_delay, unavailable_storage_report
 
     sample = tmp_path/'STORAGE_USAGE_GATEWAY.json'
     policy = dict(roots=[str(tmp_path)], limit_bytes=100*GIB, sample_path=str(sample))
@@ -1192,8 +1193,10 @@ def test_independent_timeout_preserves_positive_bounded_storage_estimate(tmp_pat
     measured = dict(reason=None, accepting_new_jobs=True, used_bytes=56*GIB, filesystem_free_bytes=100*GIB,
                     filesystem_min_free_bytes=10*GIB, admission_sample=True, recent_growth_bytes=2*GIB)
     prior = dict(policy=identity, sampled_epoch=100, independent_low_water_seconds=600, report=measured)
-    timed_out = dict(reason='STORAGE_USAGE_UNAVAILABLE', accepting_new_jobs=False, used_bytes=None,
-                     measurement_error='TimeoutExpired', measurement_seconds=601.2, measurement_timeout_seconds=600)
+    failure = (subprocess.TimeoutExpired(['du'], 600) if kind == 'raised' else
+               dict(reason='STORAGE_USAGE_UNAVAILABLE', accepting_new_jobs=False, used_bytes=None,
+                    measurement_error=kind, measurement_seconds=601.2, measurement_timeout_seconds=600))
+    timed_out = unavailable_storage_report(policy, failure)
     write(sample, dict(prior, sampled_epoch=701.2, last_good=prior, report=timed_out))
     assert storage_retry_delay(timed_out) == 60
     assert storage_retry_delay({k:v for k,v in timed_out.items() if k != 'measurement_timeout_seconds'}) == 60
@@ -1212,6 +1215,28 @@ def test_independent_timeout_preserves_positive_bounded_storage_estimate(tmp_pat
     with patch.object(storage.time, 'time', return_value=1000), \
          patch.object(storage, '_independent_free_sample', return_value=99*GIB):
         assert storage.allocation_storage_report(policy, sample)['measurement_recovery_reuse']
+
+
+@pytest.mark.parametrize('reason', ['STORAGE_LIMIT_REACHED', 'FILESYSTEM_SPACE_LOW', 'STORAGE_USAGE_UNAVAILABLE'])
+def test_storage_failure_without_verified_timeout_cannot_reuse_old_capacity(tmp_path, reason):
+    from run_rpe_pbs_storage_worker import unavailable_storage_report
+
+    sample = tmp_path/'STORAGE_USAGE_GATEWAY.json'
+    policy = dict(roots=[str(tmp_path)], limit_bytes=100*GIB, sample_path=str(sample))
+    identity = storage.policy_identity(policy)
+    prior = dict(policy=identity, sampled_epoch=100, report=dict(
+        reason=None, accepting_new_jobs=True, used_bytes=56*GIB, filesystem_free_bytes=100*GIB,
+        filesystem_min_free_bytes=10*GIB, admission_sample=True))
+    failure = dict(reason=reason, accepting_new_jobs=False, used_bytes=None)
+    if reason == 'STORAGE_USAGE_UNAVAILABLE':
+        failure.update(measurement_error='TimeoutExpired', measurement_timeout_seconds=600, persist_error='OSError')
+    report = unavailable_storage_report(policy, failure)
+    write(sample, dict(policy=identity, sampled_epoch=700, report=report,
+                       independent_low_water_seconds=600, last_good=prior))
+    with patch.object(storage.time, 'time', return_value=710), \
+         patch.object(storage, '_independent_free_sample', return_value=99*GIB):
+        assert not storage.allocation_storage_report(policy, sample)['accepting_new_jobs']
+    assert report['reason'] == reason and 'measurement_error' not in report
 
 
 def test_ended_fixed_tree_duplicate_is_reclaimed_once_and_remains_readable(tmp_path):
