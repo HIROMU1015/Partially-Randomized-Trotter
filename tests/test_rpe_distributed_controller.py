@@ -685,6 +685,45 @@ class ControllerFailures(unittest.TestCase):
             self.assertEqual(answer['assignments'], [])
             build.assert_called_once()
 
+    def test_scoped_prefetch_delivers_the_ready_side_while_peer_selection_waits(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = dict(prefetch_before_poll=True, parallel_hchain_readiness=True, slots=1)
+        common = dict(host_id='local', source_sha=self.source, limit=3, accepting_new_jobs=True)
+
+        for slow, fast in (('q3', 'preparation'), ('preparation', 'q3')):
+            with self.subTest(slow=slow):
+                entered, release = threading.Event(), threading.Event()
+
+                def select(kind):
+                    if kind == slow:
+                        entered.set()
+                        assert release.wait(4)
+                    return [{'job_id': kind}]
+
+                with (patch.object(ex, '_independent_q3_challenge',
+                                   side_effect=lambda *a, **k: select('q3')) as q3,
+                      patch.object(ex, '_pending_preparation_challenges',
+                                   side_effect=lambda *a, **k: select('preparation')) as preparation,
+                      ThreadPoolExecutor(max_workers=2) as pool):
+                    def offer(kind):
+                        return dict(common, prefetch_scope=kind, separate_preparation=kind == 'preparation')
+
+                    pending = pool.submit(ex.rpc, '/v1/prefetch', offer(slow))
+                    try:
+                        assert entered.wait(2)
+                        duplicate = ex.rpc('/v1/prefetch', dict(common, prefetch_scope=slow))
+                        assert duplicate['prefetch_deferred'] is True
+                        assert ex.rpc('/v1/prefetch', common)['prefetch_deferred'] is True
+                        done = pool.submit(ex.rpc, '/v1/prefetch', offer(fast))
+                        assert done.result(timeout=2)['eligibility_challenges'] == [{'job_id': fast}]
+                        assert not pending.done()
+                    finally:
+                        release.set()
+                    assert pending.result(timeout=2)['eligibility_challenges'] == [{'job_id': slow}]
+                    q3.assert_called_once_with('local', {}, limit=1, inflight={}, tasks=())
+                    preparation.assert_called_once_with('local', 3, fingerprints={}, inflight={},
+                                                        advisory=False, max_challenges=3)
+
     def test_native_claim_does_not_rebuild_an_expired_prefetch_wave(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 3}
@@ -730,7 +769,7 @@ class ControllerFailures(unittest.TestCase):
             return [challenge]
 
         common = dict(host_id='local', source_sha=self.source)
-        offer = dict(common, slots=1, capacity=3, native_prefetch_active=True,
+        offer = dict(common, slots=1, capacity=3, native_prefetch_active=False,
                      native_preparation_prefetch_active=True, native_readiness_checked_at={},
                      resource_report={'readiness_headroom_limit': 3})
         with (patch.object(ex, '_pending_preparation_challenges', side_effect=select) as preparation,
@@ -1236,6 +1275,37 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex.store.row(job.name)['state'], 'CANCELLED')
         self.assertNotIn(job, ex.state.tasks)
         self.assertFalse((job/'LAUNCH.json').exists())
+
+    def test_independent_q3_request_read_leaves_dispatch_open(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ready = self.enqueue(ex, 'ready-during-request-read')
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('slow-request-read')
+        job = view.job_dir(proposal)
+        entered, release = threading.Event(), threading.Event()
+        load = ex.store.row
+        reads = 0
+
+        def slow_read(job_id):
+            nonlocal reads
+            if job_id == job.name:
+                reads += 1
+                if reads == 2:
+                    self.assertFalse(ex.state.cv._is_owned())
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+            return load(job_id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(ex.store, 'row', slow_read):
+            pending = pool.submit(view._enqueue, proposal)
+            try:
+                self.assertTrue(entered.wait(3))
+                poll = pool.submit(ex.rpc, '/v1/poll', dict(host_id='local', slots=2, source_sha=self.source))
+                assigned, = poll.result(timeout=3)['assignments']
+                self.assertEqual(assigned['job_id'], ready.job.name)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=3).job, job)
 
     def test_independent_q3_receipts_share_one_commit_before_acknowledgement(self):
         ex = self.executor(capacity=4, independent_local_search=True, execution_hosts=['local'])

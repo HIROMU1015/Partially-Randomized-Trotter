@@ -129,6 +129,14 @@ def pbs_headroom(binding, resources, *, include_deficit=False):
     return available if include_deficit else max(0, available)
 
 
+def launch_trend_sampled(points):
+    if not points or points[-1][0]-points[0][0] < LAUNCH_TREND_SECONDS:
+        return False
+    cutoff = points[-1][0]-LAUNCH_TREND_SECONDS
+    return all(end-start <= LAUNCH_FAST_WINDOW_SECONDS
+               for (start, _), (end, _) in zip(points, points[1:]) if end >= cutoff)
+
+
 def needed_headroom(points, *, for_launch_pacing=False):
     deltas = [(end, max(0, old-new), end-start) for (start,old),(end,new) in zip(points, points[1:])
               if end > start]
@@ -136,23 +144,20 @@ def needed_headroom(points, *, for_launch_pacing=False):
         return PBS_MEMORY_FLOOR
     rate = max(drop / elapsed for _, drop, elapsed in deltas)
     jump = max(drop for _, drop, _ in deltas)
-    if for_launch_pacing:
+    if for_launch_pacing and launch_trend_sampled(points):
         now = points[-1][0]
-        if (now-points[0][0] >= LAUNCH_TREND_SECONDS and
-                all(elapsed <= LAUNCH_FAST_WINDOW_SECONDS for end, _, elapsed in deltas
-                    if now-end <= LAUNCH_TREND_SECONDS)):
-            # Keep a fresh jump at its full rate. Once it has passed, use
-            # sustained loss for the rate and keep the full jump in bytes.
-            recent_rate = max((drop / elapsed for end, drop, elapsed in deltas
-                               if now-end <= LAUNCH_FAST_WINDOW_SECONDS), default=0)
-            sustained_rate = 0
-            for index, (end, free) in enumerate(points):
-                for start, before in points[:index]:
-                    elapsed = end-start
-                    if elapsed < LAUNCH_TREND_SECONDS:
-                        break
-                    sustained_rate = max(sustained_rate, (before-free) / elapsed)
-            rate = min(rate, max(recent_rate, sustained_rate))
+        # Keep a fresh jump at its full rate. Once it has passed, use
+        # sustained loss for the rate and keep the full jump in bytes.
+        recent_rate = max((drop / elapsed for end, drop, elapsed in deltas
+                           if now-end <= LAUNCH_FAST_WINDOW_SECONDS), default=0)
+        sustained_rate = 0
+        for index, (end, free) in enumerate(points):
+            for start, before in points[:index]:
+                elapsed = end-start
+                if elapsed < LAUNCH_TREND_SECONDS:
+                    break
+                sustained_rate = max(sustained_rate, (before-free) / elapsed)
+        rate = min(rate, max(recent_rate, sustained_rate))
     return PBS_MEMORY_FLOOR + math.ceil(jump + rate*(PBS.STOP_GRACE_SECONDS+1+MONITOR_INTERVAL))
 
 
@@ -267,6 +272,7 @@ class LiveSelectionBudget:
     signal_classes: tuple[str, ...] = ()
     compile_launches: int = 0
     compile_classes: tuple[str, ...] = ()
+    preflight_replacements: int = 0
 
     @classmethod
     def from_offer(cls, offer):
@@ -279,9 +285,11 @@ class LiveSelectionBudget:
         signal_classes = values.get('signal_classes', ())
         compile_launches = values.get('compile_launches', 0)
         compile_classes = values.get('compile_classes', ())
+        preflight_replacements = values.get('preflight_replacements', 0)
         if (type(cpu) not in (int, float) or not math.isfinite(cpu) or cpu < 0
                 or any(type(value) is not int or value < 0 for value in
-                       (launches, preflights, admissions, signal_launches, compile_launches))
+                       (launches, preflights, admissions, signal_launches, compile_launches, preflight_replacements))
+                or preflight_replacements > launches
                 or not isinstance(measured, dict)
                 or any(type(value) not in (int, float) or not math.isfinite(value) or value < 1
                        for value in measured.values())
@@ -293,15 +301,20 @@ class LiveSelectionBudget:
                 or any(not is_hchain_compile_class(kind) for kind in compile_classes)):
             return None
         return cls(cpu, launches + signal_launches + compile_launches, preflights, admissions, measured,
-                   signal_launches, tuple(signal_classes), compile_launches, tuple(compile_classes))
+                   signal_launches, tuple(signal_classes), compile_launches, tuple(compile_classes),
+                   preflight_replacements)
 
     def fit(self, kind, declared_cpu, phased):
         launches = self.launches - self.signal_launches - self.compile_launches
-        if kind in self.signal_classes:
-            launches += self.signal_launches
+        if phased:
+            slots = self.preflights + min(self.preflight_replacements, launches)
+        elif kind in self.signal_classes:
+            slots = launches + self.signal_launches
         elif kind in self.compile_classes:
-            launches += self.compile_launches
-        if not self.admissions or not (self.preflights if phased else launches):
+            slots = launches + self.compile_launches
+        else:
+            slots = launches
+        if not self.admissions or not slots:
             return None
         cpu = 1 if phased else self.measured_cpu.get(kind, declared_cpu)
         return cpu if type(cpu) in (int, float) and 0 < cpu <= self.cpu else None
@@ -309,11 +322,13 @@ class LiveSelectionBudget:
     def charge(self, cpu, phased, *, kind=None):
         self.cpu -= cpu
         self.admissions -= 1
-        if phased:
+        if phased and self.preflights:
             self.preflights -= 1
         else:
             self.launches -= 1
-            if self.signal_launches and kind in self.signal_classes:
+            if phased:
+                self.preflight_replacements -= 1
+            elif self.signal_launches and kind in self.signal_classes:
                 self.signal_launches -= 1
             elif self.compile_launches and kind in self.compile_classes:
                 self.compile_launches -= 1
@@ -348,10 +363,12 @@ def short_signal_samples(jobs, demand):
     return measured
 
 
-def measured_light_compile_bounds(jobs, demand, declared):
+def measured_light_compile_resources(jobs, demand, declared, *, pending_classes=()):
     wanted = {row['class'] for row in demand if is_hchain_compile_class(row['class'])}
+    wanted.update(pending_classes)
     wanted.update(job.get('resource_class') for job in jobs if job['state'] in Resources.OCCUPIED)
     measured = {}
+    cpu = {}
     for job in jobs:
         kind = job.get('resource_class')
         if (kind not in wanted or not is_hchain_compile_class(kind) or job['state'] != 'TRANSFERRED'
@@ -365,7 +382,14 @@ def measured_light_compile_bounds(jobs, demand, declared):
         explicit = (declared.get(kind) or {}).get('explicit_memory_bytes', 0)
         if 0 < rss and 3 * charge <= 2 * PBS_MEMORY_FLOOR and explicit <= PBS_MEMORY_FLOOR:
             measured[kind] = math.ceil(max(measured.get(kind, 0), 1.5 * charge, explicit))
-    return measured
+            cpu_samples = job.get('measured_compile_cpu_samples', 0)
+            cpu_total = job.get('measured_compile_cpu_total', 0)
+            if (cpu_samples >= 5 and type(cpu_total) in (int, float)
+                    and math.isfinite(cpu_total) and cpu_total > 0):
+                # Use completed averages for this exact local class, with
+                # the same margin as measured Q3 CPU demand.
+                cpu[kind] = max(cpu.get(kind, 1.), 1.25 * (cpu_total / cpu_samples))
+    return measured, cpu
 
 
 def measured_compile_room(free, guard, launch_guard, starting, preflight, general_slots, bounds, classes):
@@ -398,6 +422,16 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     guard = max(needed_headroom(points), task_guard)
     cpus = resources.get('allowed_cpu_count') or 0
     measured_cpu = resources.get('observed_live_cpu_cores')
+    demand = report['feedback'].get('live_headroom_ready', ())
+    pending_slots = pending_poll['slots'] if pending_poll else 0
+    pending_budget = (LiveSelectionBudget.from_offer(pending_poll['resource_report'].get('pbs_live_headroom'))
+                      if pending_slots else None)
+    compile_bounds, compile_cpu = {}, {}
+    if measured_cpu is not None and (profile.get('slot_policy') or {}).get('dynamic_cold_compile_backfill', True):
+        compile_bounds, compile_cpu = measured_light_compile_resources(
+            jobs, demand, report['feedback'].get('declared_task_class_resources') or {},
+            pending_classes=pending_budget.compile_classes if pending_budget else ())
+    compile_classes = {row['class'] for row in demand if row['class'] in compile_bounds}
     preflight = [job for job in occupied if job.get(PHASED_Q3) in ('checking', 'ready')]
     starting = [job for job in occupied
                 if (job.get(PHASED_Q3) not in ('checking', 'ready')
@@ -407,7 +441,10 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         job for job in occupied if job.get(PHASED_Q3) not in ('checking', 'ready'))
     used_cpu = measured_cpu or 0
     for job in account:
-        expected = Resources._class_cpu_charge(peaks.get(job.get('resource_class')) or job, cpus)
+        kind = job.get('resource_class')
+        expected = compile_cpu.get(kind)
+        if expected is None:
+            expected = Resources._class_cpu_charge(peaks.get(kind) or job, cpus)
         # Charge only the part of a starting task's CPU demand that the
         # current node observation has not already seen.
         observed = (job.get('observed_cpu_cores') or 0) if measured_cpu is not None else 0
@@ -415,7 +452,6 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     if measured_cpu is None:
         used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
-    demand = report['feedback'].get('live_headroom_ready', ())
     memory_window = 0
     if free is not None and free > guard:
         # Reserve the full pressure margin up front. Use the less reactive
@@ -430,6 +466,12 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     # recent starts become visible; keep all unfinished launches in the same
     # window even when they were assigned by separate polls.
     launch_window = min(memory_window, math.isqrt(memory_window)+observed_wave)
+    if measured_cpu is not None and launch_trend_sampled(points):
+        # A densely observed wave can refill more of the same current
+        # headroom. Early starts count only after their growth was measured
+        # and included in task_guard above.
+        observed_starts = observed_wave + len(early)
+        launch_window = max(launch_window, min(memory_window, math.isqrt(memory_window*(1+observed_starts))))
     budget = max(0, launch_window-len(starting))
     # A signal burst can finish before the ordinary launch observation and
     # never contribute to observed_wave. Let confirmed short signals expand
@@ -445,32 +487,44 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     preflight_budget = max(0, report.get('readiness_headroom_limit', cpus)-len(preflight))
     reserved_launches = reserved_cpu = 0
     available_before_poll = remaining_cpu
-    if pending_poll and pending_poll['slots']:
+    pacing_reservations = 0
+    if pending_slots:
         # The controller may still claim up to the launch/CPU budget it saw.
         # Reserve it until its reply is reconciled into the local owner list.
-        pending_offer = pending_poll['resource_report'].get('pbs_live_headroom') or {}
-        pending_budget = LiveSelectionBudget.from_offer(pending_offer)
         if pending_budget is None:
-            reserved_launches, reserved_cpu = memory_window, max(0, remaining_cpu)
+            reserved_launches = pacing_reservations = memory_window
+            reserved_cpu = max(0, remaining_cpu)
             budget = signal_budget = admission_budget = preflight_budget = 0
         else:
-            pending_slots = pending_poll['slots']
             reserved_launches = min(pending_budget.launches, pending_slots)
+            pacing_reservations = reserved_launches
             reserved_cpu = pending_budget.cpu
             if not reserved_launches:
                 # The outstanding poll can claim only phased dry-checks,
                 # which cost one CPU each in LiveSelectionBudget.fit().
                 reserved_cpu = min(reserved_cpu, pending_slots, pending_budget.preflights,
                                    pending_budget.admissions)
-            signal_budget = max(0, signal_budget - max(0, reserved_launches - budget))
-            budget = max(0, budget - reserved_launches)
+            if (memory_window and pending_budget.compile_launches
+                    and all(kind in compile_bounds for kind in pending_budget.compile_classes)):
+                # The offer can be reselected. Take the worst combination of
+                # ordinary launches and the heaviest eligible light class.
+                ordinary = min(reserved_launches, pending_budget.launches-pending_budget.compile_launches)
+                compile_bytes = (reserved_launches-ordinary)*max(compile_bounds[kind]
+                                                                 for kind in pending_budget.compile_classes)
+                equivalent = ordinary + (compile_bytes+launch_guard-1)//launch_guard
+                pending_checks = min(pending_slots, pending_budget.preflights)
+                if len(starting)+len(preflight)+pending_checks+equivalent <= memory_window:
+                    pacing_reservations = min(reserved_launches, equivalent)
+            signal_budget = max(0, signal_budget - max(0, pacing_reservations - budget))
+            budget = max(0, budget - pacing_reservations)
             admission_budget = max(0, admission_budget - min(pending_budget.admissions, pending_slots))
-            preflight_budget = max(0, preflight_budget - min(pending_budget.preflights, pending_slots))
+            pending_preflights = pending_budget.preflights + pending_budget.preflight_replacements
+            preflight_budget = max(0, preflight_budget - min(pending_preflights, pending_slots))
         remaining_cpu -= reserved_cpu
     # These owners are already charged in the outer memory window. Only
     # completed same-class measurements can relax the inner cold-start ramp.
-    measured_fits = len(starting)+len(preflight)+reserved_launches <= memory_window
-    measured_budget = (max(0, memory_window-len(starting)-reserved_launches) if measured_fits else 0)
+    measured_fits = len(starting)+len(preflight)+pacing_reservations <= memory_window
+    measured_budget = (max(0, memory_window-len(starting)-pacing_reservations) if measured_fits else 0)
     low_memory_q3 = {
         job['resource_class'] for job in jobs if job['state'] == 'TRANSFERRED'
         and job.get('terminal_success') is True and (job.get('resource_class') or '').startswith('q3:')
@@ -491,6 +545,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     selection_budget = {}
     compile_budget = 0
     extra_compile_launches = 0
+    mixed_compile_expansion = False
     if reason == 'LIVE_HEADROOM_READY':
         # Owners which finished their dry-check go first. Reserving a permit
         # counts as a scientific start until the ordinary RSS observation.
@@ -517,29 +572,29 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             measured_budget = max(0, measured_budget-1)
             remaining_cpu -= cpu
             available_before_poll -= cpu
-        compile_classes = set()
-        if measured_cpu is not None and (profile.get('slot_policy') or {}).get('dynamic_cold_compile_backfill', True):
-            compile_bounds = measured_light_compile_bounds(
-                jobs, demand, report['feedback'].get('declared_task_class_resources') or {})
-            compile_classes = {row['class'] for row in demand if row['class'] in compile_bounds}
         light_count = sum(row['class'] in compile_classes for row in demand)
         compile_budget = min(light_count,
                              max(0, admission_budget-budget-signal_budget))
-        if (compile_classes and not (pending_poll and pending_poll['slots'])
-                and not any(row.get(PHASED_Q3) for row in demand)):
+        if compile_classes and not pending_slots:
             # Charge generic starts and ongoing preflights at their existing
-            # conservative bound. Well-measured compiles can fill the rest
-            # using their own short-term growth, without taking RAM away
-            # from other jobs for the duration of a calculation.
-            other_count = len(demand)-light_count
+            # conservative bound, including dry-checks offered in this wave.
+            # Measured compiles can use the remaining launch headroom.
+            dry_checks = sum(bool(row.get(PHASED_Q3)) and retry_fits(row.get('retry'), free, count, guard)
+                             for row in demand)
+            other_count = sum(not row.get(PHASED_Q3) and row['class'] not in compile_classes
+                              for row in demand)
             general_slots = min(admission_budget, budget+signal_budget, other_count)
+            new_preflights = min(preflight_budget, dry_checks, admission_budget-general_slots)
             light_room = min(light_count, measured_compile_room(
-                free, guard, launch_guard, starting, preflight, general_slots, compile_bounds, compile_classes))
+                free, guard, launch_guard, starting, preflight, general_slots+new_preflights,
+                compile_bounds, compile_classes))
             if light_room > compile_budget:
                 budget = min(budget, general_slots)
                 signal_budget = min(signal_budget, general_slots-budget)
+                preflight_budget = new_preflights
                 compile_budget = light_room
-                admission_budget = general_slots+compile_budget
+                admission_budget = general_slots+compile_budget+preflight_budget
+                mixed_compile_expansion = bool(preflight_budget)
         if not demand:
             reason = 'NO_READY_DEMAND'
         elif not admission_budget or (
@@ -555,6 +610,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     if reason == 'LIVE_HEADROOM_READY':
         measured_cpu_by_class = {kind: Resources._class_cpu_charge(sample, cpus)
                                  for kind, sample in peaks.items() if sample}
+        measured_cpu_by_class.update(compile_cpu)
         selection = LiveSelectionBudget(remaining_cpu, budget + signal_budget + compile_budget, preflight_budget,
                                         admission_budget, measured_cpu_by_class, signal_budget, tuple(short_signals),
                                         compile_budget, tuple(sorted(compile_classes)))
@@ -570,6 +626,13 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         # Signal order also carries the controller's closest-Q3-input priority.
         preferred = [next(balanced) if row.get(BALANCED_Q3_ORDER) else
                      next(signals) if is_hchain_signal_class(row['class']) else row for row in preferred]
+        if mixed_compile_expansion:
+            # Keep one already-prioritized dry-check in the mixed wave when
+            # the extra compile slots would otherwise spend the last CPU.
+            first_check = next(row for row in preferred
+                               if row.get(PHASED_Q3) and retry_fits(row.get('retry'), free, count, guard))
+            preferred.remove(first_check)
+            preferred.insert(0, first_check)
         for row in preferred:
             if len(chosen) >= remaining_slots or not selection.admissions:
                 break
@@ -587,10 +650,15 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         # offer. A pending reply must protect them, including replacements
         # in the same envelope, without tying up unoffered launch slots.
         preflights_offered = preflight_budget-selection.preflights
+        launches_offered = len(chosen)-preflights_offered-extra_compile_launches-extra_signal_launches
         selection_budget = dict(cpu=min(initial_cpu, math.ceil(initial_cpu-remaining_cpu)),
-                                launches=len(chosen)-preflights_offered-extra_compile_launches-extra_signal_launches,
-                                preflights=preflights_offered, admissions=len(chosen),
-                                measured_cpu=selection.measured_cpu)
+                                launches=launches_offered, preflights=preflights_offered,
+                                admissions=len(chosen), measured_cpu=selection.measured_cpu)
+        if report.get(PHASED_Q3) is True and launches_offered and selection.preflights:
+            # If an ordinary launch is no longer claimable, its already
+            # funded slot can admit a newly ready dry-check. Measured
+            # compile and short-signal slots keep their class restrictions.
+            selection_budget['preflight_replacements'] = min(launches_offered, selection.preflights)
         if extra_signal_launches:
             selection_budget.update(signal_launches=extra_signal_launches, signal_classes=selection.signal_classes)
         if extra_compile_launches:
@@ -611,6 +679,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                          measured_extra_permits=measured_permits,
                                          ready_q3_waiting_startup=waiting_startup, ready_q3_waiting_poll=waiting_poll,
                                          poll_reserved_launches=reserved_launches, poll_reserved_cpu=reserved_cpu,
+                                         poll_startup_pacing_reservations=pacing_reservations,
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
                                          wait=None if chosen else reason,
                                          **({LIVE_SELECTION_BUDGET: selection_budget} if chosen else {})))

@@ -72,6 +72,45 @@ def finish(worker, timeout=8):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_local_preparation_checks_claim_once_before_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for reject in (False, True):
+                with self.subTest(reject=reject):
+                    profile, assignment = fixture(tmp)
+                    assignment['request']['route']['kind'] = 'preparation'
+                    assignment['request']['preparation'] = dict(stage='signal')
+                    assignment['request_sha256'] = W.digest(assignment['request'])
+                    attempt = Path(tmp)/('rejected' if reject else 'accepted')/'attempt'
+                    attempt.mkdir(parents=True)
+                    W.atomic(attempt/'ASSIGNMENT.json', assignment)
+                    W.atomic(attempt/'WORKER_PROFILE.json', profile)
+                    W.save_state(attempt, 'STARTING')
+                    modes = []
+
+                    def adapter(profile, attempt, mode, output):
+                        modes.append(mode)
+                        if mode == 'dry-check':
+                            self.assertEqual(W.read(attempt/'RESOLVED_REQUEST.json'), assignment['request'])
+                            if reject:
+                                return 2
+                            W.atomic(output/'DRY_CHECK.json', dict(status='DRY_CHECK_PASS'))
+                        else:
+                            self.assertTrue((attempt/'SCIENTIFIC_STARTING.json').exists())
+                            W.atomic(attempt/'PROCESS_RETURN.json', {})
+                        return 0
+
+                    with (patch.object(W.PBSAttempt, 'register'), patch.object(W.PBSAttempt, 'before_launch'),
+                          patch.object(W.PBSAttempt, 'local_supervisor', return_value={'owner': 1}),
+                          patch.object(W.PBSAttempt, 'independent_worker_part', return_value=Path(tmp)),
+                          patch.object(W, 'validate_assignment', side_effect=AssertionError('repeated check')),
+                          patch.object(W, '_run_adapter', side_effect=adapter),
+                          patch.object(W, 'validate_completed', return_value=dict(status='PREPARATION_COMPLETE')),
+                          patch.object(W, 'event')):
+                        self.assertEqual(W.supervise(attempt), 2 if reject else 0)
+                    self.assertEqual(modes, ['dry-check'] if reject else ['dry-check', 'execute'])
+                    if reject:
+                        self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
+
     def test_shared_q3_route_restores_the_same_fixed_request_and_owner(self):
         from trottertracks.rpe_preparation_artifacts import ArtifactCache, reference_q3_assignment_route
 
@@ -631,12 +670,80 @@ class WorkerTests(unittest.TestCase):
         offer = {}
         worker._prefetch_before_poll(report, offer)
         assert offer['native_preparation_prefetch_active'] is True
+        worker._native_prefetch_request.set_result({'prefetch_deferred': True, 'eligibility_challenges': []})
+        offer = {'host_fingerprints': {}}
+        worker._prefetch_before_poll(report, offer)
+        assert offer['native_preparation_prefetch_active'] is True
+        assert offer['native_prefetch_active'] is True
         worker._native_prefetch_request.set_exception(OSError('fixture disconnect'))
         offer = {'host_fingerprints': {}}
         worker._prefetch_before_poll(report, offer)
         assert offer['native_prefetch_active'] is False
         assert 'native_preparation_prefetch_active' not in offer
         assert worker._poll_readiness(report, True)['readiness_errors'] == {'failed': 'fixture: check failed'}
+
+    def test_split_prefetch_applies_ready_reply_and_saves_the_other_when_full(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_split_prefetch = True
+        worker._native_prefetch_active = worker._native_preparation_prefetch_active = True
+        worker._native_prefetch_checks = 0
+        worker.source_sha, worker.stop = 'fixed', threading.Event()
+        worker._native_probes, worker._native_proofs = {}, {}
+        worker.eligibility_challenges = []
+        offers, checks = {}, []
+
+        def request(fn, endpoint, payload):
+            assert endpoint == '/v1/prefetch'
+            future = Future()
+            offers[payload['prefetch_scope']] = future
+            return future
+
+        def check(fn, item, report, cache):
+            checks.append(item['job_id'])
+            return Future()
+
+        worker._native_prefetch = SimpleNamespace(submit=request)
+        worker._native_readiness = SimpleNamespace(submit=check)
+        report, payload = dict(slots=0, readiness_headroom_limit=1), dict(host_fingerprints={})
+        worker._prefetch_before_poll(report, payload)
+        assert set(offers) == {'q3', 'preparation'}
+        old_q3 = offers['q3']
+        old_q3.set_exception(OSError('fixture: one prefetch lane timed out'))
+        worker._prefetch_before_poll(report, payload)
+        assert offers['q3'] is not old_q3
+        assert payload['native_prefetch_active'] is True
+        assert payload['native_preparation_prefetch_active'] is True
+        q3 = dict(job_id='q', request_sha256='q-fixed', request={'route': {'kind':'hchain_scoped_q3'}})
+        next_q3 = dict(q3, job_id='q2', request_sha256='q2-fixed')
+        prep = dict(job_id='p', request_sha256='p-fixed', request={'route': {'kind':'preparation'}})
+        offers['preparation'].set_result(dict(eligibility_challenges=[prep], separate_preparation=True))
+        worker._prefetch_before_poll(report, payload)
+        assert checks == ['p'] and not offers['q3'].done()
+        offers['q3'].set_result(dict(eligibility_challenges=[q3, next_q3]))
+        worker._prefetch_before_poll(report, payload)
+        assert worker._native_prefetch_request is offers['q3']
+        worker._native_probes.clear()
+        worker._prefetch_before_poll(report, payload)
+        assert checks == ['p', 'q']
+        assert worker._native_prefetch_request is offers['q3']
+        worker._native_probes.clear()
+        worker._prefetch_before_poll(report, payload)
+        assert checks == ['p', 'q', 'q2']
+        worker._native_preparation_prefetch_request = Future()
+        worker._native_preparation_prefetch_request.set_result(dict(eligibility_challenges=[prep],
+            _prefetch_received_monotonic=time.monotonic()-W.NATIVE_READINESS_SECONDS-1))
+        worker._prefetch_before_poll(report, payload)
+        assert worker._native_preparation_prefetch_request is None
+        assert checks == ['p', 'q', 'q2']
+        worker._native_prefetch_request = Future()
+        worker._native_prefetch_request.set_result(dict(stop=True))
+        worker._prefetch_before_poll(report, payload)
+        assert worker.stop.is_set()
+        assert worker._native_prefetch_request is None
 
     def test_native_q3_refill_tracks_turnover_and_only_counts_usable_proofs(self):
         from collections import deque
@@ -1770,6 +1877,37 @@ def test_prior_keeper_session_end_releases_resources_without_retry(tmp_path):
     assert control.exit_evidence(attempt, dict(assignment, attempt_id='different'), profile, lambda *_:False) is None
 
 
+def test_live_launch_window_ignores_another_supervisors_marker(tmp_path, monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'fixture.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/synthetic-allocation')
+    profile, assignment = fixture(tmp_path)
+    profile.update(host_id='local', slot_policy=dict(mode='auto'),
+                   **{W.AuditPilot.UNIFIED: True, W.AuditPilot.PBS_POLICY: dict(
+                       job_id='fixture.pbs', allocation_dir='/synthetic-allocation',
+                       memory_bytes=350*W.AuditPilot.GIB)})
+    worker = W.Worker(profile, 'http://127.0.0.1:1')
+    try:
+        attempt = worker.work/assignment['job_id']/assignment['attempt_id']
+        attempt.mkdir(parents=True)
+        worker.records[attempt] = assignment
+        W.atomic(attempt/'WORKER_PROFILE.json', profile)
+        W.save_state(attempt, 'RUNNING')
+        W.atomic(attempt/'WORKER_LAUNCH.json', dict(pid=501, supervisor_pid=500,
+            epoch=time.time()-W.PBSAttempt.STOP_GRACE_SECONDS-1))
+        monkeypatch.setattr(W, 'process_alive', lambda pid, path: True)
+        monkeypatch.setattr(W.Resources, 'owned_tree_sample', lambda pid: dict(rss_bytes=1000, cpu_seconds=0))
+        with (patch.object(W.Resources, 'decide_slots', wraps=W.Resources.decide_slots) as decide,
+              patch.object(W, 'launch_pids', return_value=(500,)) as owned):
+            worker._resource_offer()
+            assert decide.call_args.args[3][0]['launch_observed'] is True
+            owned.return_value = (502,)
+            worker._resource_offer()
+            assert decide.call_args.args[3][0]['launch_observed'] is False
+            assert not worker._live_launch_records
+    finally:
+        worker.close()
+
+
 def test_live_startup_rss_requires_a_body_and_two_current_samples(tmp_path):
     assignment = {'request': {'route': {'kind': 'preparation'}}}
     rss = {'sampled_pids': 3, 'rss_bytes': 1000}
@@ -2427,10 +2565,12 @@ def test_native_deferred_poll_preserves_readiness_and_accepts_an_existing_owner(
 
     worker = object.__new__(W.Worker)
     worker.work, worker.records, worker.profile = tmp_path, {}, {}
-    worker._capacity_feedback = Mock()
+    worker.inline_readiness_retry = False
+    actions = Mock()
+    worker._capacity_feedback = actions.capacity_feedback
     worker._readiness_delivered = Mock()
     worker._prefetch_delivered_readiness = Mock()
-    worker._receive_assignment = Mock()
+    worker._receive_assignment = actions.receive_assignment
     worker._native_q3_dispatch_seconds = 6.
     worker._native_q3_completion_times = []
     worker.eligibility_challenges = [{'job_id': 'previous-hint'}]
@@ -2441,11 +2581,29 @@ def test_native_deferred_poll_preserves_readiness_and_accepts_an_existing_owner(
         worker._finish_assignment_poll(response, 2., dict(resource_report={'slots': 1},
                                                            accepting_new_jobs=True), (1., 1., 1.), True)
     worker._receive_assignment.assert_called_once_with(replay)
+    assert [call[0] for call in actions.mock_calls] == ['receive_assignment', 'capacity_feedback']
     worker._readiness_delivered.assert_not_called()
     worker._prefetch_delivered_readiness.assert_not_called()
     assert worker.eligibility_challenges == [{'job_id': 'previous-hint'}]
     assert worker._native_q3_dispatch_seconds == 6.
     assert log.call_args.args[1] == 'NATIVE_POLL_DEFERRED'
+
+
+def test_native_capacity_feedback_reuses_the_published_copy(tmp_path):
+    from unittest.mock import patch
+
+    worker = object.__new__(W.Worker)
+    worker.work = tmp_path
+    worker.profile = {'slot_policy': {'mode': 'auto'}}
+    worker._resource_host = 'node:session'
+    worker._native_assignment_poll = object()
+    feedback = {'measurement_seconds': 1, 'live_headroom_ready': [{'job': 'compile'}]}
+    with (patch.object(W, 'read', side_effect=AssertionError('reread persisted feedback')),
+          patch.object(W, 'diagnostic_atomic', return_value=True) as publish):
+        worker._capacity_feedback({'capacity_feedback': feedback})
+        worker._capacity_feedback({'capacity_feedback': feedback})
+        publish.assert_called_once_with(tmp_path/'CAPACITY_FEEDBACK.json', dict(feedback, resource_host='node:session'))
+    assert worker._native_capacity_feedback == dict(feedback, resource_host='node:session')
 
 
 def test_native_collect_only_retry_reaches_transfer_without_reexecuting(tmp_path, monkeypatch):
@@ -2550,6 +2708,8 @@ def test_independent_prefix_budget_caps_only_resolved_execution(tmp_path):
 
 
 def test_independent_mailbox_move_keeps_owner_index_but_discards_foreign_aggregate(tmp_path,monkeypatch):
+    from concurrent.futures import Future
+
     profile,assignment=fixture(str(tmp_path))
     profile['host_id']=assignment['host_id']='local'
     profile['mailbox_indexed_spool']=True
@@ -2586,6 +2746,29 @@ def test_independent_mailbox_move_keeps_owner_index_but_discards_foreign_aggrega
         second._cache_terminal_summary(second.work/'local-done'/'second',
             dict(job,measurement_host='node-b'),None,None)
         assert second._terminal_class_resources['fixture']['terminal_samples']==2
+        compile_class = 'preparation:compile:HCHAIN_SCOPED:source:2:::family:shape:2:8:9:2:7'
+        compile_job = dict(job, resource_class=compile_class, max_wall_seconds=12)
+        for attempt, sample in (
+            ('missing', dict(compile_job, measurement_host='node-b')),
+            ('foreign', dict(compile_job, average_cpu_cores=1.9)),
+            ('measured', dict(compile_job, measurement_host='node-b', average_cpu_cores=1.31)),
+            ('measured-again', dict(compile_job, measurement_host='node-b', average_cpu_cores=1.5)),
+        ):
+            second._cache_terminal_summary(second.work/'compile'/attempt, sample, None, None)
+        summary = second._terminal_class_resources[compile_class]
+        assert summary['measured_compile_samples'] == 3
+        assert summary['measured_compile_cpu_samples'] == 2
+        assert summary['measured_compile_cpu_total'] == 2.81
+        assert summary['average_cpu_cores'] == 1.5
+        # The foreground can see a replayed completion before the background
+        # restore of the same transferred attempt returns.
+        attempt = second.work/'compile'/'measured-again'
+        second._terminal_rebuild_future = Future()
+        second._terminal_rebuild_future.set_result([(attempt, {}, second._terminal_identity(attempt),
+                                                     (second._terminal_resources[attempt], None))])
+        second._rebuild_terminal_metadata(None)
+        assert summary['measured_compile_cpu_samples'] == 2
+        assert summary['measured_compile_cpu_total'] == 2.81
         # A completed observation measured here names this node's type.
         monkeypatch.setattr(W.Resources,'current_node_type',lambda:{'cpu_model':'fixture'})
         observation={}

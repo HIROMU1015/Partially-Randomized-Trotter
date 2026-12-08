@@ -316,6 +316,66 @@ def run(request, output, mode):
         assert result.returncode != 0 and b'Cached H-chain Q3 input SHA differs' in result.stderr
 
 
+def test_fixed_preflight_validator_accepts_price_independent_cas(tmp_path):
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+
+    package = tmp_path/'src/trottertracks'
+    package.mkdir(parents=True)
+    (package/'__init__.py').touch()
+    (package/'rpe_q3_worker.py').write_text(
+        'def resolve_hchain_q3(request, profile):\n'
+        '    if "registered_prices" not in request["route"]["configurations"]["case"]:\n'
+        '        raise ValueError("Invalid H-chain CAS references")\n'
+        'def validate_assignment(profile, assignment):\n'
+        '    assert assignment["source_manifest"]["commit"] == "a"*40\n'
+        '    return resolve_hchain_q3(dict(assignment["request"]), profile)\n')
+    scripts = tmp_path/'scripts'
+    scripts.mkdir()
+    (scripts/'run_rpe_optimizer_q3_job.py').write_text(
+        'import argparse, json\nfrom pathlib import Path\n'
+        'parser = argparse.ArgumentParser()\n'
+        'for key in ("request", "output", "mode"): parser.add_argument("--"+key)\n'
+        'args = parser.parse_args()\n'
+        'assert args.mode == "dry-check"\n'
+        'request = json.loads(Path(args.request).read_text())\n'
+        'assert set(request["route"]["configurations"]["case"]) == {"configuration", "signal_packet"}\n'
+        'assert Path(request["hchain_input_cache"]).is_dir()\n'
+        'out = Path(args.output); out.mkdir()\n'
+        '(out/"DRY_CHECK.json").write_text(json.dumps({"status":"DRY_CHECK_PASS"}))\n')
+    cache = ArtifactCache(tmp_path/'objects')
+    bundle = {}
+    for key in ('configuration', 'signal_packet'):
+        raw = key.encode()
+        sha = hashlib.sha256(raw).hexdigest()
+        path = cache.path(sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        bundle[key] = dict(sha256=sha)
+    source = dict(commit='a'*40)
+    request = dict(configuration_id='case', route=dict(kind='hchain_scoped_q3',
+        input_storage='HCHAIN_Q3_CAS_V1', price_independent=True, configurations={'case': bundle}))
+    assignment = tmp_path/'ASSIGNMENT.json'
+    assignment.write_text(json.dumps(dict(job_id='case', request=request,
+        source_manifest=source, request_sha256=hashlib.sha256(json.dumps(request).encode()).hexdigest())))
+    original = assignment.read_bytes()
+    profile = tmp_path/'PROFILE.json'
+    profile.write_text(json.dumps(dict(host_id='local', interpreter=sys.executable, root=str(tmp_path),
+                                       artifact_cache_directory=str(cache.root))))
+    args = [sys.executable, '-B', str(ROOT/'scripts/check_rpe_q3_host_readiness.py'),
+            '--profile', str(profile), '--assignment', str(assignment), '--output']
+    for result_dir, code in (('valid', 0), ('missing', 2)):
+        out = tmp_path/result_dir
+        checked = subprocess.run([*args, str(out)], capture_output=True, text=True)
+        assert checked.returncode == code, (checked.stdout, checked.stderr)
+        assert assignment.read_bytes() == original
+        evidence = json.loads((out/'READINESS.json').read_text())
+        if code == 0:
+            assert evidence['status'] == 'REAL_HOST_DRY_CHECK_PASS'
+            cache.path(bundle['signal_packet']['sha256']).unlink()
+        else:
+            assert evidence['error'] == 'H-chain Q3 input artifacts not available'
+
+
 def test_prdf_binding_crosses_modes_only_with_the_same_fixed_request_and_binding(tmp_path):
     import hashlib
     from copy import deepcopy

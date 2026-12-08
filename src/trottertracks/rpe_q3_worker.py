@@ -696,15 +696,22 @@ def supervise(attempt):
         PBSAttempt.register(profile, attempt, assignment, exclusive)
         owner = PBSAttempt.local_supervisor(attempt)
         phased = profile.get(AuditPilot.PHASED_Q3) is True
+        independent = owner is not None and PBSAttempt.independent_worker_part(attempt.parent.parent) is not None
+        preparation = Preparation.is_preparation(assignment)
+        local_preparation = independent and preparation
         if phased:
             PBSAttempt.before_phased_q3_launch(attempt, owner, exclusive)
         runtime_cache = None
-        if Preparation.is_preparation(assignment):
+        if preparation and not local_preparation:
             import inspect
             if 'runtime_cache' in inspect.signature(Preparation.current_preparation_fingerprint).parameters:
                 from .rpe_plan_readiness import RuntimeProbeBatch
                 runtime_cache = RuntimeProbeBatch()
-        resolved = validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
+        options = {'runtime_cache': runtime_cache} if runtime_cache is not None else {}
+        # The local preparation adapter dry-check validates the claimed
+        # assignment and its workspace in the interruptible child process.
+        resolved = (assignment['request'] if local_preparation
+                    else validate_assignment(profile, assignment, **options))
         exclusive(attempt / 'RESOLVED_REQUEST.json', resolved)
         dry = attempt / '_dry_check'; dry.mkdir()
         if _run_adapter(profile, attempt, 'dry-check', dry) != 0:
@@ -725,8 +732,10 @@ def supervise(attempt):
 
         if phased:
             wait_for_q3_execute(attempt, owner, check_horizon)
-        # Recheck the supplied fixed bytes immediately before the scientific launch.
-        validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
+        # Only revalidate here if launch can wait after verification, or the
+        # route still relies on the legacy supervisor's two checks.
+        if phased or not independent or not (preparation or resolved['route']['kind'] == 'hchain_scoped_q3'):
+            validate_assignment(profile, assignment, **options)
         if phased:
             check_horizon()
             PBSAttempt.before_phased_q3_launch(attempt, owner, exclusive)
@@ -1129,7 +1138,11 @@ class Worker:
             if getattr(self,'_resource_host',None):
                 feedback=dict(feedback,resource_host=self._resource_host)
             path=self.capacity_state_dir/'CAPACITY_FEEDBACK.json'
-            if not path.is_file() or read(path)!=feedback:diagnostic_atomic(path,feedback)
+            if getattr(self, '_native_assignment_poll', None) is not None:
+                if feedback != getattr(self, '_native_capacity_feedback', None) and diagnostic_atomic(path, feedback):
+                    self._native_capacity_feedback = feedback
+            elif not path.is_file() or read(path)!=feedback:
+                diagnostic_atomic(path,feedback)
 
     def resource_snapshot(self):
         return Resources.resource_snapshot(self.profile)
@@ -1170,7 +1183,8 @@ class Worker:
                       'live_offered_slots': report['slots'],
                       'live_q3_admission': {key: headroom[key] for key in (
                           'measured_extra_permits', 'ready_q3_waiting_startup', 'ready_q3_waiting_poll',
-                          'poll_reserved_launches', 'poll_reserved_cpu') if key in headroom},
+                          'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations')
+                          if key in headroom},
                       'live_q3_wait_seconds': self._live_q3_wait_seconds.copy()
                       if hasattr(self, '_live_q3_wait_seconds') else {}} if headroom else {}),
                   **({'audit_prefetch_ready': feedback['audit_prefetch_ready'],
@@ -1273,6 +1287,8 @@ class Worker:
                 return
             self._terminal_rebuild_future = None
             for attempt, assignment, identity, summary in future.result():
+                if attempt in self._terminal_resources:
+                    continue  # The foreground already accounted for this receipt.
                 if identity is None:
                     self.records[attempt] = assignment
                 elif identity == self._terminal_identity(attempt):
@@ -1310,6 +1326,10 @@ class Worker:
             if (AuditPilot.is_hchain_compile_class(kind) and job.get('peak_rss_bytes', 0) > 0
                     and job.get('max_wall_seconds', 0) > 0):
                 summary['measured_compile_samples'] = summary.get('measured_compile_samples', 0) + 1
+                average = job.get('average_cpu_cores')
+                if type(average) in (int, float) and math.isfinite(average) and average > 0:
+                    summary['measured_compile_cpu_samples'] = summary.get('measured_compile_cpu_samples', 0) + 1
+                    summary['measured_compile_cpu_total'] = summary.get('measured_compile_cpu_total', 0.) + average
             if (average := job.get('average_cpu_cores')) is not None:
                 summary['average_cpu_cores'] = max(summary.get('average_cpu_cores', 0), average)
         if prefix:self._terminal_prefixes.add(prefix)
@@ -1448,6 +1468,8 @@ class Worker:
         unified = AuditPilot.unified_binding(self.profile) is not None
         previous_startup_rss = getattr(self, '_live_startup_rss', {})
         startup_rss = {}
+        previous_launches = getattr(self, '_live_launch_records', {})
+        launch_records = {}
         phased_q3 = unified and getattr(self, '_native_launch', None) is not None
         ready_to_execute = {}
         background_pss = unified and getattr(self, '_native_pss_sampling', None) is not None
@@ -1564,14 +1586,22 @@ class Worker:
             if type(saved.get('task_memory_bytes')) is int and saved['task_memory_bytes']>0:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
             if resource == 'RUNNING' and unified:
-                launch = PBSAttempt.read(attempt/'WORKER_LAUNCH.json') or {}
+                # The launch file is written once per attempt. Cache only
+                # complete evidence matching its currently owned supervisor.
+                launch = previous_launches.get(attempt)
+                if launch is None or pid is None or launch['supervisor_pid'] != pid:
+                    launch = PBSAttempt.read(attempt/'WORKER_LAUNCH.json') or {}
                 epoch = launch.get('epoch')
                 age = time.time()-epoch if type(epoch) in (int, float) else 0
-                job['launch_observed'] = bool(sample['rss_bytes'] and age >= PBSAttempt.STOP_GRACE_SECONDS)
-                job['recent_live_launch'] = 0 <= age < 3*PBSAttempt.STOP_GRACE_SECONDS
-                if (type(epoch) in (int, float) and 0 <= age < PBSAttempt.STOP_GRACE_SECONDS
-                        and pid is not None and launch.get('supervisor_pid') == pid
-                        and type(launch.get('pid')) is int and launch['pid'] > 0
+                owned_launch = (pid is not None and launch.get('supervisor_pid') == pid
+                                and type(launch.get('pid')) is int and launch['pid'] > 0
+                                and type(epoch) in (int, float) and age >= 0)
+                if owned_launch:
+                    launch_records[attempt] = launch
+                job['launch_observed'] = bool(owned_launch and sample['rss_bytes'] and
+                                              age >= PBSAttempt.STOP_GRACE_SECONDS)
+                job['recent_live_launch'] = owned_launch and age < 3*PBSAttempt.STOP_GRACE_SECONDS
+                if (owned_launch and age < PBSAttempt.STOP_GRACE_SECONDS
                         and sample['rss_bytes'] > 0 and sample.get('cpu_sample_consistent') is True):
                     identity = (pid, launch['pid'], epoch, observed['clock_id'])
                     point = startup_rss_observation(attempt, assignment, sample, observed, identity,
@@ -1587,14 +1617,17 @@ class Worker:
                     self._bind_observation_host(observation,job['measurement_host'])
                 preparation_observations.append(observation)
         self._live_startup_rss = startup_rss
+        self._live_launch_records = launch_records
         jobs.extend(getattr(self,'_terminal_class_resources',self._terminal_resources).values())
         preparation_observations.extend(self._terminal_preparation_observations.values())
         feedback_path = self.capacity_state_dir / 'CAPACITY_FEEDBACK.json'
         state_path = self.capacity_state_dir / 'SLOT_STATE.json'
-        feedback = read(feedback_path) if feedback_path.exists() else {}
+        feedback = getattr(self, '_native_capacity_feedback', None)
+        if feedback is None:
+            feedback = read(feedback_path) if feedback_path.exists() else {}
         if getattr(self,'_resource_host',None) and feedback.get('resource_host')!=self._resource_host:
             feedback={}  # wait for the current controller's actual capacity feedback
-        feedback['mixed_task_class_quotas'] = getattr(self, 'mixed_task_class_quotas', False)
+        feedback = dict(feedback, mixed_task_class_quotas=getattr(self, 'mixed_task_class_quotas', False))
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
         profile = self.profile
@@ -1630,6 +1663,8 @@ class Worker:
             if cpu_percent is not None:
                 machine_cpus = resources.get('machine_cpu_count') or resources.get('allowed_cpu_count') or 0
                 resources['observed_live_cpu_cores'] = cpu_percent/100*machine_cpus
+            if phased_q3:
+                report[AuditPilot.PHASED_Q3] = True
             permits = AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
                                               state.get('task_resource_peaks', {}), pending_poll=pending_poll)
             headroom = report['pbs_live_headroom']
@@ -1647,8 +1682,6 @@ class Worker:
                                                                    'ready_q3_waiting_poll') if headroom[reason]])
             for attempt_id in permits:
                 self._permit_q3_execute(*ready_to_execute[attempt_id])
-            if phased_q3:
-                report[AuditPilot.PHASED_Q3] = True
             state.update(target_slots=report['capacity'], stage=report['stage'])
             self.slots = report['capacity']
         elif self.profile.get(AuditPilot.LIVE_HEADROOM) or self.profile.get(AuditPilot.POLICY):
@@ -1680,7 +1713,7 @@ class Worker:
                     ) if key in feedback}
                     detail['live_headroom'] = {key: headroom[key] for key in (
                         'free_bytes', 'guard_bytes', 'launch_window', 'pending_launches', 'extra_compile_launches',
-                        'poll_reserved_launches', 'poll_reserved_cpu',
+                        'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations',
                     ) if key in headroom}
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
@@ -2149,7 +2182,7 @@ class Worker:
             return result
         return self._check_readiness_batch(challenges, report)
 
-    def _submit_native_readiness(self, challenges, report, *, failed=()):
+    def _submit_native_readiness(self, challenges, report, *, failed=(), retain_unsubmitted=False):
         stop = getattr(self, '_native_readiness_stop', None)
         if stop is not None and stop.is_set():
             return
@@ -2179,11 +2212,14 @@ class Worker:
                           if Preparation.is_preparation(item) == prefer_preparation), None)
             if index is not None:
                 challenges.insert(0, challenges.pop(index))
-        for item in challenges:
+        remaining = iter(challenges)
+        for item in remaining:
             job = item['job_id']
             preparation = Preparation.is_preparation(item)
             if len(pending) >= limit:
                 if live_limit is not None or not mixed_readiness:
+                    if retain_unsubmitted:
+                        return [item, *remaining]
                     break
                 pending_of_kind = preparation_pending if preparation else q3_pending
                 if pending_of_kind:
@@ -2192,6 +2228,8 @@ class Worker:
             if job in pending or job in failed or (job in cache and not refresh_selected):
                 continue
             if preparation and preparation_pending >= preparation_limit:
+                if retain_unsubmitted:
+                    return [item, *remaining]
                 continue
             if mixed_readiness and runtime_cache is None:
                 from .rpe_plan_readiness import RuntimeProbeBatch
@@ -2413,9 +2451,8 @@ class Worker:
             readiness = self._poll_readiness(report, storage_accepting, defer_errors=True)
             if storage_accepting:
                 self._prefetch_before_poll(report, readiness, poll_wait=started-pending[2][2])
-            elif request := self._native_prefetch_request:
-                request.cancel()
-                self._native_prefetch_request = None
+            else:
+                self._cancel_native_prefetch()
         if pending is None and acquire and not self.stop.is_set():
             cached = self._cached_prefixes()
             try:
@@ -2436,9 +2473,8 @@ class Worker:
                         self._prefetch_before_poll(report, payload)
                         if self.stop.is_set():
                             return active
-                    elif request := getattr(self, '_native_prefetch_request', None):
-                        request.cancel()
-                        self._native_prefetch_request = None
+                    else:
+                        self._cancel_native_prefetch()
                 if (self.profile.get('central_artifact_cache_directory')
                         and not getattr(self, '_shared_q3_route_cache_failed', False)):
                     payload['shared_q3_route_cache'] = True
@@ -2481,7 +2517,8 @@ class Worker:
         started, offered_at, checked_at = timing
         report = payload['resource_report']
         storage_accepting = payload['accepting_new_jobs']
-        self._capacity_feedback(response)
+        if self.inline_readiness_retry:
+            self._capacity_feedback(response)
         deferred = response.get('dispatch_deferred')
         if not deferred:
             self.eligibility_challenges = response.get('eligibility_challenges', [])
@@ -2500,6 +2537,8 @@ class Worker:
             raise ValueError('Controller overfilled announced slots')
         for assignment in assignments:
             self._receive_assignment(assignment)
+        if not self.inline_readiness_retry:
+            self._capacity_feedback(response)
         if new_assignments and report.get('pbs_overlap_pilot'):
             event(self.profile, 'PBS_MEMORY_OVERLAP_ASSIGN', jobs=[
                 {key: a[key] for key in PBSAttempt.IDENTITY} for a in new_assignments],
@@ -2637,10 +2676,14 @@ class Worker:
         self._native_receipts, self._native_launches, self._native_retired = {}, {}, set()
         self._native_proofs, self._native_probes = {}, {}
         if self.profile.get('prefetch_before_poll') is True:
-            self._native_prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-prefetch')
+            self._native_split_prefetch = (self.profile.get('split_readiness_prefetch') is True
+                                           and self.profile.get('parallel_hchain_readiness') is True)
+            self._native_prefetch = ThreadPoolExecutor(max_workers=2 if self._native_split_prefetch else 1,
+                                                       thread_name_prefix='rpe-local-prefetch')
             self._native_prefetch_request = None
+            self._native_preparation_prefetch_request = None
             self._native_prefetch_active = True
-            self._native_preparation_prefetch_active = False
+            self._native_preparation_prefetch_active = self._native_split_prefetch
             self._native_prefetch_checks = 0
             self._native_publication_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-readiness-send')
             self._native_publication_lock = threading.Lock()
@@ -2664,7 +2707,7 @@ class Worker:
             else:
                 self._native_readiness_cache = ReadinessObservationCache(self._native_readiness_cache_directory.name)
         policy = self.profile.get('storage_limit')
-        if policy and not policy.get('parent_compute_sample'):
+        if policy and not (policy.get('parent_compute_sample') or policy.get('admission_without_storage')):
             self._background_storage = Storage.BackgroundStorage(policy, spools=(str(self.work),),
                 cache_directories=Storage.prefix_caches(self.profile))
         self.inline_readiness_retry = False
@@ -2672,48 +2715,92 @@ class Worker:
     def _readiness_delivered(self, response):
         """Allocation workers may schedule their own readiness after delivery."""
 
+    def _cancel_native_prefetch(self):
+        for name in ('_native_prefetch_request', '_native_preparation_prefetch_request'):
+            if request := getattr(self, name, None):
+                request.cancel()
+                setattr(self, name, None)
+
     def _prefetch_before_poll(self, report, payload, *, poll_wait=0.):
         lane = getattr(self, '_native_prefetch', None)
         if lane is None or self.stop.is_set():
             return
-        if request := self._native_prefetch_request:
-            if not request.done():
-                payload['native_prefetch_active'] = self._native_prefetch_active
-                if getattr(self, '_native_preparation_prefetch_active', False):
-                    payload['native_preparation_prefetch_active'] = True
-                return
-            self._native_prefetch_request = None
+        split = getattr(self, '_native_split_prefetch', False)
+        requests = [('q3' if split else None, '_native_prefetch_request', '_native_prefetch_active')]
+        if split:
+            requests.append(('preparation', '_native_preparation_prefetch_request',
+                             '_native_preparation_prefetch_active'))
+            if not getattr(self, '_last_readiness_preparation', True):
+                requests.reverse()
+        pending = self._native_probes
+        limit = report.get('readiness_headroom_limit', max(1, report['slots']))
+        now = time.monotonic()
+        replies = []
+        for scope, name, active in requests:
+            request = getattr(self, name, None)
+            if request is None or not request.done():
+                continue
             try:
                 response = request.result()
             except (OSError, ValueError, urllib.error.URLError):
-                # Restore ordinary discovery while the background lane retries.
-                self._native_prefetch_active = False
-                self._native_preparation_prefetch_active = False
-            else:
-                if response.get('stop'):
-                    self.stop.set()
-                    return
-                self._native_prefetch_active = True
+                setattr(self, name, None)
+                if scope is None:
+                    # A combined worker can fall back to ordinary discovery.
+                    # Scoped requests retry independently of the claim RPC.
+                    setattr(self, active, False)
+                    self._native_preparation_prefetch_active = False
+                continue
+            if response.get('stop'):
+                self.stop.set()
+                self._cancel_native_prefetch()
+                return
+            if response.get('prefetch_deferred'):
+                setattr(self, name, None)
+                continue
+            setattr(self, active, True)
+            if scope is None:
                 self._native_preparation_prefetch_active = response.get('separate_preparation') is True
-                before = len(self._native_probes)
-                self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
-                self._native_prefetch_checks += len(self._native_probes) - before
+            elif now - response.setdefault('_prefetch_received_monotonic', now) >= NATIVE_READINESS_SECONDS:
+                setattr(self, name, None)
+                continue
+            replies.append((name, response))
+        for name, response in replies:
+            if split and len(pending) >= limit and response.get('eligibility_challenges'):
+                # Keep the completed reply for the next available slot.
+                continue
+            before = len(pending)
+            unsubmitted = self._prefetch_delivered_readiness(response, report,
+                failed=payload.get('readiness_errors', ()), retain_unsubmitted=split)
+            self._native_prefetch_checks += len(pending) - before
+            if unsubmitted:
+                response['eligibility_challenges'] = unsubmitted
+            else:
+                setattr(self, name, None)
         payload['native_prefetch_active'] = self._native_prefetch_active
         if getattr(self, '_native_preparation_prefetch_active', False):
             payload['native_preparation_prefetch_active'] = True
-        pending = self._native_probes
-        limit = report.get('readiness_headroom_limit', max(1, report['slots']))
-        if limit <= len(pending):
+        else:
+            payload.pop('native_preparation_prefetch_active', None)
+        if limit <= len(pending) or all(getattr(self, name, None) is not None for _, name, _ in requests):
             return
         inflight = {job: item['request_sha256'] for job, (item, _) in pending.items()}
         q3_limit = self._native_q3_prefetch_limit(report, limit, poll_wait)
         preparation = self.profile.get('parallel_hchain_readiness') is True
         refresh_due = self._audit_readiness_refresh(report) if preparation else {}
-        self._native_prefetch_request = lane.submit(self._post, '/v1/prefetch', dict(source_sha=self.source_sha,
+        common = dict(source_sha=self.source_sha,
             accepting_new_jobs=True, limit=limit-len(pending), readiness_inflight=inflight,
-            host_fingerprints=payload['host_fingerprints'],
-            **({'separate_preparation': True, 'audit_readiness_refresh': refresh_due} if preparation else {}),
-            **({'q3_limit': q3_limit} if q3_limit is not None else {})))
+            host_fingerprints=payload['host_fingerprints'])
+        for scope, name, _ in requests:
+            if getattr(self, name, None) is not None:
+                continue
+            offer = dict(common)
+            if scope is not None:
+                offer['prefetch_scope'] = scope
+            if preparation and scope != 'q3':
+                offer.update(separate_preparation=True, audit_readiness_refresh=refresh_due)
+            if q3_limit is not None and scope != 'preparation':
+                offer['q3_limit'] = q3_limit
+            setattr(self, name, lane.submit(self._post, '/v1/prefetch', offer))
 
     def _native_q3_prefetch_limit(self, report, limit, poll_wait):
         completions = getattr(self, '_native_q3_completion_times', None)
@@ -2738,7 +2825,7 @@ class Worker:
         # to discover the next queued request even when that stock looks full.
         return max(1, target - stock - checking)
 
-    def _prefetch_delivered_readiness(self, response, report, *, failed=()):
+    def _prefetch_delivered_readiness(self, response, report, *, failed=(), retain_unsubmitted=False):
         """Start a delivered metadata wave without waiting for execution slots."""
         admission = response.get('host_admission') or {}
         if (getattr(self, '_native_readiness', None) is None
@@ -2748,8 +2835,8 @@ class Worker:
             return
         assigned = {item['job_id'] for item in response.get('assignments', ())}
         challenges = response.get('eligibility_challenges', self.eligibility_challenges)
-        self._submit_native_readiness(
-            [item for item in challenges if item['job_id'] not in assigned], report, failed=failed)
+        return self._submit_native_readiness([item for item in challenges if item['job_id'] not in assigned],
+                                             report, failed=failed, retain_unsubmitted=retain_unsubmitted)
 
     def run(self, *, once=False, drain=False, controller_owner_pid=None):
         polled = False

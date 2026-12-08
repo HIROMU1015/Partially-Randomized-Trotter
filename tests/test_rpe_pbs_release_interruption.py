@@ -11,7 +11,7 @@ def put(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_bytes(encode(value))
 
-def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=None):
+def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=None,outputs=None):
     monkeypatch.setattr(release,'on_compute_node',lambda:None)
     monkeypatch.setattr(local_release,'live_supervisor',lambda *a:True)
     root=tmp_path/'run';token='a'*32;host='pbs'
@@ -34,7 +34,8 @@ def fixture(tmp_path,monkeypatch,budget='UNLIMITED',compile=False,preparation=No
     stage,provider=preparation or (('compile','HCHAIN_SCOPED') if compile else (None,None))
     method='PREPARATION:'+stage if stage else 'PR_DF'
     request=(dict(request_id='job',method='HCHAIN' if provider=='HCHAIN_SCOPED' else 'FULL_PF',route=dict(kind='preparation'),
-                  preparation=dict(provider=provider,stage=stage,artificial=True,outputs=['compile-output.json']))
+                  preparation=dict(provider=provider,stage=stage,artificial=True,
+                                   outputs=outputs or ['compile-output.json']))
              if stage else dict(request_id='job',method='PR_DF',route=dict(kind='artificial')))
     assert store.reserve(method,'job',request,budget,True)
     row,=store.claim('local',1)
@@ -232,6 +233,60 @@ def test_release_signal_requires_verified_owner_and_replays_exact_request(tmp_pa
     assert store.technical_retry_charges('PREPARATION:signal')==1
     assert (worker/'PROCESS_RETURN.json').is_file()
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
+
+
+@pytest.mark.parametrize('fault',[None,'complete','missing_lock','later_outcome','missing_exit'])
+def test_explicit_release_of_detached_incomplete_signal_preserves_leaves(tmp_path,monkeypatch,fault):
+    import fcntl
+    from contextlib import nullcontext
+
+    f=fixture(tmp_path,monkeypatch,preparation=('signal','HCHAIN_SCOPED'),
+              outputs=['saved.json','remaining.json'])
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    monkeypatch.delenv('PBS_JOBID',raising=False)
+    monkeypatch.setattr(local_release,'live_supervisor',lambda *_:False)
+    monkeypatch.setattr(release.time,'sleep',lambda _:None)
+    put(allocation/'STATE.json',dict(state='EXITED',exit_reason='CONTROLLER_STOP_DRAIN',
+                                    job_id=owner['pbs_job_id'],clock_id=owner['clock_id']))
+    put(allocation/'ALLOCATION.json',dict(job_id=owner['pbs_job_id']))
+    put(allocation/'SESSION_START.json',dict(job_id=owner['pbs_job_id'],epoch=10))
+    put(worker/'WORKER_PROFILE.json',dict(pbs=dict(allocation_dir=str(allocation))))
+    put(worker/'saved.json',dict(saved_leaf=True))
+    if fault=='complete':
+        put(worker/'remaining.json',dict(saved_leaf=True))
+    with ((worker/'WORKER_PROCESS.lock').open('rb') if fault!='missing_lock' else nullcontext()) as lock:
+        if lock is not None:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert not release.request_interruptions(path,sessions,update,include_q3=False,include_signal=True)
+        requested=release.request_interruptions(path,sessions,update,include_q3=False,include_signal=True,
+                                                preserve_signal_leaves=True)
+    if fault in ('complete','missing_lock'):
+        assert not requested
+        assert not (worker/release.attempt_control.REQUEST).exists()
+        return
+    assert len(requested)==1
+    put(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='SIGNAL_ADAPTER_GROUP'))
+    put(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=15,automatic_retry=False))
+    put(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=dict(reason='OPERATOR_PBS_ATTEMPT_STOP')))
+    if fault=='later_outcome':
+        put(worker/'OUTCOME.json',dict(status='PREPARATION_COMPLETE'))
+    if fault!='missing_exit':
+        put(allocation/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=20))
+    inventory=dict(status='HOLD',namespace=root.name,plan_sha256=path.stem,
+        sessions={h:dict(session=t,session_start=release.read(allocation/'SESSION_START.json'),
+                         session_end=release.optional(allocation/'SESSION_END.json')) for h,t in sessions.items()},
+        packages={part.name:dict(unresolved=[dict(requested[0],method='PREPARATION:signal',state='RUNNING')])})
+    if fault=='missing_exit':
+        with pytest.raises(ValueError,match='still has a live session'):
+            release.reconcile_interruptions(path,sessions,update,inventory)
+        return
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    if fault=='later_outcome':
+        assert not restored and store.row('job')['state']=='RUNNING'
+        return
+    assert restored==requested and store.row('job')['state']=='QUEUED'
+    assert store.technical_retry_charges('PREPARATION:signal')==1
+    assert release.read(worker/'saved.json')==dict(saved_leaf=True)
 
 
 @pytest.mark.parametrize('compile',[False,True])

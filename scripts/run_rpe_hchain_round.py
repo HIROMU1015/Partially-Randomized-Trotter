@@ -21,7 +21,9 @@ from types import SimpleNamespace
 
 from rpe_hchain_q3 import Q3HistoryInputCache, ScopedSignalInputCache, prepared_case, prepared_signals, request_inputs
 import rpe_hchain_legacy as legacy_io
-from run_rpe_hchain_preparation import planned_inputs, preparation_request, publish_preparation, recover_failed_batch
+from run_rpe_hchain_preparation import (
+    planned_inputs, preparation_request, publish_live_signals, publish_preparation, recover_failed_batch,
+)
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
@@ -438,7 +440,7 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
 
 
 def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settings, budgets,
-                       results, rows, seen, pending, requests, cache, *, dynamic_ranks=None):
+                       results, rows, seen, pending, requests, cache, *, dynamic_ranks=None, prepare_only=False):
     """Check matched PR prices for the evaluated leaders, independently of Q3."""
     from trottertracks import price_model_validation as linear
     from trottertracks import rpe_hchain_matched_price as matched
@@ -505,6 +507,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                 state = dict(status='MATCHED_PRICE_INPUT_HOLD', reason=str(error))
             matches.append(dict(state, R_outer=design['matched_R'],
                                 actual_step=design['holdout']['actual_step']))
+        if prepare_only:
+            continue  # Keep the current selector's price evidence fixed.
         if matches:
             row['matched_pr_price'] = matches
         for axis in row['price_axes']:
@@ -987,7 +991,7 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     def verify(ready, *, require_all=False):
         batch = []
         stream = publish is not None and not require_all
-        stream_chunk = 8
+        stream_chunk = 1
         for case in ready:
             try:
                 entry, route = prepared_signals(provider, run, plan, case, interpreter=sys.executable,
@@ -1065,9 +1069,16 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         plan = provider.select_cases(plan, [case for case in plan['cases'] if case['id'] in price_cases])
         finite = []  # Signal admission, above, already owns finite-method ordering.
     remaining=[case for case in plan['cases'] if case['id'] not in installed]
+    priority = plan.get('exploration_priority')
+    ordered_backfill = bool(priority and all(caps[method] == 'UNLIMITED' for method in methods)
+                            and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1')
+    # Fixed providers can use the priority table as an eligibility filter.
+    # Independent PBS can fill spare slots from any ready priority tier.
+    probe_plan = ({key: value for key, value in plan.items() if key != 'exploration_priority'}
+                  if ordered_backfill else plan)
     try:
         ready = (provider.select_cases(plan,remaining) if final else
-                 provider.ready_batch(plan, run, methods, installed, require_all=finite))
+                 provider.ready_batch(probe_plan, run, methods, installed, require_all=finite))
     except (OSError,subprocess.CalledProcessError):
         # Preserve a finite method's all-ready contract. Independent unlimited
         # candidate metadata may be recovered separately after a local IO
@@ -1079,14 +1090,13 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
             for batch in batches:
                 if not batch:continue
                 try:
-                    subset=provider.select_cases(plan,batch)
+                    subset=provider.select_cases(probe_plan,batch)
                     observed=subset if final else provider.ready_batch(subset,run,[method],installed,
                                                                        require_all=[method] if method in finite else [])
                     recovered.extend(observed['cases'])
                 except (OSError,subprocess.CalledProcessError) as error:
                     for case in batch:rows[case['id']]['preparation_hold']=str(error)
-        priority=plan.get('exploration_priority')
-        if recovered and not final and not finite and priority:
+        if recovered and not final and not finite and priority and not ordered_backfill:
             tier=min(priority[case['id']] for case in recovered)
             recovered=[case for case in recovered if priority[case['id']]==tier]
         ready=provider.select_cases(plan,recovered)
@@ -1123,7 +1133,10 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         shared_models=models_for(ready)
     except (OSError,subprocess.CalledProcessError):
         shared_models=None
-    for case in ready["cases"]:
+    ready_cases = ready['cases']
+    if ordered_backfill:
+        ready_cases = sorted(ready_cases, key=lambda case: priority[case['id']])
+    for case in ready_cases:
         cid, method = case["id"], case["method"]
         try:
             models=shared_models if shared_models is not None else models_for(provider.select_cases(ready,[case]))
@@ -2074,6 +2087,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_ready_install = float("-inf")
             refresh = True
             last_owned_watch = float('-inf')
+            last_live_signal_watch = float('-inf')
+            live_signals_seen = {}
+            matched_work_dirty = True
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
                              and spec["max_new_q3_per_method"][row["method"]] == "UNLIMITED"}
             indexed_cases = None
@@ -2182,6 +2198,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
 
             while not executor._user_stop_requested():
                 signal_order_dirty = False
+                signals_arrived = False
                 if rewatch_preparations(executor.store, withheld, pending):
                     signal_order_dirty = bool(input_waits)
                 now = time.monotonic()
@@ -2191,6 +2208,20 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                   seen_audits, seen_adaptive_signals, withheld):
                         refresh = priority_dirty = True
                         signal_order_dirty = bool(input_waits)
+                if (startup_timing and live_unlimited and exploratory and distributed.get('local_worker')
+                        and pending and now-last_live_signal_watch >= 1):
+                    last_live_signal_watch = now
+                    try:
+                        published = publish_live_signals(executor, run, requests, live_signals_seen)
+                    except QueueConnectionBusy:
+                        published = ()  # The normal completion path also retries contention.
+                    if published:
+                        completed_at = time.monotonic()
+                        for name in published:
+                            signal_published.setdefault(Path(name).stem, completed_at)
+                        executor.log(event='HCHAIN_LIVE_SIGNALS_PUBLISHED', signals=len(published))
+                        signals_arrived = True
+                        refresh = priority_dirty = True
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
                     try:
                         receipt = publish_preparation(executor, job, run)
@@ -2204,6 +2235,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if receipt is None:
                         continue
                     pending.remove(job)
+                    if receipt['status'] == 'PREPARATION_COMPLETE' and requests[job]['preparation']['stage'] != 'signal':
+                        matched_work_dirty = True
                     if startup_timing:
                         completed_at = time.monotonic()
                         for name in receipt.get('artifacts', ()):
@@ -2380,15 +2413,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
                                           dynamic_ranks=dynamic_ranks, worker=worker,
                                           skip_cells=screen.state['skip_price_cells'] if screen is not None else receipt_skip_cells)
-                    if future is None and exploratory and settings.get('matched_pr_price') is True:
+                    if (exploratory and settings.get('matched_pr_price') is True
+                            and (future is None or (live_price and matched_work_dirty))):
+                        matched_work_dirty = False
                         if matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
                                               results, rows, seen_audits, pending, requests, matched_price_cache,
-                                              dynamic_ranks=dynamic_ranks):
+                                              dynamic_ranks=dynamic_ranks, prepare_only=future is not None):
                             initial_ready.add('PR_DF')
                     if len(dynamic_ranks) != prior_ranks:
                         publish_preparation_priorities()
                 if (future is not None and live_source is not None and refresh
-                        and (not pending or time.monotonic()-last_ready_install>=1)):
+                        and (signals_arrived or not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()
                     install_live_ready()
                 elif future is not None and live_source is not None and live_source.retry_due():

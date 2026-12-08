@@ -52,10 +52,17 @@ def release_signal(row):
 
 
 def preparation_outputs_absent(row, worker):
+    paths = preparation_output_paths(row, worker)
+    return bool(paths) and not any(path.exists() for path in paths)
+
+
+def preparation_output_paths(row, worker):
     outputs = row['request']['preparation'].get('outputs')
-    return (isinstance(outputs,list) and bool(outputs) and all(
+    if not (isinstance(outputs,list) and outputs and all(
         isinstance(name,str) and bool(name) and not Path(name).is_absolute()
-        and '..' not in Path(name).parts and not (worker/name).exists() for name in outputs))
+        and '..' not in Path(name).parts and (worker/name).resolve() == worker/name for name in outputs)):
+        return ()
+    return tuple(worker/name for name in outputs)
 
 
 def release_budget(round_spec, row):
@@ -97,11 +104,18 @@ def owned_attempt(part, row, root, sessions):
     return worker, job, transfer, owner
 
 
-def publish_request(worker, owner, update):
+def release_marker(owner, update, preserve_signal_leaves=False):
+    value = dict(owner=owner, release_update=update)
+    if preserve_signal_leaves:
+        value['preserve_signal_leaves'] = True
+    return value
+
+
+def publish_request(worker, owner, update, *, preserve_signal_leaves=False):
     """Only a newly published STOP may be identified as release-only."""
     request = worker/attempt_control.REQUEST
     mark = worker/RELEASE_RETRY
-    value = dict(owner=owner, release_update=update)
+    value = release_marker(owner, update, preserve_signal_leaves)
     if request.exists():
         return optional(mark) == value and read(request) == owner
     requested = stamp()
@@ -152,6 +166,16 @@ def peer_supervisor(worker, owner, peers):
 def signal_collector_active(root, owner):
     state = optional(root/'allocations'/owner['token']/'STATE.json') or {}
     return (state.get('state') == 'DRAINING' and state.get('independent_active') is True
+            and state.get('job_id') == owner.get('pbs_job_id') and state.get('clock_id') == owner.get('clock_id'))
+
+
+def signal_draining(root, owner, preserve_signal_leaves):
+    if signal_collector_active(root, owner):
+        return True
+    if not preserve_signal_leaves:
+        return False
+    state = optional(root/'allocations'/owner['token']/'STATE.json') or {}
+    return (state.get('state') == 'EXITED' and state.get('exit_reason') == 'CONTROLLER_STOP_DRAIN'
             and state.get('job_id') == owner.get('pbs_job_id') and state.get('clock_id') == owner.get('clock_id'))
 
 
@@ -261,7 +285,7 @@ def _log_release(part, update, clock, requested, kept):
 
 
 def request_part_interruptions(part, root, sessions, update, *, include_compile=False, include_q3=True,
-                               include_signal=False, signal_peers=None, preview=False):
+                               include_signal=False, signal_peers=None, preview=False, preserve_signal_leaves=False):
     """Request only positively owned, retry-budgeted Q3s in the local block.
 
     A finite entry and the allocation parent may overlap. Serialize only
@@ -305,7 +329,8 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                     if marked.get('release_update')!=update:
                         continue
                     worker,_,_,owner=owned_attempt(part,row,root,sessions)
-                    if (marked!=dict(owner=owner,release_update=update)
+                    if (marked not in (release_marker(owner,update),
+                                       release_marker(owner,update,True) if release_signal(row) else None)
                             or optional(worker/attempt_control.REQUEST)!=owner):
                         uncertain_methods.add(row['method'])
                         continue
@@ -322,13 +347,17 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                 try:
                     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
                     signal=release_signal(row)
-                    if (signal and not signal_collector_active(root,owner)
+                    preserve = signal and preserve_signal_leaves
+                    if (signal and not signal_draining(root,owner,preserve)
                             or not (live_supervisor(worker,owner)
                             or signal and signal_peers and peer_supervisor(worker,owner,signal_peers))):
                         continue
                     state=read(worker/'WORKER_STATE.json')
+                    outputs = preparation_output_paths(row, worker) if signal or release_compile(row) else ()
+                    saved = sum(path.exists() for path in outputs)
                     if (state['state']!='RUNNING' or (worker/'PROCESS_RETURN.json').exists()
-                            or (signal or release_compile(row)) and not preparation_outputs_absent(row,worker)
+                            or (signal or release_compile(row)) and (not outputs or saved and (
+                                not preserve or saved == len(outputs)))
                             or (worker/attempt_control.REQUEST).exists()
                             or any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
                                    or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json'))
@@ -352,9 +381,10 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                     if limit!='UNLIMITED' and (type(limit) is not int or
                             JobStore._counts(db,row['method'])+outstanding.get(row['method'],0)+1>limit):
                         continue
-                    if (release_signal(row) and not signal_collector_active(root,owner)
+                    preserve = release_signal(row) and preserve_signal_leaves
+                    if (release_signal(row) and not signal_draining(root,owner,preserve)
                             or not _current_drain(root,part,owner['token'],update)
-                            or not preview and not publish_request(worker,owner,update)):
+                            or not preview and not publish_request(worker,owner,update,preserve_signal_leaves=preserve)):
                         continue
                     outstanding[row['method']]=outstanding.get(row['method'],0)+1
                     requested.append(dict(package=part.name,**{k:row[k] for k in attempt_control.IDENTITY}))

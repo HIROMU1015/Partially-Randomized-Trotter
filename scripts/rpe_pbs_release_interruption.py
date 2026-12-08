@@ -28,7 +28,7 @@ from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interr
 from trottertracks.rpe_q3_store import JobStore
 from trottertracks.rpe_pbs_release_interruption import (
     RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions,
-    release_compile, release_signal, release_budget)
+    release_compile, release_signal, release_budget, release_marker)
 
 def optional(path):
     try:
@@ -61,7 +61,7 @@ def context(plan_path, sessions, update):
     return root, plan
 
 
-def active_signal_peers(root, sessions):
+def active_signal_peers(root, sessions, *, preserve_signal_leaves=False):
     def sample():
         active = {}
         for token in sessions.values():
@@ -77,15 +77,31 @@ def active_signal_peers(root, sessions):
 
     first = sample()
     time.sleep(6)
-    return {token:(job,clock) for token,(job,clock,tick) in sample().items()
-            if token in first and first[token][:2] == (job,clock) and first[token][2] < tick}
+    peers = {token:(job,clock) for token,(job,clock,tick) in sample().items()
+             if token in first and first[token][:2] == (job,clock) and first[token][2] < tick}
+    if preserve_signal_leaves:
+        for token in sessions.values():
+            directory = root/'allocations'/token
+            state = optional(directory/'STATE.json') or {}
+            start = optional(directory/'SESSION_START.json') or {}
+            job, clock = state.get('job_id'), state.get('clock_id')
+            # A detached supervisor can still own its own attempt after the
+            # controller exits. Its lock is checked before sending a request.
+            if (state.get('state') == 'EXITED' and state.get('exit_reason') == 'CONTROLLER_STOP_DRAIN'
+                    and job and start.get('job_id') == job and isinstance(clock,str)
+                    and not (directory/'SESSION_END.json').exists()):
+                peers[token] = (job,clock)
+    return peers
 
 
 def request_interruptions(plan_path, sessions, update, *, include_compile=False, include_q3=True,
-                          include_signal=False, preview=False):
+                          include_signal=False, preview=False, preserve_signal_leaves=False):
     """The finite compute entry uses the same local request path as the worker."""
     root,plan = context(plan_path,sessions,update)
-    signal_peers = active_signal_peers(root,sessions) if include_signal else None
+    signal_peers = None
+    if include_signal:
+        signal_peers = (active_signal_peers(root,sessions,preserve_signal_leaves=True)
+                        if preserve_signal_leaves else active_signal_peers(root,sessions))
     requested=[]
     for package in plan['packages']:
         if not re.fullmatch(r'[0-9a-f]{20}',package['id']):
@@ -94,7 +110,7 @@ def request_interruptions(plan_path, sessions, update, *, include_compile=False,
         try:
             requested.extend(request_part_interruptions(part,root,sessions,update,
                     include_compile=include_compile,include_q3=include_q3,include_signal=include_signal,
-                    signal_peers=signal_peers,preview=preview))
+                    signal_peers=signal_peers,preview=preview,preserve_signal_leaves=preserve_signal_leaves))
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
             continue  # A later local request can recheck the same exact evidence.
     return requested
@@ -145,13 +161,15 @@ def release_preparation_retry_plan(store, part, row, root, sessions, update, inv
     if not (release_compile(row) or signal and not user_resume):
         return None
     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
-    if (optional(worker/RELEASE_RETRY)!=(None if user_resume else dict(owner=owner,release_update=update))
+    marker = optional(worker/RELEASE_RETRY)
+    preserve_signal_leaves = signal and not user_resume and marker == release_marker(owner,update,True)
+    if (not preserve_signal_leaves and marker!=(None if user_resume else release_marker(owner,update))
             or optional(worker/attempt_control.REQUEST)!=owner):
         return None
     with store._connection() as db:
         holds=list(ended_preparation_holds(part,db,inventory['sessions'],
                     retry_stopped_preparation={(row['job_id'],row['attempt_id'])},held_attempt=worker,
-                    retry_release_signal=signal))
+                    retry_release_signal=signal,preserve_signal_leaves=preserve_signal_leaves))
         if not any(all(hold.get(k)==row[k] for k in attempt_control.IDENTITY) for hold in holds):
             return None
         count=db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='PREPARATION_RELEASE_REQUEUED'",
@@ -298,6 +316,37 @@ def reconcile_scheduler_q3(store, part, row, root, sessions, ended_sessions):
         return True
 
 
+def record_detached_signal_exit(store, part, row, root, sessions, update):
+    """Collect the stop receipt when the old polling worker already exited."""
+    from trottertracks.rpe_q3_worker import save_state
+
+    if row['state'] != 'RUNNING' or not release_signal(row) or update is None:
+        return row
+    worker, job, transfer, owner = owned_attempt(part,row,root,sessions)
+    if (optional(worker/RELEASE_RETRY) != release_marker(owner,update,True)
+            or optional(worker/attempt_control.REQUEST) != owner
+            or row.get('completion_sha256') is not None
+            or retry_blocked_by_detail(row['detail'],historical=True)):
+        return row
+    state = read(worker/'WORKER_STATE.json')
+    stop = optional(worker/attempt_control.INTERRUPTED) or {}
+    receipt = optional(worker/'PROCESS_RETURN.json')
+    if (state.get('state') != 'UNKNOWN' or state.get('detail',{}).get('reason') != 'OPERATOR_PBS_ATTEMPT_STOP'
+            or stop.get('action') != 'SIGNAL_ADAPTER_GROUP' or any(stop.get(k) != v for k,v in owner.items())
+            or not interrupted_signal(receipt,confirmed_operator_stop=True) or receipt.get('automatic_retry') is not False
+            or any(potential_scientific_evidence(path,allow_attempt_stop=path==worker)
+                   or any((path/name).exists() for name in ('OUTCOME.json','PREPARATION_RECEIPT.json'))
+                   for path in (worker,job,transfer))):
+        return row
+    proof = attempt_control.keeper_session_exit_evidence(worker,owner)
+    if not proof or proof.get('session_ended') is not True or proof.get('operator_stop') is not True:
+        return row
+    detail = dict(state['detail'],automatic_retry=False,resource_released=True,pbs_attempt_exit=proof)
+    save_state(worker,'UNKNOWN',**detail)
+    store.update(row['host_id'],row['job_id'],row['attempt_id'],'UNKNOWN',dict(row['detail'],**detail))
+    return store.row(row['job_id'])
+
+
 def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_resume=False):
     if (inventory.get('namespace')!=root.name or set(inventory['sessions'])!=set(sessions)
             or inventory.get('plan_sha256')!=hashlib.sha256(encode(plan)).hexdigest()
@@ -377,6 +426,7 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                         else:
                             continue
                         if row['method'].startswith('PREPARATION:'):
+                            row=record_detached_signal_exit(store,part,row,root,attempt_sessions,original_update)
                             retry=release_preparation_retry_plan(store,part,row,root,attempt_sessions,original_update,
                                 attempt_inventory,user_resume=attempt_user_resume)
                             commit=(store.commit_release_signal_retry if release_signal(row)
@@ -426,6 +476,8 @@ def main():
     parser.add_argument('--wait-seconds',type=float,default=600)
     parser.add_argument('--include-compile',action='store_true',help='Explicitly include HCHAIN_SCOPED compile during this same-RUN release drain')
     parser.add_argument('--signal-only',action='store_true',help='Select only HCHAIN_SCOPED signals during a release drain')
+    parser.add_argument('--preserve-signal-leaves',action='store_true',
+                        help='With explicit signal selection, permit an incomplete batch to stop and retain its files')
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--request-only',action='store_true',help='Interrupt eligible attempts during an already requested version drain')
     mode.add_argument('--preview',action='store_true',help='Check which signals can be interrupted without requesting STOP')
@@ -440,11 +492,13 @@ def main():
         parser.error('Signal selection requires --request-only or --preview')
     if args.signal_only and args.include_compile:
         parser.error('Select either signal-only or include-compile')
+    if args.preserve_signal_leaves and not args.signal_only:
+        parser.error('Preserving incomplete signal batches requires explicit --signal-only selection')
     update=read(args.release_file)
     if args.request_only or args.preview:
         result=dict(preview=args.preview,requested=request_interruptions(args.plan,sessions,update,
             include_compile=args.include_compile,include_q3=not args.signal_only,
-            include_signal=args.signal_only,preview=args.preview))
+            include_signal=args.signal_only,preview=args.preview,preserve_signal_leaves=args.preserve_signal_leaves))
     elif args.reconcile_only:
         inventory=ended_inventory(args.plan,sessions)
         restored=reconcile_interruptions(args.plan,sessions,update,inventory) if reconciliation_needed(inventory) else []

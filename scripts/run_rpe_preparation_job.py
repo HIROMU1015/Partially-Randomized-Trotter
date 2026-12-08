@@ -17,7 +17,8 @@ def main():
     parser.add_argument('--mode',choices=['dry-check','execute','collect'],required=True)
     args=parser.parse_args();assignment=P.read(args.assignment);profile=P.read(args.profile)
     if args.mode=='dry-check':
-        result=P.dry_check(assignment['request'],profile,assignment['source_manifest']);P.put(args.output/'DRY_CHECK.json',result)
+        result=P.dry_check(assignment['request'],profile,assignment['source_manifest'],assignment=assignment)
+        P.put(args.output/'DRY_CHECK.json',result)
     elif args.mode=='execute':result=P.execute(assignment,profile,args.task_root)
     else:result=P.collect(assignment,profile,args.task_root)
     print(json.dumps({'status':result['status'],'request_id':assignment['job_id'],'mode':args.mode}))

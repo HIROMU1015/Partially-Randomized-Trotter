@@ -206,17 +206,24 @@ def low_water_reclaim_progress(result):
 
 
 class GatewayStorage:
-    def __init__(self, sample, *, max_age, local_clock=False, policy_fingerprint=None, local_report=None):
+    def __init__(self, sample, *, max_age, local_clock=False, policy_fingerprint=None, local_report=None,
+                 admission_without_storage=False):
         self.policy_fingerprint = policy_fingerprint or (lambda policy: {key: policy[key] for key in ('limit_bytes', 'roots')})
         self.sample = sample
         self.max_age = max_age
         self.local_clock = local_clock
         self.local_report = local_report
+        self.admission_without_storage = admission_without_storage
         self.in_progress = sample.with_name("STORAGE_SAMPLE_IN_PROGRESS.json")
         self.generation = None
         self.observed = None
 
-    def report(self, policy, **_):
+    def admission_report(self, policy, **_):
+        if self.admission_without_storage:
+            return None
+        return self.report(policy)
+
+    def report(self, policy):
         if policy is None:
             return None
         if self.local_clock:
@@ -712,7 +719,8 @@ def main():
     os.environ.update(worker_git_environment())
     from trottertracks.rpe_q3_timing import stamp
     sample = directory/'STORAGE_USAGE_GATEWAY.json'
-    compute_sampling = profile['pbs'].get('compute_storage_sampling') is True
+    pbs = profile['pbs']
+    compute_sampling = pbs.get('compute_storage_sampling') is True
     sample_report = storage.report
     sampler = None
     if compute_sampling and launcher.suffix == '.pyz':
@@ -720,10 +728,13 @@ def main():
         trottertracks.__path__.append(str(launcher)+'/trottertracks')
         from trottertracks import _pbs_storage_report as sampler
         sample_report = sampler.report
+    implementation = sampler or storage
+    independent_admission = bool(pbs.get('independent_root') and pbs.get('offline_common_controller') is True)
     observer = GatewayStorage(sample, max_age=30 if compute_sampling else 2*storage.SAMPLE_SECONDS, local_clock=compute_sampling,
-                              policy_fingerprint=(sampler or storage).policy_identity if compute_sampling else None,
-                              local_report=getattr(sampler or storage,'allocation_storage_report',None))
-    storage.report = observer.report
+                              policy_fingerprint=implementation.policy_identity if compute_sampling else None,
+                              local_report=getattr(implementation,'allocation_storage_report',None),
+                              admission_without_storage=independent_admission)
+    storage.report = observer.admission_report
     os.environ.update(RPE_PBS_OPERATIONAL_LAUNCHER=str(launcher),
                       RPE_PBS_TRANSPORT_ROOT=str(script.parents[1]))
     configure_allocation_worker(profile, launcher)
@@ -741,7 +752,6 @@ def main():
         from trottertracks.rpe_pbs_attempt_control import ShutdownProgress
 
         shutdown_progress = ShutdownProgress()
-        implementation = sampler or storage
         storage_child_locks = getattr(implementation, 'storage_child_locks', lambda *locks: nullcontext())
         cleanup_on_completion = False
         if reference := profile['pbs'].get('offline_plan'):
@@ -1122,9 +1132,7 @@ def main():
             except OSError:
                 pass
 
-        # The sampler's first publish observes the old shared receipt.
-        # Do not wait for potentially slow NFS metadata/fsync in the worker
-        # startup thread; missing capacity still blocks scientific admission.
+        # Start measurement and cleanup outside the worker's startup thread.
         threads = [threading.Thread(target=maintain_storage, name='pbs-storage-maintenance', daemon=True),
                    threading.Thread(target=sample_storage, name='pbs-storage-sample', daemon=True)]
         for thread in threads:

@@ -76,6 +76,101 @@ def test_publish_preparation_adopts_after_the_complete_price_pair(tmp_path):
     assert calls == []
 
 
+@pytest.mark.parametrize('current_owner', [True, False])
+def test_verified_signal_is_published_before_the_batch_ends(tmp_path, monkeypatch, current_owner):
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+
+    run, spool = tmp_path/'run', tmp_path/'worker'
+    attempt = spool/'prep-job'/'attempt'
+    (attempt/'signals').mkdir(parents=True)
+    cache = ArtifactCache(tmp_path/'cas')
+    first, second = (dict(id=key, method='FULL') for key in ('slow', 'fast'))
+    plan = dict(owner='fixed-owner', cases=[dict(rounds=[first, second])])
+    path = tmp_path/'plan.json'
+    path.write_text(json.dumps(plan))
+    targets = [[cell['id'], 0] for cell in (first, second)]
+    spec = dict(provider='HCHAIN_SCOPED', outputs=['signals/slow.json', 'signals/fast.json'],
+                command=['--targets', json.dumps(targets)], inputs={'PLAN.json': cache.put_file(path)})
+    owner = dict(job_id='prep-job', method='PREPARATION:signal', state='RUNNING', host_id='local',
+                 attempt_id='attempt', request_sha256='request')
+    (attempt/'ASSIGNMENT.json').write_text(json.dumps(owner))
+    monkeypatch.setenv(hchain.SIGNAL_PROGRESS_ENV, str(attempt/hchain.SIGNAL_PROGRESS_FILE))
+    saved = hchain.signal_progress(attempt, hchain.leaves(plan, 'signal', targets))
+    value = dict(owner=plan['owner'], candidate=second, signal=dict(raw=dict(real=.2, imag=.3)))
+    fast = attempt/'signals/fast.json'
+    fast.write_text(json.dumps(value))
+    saved(fast)
+    # The slow result has not been published by the provider.
+    (attempt/'signals/slow.json').write_text('{}')
+    current = owner if current_owner else dict(owner, attempt_id='retry')
+    executor = SimpleNamespace(distributed={'local_worker': {'work_dir': str(spool)}}, artifact_cache=cache,
+                               _user_stop_requested=lambda: False,
+                               store=SimpleNamespace(owned_rows=lambda: [owner], attempt_owner=lambda _: current))
+    seen = {}
+    assert hchain.publish_live_signals(executor, run, {'prep-job': {'preparation': spec}}, seen) == (
+        ('signals/fast.json',) if current_owner else ())
+    assert not (run/'signals/slow.json').exists()
+    assert not (attempt/'OUTCOME.json').exists()
+    if current_owner:
+        assert json.loads((run/'signals/fast.json').read_bytes()) == value
+        assert hchain.publish_live_signals(executor, run, {'prep-job': {'preparation': spec}}, seen) == ()
+    else:
+        assert not (run/'signals/fast.json').exists()
+
+
+def test_retried_signal_keeps_published_input_and_archives_its_own_result(tmp_path):
+    from math import nextafter
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+
+    run = tmp_path/'run'
+    cache = ArtifactCache(tmp_path/'cas')
+    cell = dict(id='round', method='FULL')
+    plan = dict(owner='fixed-owner', cases=[dict(rounds=[cell])])
+    path = tmp_path/'input.json'
+
+    def store(value):
+        path.write_text(json.dumps(value))
+        return cache.put_file(path)
+
+    name = 'signals/round.json'
+    spec = dict(provider='HCHAIN_SCOPED', stage='signal', outputs=[name],
+                command=['--targets', '[["round",0]]'], inputs={'PLAN.json': store(plan)})
+    earlier = dict(owner=plan['owner'], candidate=cell, signal=dict(raw=dict(real=.2, imag=.3)))
+    archived = store(earlier)
+    cache.materialize({name: archived}, run, immutable=True)
+    retried = dict(earlier, signal=dict(raw=dict(real=nextafter(.2, 1.), imag=.3)))
+    alternative = store(retried)
+    response = dict(status='PREPARATION_COMPLETE', artifacts={name: alternative})
+    adopted = []
+    executor = SimpleNamespace(store=SimpleNamespace(row=lambda job: {'request': {'preparation': spec}}),
+                               preparation_result=lambda *a, **k: response, adopt_preparation=adopted.append,
+                               artifact_cache=cache)
+    assert hchain.publish_preparation(executor, 'retried-job', run) is response
+    assert adopted == ['retried-job']
+    assert (run/name).read_bytes() == cache.read_verified_bytes(archived)
+    assert json.loads(cache.read_verified_bytes(alternative)) == retried
+    response['artifacts'][name] = store(dict(retried, owner='different-run'))
+    with pytest.raises(ValueError, match='Changed immutable input artifact'):
+        hchain.publish_preparation(executor, 'unrelated-job', run)
+    assert adopted == ['retried-job']
+
+
+def test_fully_published_signal_retry_reuses_bytes_without_startup(tmp_path, monkeypatch):
+    run, attempt = tmp_path/'run', tmp_path/'attempt'
+    cell = dict(id='round', method='FULL')
+    plan = dict(owner='same-run', cases=[dict(rounds=[cell])])
+    path = run/'signals/round.json'
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(dict(owner='same-run', candidate=cell,
+                               signal=dict(raw=dict(real=.2, imag=.3))), indent=3)+'\n')
+    monkeypatch.setenv(hchain.SIGNAL_REUSE_ENV, str(run))
+    # This provider has no numerical startup or evaluator.
+    hchain.run(plan, 'signal', [[cell['id'], 0]], tmp_path, attempt, SimpleNamespace())
+    assert (attempt/'signals/round.json').read_bytes() == path.read_bytes()
+    assert not (attempt/'signals/round.json').samefile(path)
+    assert set(json.loads((attempt/hchain.SIGNAL_REUSE_FILE).read_bytes())) == {'signals/round.json'}
+
+
 @pytest.mark.parametrize('system,stage', [('H4', 'signal'), ('H6', 'audit'), ('H8', 'compile')])
 @pytest.mark.parametrize('retry_fails', [False, True])
 def test_technical_recovery_queues_only_missing_targets_and_keeps_original(tmp_path, system, stage, retry_fails):
@@ -537,6 +632,118 @@ def main():
     assert [row['candidate']['system'] for row in rows] == ['H2', 'H4', 'H6', 'H8']
     assert all(row['signal']['raw'] == {'real': edge, 'imag': -edge} for row in rows)
     assert hashlib.sha256(entry.read_bytes()).hexdigest() == before
+
+
+
+def test_fixed_signal_entry_emits_progress_from_the_pinned_writer(tmp_path, monkeypatch):
+    from hashlib import sha256
+    import subprocess
+
+    entry = tmp_path/'run_rpe_hchain_preparation.py'
+    entry.write_text("""
+import json
+from pathlib import Path
+from sys import argv
+from types import SimpleNamespace
+
+
+def run(plan, stage, targets, assets, output, provider):
+    path = output/'signals/fast.json'
+    path.parent.mkdir(parents=True)
+    provider.write(path, {'fixed_writer': True})
+    assert (output/'HCHAIN_SIGNAL_PROGRESS.json').is_file()
+
+
+def main():
+    cell = dict(id='fast', method='FULL')
+    writer = SimpleNamespace(write=lambda path, data: path.write_text(json.dumps(data)))
+    run({'cases': [{'rounds': [cell]}]}, 'signal', [['fast', 0]], None, Path(argv[-1]), writer)
+""")
+    output = tmp_path/'attempt'
+    monkeypatch.setenv(hchain.SIGNAL_PROGRESS_ENV, str(output/hchain.SIGNAL_PROGRESS_FILE))
+    process = subprocess.run([sys.executable, '-B', str(hchain.__file__), '--fixed-signal-entry',
+                              str(entry), '--stage', 'signal', str(output)], capture_output=True, text=True)
+    assert process.returncode == 0, process.stderr
+    signal = output/'signals/fast.json'
+    assert json.loads((output/hchain.SIGNAL_PROGRESS_FILE).read_bytes()) == {
+        'signals/fast.json': sha256(signal.read_bytes()).hexdigest(),
+    }
+
+
+def test_fixed_signal_retry_publishes_fast_round_before_slow_round(tmp_path, monkeypatch):
+    import subprocess
+
+    entry = tmp_path/'run_rpe_hchain_preparation.py'
+    entry.write_text("""
+from concurrent.futures import ProcessPoolExecutor
+import json
+from multiprocessing import get_context
+from pathlib import Path
+from sys import argv
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+_SIGNAL_EVALUATOR = None
+
+
+def signal_results(provider, cells, cpus, *, evaluate=None):
+    global _SIGNAL_EVALUATOR
+    _SIGNAL_EVALUATOR = evaluate or provider.signal
+    with ProcessPoolExecutor(max_workers=cpus, mp_context=get_context('fork')) as pool:
+        yield from pool.map(_signal_leaf, cells)
+
+
+def _signal_leaf(cell):
+    return _SIGNAL_EVALUATOR(cell)
+
+
+def run(plan, stage, targets, assets, output, provider):
+    selected = [cell for key, _ in targets for cell in plan['cases'][0]['rounds'] if cell['id'] == key]
+    for cell, result in zip(selected, signal_results(provider, selected, 2), strict=True):
+        path = output/'signals'/(cell['id']+'.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        provider.write(path, dict(result, owner=plan['owner']))
+
+
+def main():
+    output = Path(argv[-1])
+    signals = [dict(id=key, method='FULL') for key in ('slow', 'fast', 'saved')]
+    plan = dict(owner='same-run', cases=[dict(rounds=signals)])
+
+    def evaluate(cell):
+        if cell['id'] == 'saved':
+            raise AssertionError('The published round must not be recalculated')
+        if cell['id'] == 'slow':
+            progress = output/'HCHAIN_SIGNAL_PROGRESS.json'
+            deadline = monotonic()+5
+            while not (progress.is_file() and 'signals/fast.json' in json.loads(progress.read_bytes())):
+                if monotonic() > deadline:
+                    raise AssertionError('Fast round was held behind slow round')
+                sleep(.01)
+        return dict(candidate=cell, signal=dict(raw=dict(real=.2, imag=0.)))
+
+    def write(path, value):
+        with path.open('x') as stream:
+            json.dump(value, stream)
+
+    provider = SimpleNamespace(signal=evaluate, write=write)
+    run(plan, 'signal', [[cell['id'], 0] for cell in signals], None, output, provider)
+""")
+    output, run = tmp_path/'attempt', tmp_path/'run'
+    published = run/'signals/saved.json'
+    published.parent.mkdir(parents=True)
+    saved = dict(owner='same-run', candidate=dict(id='saved', method='FULL'),
+                 signal=dict(raw=dict(real=-.2, imag=0.)))
+    published.write_text(json.dumps(saved, indent=3)+'\n')
+    monkeypatch.setenv(hchain.SIGNAL_PROGRESS_ENV, str(output/hchain.SIGNAL_PROGRESS_FILE))
+    monkeypatch.setenv(hchain.SIGNAL_REUSE_ENV, str(run))
+    process = subprocess.run([sys.executable, '-B', str(hchain.__file__), '--fixed-signal-entry',
+                              str(entry), '--stage', 'signal', str(output)], capture_output=True, text=True, timeout=10)
+    assert process.returncode == 0, process.stderr
+    assert (output/'signals/saved.json').read_bytes() == published.read_bytes()
+    for key in ('slow', 'fast'):
+        assert json.loads((output/f'signals/{key}.json').read_bytes())['candidate']['id'] == key
+    assert set(json.loads((output/hchain.SIGNAL_REUSE_FILE).read_bytes())) == {'signals/saved.json'}
 
 
 @pytest.mark.parametrize('stage', ['compile', 'audit'])

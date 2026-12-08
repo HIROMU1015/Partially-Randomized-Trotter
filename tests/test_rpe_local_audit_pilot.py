@@ -277,10 +277,12 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     active = [dict(state='RUNNING', dp_workers=2, launch_observed=True, recent_live_launch=True)]*3
     peaks = {r['class']:dict(peak_rss_bytes=300*Pilot.GIB, dp_workers=r['cpu']) for r in candidates}
     def offer(free, *, jobs=active, used=6, raw_slots=0, observed_free=None, samples=peaks,
-              accepting=True, demand=candidates, pending=None):
+              accepting=True, demand=candidates, pending=None, phased=False):
         report = dict(capacity=len(jobs), occupied=len(jobs), slots=raw_slots,
                       limits=dict(memory_slots=len(jobs)), storage=dict(accepting_new_jobs=accepting),
                       feedback=dict(live_headroom_ready=demand))
+        if phased:
+            report.update({Pilot.PHASED_Q3: True, 'readiness_headroom_limit': 1})
         previous = free if observed_free is None else observed_free
         report['permits'] = Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=20,
             observed_live_cpu_cores=used, machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
@@ -354,6 +356,14 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     during = offer(120, jobs=[starting]*2+[prepared], pending=pending_dry_check)
     assert during['pbs_live_headroom']['poll_reserved_launches'] == 0
     assert during['permits'] == ['prepared']
+    compile_offer = offer(120, jobs=[], demand=[candidates[1]], phased=True)
+    replacement = Pilot.LiveSelectionBudget.from_offer(compile_offer['pbs_live_headroom'])
+    assert replacement.fit(next_q3['class'], 8, phased=True) == 1
+    replacement.charge(1, phased=True)
+    assert replacement.admissions == replacement.launches == 0
+    assert replacement.fit(candidates[1]['class'], 2, phased=False) is None
+    pending_compile = dict(slots=compile_offer['slots'], resource_report=compile_offer)
+    assert offer(120, jobs=[], demand=[next_q3], pending=pending_compile, phased=True)['slots'] == 0
     assert full['pbs_live_headroom']['ready_q3_waiting_startup'] == 1
     short = dict(prepared, state='TRANSFERRED', terminal_success=True, terminal_samples=5,
                  max_wall_seconds=10, peak_rss_bytes=Pilot.GIB//8)
@@ -498,7 +508,7 @@ def test_measured_compile_fills_unused_startup_headroom_without_lending_slots(mo
         terminal_jobs = [sample]
         if signal_sample:
             terminal_jobs.append(dict(terminal, resource_class=signal, max_wall_seconds=1, terminal_samples=5))
-        report = dict(limits={}, storage=dict(accepting_new_jobs=accepting),
+        report = dict(limits={}, storage=dict(accepting_new_jobs=accepting), **{Pilot.PHASED_Q3: True},
                       feedback=dict(live_headroom_ready=jobs, declared_task_class_resources=declared))
         Pilot.unified_offer(profile, report, [starting]*3+terminal_jobs,
             dict(allocation_bounds_complete=True, allowed_cpu_count=20, observed_live_cpu_cores=used,
@@ -523,7 +533,18 @@ def test_measured_compile_fills_unused_startup_headroom_without_lending_slots(mo
     budget = Pilot.LiveSelectionBudget.from_offer(ready)
     assert budget.fit(cold, 2, False) is None
     assert budget.fit(signal, 2, False) is None
+    assert budget.fit('q3:other', 1, phased=True) is None
     assert budget.fit(light, 2, False) == 2
+    mixed = {Pilot.LIVE_SELECTION_BUDGET: dict(ready[Pilot.LIVE_SELECTION_BUDGET],
+        launches=1, admissions=8, cpu=16, preflight_replacements=1)}
+    budget = Pilot.LiveSelectionBudget.from_offer(mixed)
+    assert budget.fit('q3:other', 1, phased=True) == 1
+    budget.charge(1, phased=True)
+    assert budget.fit(cold, 2, False) is None
+    assert budget.fit(light, 2, False) == 2
+    budget = Pilot.LiveSelectionBudget.from_offer(mixed)
+    budget.charge(2, phased=False, kind=cold)
+    assert budget.fit('q3:other', 1, phased=True) is None
     pending = dict(slots=7, resource_report=dict(pbs_live_headroom=ready))
     assert offer(pending=pending)['poll_reserved_launches'] == 7
     assert offer(pending=pending)['jobs'] == []
@@ -541,13 +562,15 @@ def test_measured_compile_fills_live_cpu_slack_under_a_node_wide_growth_guard(mo
     ready = [dict(job=f'compile{i}', cpu=2, age=0, seconds=10, **{'class':light}) for i in range(50)]
     ready.append(dict(job='cold-q3', cpu=2, age=100, seconds=10, **{'class':cold}))
 
-    def offer(*, free=332.5, used=33, sample=completed, starting=(), storage=True, pending=None):
+    def offer(*, free=332.5, used=33, sample=completed, starting=(), storage=True, pending=None,
+              phased=False, extra_jobs=(), growth=2.5):
+        demand = [*ready[:-1], dict(ready[-1], **{Pilot.PHASED_Q3: True})] if phased else ready
         report = dict(limits={}, storage=dict(accepting_new_jobs=storage),
-                      feedback=dict(live_headroom_ready=ready))
-        Pilot.unified_offer(profile, report, [*starting, sample],
+                      feedback=dict(live_headroom_ready=demand))
+        report['permits'] = Pilot.unified_offer(profile, report, [*starting, sample, *extra_jobs],
             dict(allocation_bounds_complete=True, allowed_cpu_count=94, observed_live_cpu_cores=used,
                  machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=int(free*Pilot.GIB),
-                 clock=dict(monotonic=20)), deque([(19.5,int((free+2.5)*Pilot.GIB))]), {}, pending_poll=pending)
+                 clock=dict(monotonic=20)), deque([(19.5,int((free+growth)*Pilot.GIB))]), {}, pending_poll=pending)
         return report
 
     report = offer()
@@ -562,15 +585,68 @@ def test_measured_compile_fills_live_cpu_slack_under_a_node_wide_growth_guard(mo
     assert budget.fit(cold, 2, False) is None
     assert budget.fit(light, 2, False) == 2
 
+    cpu_sample = dict(completed, measured_compile_cpu_samples=5, measured_compile_cpu_total=5*1.311)
+    cpu_offer = offer(sample=cpu_sample)
+    cpu_budget = Pilot.LiveSelectionBudget.from_offer(cpu_offer['pbs_live_headroom'])
+    assert cpu_budget.fit(light, 2, False) == pytest.approx(1.25*1.311)
+    assert cpu_budget.fit(cold, 2, False) == 2
+    assert cpu_offer['slots'] == 37
+    assert offer(sample=dict(cpu_sample, measured_compile_cpu_samples=4))['slots'] == report['slots']
+    assert offer(sample=dict(cpu_sample, measured_compile_cpu_total=float('inf')))['slots'] == report['slots']
+    assert offer(sample=cpu_sample, free=66)['slots'] == 0
+
+    mixed = offer(phased=True)
+    mixed_budget = Pilot.LiveSelectionBudget.from_offer(mixed['pbs_live_headroom'])
+    assert mixed['slots'] == 31 and mixed_budget.compile_launches == 30
+    assert mixed_budget.preflights == 1
+    assert 'cold-q3' in mixed['pbs_live_headroom']['jobs']
+    assert offer(phased=True, used=93)['pbs_live_headroom']['jobs'] == ['cold-q3']
+
     current = dict(slots=report['slots'], resource_report=report)
     waiting = offer(pending=current)
     assert waiting['pbs_live_headroom']['poll_reserved_launches'] == 30
     assert waiting['slots'] == 0
+    prepared = dict(state='STARTING', attempt_id='prepared', resource_class=cold,
+                    **{Pilot.PHASED_Q3: 'ready'})
+    measured_q3 = dict(state='TRANSFERRED', resource_class=cold, terminal_success=True,
+                       terminal_samples=5, max_wall_seconds=90, peak_rss_bytes=Pilot.GIB//4)
+    during = offer(used=34, pending=current, starting=[prepared], extra_jobs=[measured_q3], growth=1)
+    assert during['permits'] == []  # the old offer is using the remaining CPU
+    during = offer(used=20, pending=current, starting=[prepared], extra_jobs=[measured_q3], growth=1)
+    assert during['pbs_live_headroom']['poll_reserved_launches'] == 30
+    assert during['pbs_live_headroom']['poll_startup_pacing_reservations'] < 30
+    assert during['permits'] == ['prepared']
+    unverified = offer(used=20, pending=current, starting=[prepared], extra_jobs=[measured_q3],
+                       sample=dict(completed, measured_compile_samples=4), growth=1)
+    assert unverified['permits'] == []
     assert offer(used=92)['slots'] == 1
     assert offer(sample=dict(completed, measured_compile_samples=4))['slots'] == 1
     assert offer(starting=[dict(state='STARTING', dp_workers=2)]*4)['slots'] == 0
     assert offer(free=66)['slots'] == 0
     assert offer(storage=False)['slots'] == 0
+
+
+def test_live_launch_window_refills_from_densely_observed_early_growth(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    jobs = [dict(state='RUNNING', launch_observed=True, recent_live_launch=True,
+                 startup_rss_growth_bytes=0)]*3
+    ready = [dict(job=str(i), cpu=1, age=0, seconds=10, **{'class':'q3:cold'}) for i in range(30)]
+
+    def offer(points):
+        report = dict(limits={}, feedback=dict(live_headroom_ready=ready))
+        Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True,
+            allowed_cpu_count=30, observed_live_cpu_cores=3, machine_mem_total_bytes=350*Pilot.GIB,
+            machine_mem_available_bytes=160*Pilot.GIB, clock=dict(monotonic=20)), deque(points), {})
+        return report
+
+    sparse = offer([(14,160*Pilot.GIB), (19,160*Pilot.GIB)])
+    dense = offer([(second,160*Pilot.GIB) for second in range(14,20)])
+    assert 0 < sparse['slots'] < dense['slots']
+    falling = offer([(second,(160+(20-second)*15)*Pilot.GIB) for second in range(14,20)])
+    assert falling['slots'] < dense['slots']
 
 
 def test_audit_stall_observation_requires_continuous_inactive_cpu_and_phase(tmp_path, monkeypatch):

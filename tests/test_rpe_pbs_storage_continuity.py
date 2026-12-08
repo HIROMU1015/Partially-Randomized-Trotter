@@ -373,6 +373,41 @@ def test_filesystem_only_admission_checks_headroom_without_a_tree_scan(tmp_path)
         parallel.assert_not_called()
 
 
+def test_independent_admission_performs_no_storage_checks(tmp_path):
+    from types import SimpleNamespace
+    from run_rpe_pbs_storage_worker import GatewayStorage
+
+    sample = tmp_path/'STORAGE_USAGE_GATEWAY.json'
+    scan = tmp_path/'STORAGE_SAMPLE_IN_PROGRESS.json'
+    policy = dict(limit_bytes=100*GIB, roots=[str(tmp_path)], sample_path=str(sample),
+                  reclaim_start_bytes=40*GIB, reclaim_target_bytes=35*GIB)
+    child_policy = dict(policy, parent_compute_sample=str(sample), admission_without_storage=True)
+    gateway = GatewayStorage(sample, max_age=30, local_clock=True, policy_fingerprint=storage.policy_identity,
+                             admission_without_storage=True)
+    with (patch.object(storage, '_used_bytes', side_effect=AssertionError('unexpected scan')),
+          patch.object(storage.shutil, 'disk_usage', side_effect=AssertionError('unexpected filesystem probe')),
+          patch.object(storage, 'allocation_storage_report', side_effect=AssertionError('unexpected receipt read'))):
+        assert gateway.admission_report(policy) is None
+        assert storage.report(child_policy) is None
+        assert storage.parent_compute_storage_report(child_policy) is None
+        assert not sample.exists()
+
+    scan.write_text('{"in_progress":true}')
+    with (patch.object(storage, '_used_bytes', return_value=110*GIB) as du,
+          patch.object(storage.shutil, 'disk_usage', return_value=SimpleNamespace(free=200*GIB)) as disk):
+        measured = storage.report(policy, refresh=True, proactive=True, measurement_only=True)
+        assert measured['reason'] == 'STORAGE_LIMIT_REACHED'
+        assert storage.duplicate_reclaim_target(measured) == 75*GIB
+        saved = sample.read_bytes()
+        disk.side_effect = AssertionError('unexpected filesystem probe')
+        assert gateway.report(policy) == measured
+        assert storage.report(child_policy, measurement_only=True) == measured
+        assert gateway.admission_report(policy) is None
+        assert storage.report(child_policy) is None
+        assert sample.read_bytes() == saved
+        assert du.call_count == 1
+
+
 def test_parallel_storage_matches_joint_du_across_batches(tmp_path):
     active, history = tmp_path/'active', tmp_path/'history'
     work = active/'independent-search/parts/package/worker'

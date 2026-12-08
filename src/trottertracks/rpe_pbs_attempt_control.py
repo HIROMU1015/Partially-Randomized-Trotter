@@ -539,6 +539,15 @@ def exit_evidence(attempt, assignment, profile, session_ended):
             and terminal.get('job_state') in ('F','X')):
         return dict(owner, session_ended=True, operator_stop=((attempt/INTERRUPTED).is_file() or stop_requested(attempt, owner)),
                     scheduler_allocation_end=terminal)
+    return keeper_session_exit_evidence(attempt, owner)
+
+
+def keeper_session_exit_evidence(attempt, owner):
+    """Observe the keeper's terminal receipt while holding the attempt lock."""
+    prior = Path(owner['allocation_dir'])
+    if prior.name != owner['token']:
+        return None
+    allocation = read(prior/'ALLOCATION.json') or {}
     session = read(prior/'SESSION_START.json') or {}
     ended = read(prior/'SESSION_END.json') or {}
     if (allocation.get('job_id') != owner['pbs_job_id']
