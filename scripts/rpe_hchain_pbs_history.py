@@ -33,7 +33,8 @@ def read(path):
 # Keyed by the exact current validator so later rule changes cannot inherit
 # the exception. Old signatures cannot match files whose archive was replaced.
 COMPATIBLE_TRANSFER_VALIDATORS = {
-    '2c155f7335db4fd14460d6beaa40198879f32ed6f1cf6a2befbe9b9eddc45018': (
+    '088ee355aca32a7122848639308b86ab09d00db7aeefb35795f671aeb856b294': (
+        '2c155f7335db4fd14460d6beaa40198879f32ed6f1cf6a2befbe9b9eddc45018',
         '100ea34b3069927f320ff6bf831c694b7c246d720be6a31b4b033572ae58d788',),
 }
 
@@ -47,7 +48,9 @@ class TransferValidationCache:
     """
     def __init__(self, path):
         from trottertracks import rpe_q3_coordinator as coordinator
-        from trottertracks.rpe_q3_retention import RetainedProof, retained_proofs, _blob_path, _proof_paths
+        from trottertracks.rpe_q3_retention import (
+            RetainedProof, retained_proofs, _blob_path, _proof_paths, _legacy_gzip_header,
+        )
         from trottertracks.rpe_saved_layout import DIAGNOSTICS
         self.path = Path(path)
         self.entries = {}
@@ -73,7 +76,8 @@ class TransferValidationCache:
                 (coordinator.verified_staged_result, coordinator.staged_result_digest,
                  coordinator._local_result_identity, coordinator._same_artifact,
                  type(self)._signature, type(self)._verify, type(self).verify,
-                 type(self).__init__, retained_proofs, _blob_path, _proof_paths, RetainedProof.open)] + [sorted(DIAGNOSTICS)])
+                 type(self).__init__, retained_proofs, _blob_path, _proof_paths,
+                 _legacy_gzip_header, RetainedProof.open)] + [sorted(DIAGNOSTICS)])
             # Bind the freshness cutoff to the file we actually decoded.
             # Atomic replacement by another process cannot pair old entries
             # with the new file's timestamp.

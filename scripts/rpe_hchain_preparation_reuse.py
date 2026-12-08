@@ -126,7 +126,7 @@ def _completion(prior,row):
 
 
 @contextmanager
-def read_ended_pbs_queue(queue, *, bulk=False):
+def read_ended_pbs_queue(queue, *, bulk=False, require_local_snapshot=False):
     """Read a queue whose writers have already been reconciled and ended."""
     queue = queue.resolve()
     files = (queue, queue.with_name(queue.name+'-wal'), queue.with_name(queue.name+'-journal'))
@@ -182,6 +182,8 @@ def read_ended_pbs_queue(queue, *, bulk=False):
                 else:
                     stack.enter_context(snapshot.pop_all())
         if scratch is None:
+            if has_journal and require_local_snapshot:
+                raise ValueError('No compute-local snapshot for ended queue with pending journal')
             suffix = '?mode=ro' if has_journal else '?mode=ro&immutable=1'
             db = sqlite3.connect(queue.as_uri()+suffix, uri=True)
         stack.enter_context(closing(db))

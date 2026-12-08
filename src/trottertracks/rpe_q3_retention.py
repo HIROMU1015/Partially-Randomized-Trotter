@@ -1,7 +1,7 @@
 """Lossless storage for PBS Q3 proofs."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gzip
 import hashlib
 import json
@@ -23,6 +23,8 @@ ARCHIVE = 'q3-proof-archive'
 SINGLE = 'RPE_Q3_PROOF_GZIP_V1'
 MULTIPLE = 'RPE_Q3_PROOF_GZIP_V2'
 ZSTD = 'RPE_Q3_PROOF_ZSTD_V1'
+ZSTD_LEGACY_GZIP = 'RPE_Q3_PROOF_ZSTD_LEGACY_GZIP_V1'
+ZSTD_ENCODINGS = (ZSTD, ZSTD_LEGACY_GZIP)
 GZIP_RESULTS = frozenset(name + '.gz' for name in RESULTS)
 
 
@@ -36,11 +38,12 @@ class RetainedProof:
     mode: int
     paths: tuple
     encoding: str = SINGLE
+    gzip_header: bytes | None = None
 
     @contextmanager
     def open(self):
         """Report truncated or invalid compressed data as a proof read error."""
-        if self.encoding == ZSTD:
+        if self.encoding in ZSTD_ENCODINGS:
             with tempfile.SpooledTemporaryFile(max_size=8 * 1024**2) as original:
                 with tempfile.TemporaryFile() as decoded:
                     try:
@@ -54,7 +57,11 @@ class RetainedProof:
                     with gzip.GzipFile(fileobj=original, filename='', mode='wb',
                                        mtime=0, compresslevel=3) as packed:
                         shutil.copyfileobj(decoded, packed, length=1024**2)
-                        packed.flush()
+                        if self.encoding == ZSTD:
+                            packed.flush()
+                    if self.gzip_header is not None:
+                        original.seek(0)
+                        original.write(self.gzip_header)
                 original.seek(0)
                 yield original
             return
@@ -99,6 +106,12 @@ def _blob_path(marker, name):
     return marker.with_suffix('.gz' if basename in RESULTS else '.' + basename + '.gz')
 
 
+def _legacy_gzip_header(header):
+    # The fixed PF writers used a single member, with no optional header
+    # fields. Only the standard ten bytes can be restored this way.
+    return len(header) == 10 and header[:4] == b'\x1f\x8b\x08\x00'
+
+
 def retained_proofs(stage, job):
     """Return retained members by their original transfer-relative names."""
     stage, job = Path(stage), Path(job)
@@ -113,7 +126,8 @@ def retained_proofs(stage, job):
     if not isinstance(data, dict) or data.get('method') != job.parent.name:
         raise ValueError('Invalid retained Q3 proof record')
     schema = data.get('schema')
-    entries = [data] if schema in (SINGLE, ZSTD) else data.get('files') if schema == MULTIPLE else None
+    zstd = schema in ZSTD_ENCODINGS
+    entries = [data] if schema == SINGLE or zstd else data.get('files') if schema == MULTIPLE else None
     if not isinstance(entries, list) or not entries:
         raise ValueError('Invalid retained Q3 proof record')
     proofs = {}
@@ -126,15 +140,23 @@ def retained_proofs(stage, job):
                 or type(entry.get('mode')) is not int or not 0 <= entry['mode'] <= 0o7777):
             raise ValueError('Invalid retained Q3 proof member')
         name = entry['name']
-        paths = _proof_paths(stage, job, layout, name, zstd=schema == ZSTD)
-        blob = marker.with_suffix('.zst') if schema == ZSTD else _blob_path(marker, name)
+        paths = _proof_paths(stage, job, layout, name, zstd=zstd)
+        blob = marker.with_suffix('.zst') if zstd else _blob_path(marker, name)
+        header = None
+        if schema == ZSTD_LEGACY_GZIP:
+            encoded = entry.get('gzip_header')
+            if not isinstance(encoded, str) or not re.fullmatch(r'[a-f0-9]{20}', encoded):
+                raise ValueError('Invalid retained legacy gzip header')
+            header = bytes.fromhex(encoded)
+            if not _legacy_gzip_header(header):
+                raise ValueError('Invalid retained legacy gzip header')
         parents.add(Path(name).parent)
         if blob in blobs or len(parents) != 1 or (schema == SINGLE and Path(name).name not in LEGACY_RESULTS):
             raise ValueError('Unexpected members in retained Q3 proof record')
         _regular(blob)
         blobs.add(blob)
         proofs[name] = RetainedProof(marker, blob, name, entry['size'], entry['sha256'], entry['mode'], paths,
-                                     encoding=ZSTD if schema == ZSTD else SINGLE)
+                                     encoding=schema if zstd else SINGLE, gzip_header=header)
     return proofs
 
 
@@ -250,7 +272,7 @@ def archive_accepted_proof(stage, job, completion):
         raise ValueError('Unexpected accepted Q3 stage')
     _, jid, _, marker = layout
     proofs = retained_proofs(stage, job)
-    if any(proof.encoding == ZSTD for proof in proofs.values()):
+    if any(proof.encoding in ZSTD_ENCODINGS for proof in proofs.values()):
         return 0  # The optional colder tier has its own publication path.
     main = {Path(name) for name in proofs if Path(name).name in RESULTS}
     main.update(path.relative_to(stage) for base in (stage, stage/jid) for name in RESULTS
@@ -313,7 +335,7 @@ def prepare_zstd_proof(stage, job, completion, temporary):
     old = retained_proofs(stage, job)
     if old:
         proof = next(iter(old.values()))
-        if proof.encoding != ZSTD or not any(p.exists() or p.is_symlink() for p in proof.paths):
+        if proof.encoding not in ZSTD_ENCODINGS or not any(p.exists() or p.is_symlink() for p in proof.paths):
             return None
         if not verified_staged_result(stage, job, completion, use_archive=True):
             raise ValueError('Archived Q3 proof does not match the accepted transfer')
@@ -337,6 +359,8 @@ def prepare_zstd_proof(stage, job, completion, temporary):
     if info.st_blocks <= 8:
         return None  # No room to save even a filesystem block plus a marker.
 
+    with source.open('rb') as original:
+        header = original.read(10)
     with tempfile.TemporaryFile(dir=temporary.parent) as decoded:
         try:
             with gzip.open(source, 'rb') as original:
@@ -351,16 +375,23 @@ def prepare_zstd_proof(stage, job, completion, temporary):
         return None
     proof = RetainedProof(marker, temporary, name, info.st_size,
                          _digest(lambda: source.open('rb')), stat.S_IMODE(info.st_mode), paths, ZSTD)
-    try:
-        valid = verified_staged_result(stage, job, completion, use_archive=True, provisional={name: proof})
-    except ValueError as error:
-        if str(error) != 'Local result content differs: '+name:
-            raise
-        # Another gzip encoder or zlib release may emit different bytes.
-        return None
-    if not valid or _identity(_regular(source)) != source_identity:
-        raise ValueError('Zstandard Q3 proof does not match the accepted transfer')
-    return proof, source_identity
+    # Try the existing streaming recipe first, then the fixed older PF
+    # recipe. Only the exact original transfer bytes authorize retirement.
+    candidates = [proof]
+    if _legacy_gzip_header(header):
+        candidates.append(replace(proof, encoding=ZSTD_LEGACY_GZIP, gzip_header=header))
+    for proof in candidates:
+        try:
+            valid = verified_staged_result(stage, job, completion, use_archive=True, provisional={name: proof})
+        except ValueError as error:
+            if str(error) != 'Local result content differs: '+name:
+                raise
+            continue
+        if not valid or _identity(_regular(source)) != source_identity:
+            raise ValueError('Zstandard Q3 proof does not match the accepted transfer')
+        return proof, source_identity
+    # An unsupported encoder must retain the original.
+    return None
 
 
 def publish_zstd_proof(prepared, method):
@@ -403,8 +434,11 @@ def publish_zstd_proof(prepared, method):
     # Make new directory entries durable before any original link can retire.
     _sync_directory(marker.parent.parent)
     _sync_directory(marker.parent.parent.parent)
-    atomic_json(marker, dict(schema=ZSTD, method=method, name=proof.name, size=proof.raw_size,
-                             sha256=proof.sha256, mode=proof.mode, zlib_version=zlib.ZLIB_RUNTIME_VERSION))
+    metadata = dict(schema=proof.encoding, method=method, name=proof.name, size=proof.raw_size,
+                    sha256=proof.sha256, mode=proof.mode, zlib_version=zlib.ZLIB_RUNTIME_VERSION)
+    if proof.gzip_header is not None:
+        metadata['gzip_header'] = proof.gzip_header.hex()
+    atomic_json(marker, metadata)
     return _retire_raw(proof, source_identity)
 
 
@@ -446,7 +480,7 @@ def restore_proof(proof):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    if proof.encoding == ZSTD:
+    if proof.encoding in ZSTD_ENCODINGS:
         # Older transfer readers reject an unknown marker even when the
         # ordinary paths are present. Remove it only after durable restoration.
         layout = proof.marker.parents[2]

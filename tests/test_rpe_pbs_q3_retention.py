@@ -304,7 +304,7 @@ def test_zstd_archive_keeps_original_on_encoder_or_input_change(ended_gzip_proof
     part, storage_lock, stage, job, source, completion = ended_gzip_proof
     original = source.read_bytes()
     source.chmod(0o640)
-    source.write_bytes(gzip.compress(gzip.decompress(original), compresslevel=3, mtime=0))
+    source.write_bytes(gzip.compress(gzip.decompress(original), compresslevel=1, mtime=0))
     assert source.read_bytes() != original
     with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
         different = staged_result_digest({path.name: path for path in stage.iterdir()})
@@ -324,6 +324,37 @@ def test_zstd_archive_keeps_original_on_encoder_or_input_change(ended_gzip_proof
     monkeypatch.setattr(rpe_q3_retention, 'prepare_zstd_proof', change_after_verification)
     assert compact(part, storage_lock, zstd=True)['failures'] == 1
     assert source.read_bytes() == original and not retained_proofs(stage, job)
+
+
+def test_zstd_archive_restores_legacy_pf_gzip_from_uncheckpointed_queue(ended_gzip_proof):
+    part, storage_lock, stage, job, source, _ = ended_gzip_proof
+    paths = (source, job/source.name, part/'worker'/job.name/stage.name/source.name)
+    relative = Path(job.name)/'RESULT.json.gz'
+    legacy = gzip.compress(gzip.decompress(source.read_bytes()), compresslevel=3, mtime=0)
+    source.chmod(0o640)
+    source.write_bytes(legacy)
+    for base, path in zip((stage, job, paths[2].parent), paths):
+        (base/relative).parent.mkdir()
+        path.rename(base/relative)
+    completion = staged_result_digest({path.relative_to(stage).as_posix(): path
+                                       for path in stage.rglob('*') if path.is_file()})
+    queue = part/'distributed/QUEUE.sqlite3'
+    from contextlib import closing
+    with closing(sqlite3.connect(queue)) as db:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('UPDATE jobs SET completion_sha256=?', (completion,))
+        db.commit()
+        journal = queue.with_name(queue.name+'-wal')
+        original = queue.read_bytes(), journal.read_bytes()
+        assert original[1]
+        assert compact(part, storage_lock, zstd=True)['archived'] == 1
+        proof = retained_proofs(stage, job)[relative.as_posix()]
+        assert proof.encoding == rpe_q3_retention.ZSTD_LEGACY_GZIP
+        assert proof.gzip_header == legacy[:10]
+        assert verified_staged_result(stage, job, completion)
+        assert compact(part, storage_lock, restore=True)['restored_paths'] == 3
+        assert all(path.read_bytes() == legacy for path in proof.paths)
+        assert (queue.read_bytes(), journal.read_bytes()) == original
 
 
 def test_zstd_archive_finishes_partial_retirement(ended_gzip_proof, monkeypatch):

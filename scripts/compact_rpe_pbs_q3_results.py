@@ -3,13 +3,12 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -32,18 +31,23 @@ def identity(path):
 
 
 def settled_queue_identity(queue):
-    current = identity(queue)
-    for suffix in ('-wal', '-journal'):
-        journal = queue.with_name(queue.name+suffix)
-        if journal.is_symlink() or (journal.exists() and journal.stat().st_size):
-            raise ValueError('Uncheckpointed ended Q3 queue')
-    return current
+    """Bind the committed snapshot without checkpointing the original ledger."""
+    def optional_identity(path):
+        try:
+            return identity(path)
+        except FileNotFoundError:
+            return None
+
+    return (identity(queue), *(optional_identity(queue.with_name(queue.name+suffix))
+                              for suffix in ('-wal', '-journal')))
 
 
 def accepted(part):
+    from rpe_hchain_preparation_reuse import read_ended_pbs_queue
+
     queue = part/'distributed/QUEUE.sqlite3'
     before = settled_queue_identity(queue)
-    with closing(sqlite3.connect(queue.as_uri()+'?mode=ro&immutable=1', uri=True)) as connection:
+    with read_ended_pbs_queue(queue, require_local_snapshot=True) as connection:
         rows = connection.execute("""SELECT method,job_id,attempt_id,completion_sha256,request_sha256
              FROM jobs WHERE state='ACCEPTED' AND method NOT LIKE 'PREPARATION:%'
              ORDER BY job_id""").fetchall()
@@ -72,7 +76,7 @@ def archive_bytes(proofs):
 
 
 def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
-        job_id=None, after_job_id=None):
+        job_id=None, after_job_id=None, selected_jobs=None, before_batch=None):
     if zstd and restore:
         raise ValueError('Select either Zstandard compaction or restoration')
     require_ended(part)
@@ -142,12 +146,16 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         rows = [row for row in rows if row[1] == job_id]
     if after_job_id is not None:
         rows = [row for row in rows if row[1] > after_job_id]
+    if selected_jobs is not None:
+        rows = [row for row in rows if row[1] in selected_jobs]
     totals = dict(archived=0, reclaimed_bytes=0, retained_bytes=0, restored_paths=0, failures=0)
     if limit is not None:
         rows = rows[:limit]
     batch_size = 8 if zstd else 32
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for offset in range(0, len(rows), batch_size):
+            if before_batch is not None:
+                before_batch()
             selection = rows[offset:offset+batch_size]
             with ExitStack() as scratch:
                 if zstd:
