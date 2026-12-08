@@ -696,15 +696,22 @@ def supervise(attempt):
         PBSAttempt.register(profile, attempt, assignment, exclusive)
         owner = PBSAttempt.local_supervisor(attempt)
         phased = profile.get(AuditPilot.PHASED_Q3) is True
+        independent = owner is not None and PBSAttempt.independent_worker_part(attempt.parent.parent) is not None
+        preparation = Preparation.is_preparation(assignment)
+        local_preparation = independent and preparation
         if phased:
             PBSAttempt.before_phased_q3_launch(attempt, owner, exclusive)
         runtime_cache = None
-        if Preparation.is_preparation(assignment):
+        if preparation and not local_preparation:
             import inspect
             if 'runtime_cache' in inspect.signature(Preparation.current_preparation_fingerprint).parameters:
                 from .rpe_plan_readiness import RuntimeProbeBatch
                 runtime_cache = RuntimeProbeBatch()
-        resolved = validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
+        options = {'runtime_cache': runtime_cache} if runtime_cache is not None else {}
+        # The local preparation adapter dry-check validates the claimed
+        # assignment and its workspace in the interruptible child process.
+        resolved = (assignment['request'] if local_preparation
+                    else validate_assignment(profile, assignment, **options))
         exclusive(attempt / 'RESOLVED_REQUEST.json', resolved)
         dry = attempt / '_dry_check'; dry.mkdir()
         if _run_adapter(profile, attempt, 'dry-check', dry) != 0:
@@ -725,8 +732,10 @@ def supervise(attempt):
 
         if phased:
             wait_for_q3_execute(attempt, owner, check_horizon)
-        # Recheck the supplied fixed bytes immediately before the scientific launch.
-        validate_assignment(profile, assignment, **({'runtime_cache':runtime_cache} if runtime_cache is not None else {}))
+        # Only revalidate here if launch can wait after verification, or the
+        # route still relies on the legacy supervisor's two checks.
+        if phased or not independent or not (preparation or resolved['route']['kind'] == 'hchain_scoped_q3'):
+            validate_assignment(profile, assignment, **options)
         if phased:
             check_horizon()
             PBSAttempt.before_phased_q3_launch(attempt, owner, exclusive)

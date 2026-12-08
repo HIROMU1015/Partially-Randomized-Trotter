@@ -217,7 +217,7 @@ def test_unlimited_signal_route_publication_starts_before_later_candidates(tmp_p
     spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
     assert runner.install_signal_ready(None, dict(cases=cases), tmp_path, rows, routes, expected, spec, (), final=False,
                 publish=lambda candidates, *_: actions.append(('publish', tuple(candidates)))) == {method}
-    batches = [(0, 8), (8, 24), (24, 56), (56, 88), (88, 92)]
+    batches = [(0, 1), (1, 3), (3, 7), (7, 15), (15, 31), (31, 63), (63, 92)]
     assert actions == [action for start, end in batches for action in [
         *(('verify', str(i)) for i in range(start, end)), ('publish', tuple(str(i) for i in range(start, end)))]]
     assert all(row['ready'] for row in rows.values())
@@ -253,10 +253,40 @@ def test_signal_publication_clears_the_smallest_horizon_across_methods(tmp_path,
                                        final=False, publish=publish) == set(methods)
     lower, upper = ([f'{method}-{M}' for method in methods] for M in (0, 1))
     if budget == 'UNLIMITED':
-        assert published == [(lower, lower), (upper, lower + upper)]
+        assert published == [(lower[:1], lower[:1]), (lower[1:], lower),
+                             (upper[:1], lower + upper[:1]), (upper[1:], lower + upper)]
     else:
         assert verified == [case['id'] for case in cases]
         assert published == []
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_pbs_price_readiness_uses_priority_as_order_without_excluding_ready_cases(tmp_path, monkeypatch, fallback):
+    from types import SimpleNamespace
+    import run_rpe_hchain_round as runner
+
+    method = 'FULL_PF'
+    cases = [dict(id=cid, method=method) for cid in ('later', 'first', 'waiting')]
+    plan = dict(cases=cases, exploration_priority=dict(first=0, waiting=0, later=1))
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    rows = {c['id']: dict(ready=False, M=0) for c in cases}
+    routes, expected = {method: []}, {}
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+
+    def batch(probe, run, methods, installed, require_all):
+        assert 'exploration_priority' not in probe
+        assert not require_all
+        if fallback and len(probe['cases']) > 1:
+            raise OSError('fixture: try each candidate separately')
+        return dict(probe, cases=[c for c in probe['cases'] if c['id'] != 'waiting'])
+
+    provider = SimpleNamespace(ready_batch=batch, price_models=lambda *args, **kwargs: ({}, {}),
+                               select_cases=lambda plan, cases: dict(plan, cases=cases))
+    monkeypatch.setattr(runner, 'prepared_case', lambda _, run, bound, case, models, **kwargs:
+                        ([dict(unit_price_RZ='1')], dict(signal_packet='signal'), case['id']))
+    assert runner.install_ready(provider, plan, tmp_path, rows, routes, expected, spec, final=False) == {method}
+    assert routes[method] == ['first', 'later']
+    assert not rows['waiting']['ready']
 
 
 def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):

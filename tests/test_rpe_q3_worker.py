@@ -72,6 +72,45 @@ def finish(worker, timeout=8):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_local_preparation_checks_claim_once_before_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for reject in (False, True):
+                with self.subTest(reject=reject):
+                    profile, assignment = fixture(tmp)
+                    assignment['request']['route']['kind'] = 'preparation'
+                    assignment['request']['preparation'] = dict(stage='signal')
+                    assignment['request_sha256'] = W.digest(assignment['request'])
+                    attempt = Path(tmp)/('rejected' if reject else 'accepted')/'attempt'
+                    attempt.mkdir(parents=True)
+                    W.atomic(attempt/'ASSIGNMENT.json', assignment)
+                    W.atomic(attempt/'WORKER_PROFILE.json', profile)
+                    W.save_state(attempt, 'STARTING')
+                    modes = []
+
+                    def adapter(profile, attempt, mode, output):
+                        modes.append(mode)
+                        if mode == 'dry-check':
+                            self.assertEqual(W.read(attempt/'RESOLVED_REQUEST.json'), assignment['request'])
+                            if reject:
+                                return 2
+                            W.atomic(output/'DRY_CHECK.json', dict(status='DRY_CHECK_PASS'))
+                        else:
+                            self.assertTrue((attempt/'SCIENTIFIC_STARTING.json').exists())
+                            W.atomic(attempt/'PROCESS_RETURN.json', {})
+                        return 0
+
+                    with (patch.object(W.PBSAttempt, 'register'), patch.object(W.PBSAttempt, 'before_launch'),
+                          patch.object(W.PBSAttempt, 'local_supervisor', return_value={'owner': 1}),
+                          patch.object(W.PBSAttempt, 'independent_worker_part', return_value=Path(tmp)),
+                          patch.object(W, 'validate_assignment', side_effect=AssertionError('repeated check')),
+                          patch.object(W, '_run_adapter', side_effect=adapter),
+                          patch.object(W, 'validate_completed', return_value=dict(status='PREPARATION_COMPLETE')),
+                          patch.object(W, 'event')):
+                        self.assertEqual(W.supervise(attempt), 2 if reject else 0)
+                    self.assertEqual(modes, ['dry-check'] if reject else ['dry-check', 'execute'])
+                    if reject:
+                        self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
+
     def test_shared_q3_route_restores_the_same_fixed_request_and_owner(self):
         from trottertracks.rpe_preparation_artifacts import ArtifactCache, reference_q3_assignment_route
 

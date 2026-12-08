@@ -790,8 +790,9 @@ def current_preparation_fingerprint(assignment, base_profile, *, check_workspace
     return facts
 
 
-def dry_check(request, profile, source_manifest=None):
-    assignment=dict(request=request,request_sha256=digest(request),job_id=request['request_id'],source_manifest=source_manifest or request['preparation']['source'])
+def dry_check(request, profile, source_manifest=None, *, assignment=None):
+    if assignment is None:
+        assignment=dict(request=request,request_sha256=digest(request),job_id=request['request_id'],source_manifest=source_manifest or request['preparation']['source'])
     fingerprint=current_preparation_fingerprint(assignment,profile,check_workspace=True)
     return dict(status='DRY_CHECK_PASS',mode='dry-check',request_id=request['request_id'],route='preparation',stage=request['preparation']['stage'],fingerprint=fingerprint,scientific_calls=0)
 

@@ -249,7 +249,7 @@ class PreparationQueue(Base.ControllerFailures):
                     assert release.wait(5)
                     return resume(*args, **kwargs)
 
-                def check(_host, fingerprints, errors):
+                def check(_host, fingerprints, errors, *, native=False):
                     return reports if fingerprints.get(job) == facts else {}
 
                 offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=3,

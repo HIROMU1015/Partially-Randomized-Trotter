@@ -991,7 +991,7 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     def verify(ready, *, require_all=False):
         batch = []
         stream = publish is not None and not require_all
-        stream_chunk = 8
+        stream_chunk = 1
         for case in ready:
             try:
                 entry, route = prepared_signals(provider, run, plan, case, interpreter=sys.executable,
@@ -1069,9 +1069,16 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         plan = provider.select_cases(plan, [case for case in plan['cases'] if case['id'] in price_cases])
         finite = []  # Signal admission, above, already owns finite-method ordering.
     remaining=[case for case in plan['cases'] if case['id'] not in installed]
+    priority = plan.get('exploration_priority')
+    ordered_backfill = bool(priority and all(caps[method] == 'UNLIMITED' for method in methods)
+                            and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1')
+    # Fixed providers can use the priority table as an eligibility filter.
+    # Independent PBS can fill spare slots from any ready priority tier.
+    probe_plan = ({key: value for key, value in plan.items() if key != 'exploration_priority'}
+                  if ordered_backfill else plan)
     try:
         ready = (provider.select_cases(plan,remaining) if final else
-                 provider.ready_batch(plan, run, methods, installed, require_all=finite))
+                 provider.ready_batch(probe_plan, run, methods, installed, require_all=finite))
     except (OSError,subprocess.CalledProcessError):
         # Preserve a finite method's all-ready contract. Independent unlimited
         # candidate metadata may be recovered separately after a local IO
@@ -1083,14 +1090,13 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
             for batch in batches:
                 if not batch:continue
                 try:
-                    subset=provider.select_cases(plan,batch)
+                    subset=provider.select_cases(probe_plan,batch)
                     observed=subset if final else provider.ready_batch(subset,run,[method],installed,
                                                                        require_all=[method] if method in finite else [])
                     recovered.extend(observed['cases'])
                 except (OSError,subprocess.CalledProcessError) as error:
                     for case in batch:rows[case['id']]['preparation_hold']=str(error)
-        priority=plan.get('exploration_priority')
-        if recovered and not final and not finite and priority:
+        if recovered and not final and not finite and priority and not ordered_backfill:
             tier=min(priority[case['id']] for case in recovered)
             recovered=[case for case in recovered if priority[case['id']]==tier]
         ready=provider.select_cases(plan,recovered)
@@ -1127,7 +1133,10 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         shared_models=models_for(ready)
     except (OSError,subprocess.CalledProcessError):
         shared_models=None
-    for case in ready["cases"]:
+    ready_cases = ready['cases']
+    if ordered_backfill:
+        ready_cases = sorted(ready_cases, key=lambda case: priority[case['id']])
+    for case in ready_cases:
         cid, method = case["id"], case["method"]
         try:
             models=shared_models if shared_models is not None else models_for(provider.select_cases(ready,[case]))
@@ -2189,6 +2198,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
 
             while not executor._user_stop_requested():
                 signal_order_dirty = False
+                signals_arrived = False
                 if rewatch_preparations(executor.store, withheld, pending):
                     signal_order_dirty = bool(input_waits)
                 now = time.monotonic()
@@ -2210,6 +2220,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         for name in published:
                             signal_published.setdefault(Path(name).stem, completed_at)
                         executor.log(event='HCHAIN_LIVE_SIGNALS_PUBLISHED', signals=len(published))
+                        signals_arrived = True
                         refresh = priority_dirty = True
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
                     try:
@@ -2412,7 +2423,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if len(dynamic_ranks) != prior_ranks:
                         publish_preparation_priorities()
                 if (future is not None and live_source is not None and refresh
-                        and (not pending or time.monotonic()-last_ready_install>=1)):
+                        and (signals_arrived or not pending or time.monotonic()-last_ready_install>=1)):
                     last_ready_install=time.monotonic()
                     install_live_ready()
                 elif future is not None and live_source is not None and live_source.retry_due():

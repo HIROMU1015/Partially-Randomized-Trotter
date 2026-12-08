@@ -88,12 +88,17 @@ def main():
         module = importlib.import_module('trottertracks.rpe_q3_worker')
         if Path(module.__file__).resolve() != root / 'src/trottertracks/rpe_q3_worker.py':
             raise ValueError('Worker validation module is outside fixed SOURCE')
-        request = module.validate_assignment(profile, assignment)
-        if request['route'].get('input_storage') == 'HCHAIN_Q3_CAS_V1':
-            # Older fixed workers validate the assignment but do not resolve
-            # transport references. Bind the cache only after that validation.
+        cas = assignment['request']['route'].get('input_storage') == 'HCHAIN_Q3_CAS_V1'
+        if cas:
+            # The execution worker resolves CAS using the active transport.
+            # A frozen validator can predate two-input, price-independent Q3.
             artifacts = Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_preparation_artifacts.py'
-            request = runpy.run_path(str(artifacts))['resolve_hchain_q3'](request, profile)
+            resolve_cas = runpy.run_path(str(artifacts))['resolve_hchain_q3']
+            if hasattr(module, 'resolve_hchain_q3'):
+                module.resolve_hchain_q3 = resolve_cas
+        request = module.validate_assignment(profile, assignment)
+        if cas and 'hchain_input_cache' not in request:
+            request = resolve_cas(request, profile)
         resolved = output / 'RESOLVED_REQUEST.json'
         resolved.write_text(json.dumps(request, indent=2, ensure_ascii=False) + '\n')
         result.update(route=request['route'], execution_profile=request.get('execution_profile'),

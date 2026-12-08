@@ -738,6 +738,8 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
             decision['host_decisions'][host] = dict(status='PASS', reasons=[])
             if result.get('evaluator'):
                 decision['host_decisions'][host]['evaluator'] = result['evaluator']
+            if remember := getattr(executor, '_remember_local_q3_check', None):
+                remember(host, job_id, fingerprint)
             if publish is not None and (dispatch is None or len(participants) > 1):
                 save(complete=False)
                 publish(snapshot())

@@ -5725,9 +5725,15 @@ class DistributedExecutor(ConcurrentExecutor):
                 if (host in record.get('failures', {}) and
                         checked_at - record.get('failure_epochs', {}).get(host, 0) < 60):
                     continue
-                # The worker sends only nonexpired exact proofs. A queued
-                # request with the same accepted report doesn't consume the
-                # next preparation metadata window again.
+                # The native publisher can still be committing a checked
+                # request. Free the next probe slot for unchecked work.
+                fingerprint = (fingerprints or {}).get(job_id)
+                if (state is None and self._native_readiness_enabled(host) and isinstance(fingerprint, dict)
+                        and fingerprint.get('schema') == 'RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'
+                        and fingerprint.get('request_sha256') == request_sha):
+                    continue
+                # A queued request with the same accepted report doesn't
+                # consume the next preparation metadata window again.
                 if (state == 'QUEUED' and fingerprints and job_id in fingerprints
                         and host in (record.get('decision') or {}).get('eligible_host_ids', ())
                         and record.get('reports', {}).get(host) == fingerprints[job_id]
@@ -5762,7 +5768,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.preparation_probe_offsets[host] = (start + examined) % len(ids)
         return challenges
 
-    def _check_pending_preparation_reports(self, host, fingerprints, errors):
+    def _check_pending_preparation_reports(self, host, fingerprints, errors, *, native=False):
         from .rpe_q3_coordinator import digest
         from .rpe_preparation_worker import validate_preparation_fingerprint
         if host not in (self.distributed.get('preparation_profiles') or {}):
@@ -5775,8 +5781,14 @@ class DistributedExecutor(ConcurrentExecutor):
             try:
                 if job_id in errors:
                     raise ValueError(errors[job_id])
-                assignment = self._pending_preparation_assignment(record, host)
                 fingerprint = fingerprints[job_id]
+                if (native and host not in record.get('failures', {})
+                        and fingerprint == record['reports'].get(host)):
+                    stage = record['request']['preparation']['stage']
+                    task = self.state.tasks.get(self.run_dir/'jobs'/('PREPARATION:'+stage)/job_id)
+                    if task is not None and task.status == 'QUEUED':
+                        continue  # This exact check already published the queued task.
+                assignment = self._pending_preparation_assignment(record, host)
                 selected = validate_preparation_fingerprint(
                     assignment, self._configured_preparation_profile(host), fingerprint)
                 reports[job_id] = (record, (fingerprint, selected, digest(fingerprint)), None)
@@ -5823,7 +5835,7 @@ class DistributedExecutor(ConcurrentExecutor):
                                 and record['decision']['request_sha256'] == proof['request_sha256']}
                 errors = {job: error for job, (seen, error) in pending_errors.items()
                           if started-NATIVE_READINESS_SECONDS < seen and job not in facts}
-                reports = self._check_pending_preparation_reports(host, fingerprints, errors)
+                reports = self._check_pending_preparation_reports(host, fingerprints, errors, native=True)
                 checked = time.monotonic()
 
                 def report_current(job):
@@ -5832,6 +5844,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     return self._native_worker_facts((job,)).get(job) == fingerprints.get(job)
 
                 self._refresh_pending_preparation(host, reports, poll_started=None, report_current=report_current)
+                if reports:
+                    self._schedule_live_ready_feedback(host)
                 seconds = time.monotonic()-started
                 if seconds >= 2:
                     self.log(event='PREPARATION_READINESS_PUBLICATION_TIMING', host_id=host,
@@ -8203,8 +8217,11 @@ class DistributedExecutor(ConcurrentExecutor):
             if (s.closed or s.failure or (self.run_dir/'STOP_REQUESTED.json').exists()
                     or self._controller_rollover_requested()):
                 return dict(stop=True)
-            self._record_native_readiness(value['observations'])
-            self._schedule_live_ready_feedback(host)
+            if self._record_native_readiness(value['observations']):
+                poll_started = self.hosts.get(host, {}).get('poll_started')
+                if poll_started is not None and any(job in self.preparation_pending for job in value['observations']):
+                    self._schedule_preparation_publication(host, {}, poll_started=poll_started)
+                self._schedule_live_ready_feedback(host)
             return dict(ok=True)
         if path == '/v1/poll':
             response = self._poll(host, value)
@@ -8273,14 +8290,22 @@ class DistributedExecutor(ConcurrentExecutor):
         profile = self.distributed.get('local_worker') or {}
         return self._independent_local_host(host) and profile.get('prefetch_before_poll') is True
 
+    def _remember_local_q3_check(self, host, job, fingerprint):
+        if (self._native_readiness_enabled(host)
+                and AuditPilot.unified_binding(self.distributed.get('local_worker') or {}) is not None):
+            self._record_native_readiness({job: dict(request_sha256=fingerprint.get('request_sha256'),
+                checked_at=time.monotonic(), facts=fingerprint)})
+
     def _record_native_readiness(self, observations):
         if not isinstance(observations, dict):
             raise ValueError('Readiness observations must map job IDs to check results')
+        reusable_allocation = AuditPilot.unified_binding((getattr(self, 'distributed', None) or {}).get('local_worker') or {})
+        changed = False
         with self.native_readiness_lock:
             now = time.monotonic()
             cutoff = now - NATIVE_READINESS_SECONDS
             for job, old in list(self.native_readiness.items()):
-                if old['checked_at'] <= cutoff:
+                if old['checked_at'] <= cutoff and not old.get('reusable'):
                     del self.native_readiness[job]
             for job, proof in observations.items():
                 checked_at = proof['checked_at']
@@ -8291,7 +8316,16 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 previous = self.native_readiness.get(job)
                 if previous is None or previous['checked_at'] < checked_at:
-                    self.native_readiness[job] = proof
+                    # Fixed files are checked by the local runner when it opens
+                    # them. A queue wait alone does not change this observation.
+                    reusable = (reusable_allocation is not None and facts is not None and facts.get('schema') in
+                                ('RPE_Q3_CURRENT_HOST_FINGERPRINT_V1', 'RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'))
+                    self.native_readiness.pop(job, None)
+                    self.native_readiness[job] = dict(proof, reusable=reusable)
+                    changed |= previous is None or previous['facts'] != facts
+            while len(self.native_readiness) > 4096:
+                del self.native_readiness[next(iter(self.native_readiness))]
+        return changed
 
     def _native_worker_facts(self, jobs=None):
         with self.native_readiness_lock:
@@ -8299,7 +8333,8 @@ class DistributedExecutor(ConcurrentExecutor):
             records = (self.native_readiness.items() if jobs is None
                        else ((job, self.native_readiness.get(job)) for job in jobs))
             return {job: proof['facts'] for job, proof in records
-                    if proof is not None and proof['checked_at'] > after and proof['facts'] is not None}
+                    if proof is not None and (proof.get('reusable') or proof['checked_at'] > after)
+                    and proof['facts'] is not None}
 
     def _prefetch_candidates(self, host, value):
         """Deliver metadata work before the native worker asks for an allocation."""
@@ -8328,6 +8363,9 @@ class DistributedExecutor(ConcurrentExecutor):
 
         if stopping():
             return dict(stop=True, eligibility_challenges=[])
+        if AuditPilot.unified_binding(profile) is not None:
+            fingerprints = {**self._native_worker_facts(), **fingerprints}
+            refresh_due = {}  # A fixed observation no longer ages out of this allocation's queue.
         policy, error = self._host_admission_policy()
         admission = self._host_admission(host, policy, error)
         challenges = []
@@ -9347,6 +9385,10 @@ class DistributedExecutor(ConcurrentExecutor):
             for task in eligible:
                 if task.status == 'QUEUED':
                     wait(task, 'SQLITE_QUEUE_BUSY_WAIT')
+        if claimed and native_readiness:
+            with self.native_readiness_lock:
+                for row in claimed:
+                    self.native_readiness.pop(row['job_id'], None)
         mark('claim_assignments')
         # SQLite ownership was committed in one transaction. File publication
         # and progress logging no longer serialize unrelated worker polls.

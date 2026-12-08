@@ -78,6 +78,22 @@ class EligibilityQueue(unittest.TestCase):
         return ex.rpc('/v1/poll', dict(host_id=host, slots=slots, source_sha=ex.optimizer_source,
                       cached_prefixes=[], host_fingerprints=facts or {}))
 
+    def test_native_fixed_readiness_survives_queue_wait_but_new_failure_revokes_it(self):
+        from trottertracks import rpe_local_audit_pilot as pilot
+
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'],
+                           local_worker=dict(host_id='local', prefetch_before_poll=True))
+        facts = dict(schema='RPE_Q3_CURRENT_HOST_FINGERPRINT_V1', request_sha256='a'*64)
+        t = time.monotonic()
+        with patch.object(pilot, 'unified_binding', return_value=dict(job_id='job.pbs')):
+            with patch.object(C.time, 'monotonic', return_value=t):
+                ex._remember_local_q3_check('local', 'job', facts)
+            with patch.object(C.time, 'monotonic', return_value=t+C.NATIVE_READINESS_SECONDS+1):
+                self.assertEqual(ex._native_worker_facts(), {'job': facts})
+                ex._record_native_readiness({'job': dict(request_sha256='a'*64, facts=None,
+                                                        checked_at=time.monotonic())})
+                self.assertEqual(ex._native_worker_facts(), {})
+
     def test_independent_controller_starts_timing_refresh_before_endpoint(self):
         from trottertracks.rpe_q3_timing import Q3PriorityTimings
 
