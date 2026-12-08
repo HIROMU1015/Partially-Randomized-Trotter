@@ -330,7 +330,7 @@ def test_lifecycle_pass_skips_read_runs_and_yields_to_other_passes(ended_molecul
     result = M.lifecycle_pass(case.molecule, case.lock)
     assert result['status'] == 'IDLE' and result['deferred'] == {NAME: 'LIVE_READER'}
     assert case.source.exists() and (case.part/'ROUND_RESULT.json').exists()
-    assert not (case.run/L.LIFECYCLE_RECORD).exists()
+    assert not (case.run/L.LIFECYCLE_RECORD).exists() and not (case.run/L.END_RECORD).exists()
 
     # A reader whose controller code reads the Zstandard archives still allows the Q3 step only.
     worker_root = Path(rpe_q3_retention.__file__).resolve().parents[2]
@@ -360,7 +360,7 @@ def test_interrupted_run_waits_for_its_hold_and_keeps_unsettled_items(tmp_path, 
     molecule = tmp_path/'runs/H4'
     result = M.lifecycle_pass(molecule, storage_lock, now=started+10)
     assert result['recorded'] == [dict(run=NAME, state='INTERRUPTED')]
-    assert result['status'] == 'IDLE' and result['deferred'] == {NAME: 'HELD'}
+    assert result['status'] == 'RECORDED' and result['deferred'] == {NAME: 'HELD'}
     assert source.exists()
     held = M.lifecycle_pass(molecule, storage_lock)
     assert held['status'] == 'COMPLETE' and held['state'] == 'INTERRUPTED'
@@ -398,3 +398,18 @@ def test_storage_worker_runs_the_lifecycle_after_maintenance(tmp_path, monkeypat
     error = W.run_lifecycle_maintenance(policy, 'm', 'a', lambda: False, schedule, clock=clock)
     assert error == dict(status='ERROR', error='RuntimeError: broken')
     assert schedule['next'] == 1900+W.RUN_LIFECYCLE_IDLE_SECONDS
+
+
+def test_lifecycle_pass_writes_few_ended_runs_per_pass(tmp_path, storage_lock):
+    started = time.time()
+    names = ['3'*20, '4'*20, '5'*20]
+    for name in names:
+        interrupted_run(tmp_path/'runs', name, epoch=started)
+    molecule = tmp_path/'runs/H4'
+    first = M.lifecycle_pass(molecule, storage_lock)
+    assert first['status'] == 'RECORDED' and len(first['recorded']) == M.RECORDS_PER_PASS == 2
+    second = M.lifecycle_pass(molecule, storage_lock)
+    assert second['status'] == 'RECORDED' and second['recorded'] == [dict(run=names[2], state='INTERRUPTED')]
+    third = M.lifecycle_pass(molecule, storage_lock)
+    assert third['status'] == 'IDLE' and third['deferred'] == {name: 'HELD' for name in names}
+    assert [row['recorded'] for row in M.status(molecule)] == [True]*3

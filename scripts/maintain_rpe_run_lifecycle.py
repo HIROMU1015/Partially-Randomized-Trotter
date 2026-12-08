@@ -29,7 +29,9 @@ per-step cursors live in the RUN's RUN_LIFECYCLE.json, so a pass that runs out
 of time resumes where it stopped.
 
 Commands: `status` (read-only), `hold` / `release` (operator RUN_HOLD.json),
-and inside a PBS compute allocation `record`, `waive-hold` and `pass`.
+and inside a PBS compute allocation `record`, `waive-hold` and `pass`. `record`
+writes every closed RUN at once, so each needs a fresh storage subtotal; avoid
+it where admission still depends on the storage measurement.
 """
 
 import argparse
@@ -60,6 +62,7 @@ RECORD_BASES = {'readiness-pack': 'distributed/q3-readiness',
                 'publication-checks-pack': 'distributed/publication_checks'}
 RUN_NAME = re.compile(r'[a-f0-9]{20}')
 FLUSH_SECONDS = 300
+RECORDS_PER_PASS = 2
 READER_RECHECK = 180
 STEP_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error,
                subprocess.SubprocessError)
@@ -308,6 +311,11 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
 
     Only one pass per molecule runs at a time (STORAGE_RUN_LIFECYCLE.lock next
     to the maintenance lock); a concurrent caller gets status BUSY.
+
+    Every write to an ended RUN makes the live storage sampler measure that
+    RUN again instead of reusing its subtotal. A pass therefore writes few
+    RUNs: the RUN it maintains (recorded first), and RUN_END.json for at most
+    RECORDS_PER_PASS interrupted RUNs, which start qualifying only with it.
     """
     from compact_rpe_pbs_q3_results import hold_maintenance
     from sweep_rpe_pbs_ended_storage import live_settings
@@ -333,22 +341,30 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
                 continue
             if state and state['state'] != 'OPEN':
                 closed.append((run, state))
-        pending = [run for run, state in closed if lifecycle.current_end_record(run, state) is None]
-        if pending:
-            def wait():
-                if stop():
-                    raise Stopped('PASS_BUDGET')
-            try:
-                with ExitStack() as stack:
-                    hold_maintenance(stack, storage_lock, wait, samplers=samplers)
-                    for run in pending:
-                        if stop():
-                            break
-                        record = lifecycle.record_end(run)
-                        if record is not None:
-                            summary['recorded'].append(dict(run=run.name, state=record['state']))
-            except (Stopped, BlockingIOError) as error:
-                return dict(summary, status='STOPPED', reason=type(error).__name__)
+        unrecorded = {run for run, state in closed if lifecycle.current_end_record(run, state) is None}
+
+        def wait():
+            if stop():
+                raise Stopped('PASS_BUDGET')
+
+        def record(runs):
+            with ExitStack() as stack:
+                hold_maintenance(stack, storage_lock, wait, samplers=samplers)
+                for run in runs:
+                    saved = lifecycle.record_end(run)
+                    if saved is not None:
+                        unrecorded.discard(run)
+                        summary['recorded'].append(dict(run=run.name, state=saved['state']))
+
+        interrupted = sorted((state['ended_epoch'] or 0, run.name, run) for run, state in closed
+                             if run in unrecorded and state['state'] == 'INTERRUPTED')
+        try:
+            if interrupted:
+                record([run for *_, run in interrupted[:RECORDS_PER_PASS]])
+        except (Stopped, BlockingIOError) as error:
+            return dict(summary, status='STOPPED', reason=type(error).__name__)
+        if summary['recorded']:
+            summary['status'] = 'RECORDED'
         candidates = []
         for run, state in closed:
             generation = lifecycle.maintainable_generation(run, now=now)
@@ -358,7 +374,7 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
             progress = read_progress(run, generation)
             if not progress.get('complete'):
                 ended = state['ended_epoch'] if state['ended_epoch'] is not None else 0
-                candidates.append((ended, run.name, run, generation, progress))
+                candidates.append((ended, run.name, run, progress))
         if not candidates or stop():
             return summary
         live = live_settings(molecule.parent)
@@ -367,13 +383,23 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
             return [(session, allocation) for session, allocation, text in
                     (live_settings(molecule.parent) if rows is None else rows) if run.name in text]
 
-        for _, _, run, generation, progress in sorted(candidates, key=lambda row: row[:2]):
+        for _, _, run, progress in sorted(candidates, key=lambda row: row[:2]):
             steps = allowed_steps(readers(run, live))
             pending = [name for part in lifecycle.run_parts(run) for name in steps
                        if not progress['parts'].get(part.name, {}).get(name, {}).get('done')]
             if steps != STEPS and not pending:
                 summary['deferred'][run.name] = 'LIVE_READER'
                 continue
+            try:
+                if run in unrecorded:
+                    record([run])
+            except (Stopped, BlockingIOError) as error:
+                return dict(summary, status='STOPPED', reason=type(error).__name__)
+            generation = lifecycle.maintainable_generation(run, now=now)
+            if generation is None:
+                summary['deferred'][run.name] = 'UNVERIFIED'
+                continue
+            progress = read_progress(run, generation)
             context = Context(run, generation, progress, storage_lock, stop=stop, workers=workers,
                               samplers=samplers, now=now, live_reader=readers, steps=steps)
             result = maintain_run(context)
