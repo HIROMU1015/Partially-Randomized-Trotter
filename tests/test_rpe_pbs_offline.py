@@ -2323,6 +2323,77 @@ def test_live_controller_rollover_reuses_package_lock_and_waits_only_for_poller(
     claim.close()
 
 
+@pytest.mark.parametrize('scenario', ['recorded_owner', 'legacy_owner', 'live_job', 'owned_attempt', 'operator_stop'])
+def test_resume_asks_only_ended_foreign_poller_to_release_its_lock(tmp_path, monkeypatch, scenario):
+    import fcntl
+    from trottertracks.rpe_q3_store import JobStore
+
+    run = tmp_path/'run'
+    allocation = run/'allocations'/'current-session'
+    prior = run/'allocations'/'prior-session'
+    prior.mkdir(parents=True)
+    profile = dict(host_id='pbs0', dp_workers=2, root='/fixed-provider', slot_policy={}, pbs=dict(
+        worker_root='/current-release', worker_source='a'*40, offline_common_controller=True,
+        independent_root=str(run/'independent-search'), allocation_dir=str(allocation)))
+    resources = dict(cpu_count=8, maximum_slots=8, memory_bytes=12*rpe_pbs.GIB)
+    job, physical, clock = '101.pbs', 'a'*32, 'previous-node:boot'
+    atomic(prior/'SESSION_START.json', dict(job_id=job))
+    atomic(prior/'STATE.json', dict(clock_id=clock))
+    atomic(prior/'PILOT.json', dict(token=physical))
+    atomic(prior/'CONTROLLER_ROLLOVER.json', dict(protocol=1))
+    atomic(prior/'ALLOCATION_END.json', dict(token=prior.name, physical_token=physical, job_id=job,
+           job_state='R' if scenario == 'live_job' else 'F', job_name='RPE'+physical[:12]))
+    monkeypatch.setenv('PBS_JOBID', '102.pbs')
+    current = SimpleNamespace(pid=42, poll=lambda: None)
+    search = OfflineSearch(independent_fixture(run), profile, allocation, resources, popen=lambda *a, **k: current)
+    search.validated_entry = ROOT/'scripts/run_rpe_schedule_search.py'
+    options = dict(disconnected=False, runnable=True, batch=4)
+    assert search.advance(**options)
+    part, claim = search.part, search.claim
+    search.next_export_at = float('inf')
+    (part/'distributed').mkdir(exist_ok=True)
+    (part/'worker').mkdir(exist_ok=True)
+    atomic(part/'distributed'/'ENDPOINT.json', dict(pid=current.pid))
+    store = JobStore(part/'distributed'/'QUEUE.sqlite3')
+    assert store.reserve('M', 'fixture', dict(request_id='fixture', route={'kind':'artificial'}), 2, True)
+    if scenario == 'owned_attempt':
+        assert store.claim('local', 1)
+    marker = part/'STOP_REQUESTED.json'
+    if scenario == 'operator_stop':
+        atomic(marker, dict(reason='USER_REQUESTED_STOP'))
+    lock = part/'worker'/'WORKER.lock'
+    with lock.open('a+') as poller:
+        fcntl.flock(poller, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if scenario == 'legacy_owner':
+            (lock.parent/'WORKER_EVENTS.jsonl').write_text(
+                json.dumps(dict(event='PBS_RESOURCE_USAGE', pbs_job_id=job, clock_id=clock))+'\n'
+                +json.dumps(dict(event='TRANSFER_PENDING', clock_id=clock))+'\n')
+        else:
+            poller.write(json.dumps(dict(allocation=prior.name, pbs_job_id=job, clock_id=clock)))
+            poller.flush()
+        assert search.advance(**options)
+        if scenario in ('recorded_owner', 'legacy_owner'):
+            request = read(marker)
+            assert request['reason'] == 'PBS_BLOCK_HANDOFF'
+            assert request['controller_rollover']['allocation'] == str(prior)
+            assert request['controller_rollover']['orphaned_poller_job'] == job
+            assert not search._start_part(part, search.parts[0], 4)
+            assert read(marker) == request
+            assert claim.closed
+        elif scenario == 'operator_stop':
+            assert read(marker) == dict(reason='USER_REQUESTED_STOP')
+        else:
+            assert not marker.exists()
+    if scenario in ('recorded_owner', 'legacy_owner'):
+        search.claim = (part/'OWNER.lock').open('a+b')
+        fcntl.flock(search.claim, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert search._start_part(part, search.parts[0], 4)
+        assert not marker.exists()
+        search.claim.close()
+    else:
+        claim.close()
+
+
 @pytest.mark.parametrize('scenario', ['matching', 'wrong_owner', 'wrong_poller', 'other_exit', 'operator_stop'])
 def test_live_controller_rollover_recovers_verified_queue_setup_exit(tmp_path, scenario):
     import fcntl

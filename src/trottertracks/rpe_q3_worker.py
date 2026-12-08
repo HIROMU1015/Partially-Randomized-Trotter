@@ -878,6 +878,20 @@ class Worker:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self.lock.close(); raise ValueError('Another polling worker owns this work_dir')
+        if (part := PBSAttempt.independent_worker_part(self.work)) is not None:
+            # Record the actual flock owner, not a controller's attempted launch.
+            allocation = os.environ.get('RPE_PBS_Q3_ALLOCATION_DIR')
+            job = os.environ.get('PBS_JOBID')
+            owner = {}
+            if local_pbs and allocation and job and Path(allocation).parent == part.parents[2]/'allocations':
+                owner = dict(allocation=Path(allocation).name, pbs_job_id=job, clock_id=stamp()['clock_id'])
+            try:
+                self.lock.truncate(0)
+                self.lock.write(json.dumps(owner))
+                self.lock.flush()
+            except BaseException:
+                self.lock.close()
+                raise
         self._indexed_spool=profile.get('mailbox_indexed_spool') is True
         # A native PBS restart commonly sees thousands of terminal leaves.
         # Reuse the existing verified terminal facts under the spool lock.

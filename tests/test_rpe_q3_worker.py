@@ -1697,6 +1697,25 @@ if __name__ == '__main__':
     unittest.main()
 
 
+def test_independent_poller_records_its_own_pbs_allocation_in_the_lock(tmp_path, monkeypatch):
+    from trottertracks.rpe_q3_timing import stamp
+
+    allocation = tmp_path/'allocations'/'current'
+    spool = tmp_path/'independent-search'/'parts'/'case'/'worker'
+    profile, _ = fixture(tmp_path)
+    profile.update(host_id='local', work_dir=str(spool))
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', str(allocation))
+    monkeypatch.setenv('RPE_PBS_LOCAL_HORIZON', '{}')
+    monkeypatch.setenv('PBS_JOBID', '102.fixture')
+
+    worker = W.Worker(profile, 'http://127.0.0.1:9', transport=lambda *args: None)
+    try:
+        assert W.read(spool/'WORKER.lock') == dict(
+            allocation=allocation.name, pbs_job_id='102.fixture', clock_id=stamp()['clock_id'])
+    finally:
+        worker.close()
+
+
 def test_prior_keeper_session_end_releases_resources_without_retry(tmp_path):
     from trottertracks import rpe_pbs_attempt_control as control
     old = tmp_path/'old-session'; old.mkdir()

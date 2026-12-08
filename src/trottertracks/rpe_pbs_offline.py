@@ -1395,19 +1395,22 @@ def part_documents(plan, part, profile, path):
     return problem, spec
 
 
+def queue_has_owned_work(queue, methods=None):
+    selected, args = ('', ()) if methods is None else (
+        'method IN (SELECT value FROM json_each(?)) AND ', (json.dumps(methods),))
+    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        return db.execute(f"""SELECT 1 FROM jobs WHERE {selected}
+            (state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
+                 OR state='UNKNOWN' AND (json_extract(detail,'$.resource_released') IS NOT 1
+                                       OR json_extract(detail,'$.collection_retry_pending') IS 1))
+            LIMIT 1""", args).fetchone() is not None
+
+
 def held_methods_quiescent(path, methods):
     queue = path/'distributed/QUEUE.sqlite3'
     if not queue.is_file():
         return not (path/'worker').exists() and not (path/'jobs').exists()
-    selected, args = ('', ()) if methods is None else (
-        'method IN (SELECT value FROM json_each(?)) AND ', (json.dumps(methods),))
-    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
-        row = db.execute(f"""SELECT 1 FROM jobs WHERE {selected}
-            (state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
-                 OR state='UNKNOWN' AND (json_extract(detail,'$.resource_released') IS NOT 1
-                                       OR json_extract(detail,'$.collection_retry_pending') IS 1))
-            LIMIT 1""", args).fetchone()
-    if row is not None:
+    if queue_has_owned_work(queue, methods):
         return False
     # A local daemon also restores its own spool. A stale unlaunched
     # assignment must never start merely because the queue has moved on.
@@ -1421,6 +1424,54 @@ def held_methods_quiescent(path, methods):
                     or detail.get('collection_retry_pending')):
                 return False
     return True
+
+
+def poller_lock_held(lock):
+    try:
+        with lock.open('r+b') as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def saved_poller_owner(part):
+    lock = part/'worker'/'WORKER.lock'
+    with lock.open('rb') as stream:
+        raw = stream.read(4096)
+    if raw:
+        owner = json.loads(raw)
+        return owner if isinstance(owner, dict) else {}
+    # Older pollers left an empty lock. Their usage records bind a job to
+    # this spool. A subsequent worker start invalidates that observation.
+    with (lock.parent/'WORKER_EVENTS.jsonl').open('rb') as stream:
+        offset = max(0, stream.seek(0, os.SEEK_END) - 1024**2)
+        stream.seek(offset)
+        if offset:
+            stream.readline()
+        events = stream.read().split(b'\n')[:-1]
+    clock = None
+    for line in reversed(events):
+        event = json.loads(line)
+        clock = clock or event.get('clock_id')
+        if event.get('clock_id') != clock or event.get('event') in ('WORKER_START', 'WORKER_STOP'):
+            break
+        if event.get('event') == 'PBS_RESOURCE_USAGE':
+            return {key: event.get(key) for key in ('pbs_job_id', 'clock_id')}
+    return {}
+
+
+def poller_allocation_ended(allocation, job):
+    start = read(allocation/'SESSION_START.json')
+    binding = read(allocation/'PILOT.json')
+    proof = read(allocation/'ALLOCATION_END.json')
+    physical = binding.get('token')
+    return bool(physical and start.get('job_id') == job and proof.get('token') == allocation.name
+                and proof.get('physical_token') == physical and proof.get('job_id') == job
+                and proof.get('job_state') in ('F', 'X') and proof.get('job_name') == 'RPE'+physical[:12])
 
 
 class OfflineSearch:
@@ -1644,6 +1695,56 @@ class OfflineSearch:
 
         return dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL,
                     allocation=str(self.controller_rollover_path.parent), source=update['worker_source'])
+
+    def _recover_orphaned_poller(self):
+        """Ask an ended reservation's poller to release this package cooperatively."""
+        if (not getattr(self, 'controller_rollover_path', None) or self.part is None
+                or time.monotonic() < getattr(self, 'next_poller_recovery_at', 0)):
+            return
+        self.next_poller_recovery_at = time.monotonic()+30
+        part = self.part
+        try:
+            if (self._rollover_stopped() or (part/'STOP_REQUESTED.json').exists()
+                    or (part/'SEARCH_TERMINATION.json').exists()):
+                return
+            endpoint = read(part/'distributed'/'ENDPOINT.json')
+            if endpoint.get('pid') != self.process.pid or endpoint.get('local_poll_ready'):
+                return
+            if not poller_lock_held(part/'worker'/'WORKER.lock'):
+                return
+            owner = saved_poller_owner(part)
+            job, clock = owner.get('pbs_job_id'), owner.get('clock_id')
+            if not isinstance(job, str) or not job or not clock or job == os.environ.get('PBS_JOBID'):
+                return
+            allocations = self.controller_rollover_path.parent.parent
+            token = owner.get('allocation')
+            if token is not None and (not isinstance(token, str) or Path(token).name != token
+                                      or token in ('', '.', '..')):
+                return
+            candidates = [allocations/token] if token else allocations.iterdir()
+            matches = []
+            for allocation in candidates:
+                start = allocation/'SESSION_START.json'
+                if start.is_file() and read(start).get('job_id') == job:
+                    matches.append(allocation)
+            if len(matches) != 1:
+                return
+            prior = matches[0]
+            scope = self._rollover_scope(self.profile['pbs'])
+            if (read(prior/'STATE.json').get('clock_id') != clock
+                    or read(prior/'CONTROLLER_ROLLOVER.json').get('protocol') != scope['protocol']
+                    or not poller_allocation_ended(prior, job)
+                    or queue_has_owned_work(part/'distributed'/'QUEUE.sqlite3')):
+                return
+            if (self._rollover_stopped() or not poller_lock_held(part/'worker'/'WORKER.lock')
+                    or saved_poller_owner(part) != owner):
+                return
+            scope.update(allocation=str(prior), orphaned_poller_job=job)
+            self.request_stop(controller_rollover=scope)
+        except (OSError, ValueError, sqlite3.OperationalError):
+            # Lock ownership, queue startup and receipt publication can race.
+            # Missing or unreadable evidence leaves ordinary admission in place.
+            return
 
     def _rollover_queue_owners_match(self, predecessor_pid):
         """Read only the live owners once, while neither controller nor poller can write."""
@@ -2156,6 +2257,8 @@ class OfflineSearch:
             code = self.process.poll()
             if code is None:
                 fast=False
+                if not stop and not controller_release:
+                    self._recover_orphaned_poller()
                 if stop:
                     now=time.monotonic()
                     fast=self._fast_release_interruptions(now,release_update)
@@ -2414,8 +2517,15 @@ class OfflineSearch:
             release = read(stop_marker).get('controller_rollover')
             if release is not None:
                 owner = Path(release['allocation'])
-                if (str(owner) != self.profile['pbs'].get('allocation_dir')
-                        and not (owner/'SESSION_END.json').is_file()):
+                orphan = release.get('orphaned_poller_job')
+                if orphan:
+                    allowed = (owner.parent == self.directory.parent/'allocations'
+                               and poller_allocation_ended(owner, orphan)
+                               and not poller_lock_held(path/'worker'/'WORKER.lock'))
+                else:
+                    allowed = (str(owner) == self.profile['pbs'].get('allocation_dir')
+                               or (owner/'SESSION_END.json').is_file())
+                if not allowed:
                     self.claim.close()
                     self.claim = None
                     return False
