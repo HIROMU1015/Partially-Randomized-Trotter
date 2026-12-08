@@ -433,6 +433,57 @@ def test_short_measured_signals_expand_only_their_live_launch_budget(monkeypatch
     assert offer(free=7)['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
 
 
+def test_measured_compile_fills_unused_startup_headroom_without_lending_slots(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    light = 'preparation:compile:HCHAIN_SCOPED:source:2:::family:shape:2:8:9:2:7'
+    cold = 'preparation:compile:HCHAIN_SCOPED:source:2:::family:shape:2:9:10:2:8'
+    signal = 'preparation:signal:HCHAIN_SCOPED:measured'
+    terminal = dict(state='TRANSFERRED', resource_class=light, terminal_success=True,
+                    max_wall_seconds=40, peak_rss_bytes=2*Pilot.GIB, measured_compile_samples=5)
+    starting = dict(state='STARTING', dp_workers=2)
+    jobs = [dict(job=f'c{i}', cpu=2, age=0, seconds=i+1, **{'class': light}) for i in range(7)]
+    jobs.extend((dict(job='cold', cpu=2, age=20, seconds=1, **{'class': cold}),
+                 dict(job='signal', cpu=2, age=20, seconds=1, **{'class': signal})))
+
+    def offer(sample=terminal, *, free=128, previous=None, used=0, pending=None, accepting=True, signal_sample=False,
+              declared=None):
+        terminal_jobs = [sample]
+        if signal_sample:
+            terminal_jobs.append(dict(terminal, resource_class=signal, max_wall_seconds=1, terminal_samples=5))
+        report = dict(limits={}, storage=dict(accepting_new_jobs=accepting),
+                      feedback=dict(live_headroom_ready=jobs, declared_task_class_resources=declared))
+        Pilot.unified_offer(profile, report, [starting]*3+terminal_jobs,
+            dict(allocation_bounds_complete=True, allowed_cpu_count=20, observed_live_cpu_cores=used,
+                 machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
+                 clock=dict(monotonic=20, epoch=200)),
+            deque([(19, (free if previous is None else previous)*Pilot.GIB)]), {}, pending_poll=pending)
+        return report['pbs_live_headroom']
+
+    assert offer()['jobs'] == [f'c{i}' for i in range(7)]
+    assert offer()['extra_compile_launches'] == 7
+    assert offer(signal_sample=True)['jobs'] == ['signal', *[f'c{i}' for i in range(6)]]
+    for sample in (dict(terminal, measured_compile_samples=4), dict(terminal, terminal_success=False),
+                   dict(terminal, peak_pss_charge_bytes=7*Pilot.GIB),
+                   dict(terminal, resource_class=light+':other-runtime')):
+        assert offer(sample)['jobs'] == []
+    assert not offer(previous=155)['jobs']
+    assert not offer(accepting=False)['jobs']
+    assert not offer(declared={light: {'explicit_memory_bytes': 9*Pilot.GIB}})['jobs']
+    assert not offer(used=18)['jobs']
+    assert len(offer(used=12)['jobs']) == 1
+    ready = offer()
+    budget = Pilot.LiveSelectionBudget.from_offer(ready)
+    assert budget.fit(cold, 2, False) is None
+    assert budget.fit(signal, 2, False) is None
+    assert budget.fit(light, 2, False) == 2
+    pending = dict(slots=7, resource_report=dict(pbs_live_headroom=ready))
+    assert offer(pending=pending)['poll_reserved_launches'] == 7
+    assert offer(pending=pending)['jobs'] == []
+
+
 def test_audit_stall_observation_requires_continuous_inactive_cpu_and_phase(tmp_path, monkeypatch):
     (tmp_path/'JOB_STAGES.jsonl').touch()
     progress_file = tmp_path/Pilot.PRICE_PROGRESS

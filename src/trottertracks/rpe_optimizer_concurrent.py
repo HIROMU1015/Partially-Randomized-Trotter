@@ -1746,6 +1746,8 @@ class ConcurrentExecutor(O.Executor):
         self.prior_history_inventory.close()
         # Operational telemetry writes must finish before DRIVER ownership
         # is released; a successor must never share a journal writer.
+        if close_publication := getattr(self,'_finish_preparation_publication',None):
+            close_publication()
         if drain_observations := getattr(self,'_finish_preparation_observations',None):
             drain_observations()
         try:self.log(event='EXECUTOR_STOP')
@@ -1896,6 +1898,11 @@ class DistributedExecutor(ConcurrentExecutor):
         self.prefetch_q3_challenges = {}
         self.native_readiness_lock = threading.Lock()
         self.native_readiness = {}
+        self.preparation_publication_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pbs-prep-publication')
+        self.preparation_publication_host = None
+        self.preparation_publication_errors = {}
+        self.preparation_publication_active = False
+        self.preparation_publication_closed = False
         self.prelaunch_recovery_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-prelaunch-recovery')
         self.prelaunch_recovery_future = None
         self.prelaunch_recovery_snapshot = (0., [])
@@ -2263,6 +2270,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.state.cv.notify_all()
                 self.state.monitor_stop.set()
             self.dispatcher.join(); self.monitor.join()
+            self._finish_preparation_publication()
             self._close_live_readiness()
             self.stop_controller_relay()
             if self.pbs_manager:
@@ -4145,6 +4153,13 @@ class DistributedExecutor(ConcurrentExecutor):
                                  host_id=observed_host,reason=str(error))
             s.preparation_observation_future=pool.submit(persist)
 
+    def _finish_preparation_publication(self):
+        with self.native_readiness_lock:
+            self.preparation_publication_closed = True
+            self.preparation_publication_host = None
+            self.preparation_publication_errors.clear()
+        self.preparation_publication_lane.shutdown(wait=True, cancel_futures=True)
+
     def _finish_preparation_observations(self):
         pool=getattr(self.state,'preparation_observation_pool',None)
         if pool is not None:
@@ -5543,8 +5558,78 @@ class DistributedExecutor(ConcurrentExecutor):
                 reports[job_id] = (record, None, str(exc))
         return reports
 
-    def _refresh_pending_preparation(self, host, reports, *, poll_started):
+    def _schedule_preparation_publication(self, host, errors, *, poll_started):
+        """Keep preparation publication off the independent worker's claim RPC."""
+        if not self.preparation_pending:
+            return
+        with self.native_readiness_lock:
+            if (self.preparation_publication_closed or self.state.closed or self.state.failure
+                    or self.hosts.get(host, {}).get('poll_started') != poll_started):
+                return
+            for job, error in errors.items():
+                if job not in self.preparation_pending:
+                    continue
+                previous = self.native_readiness.get(job)
+                if previous is not None and previous['checked_at'] > poll_started:
+                    continue
+                self.native_readiness.pop(job, None)
+                self.preparation_publication_errors[job] = (poll_started, error)
+            self.preparation_publication_host = host
+            if not self.preparation_publication_active:
+                self.preparation_publication_active = True
+                self.preparation_publication_lane.submit(self._publish_native_preparation)
+
+    def _publish_native_preparation(self):
+        while True:
+            with self.native_readiness_lock:
+                host = self.preparation_publication_host
+                self.preparation_publication_host = None
+                if host is None:
+                    self.preparation_publication_active = False
+                    return
+                pending_errors = self.preparation_publication_errors
+                self.preparation_publication_errors = {}
+            started = time.monotonic()
+            try:
+                facts = self._native_worker_facts()
+                fingerprints = {job: proof for job, proof in facts.items()
+                                if (record := self.preparation_pending.get(job)) is not None
+                                and record['decision']['request_sha256'] == proof['request_sha256']}
+                errors = {job: error for job, (seen, error) in pending_errors.items()
+                          if started-NATIVE_READINESS_SECONDS < seen and job not in facts}
+                reports = self._check_pending_preparation_reports(host, fingerprints, errors)
+                checked = time.monotonic()
+
+                def report_current(job):
+                    # The canonical native proof can be replaced, revoked, or
+                    # expire while a history or artifact read is in progress.
+                    return self._native_worker_facts((job,)).get(job) == fingerprints.get(job)
+
+                self._refresh_pending_preparation(host, reports, poll_started=None, report_current=report_current)
+                seconds = time.monotonic()-started
+                if seconds >= 2:
+                    self.log(event='PREPARATION_READINESS_PUBLICATION_TIMING', host_id=host,
+                             seconds=seconds, validate_seconds=checked-started, count=len(reports))
+            except Exception as error:
+                # Fresh proofs remain available for the next poll. The normal
+                # queue is still authoritative after an interrupted publication.
+                self.log(event='PREPARATION_READINESS_PUBLICATION_FAILED', host_id=host, reason=str(error))
+
+    def _refresh_pending_preparation(self, host, reports, *, poll_started, report_current=None):
         if not reports or host not in self._preparation_probe_targets():
+            return
+
+        def batch_current():
+            if getattr(self.state,'closed',False) or getattr(self.state,'failure',None):
+                return False
+            if poll_started is None:
+                return not self.preparation_publication_closed
+            return self.hosts.get(host, {}).get('poll_started') == poll_started
+
+        def active():
+            return batch_current() and not self._user_stop_requested()
+
+        if not active():
             return
         readiness_rows = getattr(self.store, 'preparation_readiness_rows', self.store.rows_for)
         rows = readiness_rows(reports)
@@ -5608,10 +5693,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 contract = dict(evaluation=deepcopy(record['contract']), dependencies=preparation['dependencies'])
 
                 def current():
-                    return (self.hosts.get(host,{}).get('poll_started') == poll_started
+                    return (batch_current() and (report_current is None or report_current(job_id))
                             and self.preparation_pending.get(job_id) is record
-                            and record['request'] == request and record['contract'] == contract['evaluation']
-                            and not getattr(self.state,'closed',False) and not getattr(self.state,'failure',None))
+                            and record['request'] == request and record['contract'] == contract['evaluation'])
 
                 reused = (not preparation.get('dry_check_only') and current()
                           and not self._user_stop_requested() and self.store.attempt_owner(job_id) is None
@@ -5628,8 +5712,7 @@ class DistributedExecutor(ConcurrentExecutor):
         for offset in range(0, len(ready), 16):
             group = ready[offset:offset+16]
             # Do not start another I/O group for a superseded poll or STOP.
-            if (self.hosts.get(host,{}).get('poll_started') != poll_started or self._user_stop_requested()
-                    or getattr(self.state,'closed',False) or getattr(self.state,'failure',None)):
+            if not active():
                 break
             prior = {}
             if getattr(self,'prior_run_dirs',()):
@@ -5648,8 +5731,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 prior_checked += len(fresh)
                 prior_reused += sum(value[2] for value in prior.values())
             with self._defer_progress(), self.state.cv:
-                if (self.hosts[host]['poll_started'] != poll_started or self._user_stop_requested()
-                        or getattr(self.state,'closed',False) or getattr(self.state,'failure',None)):
+                if not active():
                     break
                 current_rows = readiness_rows(group)
                 reservations = []
@@ -5657,7 +5739,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 deferred = {}
                 for job_id in group:
                     record, checked, error = reports[job_id]
-                    if self.preparation_pending.get(job_id) is not record:
+                    if (self.preparation_pending.get(job_id) is not record
+                            or (report_current is not None and not report_current(job_id))):
                         continue
                     old = current_rows.get(job_id)
                     reused = False
@@ -7873,12 +7956,10 @@ class DistributedExecutor(ConcurrentExecutor):
         mark("learn_preparation_resources")
         if native_readiness:
             fingerprints = {job: facts for job, facts in self._native_worker_facts().items() if job not in errors}
-            pending_facts = {job: facts for job, facts in fingerprints.items()
-                             if (record := self.preparation_pending.get(job)) is not None
-                             and record['decision']['request_sha256'] == facts['request_sha256']}
-            preparation_reports = self._check_pending_preparation_reports(host, pending_facts, errors)
-            mark("validate_native_preparation_reports")
-        self._refresh_pending_preparation(host, preparation_reports, poll_started=poll_started)
+            if not stopping:
+                self._schedule_preparation_publication(host, errors, poll_started=poll_started)
+        else:
+            self._refresh_pending_preparation(host, preparation_reports, poll_started=poll_started)
         mark("publish_preparation_readiness")
         new_slots = self._offer_free(host, admission_policy, admission_error, owned=owned, current_poll=poll_started)
         may_probe = (not stopping and not s.failure and not s.closed and admission['accepting']

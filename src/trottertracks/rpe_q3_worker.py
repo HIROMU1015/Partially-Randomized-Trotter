@@ -1159,6 +1159,7 @@ class Worker:
                   overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
                   **({'live_launch_window': headroom['launch_window'],
                       'live_signal_launch_window': headroom.get('signal_launch_window', headroom['launch_window']),
+                      'live_extra_compile_launches': headroom.get('extra_compile_launches', 0),
                       'live_launches_pending': headroom['pending_launches'],
                       'live_launches_observed_early': headroom.get('early_observed_launches', 0),
                       'live_preflight_pending': headroom.get('preflight_pending', 0),
@@ -1303,6 +1304,9 @@ class Worker:
                 summary[key]=max(summary.get(key,0),job.get(key,0))
             for key in ('peak_pss_bytes','peak_pss_charge_bytes','pss_samples','max_wall_seconds'):
                 if job.get(key,0)>0:summary[key]=max(summary.get(key,0),job[key])
+            if (AuditPilot.is_hchain_compile_class(kind) and job.get('peak_rss_bytes', 0) > 0
+                    and job.get('max_wall_seconds', 0) > 0):
+                summary['measured_compile_samples'] = summary.get('measured_compile_samples', 0) + 1
             if (average := job.get('average_cpu_cores')) is not None:
                 summary['average_cpu_cores'] = max(summary.get('average_cpu_cores', 0), average)
         if prefix:self._terminal_prefixes.add(prefix)

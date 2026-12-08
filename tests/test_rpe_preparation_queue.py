@@ -221,6 +221,70 @@ class PreparationQueue(Base.ControllerFailures):
                 assert not (ex.run_dir/'jobs/PREPARATION:compile'/job/'OUTCOME.json').exists()
                 self.close_one(ex)
 
+    def test_native_preparation_publication_does_not_block_q3_or_use_stale_proof(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import shutil
+        import threading
+        import time
+        from unittest.mock import patch
+
+        for change in ('ordinary-poll', 'new-proof', 'stop'):
+            with self.subTest(change=change):
+                self.run = Path(self.tmp.name)/f'publication-{change}'
+                ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+                ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 3}
+                history = Path(self.tmp.name)/'offline-history'
+                if history.exists():
+                    shutil.rmtree(history)
+                reports = self.pending_history_fixture(ex, 'local', count=1)
+                job, = reports
+                sha = reports[job][0]['decision']['request_sha256']
+                facts = dict(request_sha256=sha, fixture='original')
+                q3 = self.enqueue(ex, f'assign-during-publication-{change}')
+                entered, release = threading.Event(), threading.Event()
+                resume = ex._reuse_partition_preparation
+
+                def history_read(*args, **kwargs):
+                    entered.set()
+                    assert release.wait(5)
+                    return resume(*args, **kwargs)
+
+                def check(_host, fingerprints, errors):
+                    return reports if fingerprints.get(job) == facts else {}
+
+                offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=3,
+                             native_readiness_checked_at={}, native_prefetch_active=True)
+                ex._record_native_readiness({job: dict(request_sha256=sha, facts=facts, checked_at=time.monotonic())})
+                with (patch.object(ex, '_check_pending_preparation_reports', side_effect=check),
+                      patch.object(ex, '_preparation_probe_targets', return_value=['local']),
+                      patch.object(ex, '_reuse_partition_preparation', side_effect=history_read),
+                      ThreadPoolExecutor(max_workers=1) as poller):
+                    reply = poller.submit(ex.rpc, '/v1/poll', offer)
+                    try:
+                        assert entered.wait(5)
+                        claimed, = reply.result(timeout=3)['assignments']
+                        assert claimed['job_id'] == q3.job.name
+                        assert ex.store.row(job) is None
+                        if change == 'new-proof':
+                            ex._record_native_readiness({job: dict(request_sha256=sha,
+                                facts=dict(facts, fixture='replacement'), checked_at=time.monotonic())})
+                        if change == 'stop':
+                            (ex.run_dir/'STOP_REQUESTED.json').touch()
+                        if change == 'ordinary-poll':
+                            ex.rpc('/v1/poll', dict(offer, slots=0))
+                    finally:
+                        release.set()
+                    # A barrier queued on the publication executor waits for
+                    # the in-flight batch and any coalesced arrivals.
+                    ex.preparation_publication_lane.submit(lambda: None).result(timeout=5)
+                    row = ex.store.row(job)
+                    if change == 'ordinary-poll':
+                        assert row['state'] == 'ACCEPTED'
+                    else:
+                        assert row is None
+                (ex.run_dir/'STOP_REQUESTED.json').unlink(missing_ok=True)
+                self.close_one(ex)
+
     def test_failed_off_lock_history_publication_does_not_make_fresh_reservation(self):
         from unittest.mock import patch
         ex=self.executor();host='server1'

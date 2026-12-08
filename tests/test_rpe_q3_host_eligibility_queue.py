@@ -439,8 +439,12 @@ class EligibilityQueue(unittest.TestCase):
             view._enqueue(proposal, demand=True)
         ids = {name: view.job_dir(proposal).name for name, proposal in proposals.items()}
         preferred = names[:3]
+        # The worker bounds replacements by the CPU charge of its actual
+        # offer. Give the expired proposal two cores so the fitting
+        # replacement fits after the measured preferred charge.
         report = dict(limits={}, feedback=dict(live_headroom_ready=[
-            dict(job=ids[name], cpu=1, age=0, seconds=1, **{'class': name}) for name in preferred]))
+            dict(job=ids[name], cpu=2 if name == 'expired' else 1, age=0, seconds=1, **{'class': name})
+            for name in preferred]))
         resources = dict(allocation_bounds_complete=True, allowed_cpu_count=12, observed_live_cpu_cores=7.5,
                          machine_mem_available_bytes=100*pilot.GIB, machine_mem_total_bytes=350*pilot.GIB,
                          clock=dict(monotonic=2))
