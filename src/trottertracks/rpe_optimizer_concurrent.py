@@ -7391,11 +7391,16 @@ class DistributedExecutor(ConcurrentExecutor):
         # recovery or actual registration rechecks the row under the lock.
         while True:
             row = self.store.row(job.name)
-            if (native and row and row['state'] == 'ACCEPTED' and row['adopted_epoch'] is not None
+            if (native and row and row['state'] == 'ACCEPTED'
                     and row['detail'].get('outcome_status') in (
                         O.PASS, O.FAIL, 'INCONCLUSIVE')):
-                # An adopted scientific verdict cannot be technically
-                # requeued. A current waiter can still own its local reply.
+                # A scientific verdict is terminal whether or not it has been
+                # adopted yet: technical retries apply only to an UNKNOWN
+                # outcome (rpe_q3_recovery.retry_proof), and adoption changes
+                # no owner. The locked recheck would return no task without
+                # any change, so a re-offered settled candidate does not take
+                # the shared queue lock. A current waiter can still own its
+                # local reply.
                 with s.cv:
                     _, task = current_task()
                 return task
@@ -7405,7 +7410,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 if request_saved:
                     self._materialize_task_request(row)
                 connection = self.store._connection() if native else nullcontext()
-                with connection as db, self._defer_progress(), self._rpc_queue_lock('q3_enqueue_recovery', 'controller'):
+                # The observed row state attributes any remaining long hold.
+                phase = 'row_' + (row['state'] if row else 'NONE')
+                with connection as db, self._defer_progress(), self._rpc_queue_lock(
+                        'q3_enqueue_recovery', 'controller', phase=phase):
                     resolved, task, row = current_job(row, request_saved=request_saved, connection=db)
                 if task is row_changed:
                     continue
