@@ -28,6 +28,7 @@ from .rpe_preparation_artifacts import (
 from .rpe_q3_timing import append as timing_append
 
 STAGES = ('signal', 'compile', 'audit')
+HCHAIN_OUTER_POWER_CPU_BUDGET = 4  # Width used in the fixed-input throughput comparison.
 
 
 def rewrite_bound_argument(argument, bindings):
@@ -88,7 +89,38 @@ def preparation_profile_core(profile):
     return {key:deepcopy(value) for key,value in profile.items() if key not in excluded}
 
 
-def select_preparation_profile(base, assignment):
+@lru_cache(maxsize=4096)
+def _parallel_signal_batch(cache, sha, targets, legacy_spectral):
+    """Estimate CPU demand from the fixed PLAN packet, without numerical startup."""
+    from .rpe_hchain_signal_primitives import SPECTRAL_COLD_MIN_TOTAL
+
+    plan = json.loads(cache.read_verified_bytes(sha))
+    policy = plan.get('signal_backend')
+    if policy is None:
+        if not legacy_spectral:
+            return False
+    elif (policy.get('spectral_tail') is not True or policy.get('shared_primitives') is not True
+            or policy.get('mode') not in ('auto', 'state_vector') or policy.get('dense_only')):
+        return False
+    selected = {cell for cell, index in json.loads(targets) if type(index) is int and index == 0}
+    # The fixed-input throughput comparison included profitable powering at
+    # q=512. The runner still checks the actual basis, stage symmetry and memory.
+    return any(cell['id'] in selected and cell.get('R_outer') and cell['q'] >= 512
+               and cell['q'] * cell['R_outer'] >= SPECTRAL_COLD_MIN_TOTAL
+               for case in plan['cases'] for cell in case['rounds'])
+
+
+def _shared_signal_power_transport(selected, common_signal, alternatives):
+    files = (selected.get('preparation_adapter_manifest') or {}).get('files', {})
+    power_files = ('scripts/run_rpe_hchain_preparation.py',
+                   'src/trottertracks/rpe_hchain_signal.py',
+                   'src/trottertracks/rpe_hchain_signal_primitives.py')
+    return any(all(files.get(name) and files[name] == candidate['preparation_adapter_manifest']['files'].get(name)
+                   for name in power_files)
+               for candidate in (common_signal, *alternatives))
+
+
+def select_preparation_profile(base, assignment, *, artifact_cache=None):
     request=assignment.get('request',assignment);spec=request['preparation']
     matches=[rule for rule in base.get('preparation_profiles',[]) if
         rule.get('stage')==spec.get('stage') and rule.get('provider')==spec.get('provider') and
@@ -112,20 +144,40 @@ def select_preparation_profile(base, assignment):
     bound=assignment.get('host_execution_profile')
     common_signal = base.get('common_signal_adapter')
     assigned = assignment.get('attempt_id') and isinstance(bound, dict)
+    alternatives = base.get('previous_common_signal_adapters', ()) if assigned else ()
     adapter = None
-    if (common_signal and spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
-            and '--spectral-signals' in spec.get('command', ())
-            and not spec.get('required_adapter_files') and not spec.get('required_adapter_commit')):
+    scoped_signal = spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
+    legacy_spectral = scoped_signal and '--spectral-signals' in spec.get('command', ())
+    if (common_signal and legacy_spectral and not spec.get('required_adapter_files')
+            and not spec.get('required_adapter_commit')):
         if bound is None:
             adapter = common_signal
         elif isinstance(bound, dict):
-            alternatives = base.get('previous_common_signal_adapters', ()) if assigned else ()
             adapter = next((option for option in (common_signal, *alternatives)
                             if all(bound.get(key) == value for key, value in option.items())), None)
     if adapter is not None:
         # Legacy spectral requests retain their exact scientific provider and
         # input hashes. Only unpinned transport may select the common runner.
         selected.update(deepcopy(adapter))
+    power_width = 0
+    if scoped_signal and common_signal and (adapter is not None or (
+            not legacy_spectral and _shared_signal_power_transport(selected, common_signal, alternatives))):
+        if isinstance(bound, dict):
+            # Use the controller's reservation during the check and launch.
+            # The worker may receive the PLAN only after profile selection.
+            width = bound.get('task_cpu_count')
+            if type(width) is int and 2 <= width <= HCHAIN_OUTER_POWER_CPU_BUDGET:
+                power_width = width
+        elif bound is None and artifact_cache is not None:
+            command = spec['command']
+            try:
+                if _parallel_signal_batch(artifact_cache, spec['inputs']['PLAN.json'],
+                                          command[command.index('--targets')+1], legacy_spectral):
+                    power_width = HCHAIN_OUTER_POWER_CPU_BUDGET
+            except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+                pass  # The ordinary readiness check still requires the exact input.
+        if power_width > (selected.get('task_cpu_count') or 1):
+            selected['task_cpu_count'] = power_width
     if spec.get('provider') == 'HCHAIN_SCOPED' and (selected.get('task_cpu_count') or 1) > 1:
         # Signal leaves and the two price axes are the usable parallel work.
         # Clamp new work to the worker's actual node allocation as well.
@@ -135,7 +187,7 @@ def select_preparation_profile(base, assignment):
             if target_count < 1:
                 raise ValueError('H-chain signal batch has no fixed targets')
             # A worker-spool profile already records the exact reserved width.
-            if adapter is None and not (scoped_profile and assigned):
+            if not power_width and adapter is None and not (scoped_profile and assigned):
                 selected['task_cpu_count'] = min(selected['task_cpu_count'], target_count)
         elif spec['stage'] in ('compile', 'audit'):
             selected['task_cpu_count'] = min(selected['task_cpu_count'], 2)

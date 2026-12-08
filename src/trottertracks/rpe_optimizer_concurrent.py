@@ -4941,17 +4941,18 @@ class DistributedExecutor(ConcurrentExecutor):
             signal = configured.get('common_signal_adapter')
             if stage == 'signal' and not signal:
                 return None
-            selected = preparation_profile_core(select_preparation_profile(configured, {'request': request}))
+            selected = preparation_profile_core(select_preparation_profile(
+                configured, {'request': request}, artifact_cache=getattr(self, 'artifact_cache', None)))
         except (OSError, ValueError, KeyError, TypeError):
             return None
         if stage == 'compile':
             if selected.get('task_cpu_count') != 2 or dict(previous, task_cpu_count=2) != selected:
                 return None
         else:
-            replacement = dict(previous, **signal)
+            replacement = dict(previous)
             if 'task_cpu_count' in selected:
                 replacement['task_cpu_count'] = selected['task_cpu_count']
-            if selected == previous or replacement != selected:
+            if selected == previous or selected not in (replacement, dict(replacement, **signal)):
                 return None
         return dict(saved,eligible_host_ids=[],host_fingerprints={},execution_profiles={},
                     reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
@@ -5628,7 +5629,9 @@ class DistributedExecutor(ConcurrentExecutor):
         request_sha256=digest(request)
         assignment=dict(job_id=request['request_id'],request=request,request_sha256=request_sha256,
             source_manifest=prep['source'],input_hashes=prep.get('input_hashes',[]),prefix_key='preparation:'+request_sha256)
-        profile=preparation_profile_core(select_preparation_profile(self._configured_preparation_profile(host),assignment))
+        profile=preparation_profile_core(select_preparation_profile(
+            self._configured_preparation_profile(host), assignment,
+            artifact_cache=getattr(self, 'artifact_cache', None)))
         assignment.update(host_execution_profile=profile,host_execution_profile_sha256=digest(profile))
         reference = self._task_release(request, host)
         if reference is not None:
