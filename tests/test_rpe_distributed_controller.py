@@ -96,6 +96,21 @@ class ControllerFailures(unittest.TestCase):
         resumed=self.executor()
         self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
 
+    def test_queue_observer_feedback_only_observes_a_stop(self):
+        executor = self.executor(capacity=2)
+        queued = self.enqueue(executor, 'queued-during-observation')
+        self.poll(executor, 0)
+        Q.atomic_json(self.run/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF'))
+        with patch.object(executor, '_user_stop_requested',
+                          side_effect=AssertionError('the observer applied a STOP')):
+            feedback = executor._capacity_feedback_batch()
+        self.assertIn('server1', feedback)
+        self.assertEqual(queued.status, 'QUEUED')
+        self.assertFalse(queued.event.is_set())
+        self.assertEqual(executor.state.metrics['queued_retained'], 0)
+        self.assertTrue(executor._user_stop_requested())
+        self.assertEqual(executor.state.metrics['queued_retained'], 1)
+
     def test_controller_rollover_admits_new_work_and_adopts_live_owner_once(self):
         first = self.executor(capacity=2)
         old = self.enqueue(first, 'running-on-old-controller')
@@ -105,8 +120,11 @@ class ControllerFailures(unittest.TestCase):
         first.rpc('/v1/state', dict(host_id='server1', job_id=old.job.name,
             attempt_id=original['attempt_id'], state='RUNNING', detail={}))
         first._controller_rollover_part = self.run
-        (self.run/'STOP_REQUESTED.json').write_text(json.dumps(dict(
-            reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
+        # Publish the marker atomically, as the PBS rollover does. The queue
+        # observer thread may read it at any moment; a half-written marker
+        # is not a handoff and would cancel the queued reservation.
+        Q.atomic_json(self.run/'STOP_REQUESTED.json', dict(
+            reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1)))
         with patch('trottertracks.rpe_optimizer_concurrent.time.time', return_value=time.time()+600):
             first._check_worker_contact()
         with patch.object(first.store, 'row', side_effect=AssertionError('rollover read a queued row')):

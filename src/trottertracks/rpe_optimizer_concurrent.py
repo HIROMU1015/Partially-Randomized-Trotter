@@ -4649,8 +4649,12 @@ class DistributedExecutor(ConcurrentExecutor):
         rows=self.store.rows_for(task.job.name for task in tasks)
         ready_preparations={task.job.name:self._task_ready(task,rows[task.job.name],verify=False)
             for task in tasks if task.rule['kind']=='preparation' and task.job.name in rows}
+        # The queue observer calls this on a snapshot whose condition is
+        # private while counters, task events and the store are shared, so
+        # STOP is only observed here; the controller applies it under its lock.
         return {host:self._capacity_feedback(host,history=histories[host],now=now,
-                    queue_rows=rows,ready_preparations=ready_preparations) for host in self.hosts}
+                    queue_rows=rows,ready_preparations=ready_preparations,advisory_only=True)
+                for host in self.hosts}
 
     def _preparation_q3_headroom(self, host, live_order, pending_order, owned, now):
         """Bounded headroom for a Q3 with a previous exact host proof.
