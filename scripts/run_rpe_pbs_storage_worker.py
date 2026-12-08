@@ -26,6 +26,9 @@ MAX_COMPUTE_DU_TIMEOUT = 600
 MAX_STORAGE_SWEEP_SECONDS = 1800
 MAINTENANCE_PASS_SECONDS = 600
 STARTUP_MAINTENANCE_GRACE_SECONDS = 120
+# A RUN lifecycle pass without remaining work waits this long; one with work
+# continues after the next regular maintenance pass.
+RUN_LIFECYCLE_IDLE_SECONDS = 1800
 
 
 def scan_timeout(seconds, *, failed=False):
@@ -203,6 +206,32 @@ def low_water_reclaim_progress(result):
                ('copied_files','shared_bytes','evicted_prefix_checkpoints',
                 'reclaimed_provider_bytes','reclaimed_ended_history_bytes','reclaimed_ended_metadata_bytes',
                 'reclaimed_ended_worker_source_bytes','reclaimed_shared_metadata_bytes','reclaimed_delivery_bytes'))
+
+
+def run_lifecycle_maintenance(policy, molecule, active_namespace, stop, schedule, *, scripts=None,
+                              clock=time.monotonic):
+    """Close ended RUNs and compact their settled storage after a regular maintenance pass.
+
+    Stage 1 of the RUN storage lifecycle (scripts/maintain_rpe_run_lifecycle.py);
+    the optimizer itself does no compaction. `scripts` is the transport's
+    scripts directory holding that module. Returns the pass summary, or None
+    while disabled by `run_lifecycle: false` in the storage policy or not due.
+    Errors are reported in the summary and never end regular maintenance.
+    """
+    if policy.get('run_lifecycle') is False or clock() < schedule.get('next', 0):
+        return None
+    try:
+        if scripts is not None and str(scripts) not in sys.path:
+            sys.path.append(str(scripts))
+        from maintain_rpe_run_lifecycle import lifecycle_pass
+
+        lock = Path(policy.get('exclusion_file', policy['sample_path'])).with_name('STORAGE_COPY_RECLAIM.lock')
+        result = lifecycle_pass(molecule, lock, active_namespace=active_namespace, stop=stop)
+    except Exception as error:  # Optional maintenance; the regular pass continues.
+        result = dict(status='ERROR', error=f'{type(error).__name__}: {str(error)[:300]}')
+    idle = result.get('status') in ('IDLE', 'BUSY', 'ERROR')
+    schedule['next'] = clock()+RUN_LIFECYCLE_IDLE_SECONDS if idle else 0
+    return result
 
 
 class GatewayStorage:
@@ -814,6 +843,8 @@ def main():
             def is_set(self):
                 return stop_maintenance.is_set() or time.monotonic() >= self.deadline
 
+        lifecycle_schedule = {}
+
         def maintain_storage():
             shutdown_progress.mark('storage-cleanup', 'waiting')
             bind_storage_stop(stop_maintenance)
@@ -898,6 +929,18 @@ def main():
                                      measured.get('used_bytes',0) >= implementation.independent_reserve_boundary(
                                          policy['limit_bytes'],measured))):
                             rescan_due.set()
+                    if cleanup_on_completion and not stop_maintenance.is_set():
+                        # Ended-RUN compaction runs here, off the optimizer's lanes,
+                        # with its own pass budget.
+                        lifecycle_budget = MaintenancePass()
+                        bind_storage_stop(lifecycle_budget)
+                        shutdown_progress.mark('storage-cleanup', 'run-lifecycle')
+                        lifecycle = run_lifecycle_maintenance(maintenance_policy, directory.parents[2],
+                                                              directory.parents[1], lifecycle_budget.is_set,
+                                                              lifecycle_schedule, scripts=script.parent)
+                        if lifecycle is not None:
+                            storage.atomic_json(Path(maintenance_policy['sample_path']).with_name(
+                                'STORAGE_RUN_LIFECYCLE.json'), dict(epoch=time.time(), **lifecycle))
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     if stop_maintenance.is_set():
                         break

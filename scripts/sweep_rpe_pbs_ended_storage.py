@@ -70,7 +70,18 @@ def live_references(molecules, namespace, schemas=None, skipped=None):
     whose PBS allocation provably ended are not readers; they are appended
     to `skipped` when a list is given.
     """
-    checked, found = [], []
+    rows = live_settings(molecules, skipped)
+    return ([session for session, _, _ in rows],
+            [session for session, allocation, text in rows
+             if namespace in text and not reads_schemas(allocation, schemas)])
+
+
+def live_settings(molecules, skipped=None):
+    """[(session, allocation, serialized SPEC/PROFILE/PLAN/ROUND settings)] of live sessions.
+
+    One scan serves reader checks for several namespaces; see live_references.
+    """
+    rows = []
     for molecule in sorted(path for path in molecules.iterdir() if path.is_dir()):
         for directory in sorted(molecule.iterdir()):
             if not re.fullmatch(r'[a-f0-9]{20}', directory.name):
@@ -90,10 +101,8 @@ def live_references(molecules, namespace, schemas=None, skipped=None):
                 settings = [spec, profile, read(plan) if plan else {}]
                 settings.extend(read(part/'ROUND.json') for part in (directory/'independent-search/parts').glob('*'))
                 session = f'{molecule.name}/{directory.name}/{allocation.name}'
-                checked.append(session)
-                if namespace in json.dumps(settings, default=str) and not reads_schemas(allocation, schemas):
-                    found.append(session)
-    return checked, found
+                rows.append((session, allocation, json.dumps(settings, default=str)))
+    return rows
 
 
 def reads_schemas(allocation, schemas):
@@ -210,9 +219,11 @@ def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=N
 
 
 def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, limit=None, base=None,
-                    attempt=None, batch_size=16, samplers=True):
+                    attempt=None, batch_size=16, samplers=True, report=None):
     """Pack PF candidate work areas or settled worker attempt records of one ended part, or
-    restore packs (all, one base directory, or the pack holding one attempt), in locked batches."""
+    restore packs (all, one base directory, or the pack holding one attempt), in locked batches.
+
+    DEFERRED and PROGRESS events go to `report(event, **values)` (default: emit)."""
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
@@ -223,6 +234,7 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
     from trottertracks.rpe_pbs_delivery_retention import require_ended
     from trottertracks.rpe_worker_storage import historical_storage_mutation
 
+    report = emit if report is None else report
     require_ended(part)
     packed, held, packed_records = {}, set(), set()
     for manifest in packs.manifests(part):
@@ -294,11 +306,11 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
             for ((path, label), _, _), _, error in results:
                 if error is not None:
                     totals['failures'] += 1
-                    emit('DEFERRED', base=path.relative_to(part).as_posix(), label=label,
-                         error=type(error).__name__, detail=str(error)[:200])
+                    report('DEFERRED', base=path.relative_to(part).as_posix(), label=label,
+                           error=type(error).__name__, detail=str(error)[:200])
             totals['scanned'] = offset+len(batch)
             (path, label), _, _ = batch[-1]
-            emit('PROGRESS', last_base=path.relative_to(part).as_posix(), last_label=label, **totals)
+            report('PROGRESS', last_base=path.relative_to(part).as_posix(), last_label=label, **totals)
     return dict(totals)
 
 

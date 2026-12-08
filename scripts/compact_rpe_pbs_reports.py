@@ -16,10 +16,17 @@ from trottertracks.rpe_saved_report import ROUND_REPORTS, compact_report, restor
 from trottertracks.rpe_worker_storage import historical_storage_mutation
 
 
-def run(part, storage_lock, *, prepare=False, restore=False, check_compatible=None):
+def run(part, storage_lock, *, prepare=False, restore=False, check_compatible=None, hold_storage=None,
+        report=None):
+    """`hold_storage(stack)` takes the storage lock (default: wait for it alone);
+    `report(row)` receives each changed report (default: a JSON line on stdout)."""
+    results = []
     for name in sorted(ROUND_REPORTS):
         with ExitStack() as locks:
-            hold(locks, storage_lock)
+            if hold_storage is None:
+                hold(locks, storage_lock)
+            else:
+                hold_storage(locks)
             hold(locks, part / 'OWNER.lock')
             require_ended(part)
             if check_compatible is not None:
@@ -31,7 +38,13 @@ def run(part, storage_lock, *, prepare=False, restore=False, check_compatible=No
                 else:
                     data = compact_report(path, prepare=prepare, check_compatible=check_compatible)
             if data is not None:
-                print(json.dumps(dict(report=str(path), **data)), flush=True)
+                row = dict(report=str(path), **data)
+                results.append(row)
+                if report is None:
+                    print(json.dumps(row), flush=True)
+                else:
+                    report(row)
+    return results
 
 
 def main():
