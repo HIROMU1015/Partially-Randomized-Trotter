@@ -48,6 +48,9 @@ except ImportError:
     ))
 
 LIVE_READINESS_RETRY_SECONDS = 10
+# A waiting selector repeats an unchanged standby offer on every wakeup.
+# Within this interval the current queue keeps filling without a rescan.
+STANDBY_REOFFER_SECONDS = 1.
 
 
 def q3_dispatch_lane(proposal, method):
@@ -1179,10 +1182,24 @@ class ConcurrentExecutor(O.Executor):
     def _enqueue_demand(self, proposal):
         return self._enqueue(proposal, demand=True)
 
+    def _repeated_standby_offer(self, choice, offered, retain_independent):
+        """An identical wait offer within the interval continues the same queue."""
+        last = getattr(self, '_last_standby_offer', None)
+        return (choice is None and last is not None and time.monotonic() < last[0]
+                and getattr(self, 'standby', None) is last[1]
+                and last[3] == retain_independent and last[2] == offered)
+
     def prefetch_standby(self, choice, proposals, *, retain_independent=False):
         """Reserve the demand first and retain the rest as unreserved alternatives."""
         proposals = deque(proposals)
         offered = tuple(proposals)
+        if self._repeated_standby_offer(choice, offered, retain_independent):
+            # Rescanning would only revisit the already reserved prefix and
+            # repeat the cancellation check. Fill the remaining slots instead.
+            self._fill_standby()
+            return
+        self._last_standby_offer = ((time.monotonic() + STANDBY_REOFFER_SECONDS, proposals, offered,
+                                     retain_independent) if choice is None else None)
         demand = self.job_dir(choice) if choice is not None else None
         with self.state.cv:
             self.standby = proposals
@@ -2341,6 +2358,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 Q.atomic_json(profile_path, profile)
                 self._local_profile_path = profile_path
                 self._start_local_worker(profile_path)
+            self._worker_contact_epoch = time.time()
             self._worker_services_ready = True
             self.log(event='DISTRIBUTED_START', url=self.controller_url, controller_source=self.controller_source,
                 computation_source=self.computation_source, computation_root=str(self.computation_root),
@@ -2737,6 +2755,9 @@ class DistributedExecutor(ConcurrentExecutor):
             return False
         if not hasattr(state, 'allocation_epoch'):
             return False  # DistributedExecutor startup has not reached the worker setup.
+        if not getattr(self, '_worker_services_ready', False):
+            # Restored attempts cannot report before this endpoint opens.
+            return False
         # The poller drains on purpose during a rollover. The successor owns reconciliation.
         return not self._controller_rollover_requested()
 
@@ -2763,12 +2784,15 @@ class DistributedExecutor(ConcurrentExecutor):
                             self.allocation_config.get('remote_offer_ttl_seconds', 0))
             with self.worker_contact_lock:
                 recent = self.worker_contact.copy()
+            # A resumed or rolled-over controller restores saved results
+            # before it serves workers. Count the grace from the opening.
+            opened = getattr(self, '_worker_contact_epoch', state.allocation_epoch)
             def lost(row):
                 task = state.tasks.get(self.run_dir/'jobs'/row['method']/row['job_id'])
                 if task is None or task.status != 'RUNNING':
                     return None
-                observed = self.hosts.get(row['host_id'], {}).get('epoch', state.allocation_epoch)
-                if now - max(observed, row['assigned_epoch'], recent.get(row['host_id'], 0)) <= grace:
+                observed = self.hosts.get(row['host_id'], {}).get('epoch', opened)
+                if now - max(observed, row['assigned_epoch'], recent.get(row['host_id'], 0), opened) <= grace:
                     return None
                 return task
             if advisory is not None and not any(lost(row) for row in self._owned_attempts(advisory)):
@@ -5574,6 +5598,10 @@ class DistributedExecutor(ConcurrentExecutor):
     def prefetch_standby(self, choice, proposals, *, retain_independent=False):
         self._awaiting_probe_revision = None
         proposals = list(proposals)
+        if self._repeated_standby_offer(choice, tuple(proposals), retain_independent):
+            # The readiness of this offer was requested within the interval.
+            self._fill_standby()
+            return
         if (self.controller_parallel and self.live_readiness_pool is not None
                 and self._independent_local_host('local')
                 and self.distributed.get('work_conserving_search') is True
