@@ -1715,6 +1715,7 @@ H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が
     - jobs・transfersとハードリンクを共有する記録（受理済み転送digestの対象）
     - Q3証跡の名前
     - 作業領域・Git・artifacts配下のファイル（試行ディレクトリ直下と `<job_id>/` 直下だけを見る）
+    - `workspace` を持つ試行全体（終了RUNの固定SOURCE共有が、その状態と割当を読むため）
     - 空ファイル
     - 割当と状態が一緒に移せない試行
 - 共通の手順：

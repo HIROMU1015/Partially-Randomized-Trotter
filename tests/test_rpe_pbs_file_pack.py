@@ -174,15 +174,18 @@ def ended_worker_part(ended_pf_part, tmp_path):
     (transfer/'JOB_STAGES.jsonl').write_text('{"stage": "done"}\n')
     (path/'JOB_STAGES.jsonl').hardlink_to(transfer/'JOB_STAGES.jsonl')    # Shared with the transfer.
     (path/'RESULT.json').write_text('{"proof": true}')                     # Q3 proof name: never packed.
-    (path/'workspace/.git').mkdir(parents=True)                             # Worker checkout: not a record.
-    (path/'workspace/notes.json').write_text('{"pad": "%s"}' % ('w'*9000))
-    kept += [path/'JOB_STAGES.jsonl', path/'RESULT.json', path/'WORKER_PROCESS.lock', path/'workspace/notes.json']
+    (path/'artifacts').mkdir()                                              # Job artifacts: not records.
+    (path/'artifacts/notes.json').write_text('{"pad": "%s"}' % ('w'*9000))
+    kept += [path/'JOB_STAGES.jsonl', path/'RESULT.json', path/'WORKER_PROCESS.lock', path/'artifacts/notes.json']
     path, files = attempt(_jid(2), _att(21), 'UNKNOWN')                     # Unsettled worker state.
     kept += list(files)
     path, files = attempt(_jid(3), _att(31), 'TRANSFERRED')                 # Job not ACCEPTED.
     kept += list(files)
     path, files = attempt(_jid(4), _att(41), 'TRANSFERRED')
     (tmp_path/'assignment-link').hardlink_to(path/'ASSIGNMENT.json')     # Assignment must move with its state.
+    kept += list(files)
+    path, files = attempt(_jid(4), _att(42), 'SUPERSEDED')
+    (path/'workspace/.git').mkdir(parents=True)                             # Source sharing still reads it.
     kept += list(files)
     return part, lock, selected, kept
 

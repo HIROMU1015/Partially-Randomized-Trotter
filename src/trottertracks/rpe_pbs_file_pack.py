@@ -123,6 +123,9 @@ def worker_record_attempts(part, *, exclude=()):
             if (not re.fullmatch(r'[a-f0-9]{32}', attempt.name) or attempt.is_symlink() or not attempt.is_dir()
                     or (job.name, attempt.name) in exclude):
                 continue
+            workspace = attempt/'workspace'
+            if workspace.exists() or workspace.is_symlink():
+                continue  # Ended-RUN source sharing still reads this attempt's state and assignment.
             try:
                 state = json.loads((attempt/'WORKER_STATE.json').read_bytes()).get('state')
             except (OSError, ValueError, AttributeError):
