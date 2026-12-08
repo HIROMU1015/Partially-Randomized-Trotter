@@ -1971,6 +1971,49 @@ class ControllerFailures(unittest.TestCase):
         held = executor.for_method('PR_PAULI').answer(self.proposal('contact-check'))
         self.assertEqual(held['reason'], 'WORKER_CONTACT_LOST')
 
+    def test_resumed_controller_counts_contact_grace_from_its_endpoint_opening(self):
+        first = self.executor()
+        self.enqueue(first, 'running-across-restart')
+        assignment, = self.poll(first)['assignments']
+        self.close_one(first)
+        job = self.run/'jobs'/'PR_PAULI'/assignment['job_id']
+        real_time, real_serve = time.time, Q.serve
+        shift = [0.]
+
+        def serve_after_slow_restore(*args, **kwargs):
+            # Restoring the saved results outlasts the grace before workers
+            # can reach the new endpoint, as in a mature H2 rollover.
+            shift[0] += 200
+            return real_serve(*args, **kwargs)
+
+        with (patch('trottertracks.rpe_optimizer_concurrent.time.time', side_effect=lambda: real_time()+shift[0]),
+              patch.object(Q, 'serve', side_effect=serve_after_slow_restore)):
+            successor = self.executor()
+            self.assertEqual(successor.state.tasks[job].status, 'RUNNING')
+            shift[0] += 60  # within the grace of the opening, beyond it since startup began
+            successor._check_worker_contact()
+            self.assertEqual(successor.state.tasks[job].status, 'RUNNING')
+            shift[0] += 60
+            successor._check_worker_contact()
+        held = successor.for_method('PR_PAULI').answer(self.proposal('running-across-restart'))
+        self.assertEqual(held['reason'], 'WORKER_CONTACT_LOST')
+        self.assertEqual(successor.store.row(job.name)['attempt_id'], assignment['attempt_id'])
+        self.assertGreaterEqual(successor._worker_contact_epoch - successor.state.allocation_epoch, 200)
+
+    def test_contact_check_waits_until_worker_services_are_ready(self):
+        executor = self.executor()
+        task = self.enqueue(executor, 'not-yet-served')
+        self.poll(executor)
+        executor._worker_services_ready = False
+        with patch('trottertracks.rpe_optimizer_concurrent.time.time', return_value=time.time()+600):
+            executor._check_worker_contact()
+        self.assertEqual(executor.state.tasks[task.job].status, 'RUNNING')
+        executor._worker_services_ready = True
+        with patch('trottertracks.rpe_optimizer_concurrent.time.time', return_value=time.time()+600):
+            executor._check_worker_contact()
+        self.assertEqual(executor.for_method('PR_PAULI').answer(self.proposal('not-yet-served'))['reason'],
+                         'WORKER_CONTACT_LOST')
+
     def test_lost_worker_contact_yields_only_owned_attempt_and_recovers_after_restart(self):
         executor = self.executor()
         first = self.enqueue(executor, 'first')
@@ -3454,6 +3497,51 @@ class ControllerFailures(unittest.TestCase):
                         ex.state.cv.wait(.05)
             with patch.object(DistributedExecutor, '_fill_standby', settled):
                 self.repeated_standby_cycles(ex)
+
+    def test_unchanged_wait_offer_is_not_rescanned_within_the_interval(self):
+        ex = self.executor(capacity=8)
+        view = ex.for_method('PR_PAULI')
+        proposals = [self.proposal(f'waiting-{i}') for i in range(3)]
+        with patch('trottertracks.rpe_optimizer_concurrent.STANDBY_REOFFER_SECONDS', 60.):
+            view.prefetch_standby(None, proposals)
+            self.assertEqual(ex.store.counts('PR_PAULI'), 3)
+            checked = []
+            has_task = view._standby_has_task
+            view._standby_has_task = lambda proposal: checked.append(proposal['configuration_id']) or has_task(proposal)
+            queue = view.standby
+            for _ in range(50):
+                # A waiting selector rebuilds equal proposals on every wakeup.
+                view.prefetch_standby(None, [dict(p, origin=dict(p['origin'])) for p in proposals])
+            self.assertIs(view.standby, queue)
+            self.assertEqual(checked, [])
+            # Once the interval has passed, the same offer is rescanned in full.
+            view._last_standby_offer = (0.,) + view._last_standby_offer[1:]
+            view.prefetch_standby(None, proposals)
+            self.assertIsNot(view.standby, queue)
+            self.assertEqual(sorted(checked), sorted(p['configuration_id'] for p in proposals))
+            # A changed offer and a demand are never coalesced.
+            view.prefetch_standby(None, [*proposals, self.proposal('waiting-new')])
+            self.assertEqual(ex.store.counts('PR_PAULI'), 4)
+            view.prefetch_standby(self.proposal('demand'), [*proposals, self.proposal('waiting-new')])
+            self.assertEqual(ex.store.counts('PR_PAULI'), 5)
+        self.assertEqual(ex.store.technical_retry_charges('PR_PAULI'), 0)
+
+    def test_unchanged_wait_offer_still_fills_a_freed_slot(self):
+        ex = self.executor(capacity=2)
+        view = ex.for_method('PR_PAULI')
+        proposals = [self.proposal(f'backlog-{i}') for i in range(6)]
+        with patch('trottertracks.rpe_optimizer_concurrent.STANDBY_REOFFER_SECONDS', 60.):
+            view.prefetch_standby(None, proposals)
+            reserved = ex.store.counts('PR_PAULI')
+            self.assertLess(reserved, len(proposals))
+            queue = view.standby
+            view.prefetch_standby(None, proposals)
+            self.assertEqual(ex.store.counts('PR_PAULI'), reserved)
+            assignment, = self.poll(ex)['assignments']
+            ex.rpc('/v1/complete', self.completion(assignment))
+            view.prefetch_standby(None, proposals)
+            self.assertIs(view.standby, queue)
+            self.assertEqual(ex.store.counts('PR_PAULI'), reserved + 1)
 
     def test_native_launch_feedback_does_not_wait_for_full_queue_report(self):
         from trottertracks import rpe_local_audit_pilot as Pilot
