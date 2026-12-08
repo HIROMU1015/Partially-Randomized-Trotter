@@ -32,37 +32,56 @@ class TimingTests(unittest.TestCase):
         self.assertIs(index.observations, updated)
 
     def test_background_priority_refresh_keeps_previous_advice_available(self):
-        entered, release, finished = (threading.Event() for _ in range(3))
-        old = {'old': {1: 2}}
-        updated = {'new': {1: 3}}
+        from trottertracks.rpe_host_profiles import q3_cpu_measurement_key
 
-        def load(_):
+        profile = dict(host_id='local', root='/worker', interpreter='/python', dp_workers=3, task_cpu_count=4)
+        request = dict(method='FULL_PF', route=dict(kind='hchain_scoped_q3', view_commit='view',
+                       binding=dict(system='H6')), optimizer_source='source', N_X=[2, 2], N_Y=[2, 2])
+        larger = dict(request, N_X=[2, 2, 2], N_Y=[2, 2, 2])
+        family = q3_cpu_measurement_key(request, profile, timing_family=True)
+        cells = T._count_table_workload(request)['count_table_cells']
+        entered, release, finished = (threading.Event() for _ in range(3))
+        old = {(family, 4): [(cells, 12., 1.)]}
+        updated = {(family, 4): [(cells, 40., 1.)]}
+
+        def load(_db, _history):
             entered.set()
             self.assertTrue(release.wait(3))
             return updated
 
-        index = T.Q3PriorityTimings(Path('unused'), Path('unused'), class_only=True)
-        index.observations = old
-        refresh = index._refresh
+        with tempfile.TemporaryDirectory() as d:
+            index = T.Q3PriorityTimings(d, Path(d) / 'history.sqlite3')
+            index.queue.parent.mkdir()
+            index.queue.touch()
+            index.observations = old
+            refresh = index._refresh
 
-        def observe_refresh():
-            try:
-                refresh()
-            finally:
-                finished.set()
+            def observe_refresh():
+                try:
+                    refresh()
+                finally:
+                    finished.set()
 
-        with patch.object(index, '_refresh', side_effect=observe_refresh) as refresh_call, \
-                patch('trottertracks.rpe_host_profiles.q3_timing_seconds', side_effect=load):
-            index.refresh(background=True)
-            try:
-                self.assertTrue(entered.wait(2))
+            with patch.object(index, '_refresh', side_effect=observe_refresh) as refresh_call, \
+                    patch.object(T, '_q3_forecast_observations', side_effect=load):
                 index.refresh(background=True)
-                self.assertEqual(refresh_call.call_count, 1)
-                self.assertIs(index.observations, old)
-            finally:
-                release.set()
-                self.assertTrue(finished.wait(3))
-        self.assertIs(index.observations, updated)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    index.refresh(background=True)
+                    self.assertEqual(refresh_call.call_count, 1)
+                    previous = index.snapshot_estimator()
+                    self.assertEqual(previous(request, profile), 12.)
+                    self.assertIs(index.snapshot_estimator(), previous)
+                finally:
+                    release.set()
+                    self.assertTrue(finished.wait(3))
+
+            current = index.snapshot_estimator()
+            self.assertIsNot(current, previous)
+            self.assertEqual(current(request, profile), 40.)
+            self.assertEqual(previous(request, profile), 12.)
+            self.assertEqual(previous(larger, profile), 18.)
+            self.assertEqual(current(larger, profile), 60.)
 
     def test_balanced_horizons_keep_k_order_and_prefer_smaller_k_for_close_times(self):
         def candidate(M, k, shots, seconds):

@@ -2091,17 +2091,6 @@ class DistributedExecutor(ConcurrentExecutor):
                   and not distributed.get('relay') and local_controller_rollover_run() == self.run_dir):
                 self._controller_rollover_part = self.run_dir
                 self._local_controller_rollover = True
-        h2_mk = problem.get('search', {}).get('scaled_shots', {}).get('h2_mk_expansion') is True
-        self.q3_time_priority = (self.distributed.get('q3_time_priority', h2_mk) is True
-                                 and self._independent_local_host('local'))
-        self.q3_priority_single_horizon = (self.q3_time_priority and not h2_mk
-            and len(problem.get('search', {}).get('scaled_shots', {}).get('M', ())) <= 1)
-        self.q3_priority_timings = None
-        if (self.q3_time_priority
-                and (history := os.environ.get('RPE_NODE_Q3_CPU_DB'))):
-            from .rpe_q3_timing import Q3PriorityTimings
-            self.q3_priority_timings = Q3PriorityTimings(self.run_dir, history,
-                class_only=self.q3_priority_single_horizon)
         try:
             self.state.allocation_auto = requested_capacity == 'auto'
             self.state.allocation_capacity = kwargs['max_concurrent']
@@ -2134,6 +2123,19 @@ class DistributedExecutor(ConcurrentExecutor):
             if contract_path.exists() and json.loads(contract_path.read_text()) != fixed:
                 raise ValueError('Distributed run SOURCE/evaluation contract changed; use a new run')
             if not contract_path.exists(): Q.atomic_json(contract_path, fixed)
+            scaled_shots = problem.get('search', {}).get('scaled_shots', {})
+            h2_mk = scaled_shots.get('h2_mk_expansion') is True
+            self.q3_time_priority = (self.distributed.get('q3_time_priority', h2_mk) is True
+                                     and self._independent_local_host('local'))
+            self.q3_priority_single_horizon = (self.q3_time_priority and not h2_mk
+                                               and len(scaled_shots.get('M', ())) <= 1)
+            self.q3_priority_timings = None
+            if self.q3_time_priority and (history := os.environ.get('RPE_NODE_Q3_CPU_DB')):
+                from .rpe_q3_timing import Q3PriorityTimings
+                self.q3_priority_timings = Q3PriorityTimings(run, history, class_only=self.q3_priority_single_horizon)
+                # PBS supplies its own history. Read it while restoring the queue.
+                if self.local_cpu_history is None:
+                    self.q3_priority_timings.refresh(background=True)
             # A Resume must restore round ownership before worker communication.
             # Read current policy once; valid durable decisions are rechecked at
             # the next actual host claim instead of dry-checking every queued
@@ -2185,6 +2187,8 @@ class DistributedExecutor(ConcurrentExecutor):
             for row in accepted_rows:self._publish_transfer(row,startup=True)
             if self.local_cpu_history is not None:
                 self._restore_local_q3_cpu(accepted_rows)
+                if self.q3_priority_timings is not None:
+                    self.q3_priority_timings.refresh(background=True)
             if self.local_pbs_horizon:
                 self.log(event='PBS_RESUME_ACCEPTED_RESTORED', accepted=len(accepted_rows),
                          seconds=time.monotonic()-publication_started)
@@ -2779,7 +2783,8 @@ class DistributedExecutor(ConcurrentExecutor):
         timing = self.q3_priority_timings
         if timing is None:
             return lambda proposal: None
-        timing.refresh()
+        timing.refresh(background=True)
+        estimate_seconds = timing.snapshot_estimator()
         from .rpe_host_profiles import select_host_profile
         local = self.distributed.get('local_worker') or {}
 
@@ -2799,7 +2804,7 @@ class DistributedExecutor(ConcurrentExecutor):
             request = dict(method=self.method, route=route, optimizer_source=self.optimizer_source,
                            N_X=nx, N_Y=ny, execution_profile=execution)
             profile = select_host_profile(local, {'request': request})
-            return timing.estimate(request, profile)
+            return estimate_seconds(request, profile)
 
         return estimate
 
@@ -2931,6 +2936,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     estimate = lambda task: None
                 else:
                     timing.refresh(background=True)
+                    estimate_seconds = timing.snapshot_estimator()
                     from .rpe_q3_timing import _q3_forecast_profile
                     forecast_rows = rows
                     if forecast_rows is None:
@@ -2943,11 +2949,11 @@ class DistributedExecutor(ConcurrentExecutor):
                         row = forecast_rows.get(task.job.name)
                         if row is not None:
                             profile = _q3_forecast_profile(row.get('eligibility') or {}, 'local')
-                            return timing.estimate(row['request'], profile)
+                            return estimate_seconds(row['request'], profile)
                         # Readiness can rank new tasks before the next
                         # dispatch snapshot without loading full queue rows.
                         saved = getattr(task, 'q3_timing_input', None)
-                        return timing.estimate(*saved) if saved is not None else None
+                        return estimate_seconds(*saved) if saved is not None else None
 
             evidence = getattr(self.state, 'q3_incumbent_leverage_evidence', {})
             diagnostics = {}
@@ -4420,6 +4426,9 @@ class DistributedExecutor(ConcurrentExecutor):
         growth_backfill = (unified or q3_trial_policy.get('dynamic_cold_q3_backfill',
             report.get('memory_accounting') == 'PSS_WHEN_COMPLETE_ELSE_RSS') is True
             or q3_trial_policy.get('dynamic_cold_compile_backfill') is True)
+        timings = getattr(self, 'q3_priority_timings', None)
+        estimate_q3 = (timings.snapshot_estimator()
+                       if growth_backfill and host == local.get('host_id') and timings is not None else None)
         class_seconds = {}
         unknown_seconds = set()
         live_ready = []
@@ -4462,8 +4471,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 predicted=None
                 if row['request'].get('preparation'):
                     predicted=self._preparation_forecast(host,row,include_hchain=True).get('seconds')
-                elif runtime and host==local.get('host_id') and getattr(self,'q3_priority_timings',None) is not None:
-                    predicted=self.q3_priority_timings.estimate(row['request'], runtime)
+                elif runtime and estimate_q3 is not None:
+                    predicted=estimate_q3(row['request'], runtime)
                 if type(predicted) in (int,float) and math.isfinite(predicted) and predicted>0:
                     class_seconds[kind]=max(predicted,class_seconds.get(kind,0))
                 else:

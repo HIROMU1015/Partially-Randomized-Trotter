@@ -4,6 +4,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -76,6 +77,22 @@ class EligibilityQueue(unittest.TestCase):
     def poll(self, ex, host, facts=None, slots=1):
         return ex.rpc('/v1/poll', dict(host_id=host, slots=slots, source_sha=ex.optimizer_source,
                       cached_prefixes=[], host_fingerprints=facts or {}))
+
+    def test_independent_controller_starts_timing_refresh_before_endpoint(self):
+        from trottertracks.rpe_q3_timing import Q3PriorityTimings
+
+        def refresh(*, background):
+            directory = self.run / 'distributed'
+            self.assertTrue(background)
+            self.assertTrue((directory / 'SOURCE.json').is_file())
+            self.assertFalse((directory / 'ENDPOINT.json').exists())
+
+        history = self.run.parent / 'history.sqlite3'
+        with patch.dict(os.environ, {'RPE_NODE_Q3_CPU_DB': str(history)}), \
+                patch.object(Q3PriorityTimings, 'refresh', side_effect=refresh) as warmup:
+            ex = self.executor(independent_local_search=True, execution_hosts=['local'], q3_time_priority=True)
+            warmup.assert_called_once_with(background=True)
+            self.assertEqual(ex.q3_priority_timings.history, history)
 
     def test_resume_q3_recheck_is_serviced_before_zero_slot_return(self):
         ex=self.executor(independent_local_search=True,execution_hosts=['local'])
@@ -361,8 +378,11 @@ class EligibilityQueue(unittest.TestCase):
             self.assertEqual((profile['task_cpu_count'], profile['dp_workers']), (8, 7))
             return 42
 
-        ex.q3_priority_timings = SimpleNamespace(refresh=lambda **_: None, estimate=estimate)
+        refreshes = []
+        ex.q3_priority_timings = SimpleNamespace(refresh=lambda **kwargs: refreshes.append(kwargs),
+                                                 snapshot_estimator=lambda: estimate)
         self.assertEqual(ex.q3_proposal_estimator()(self.proposal('candidate')), 42)
+        self.assertEqual(refreshes, [{'background': True}])
 
     def test_short_q3_keeps_priority_over_larger_cold_trial_at_actual_claim(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'], q3_time_priority=True)
@@ -386,9 +406,9 @@ class EligibilityQueue(unittest.TestCase):
                                                admitted_task_class_slots={available: 1},
                                                cold_q3_trial_classes=list(cold))))['assignments']
 
-        timing = SimpleNamespace(refresh=lambda **_: None,
-                                 estimate=lambda request, profile: {'short': 480, 'heavy': 9000}[
-                                     request['configuration_id']])
+        def estimate(request, profile):
+            return {'short': 480, 'heavy': 9000}[request['configuration_id']]
+        timing = SimpleNamespace(refresh=lambda **_: None, snapshot_estimator=lambda: estimate)
         with patch.object(ex, 'q3_priority_timings', timing), patch.object(
                 ex, '_task_resource_class', side_effect=lambda row, host: row['request']['configuration_id']):
             self.assertEqual(poll('heavy', ('heavy',)), [])

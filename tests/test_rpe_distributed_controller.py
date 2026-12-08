@@ -485,8 +485,9 @@ class ControllerFailures(unittest.TestCase):
         ex._preparation_forecast=lambda host,row,**kw: {'seconds': 12.5}
         for jid in ('q','r'):
             rows[jid]['eligibility']['execution_profiles']={'local':dict(dp_workers=1,task_cpu_count=2)}
-        ex.q3_priority_timings=SimpleNamespace(estimate=lambda request,runtime: (
-            21.0 if request is rows['q']['request'] else float('nan')))
+        def estimate(request, runtime):
+            return 21.0 if request is rows['q']['request'] else float('nan')
+        ex.q3_priority_timings = SimpleNamespace(snapshot_estimator=lambda: estimate)
         got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
         self.assertEqual(got['ready_task_class_seconds_upper'],{'preparation:p':12.5,'q3:q':21.0})
         del ex.distributed['local_worker']['slot_policy']['dynamic_cold_q3_backfill']
@@ -750,8 +751,10 @@ class ControllerFailures(unittest.TestCase):
         ex = self.executor()
         ex.local_pbs_horizon = {'deadline': time.monotonic() + 2400}
         ex.q3_time_priority = True
+        def estimate(request, _profile):
+            return request['seconds']
         ex.q3_priority_timings = SimpleNamespace(
-            refresh=lambda **_: None, estimate=lambda request, _profile: request['seconds'])
+            refresh=lambda **_: None, snapshot_estimator=lambda: estimate)
         # The shot proxy prefers M=8, but the observed-time estimate favors
         # M=9. The later k at M=9 cannot overtake its own head.
         rows = {}
