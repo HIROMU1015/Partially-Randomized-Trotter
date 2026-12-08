@@ -843,6 +843,30 @@ class WorkerTests(unittest.TestCase):
                 self.assertIsNone(observation['current_pss_bytes'])
                 self.assertEqual(observation['pss_last_attempt']['monotonic'], sampled_at['monotonic'])
 
+    def test_live_pbs_slot_log_keeps_counts_without_copying_the_ready_queue(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'PBS_JOBID': 'fixture.pbs', 'RPE_PBS_Q3_ALLOCATION_DIR': '/synthetic-allocation',
+                'RPE_PBS_INDEPENDENT_PREPARATION': '1'}):
+            profile, _ = fixture(directory)
+            gib = 1024**3
+            profile.update(host_id='local', pbs_live_headroom_scheduling=True,
+                           slot_policy=dict(mode='auto', initial_slots=2,
+                                            resource_limits=dict(cpu_count=8, memory_bytes=64*gib)))
+            worker = W.Worker(profile, 'http://127.0.0.1:1')
+            self.addCleanup(worker.close)
+            worker.resource_snapshot = lambda: dict(clock=W.stamp(), allocation_bounds_complete=True,
+                allowed_cpu_count=8, machine_cpu_count=8, allowed_memory_bytes=64*gib,
+                machine_mem_total_bytes=64*gib, machine_mem_available_bytes=32*gib)
+            W.atomic(worker.work/'CAPACITY_FEEDBACK.json', dict(resource_host=worker._resource_host,
+                ready_jobs_now=32, declared_task_class_resources={'compile': {'description': 'x'*32768}}))
+            with patch.object(W, 'event') as emit:
+                offer = worker._resource_offer()
+            log, = [call.kwargs for call in emit.call_args_list if call.args[1] == 'SLOT_CAPACITY_DECISION']
+            self.assertEqual(log['feedback']['ready_jobs_now'], 32)
+            self.assertEqual(log['live_headroom']['launch_window'], offer['pbs_live_headroom']['launch_window'])
+            self.assertNotIn('declared_task_class_resources', log['feedback'])
+            self.assertIn('declared_task_class_resources', offer['feedback'])
+
     def test_live_q3_permit_can_be_issued_during_one_pending_assignment_poll(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                 'PBS_JOBID': 'fixture.pbs', 'RPE_PBS_Q3_ALLOCATION_DIR': '/synthetic-allocation',
@@ -2387,6 +2411,32 @@ def test_same_node_assignment_poll_waits_for_durable_controller_reply():
         worker.profile['local_result_manifest'] = False
         worker._http('/v1/poll', {})
         assert call.call_args.kwargs['timeout'] == 10
+
+def test_native_deferred_poll_preserves_readiness_and_accepts_an_existing_owner(tmp_path):
+    from unittest.mock import Mock, patch
+
+    worker = object.__new__(W.Worker)
+    worker.work, worker.records, worker.profile = tmp_path, {}, {}
+    worker._capacity_feedback = Mock()
+    worker._readiness_delivered = Mock()
+    worker._prefetch_delivered_readiness = Mock()
+    worker._receive_assignment = Mock()
+    worker._native_q3_dispatch_seconds = 6.
+    worker._native_q3_completion_times = []
+    worker.eligibility_challenges = [{'job_id': 'previous-hint'}]
+    replay = {'job_id': 'existing', 'attempt_id': 'owner'}
+    response = dict(assignments=[replay], eligibility_challenges=[], dispatch_deferred='QUEUE_LOCK_BUSY',
+                    deferred_phase='claim')
+    with patch.object(W, 'event') as log:
+        worker._finish_assignment_poll(response, 2., dict(resource_report={'slots': 1},
+                                                           accepting_new_jobs=True), (1., 1., 1.), True)
+    worker._receive_assignment.assert_called_once_with(replay)
+    worker._readiness_delivered.assert_not_called()
+    worker._prefetch_delivered_readiness.assert_not_called()
+    assert worker.eligibility_challenges == [{'job_id': 'previous-hint'}]
+    assert worker._native_q3_dispatch_seconds == 6.
+    assert log.call_args.args[1] == 'NATIVE_POLL_DEFERRED'
+
 
 def test_native_collect_only_retry_reaches_transfer_without_reexecuting(tmp_path, monkeypatch):
     import os

@@ -718,6 +718,65 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(reply['assignments'],[])
         self.assertEqual(reply['eligibility_challenges'],[challenge])
 
+    def test_native_offer_retries_without_claiming_during_queue_lock_contention(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'wait-for-queue-writer')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True,
+                     resource_report={'readiness_headroom_limit': 2})
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with ex.state.cv:
+                response = pool.submit(ex.rpc, '/v1/poll', offer).result(timeout=2)
+                self.assertEqual(response['dispatch_deferred'], 'QUEUE_LOCK_BUSY')
+                self.assertEqual(response['deferred_phase'], 'record_offer')
+                self.assertEqual(response['assignments'], [])
+                self.assertIsNone(ex.store.row(task.job.name)['attempt_id'])
+        response = ex.rpc('/v1/poll', offer)
+        self.assertEqual(len(response['assignments']), 1, response)
+        assignment, = response['assignments']
+        self.assertEqual(assignment['job_id'], task.job.name)
+        self.assertEqual(ex.store.row(task.job.name)['attempt_id'], assignment['attempt_id'])
+
+    def test_native_claim_deferral_delivers_existing_owner_without_assigning_again(self):
+        ex = self.executor(capacity=2, independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        first = self.enqueue(ex, 'existing-owner')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True,
+                     resource_report={'readiness_headroom_limit': 2})
+        existing, = ex.rpc('/v1/poll', offer)['assignments']
+        second = self.enqueue(ex, 'next-owner')
+        planning, finish = threading.Event(), threading.Event()
+        owner_inputs = ex.store.allocation_owner_inputs
+
+        def pause(planned):
+            result = owner_inputs(planned)
+            planning.set()
+            self.assertTrue(finish.wait(5))
+            return result
+
+        with (patch.object(ex.store, 'allocation_owner_inputs', side_effect=pause),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            request = pool.submit(ex.rpc, '/v1/poll', dict(offer, slots=2))
+            try:
+                if not planning.wait(2):
+                    self.fail(request.result(timeout=1))
+                with ex.state.cv:
+                    finish.set()
+                    response = request.result(timeout=2)
+                    self.assertEqual(response['deferred_phase'], 'claim')
+                    self.assertEqual(response['assignments'], [existing])
+                    self.assertIsNone(ex.store.row(second.job.name)['attempt_id'])
+            finally:
+                finish.set()
+
+        self.assertEqual(ex.store.row(first.job.name)['attempt_id'], existing['attempt_id'])
+        durable = [[existing[key] for key in ('job_id', 'attempt_id', 'request_sha256')]]
+        assigned, = ex.rpc('/v1/poll', dict(offer, durable_assignments=durable))['assignments']
+        self.assertEqual(assigned['job_id'], second.job.name)
+
     def test_independent_first_q3_poll_prefetches_a_bounded_wave(self):
         ex = self.executor()
         ex.local_pbs_horizon = {'deadline':1}
