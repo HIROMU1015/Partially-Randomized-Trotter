@@ -375,10 +375,8 @@ def finite_support_input(case, inputs, route, binding, packet_view, source):
             or any(row['law_binding']['definition']['model'] != policy['target_law'] for row in prepared['rows'])):
         raise ValueError('Finite support fixed decoder, signal or measurement input differs')
     allocation = [{key: row['shots'][key] for key in ('N_X', 'N_Y')} for row in prepared['rows']]
-    rows = [dict(counts, raw=row['mean']['raw'], m=row['m'])
+    rows = [dict(counts, raw=EVALUATION.bounded_raw_mean(row['mean']['raw']), m=row['m'])
             for row, counts in zip(prepared['rows'], allocation)]
-    if not all(EVALUATION.valid_raw_mean(row['raw']) for row in rows):
-        raise ValueError('Invalid binary64 raw measurement mean')
     shots = [dict(m=row['m'], N_X=row['N_X'], N_Y=row['N_Y']) for row in rows]
     if shots != case['allocation']['shots']:
         raise ValueError('Finite support shot vector differs from the fixed intake')

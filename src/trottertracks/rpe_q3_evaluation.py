@@ -19,11 +19,46 @@ ROUND_WORK = 16384
 VERIFICATION_WORK = 55043173
 TRANSITION_WORK = 141559036
 
+# Absolute allowance for numerical agreement in the optimizer. Compare exact
+# rational endpoints without a float conversion, including saved Q3 bounds.
+ABSOLUTE_ROUNDOFF = Fraction('1e-16')
+RAW_MEAN_LIMIT = math.nextafter(1., math.inf)
+
+
+def within_roundoff(left, right):
+    def exact(value):
+        if isinstance(value, dict):
+            numerator, denominator = value['numerator'], value['denominator']
+            return Fraction(int(numerator) if isinstance(numerator, str) else numerator,
+                            int(denominator) if isinstance(denominator, str) else denominator)
+        return Fraction(value)
+
+    try:
+        return abs(exact(left) - exact(right)) <= ABSOLUTE_ROUNDOFF
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
+def same_q3_bounds(left, right):
+    """Compare separate, validated results for the same Q3 input."""
+    return left['status'] == right['status'] and all(
+        within_roundoff(left[key], right[key]) for key in ('MSE_lower', 'MSE_upper'))
+
 
 def valid_raw_mean(mean):
-    """Check the two binary64 measurement means before building count laws."""
+    """Allow the first binary64 value outside either physical endpoint."""
     return (isinstance(mean, dict) and set(mean) == {'real', 'imag'}
-            and all(type(value) in (int, float) and -1 <= value <= 1 for value in mean.values()))
+            and all(type(value) in (int, float) and -RAW_MEAN_LIMIT <= value <= RAW_MEAN_LIMIT
+                    for value in mean.values()))
+
+
+def bounded_raw_mean(mean):
+    """Use physical probabilities while retaining the original signal evidence."""
+    if not valid_raw_mean(mean):
+        raise ValueError('Invalid binary64 raw measurement mean')
+    if all(-1 <= value <= 1 for value in mean.values()):
+        return mean
+    return {axis: min(1., max(-1., value)) for axis, value in mean.items()}
 
 
 def validate_prepared_signal(value, cell):
@@ -90,6 +125,7 @@ def terminal_shot_minimum(M, h, epsilon, mean):
     """
     if not 0 <= M <= 12 or not valid_raw_mean(mean):
         return 1
+    mean = bounded_raw_mean(mean)
     h, epsilon = Fraction(h), Fraction(epsilon)
     scale = 1 << M
     # Work in the terminal phase units. Wrapping to any branch does not

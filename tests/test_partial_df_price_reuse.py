@@ -3,6 +3,7 @@ from copy import deepcopy
 from concurrent.futures import Future
 import importlib.util
 import json
+import math
 from pathlib import Path
 import resource
 import subprocess
@@ -173,6 +174,24 @@ class PartialReuseTests(unittest.TestCase):
         docs['MEAN.json']={'paths':witnesses};q=dict(rows=[dict(m=0,axis='X',direct_alternatives=[dict(source=dict(commit='MEAN',path='MEAN.json'),n_paths=2,role='CALIBRATION',cohort='CAL')])])
         E.resolve_reuse([c],q,reader=lambda loc:deepcopy(docs[loc['path']]),source_reader=self.source)
         self.assertEqual(c['axis_evidence']['0']['X']['status'],'REUSE');self.assertEqual(c['axis_evidence']['1']['X']['status'],'HELD_UNRESOLVED_SAVED_AXIS');self.assertEqual(c['axis_evidence']['1']['Y']['status'],'MISSING')
+
+    def test_saved_axis_accepts_small_resolved_lambda_difference(self):
+        c = cell()
+        docs, witnesses = documents(c, ('X',))
+        record = docs['PATH.json']['record']
+        resolved = record['resolved_context']
+        resolved['lambda_R'] = math.nextafter(.25, math.inf)
+
+        def receipt():
+            record['resolved_context_key'] = digest(dict(
+                context=record['request']['physical_context'], resolved=resolved))
+            return E.validate_axis(c, 0, 'X', witnesses[0], reader=lambda loc: docs[loc['path']],
+                                   source_reader=self.source)
+
+        self.assertEqual(receipt()['status'], 'REUSE')
+        resolved['lambda_R'] = .25 + 1e-15
+        with self.assertRaisesRegex(ValueError, 'RESOLVED_TAIL_LAMBDA_MISMATCH'):
+            receipt()
 
     def test_all_saved_axes_skip_acquisition_and_conflicting_same_path_rejected(self):
         c=cell();docs,w=documents(c)

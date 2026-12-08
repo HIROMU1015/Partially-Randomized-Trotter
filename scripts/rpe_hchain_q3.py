@@ -493,9 +493,10 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
         raise ValueError('H4 exploratory Q3 packet must contain raw-only means')
     if [row["m"] for row in method_rows] != list(range(M + 1)):
         raise ValueError("Scoped Q3 requires all requested rounds")
+    validated_rows = []
     for config_round, row in zip(config["rounds"], method_rows, strict=True):
         candidate = row.get("candidate")
-        validate_raw_mean(row['signal']['raw'])
+        raw = validate_raw_mean(row['signal']['raw'])
         if (row["m"] != config_round["m"] or candidate is not None
                 and (candidate["q"] != config_round["q_PF"] or candidate["R_outer"] != config_round["R_outer"]
                      or candidate["formula"] != config["spec"]["formula"]
@@ -504,6 +505,7 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
         if price_independent and (candidate is None or candidate['m'] != row['m']
                 or candidate['actual_step'] != config_round['actual_delta_pf']):
             raise ValueError('Signal round or physical step differs from the canonical candidate')
+        validated_rows.append(row if raw is row['signal']['raw'] else dict(row, signal=dict(row['signal'], raw=raw)))
     shots = request["N_X"]
     if len(shots) != M + 1 or shots != request["N_Y"] or any(type(n) is not int or n <= 0 for n in shots):
         raise ValueError("The scoped evaluator requires a positive symmetric allocation")
@@ -519,12 +521,11 @@ def request_inputs(request, *, expected_compiler=None, read_inline_input=None):
         source['horizon_risk_source'] = risk_source
     identity = dict(configuration_id=cid, M=M, contract_matches=True,
                     allocation=[dict(m=m, N_X=n, N_Y=n) for m, n in enumerate(shots)])
-    return name, method_rows, shots, h, target, source, identity
+    return name, validated_rows, shots, h, target, source, identity
 
 
 def validate_raw_mean(mean):
-    if not EVALUATION.valid_raw_mean(mean):
-        raise ValueError('Invalid binary64 raw measurement mean')
+    return EVALUATION.bounded_raw_mean(mean)
 
 
 def validate_request_price(request, bundle, config, signals, registry, method, horizon):

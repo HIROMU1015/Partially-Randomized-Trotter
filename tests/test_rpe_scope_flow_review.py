@@ -121,6 +121,41 @@ def test_tail_lambda_diagnostic_does_not_relax_exact_gate():
         require_tail_lambda(.5,math.nextafter(.5,1),reason='EXACT')
 
 
+def test_h4_scoped_compile_accepts_roundoff_and_uses_fixed_phase(monkeypatch):
+    from contextlib import nullcontext
+    import sys
+    import pytest
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts/h2_df'))
+    monkeypatch.setitem(sys.modules, 'h2_df.h2_df_circuits', SimpleNamespace())
+    import h4_scope_worker as worker
+
+    saved_lambda = float.fromhex('0x1.5d3f2ff8b67ffp-14')
+    observed_lambda = float.fromhex('0x1.5d3f2ff8b6806p-14')
+    scalar = math.nextafter(.25, math.inf)
+    tail = SimpleNamespace(lambda_r=observed_lambda)
+    prep = SimpleNamespace(rte_preparation=SimpleNamespace(symbolic_tail=tail),
+                           extracted_identity_coefficient=scalar)
+    state = SimpleNamespace(ham=SimpleNamespace(constant=.125), preparations={7: prep},
+                            tails={'7': {'lambda_R': saved_lambda, 'scalar': .25}},
+                            prices={'7': 'fixed'})
+    monkeypatch.setattr(worker, 'STATE', state)
+    monkeypatch.setattr(worker, 'controlled_zz', lambda _: nullcontext())
+    cell = dict(prefix=7, method='PR')
+    with patch.object(worker, 'native_price', return_value={}) as compile_price:
+        assert worker.price(cell, 0, 'fixture') == {'price_input_source': 'fixed'}
+        compile_price.assert_called_once_with(state, cell, 0, 'fixture', .375)
+        compile_price.reset_mock()
+        prep.extracted_identity_coefficient = .25 + 1e-15
+        with pytest.raises(ValueError, match='tail scalar differs'):
+            worker.price(cell, 0, 'fixture')
+        prep.extracted_identity_coefficient = scalar
+        tail.lambda_r = saved_lambda + 1e-15
+        with pytest.raises(ValueError, match='ABSOLUTE_ROUNDOFF'):
+            worker.price(cell, 0, 'fixture')
+        compile_price.assert_not_called()
+
+
 def test_pf_prior_reuse_contents_not_publication_id(tmp_path):
     job=tmp_path/'job';job.mkdir()
     (job/'PROCESS_RETURN.json').write_text(json.dumps(dict(returncode=0,signal=None)))

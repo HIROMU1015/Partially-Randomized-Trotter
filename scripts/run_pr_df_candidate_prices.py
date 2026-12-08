@@ -47,13 +47,16 @@ def enc(x):
     x=Fraction(x);return dict(numerator=x.numerator,denominator=x.denominator)
 def dec(x):return Fraction(x['numerator'],x['denominator'])if isinstance(x,dict)else Fraction(x)
 
-def require_tail_lambda(saved, observed, *, reason):
-    """Keep the existing exact gate; express a failure in binary64 units."""
+def require_tail_lambda(saved, observed, *, reason, allow_roundoff=False):
+    """Compare fixed metadata exactly and allow roundoff for recomputed values."""
+    from trottertracks.rpe_q3_evaluation import within_roundoff
+
     a,b=float(dec(saved)),float(observed)
-    if a.hex()!=b.hex():
+    if a.hex()!=b.hex() and not (allow_roundoff and within_roundoff(a, b)):
         bits=lambda value:struct.unpack('>Q',struct.pack('>d',value))[0]
         distance=abs(bits(a)-bits(b)) if a>=0 and b>=0 else None
-        raise ValueError(f'{reason}: saved={a.hex()}, observed={b.hex()}, positive_ulp_distance={distance}, policy=EXACT_BINARY64')
+        policy = 'ABSOLUTE_ROUNDOFF_1E-16' if allow_roundoff else 'EXACT_BINARY64'
+        raise ValueError(f'{reason}: saved={a.hex()}, observed={b.hex()}, positive_ulp_distance={distance}, policy={policy}')
 def write(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     with path.open('x')as f:json.dump(value,f,indent=2,ensure_ascii=False,allow_nan=False);f.write('\n')
@@ -264,8 +267,12 @@ def validate_axis(cell,index,axis,witness,reader=None,source_reader=None):
     if record.get('resolved_context_key')!=canonical(dict(context=pc,resolved=resolved)):raise ValueError('RESOLVED_CONTEXT_HASH_MISMATCH')
     candidate=pc['physical_candidate'];prefix=candidate['prefix']
     if resolved.get('deterministic_fragments')!=list(range(prefix))or resolved.get('randomized_fragments')!=list(range(prefix,pc['binding']['rank'])):raise ValueError('RESOLVED_HEAD_TAIL_ORDER_MISMATCH')
-    require_tail_lambda(pc['split']['lambda_R'],resolved['lambda_R'],reason='RESOLVED_TAIL_LAMBDA_MISMATCH')
-    if resolved.get('scalar')!=pc['expected_scalar']or not resolved.get('preparation_hash')or not resolved.get('tail_hash'):raise ValueError('RESOLVED_PREPARATION_OR_SCALAR_MISMATCH')
+    from trottertracks.rpe_q3_evaluation import within_roundoff
+    require_tail_lambda(pc['split']['lambda_R'],resolved['lambda_R'],reason='RESOLVED_TAIL_LAMBDA_MISMATCH',
+                        allow_roundoff=True)
+    if (not within_roundoff(resolved.get('scalar'), pc['expected_scalar'])
+            or not resolved.get('preparation_hash') or not resolved.get('tail_hash')):
+        raise ValueError('RESOLVED_PREPARATION_OR_SCALAR_MISMATCH')
     expected=pc.get('preparation_hash')
     if expected is not None and expected!=resolved['preparation_hash']:raise ValueError('PREPARATION_HASH_MISMATCH')
     for key,want in (('axis',axis),('index',index),('cohort',cell['cohort']),('seeds',record['seeds']),('fingerprint',a['fingerprint']),('event_digest',record['event_digest'])):
