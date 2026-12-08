@@ -176,7 +176,7 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
         raise ValueError('Saved PBS Q3 history requires the original signal policy')
     if not retain_fixed_h68_signal and (
             'signal_backend' in plan or early_signal or raw_signals
-            or primitives in original['provider_source']['files'] or h2_primitives
+            or primitives in original['provider_source']['files'] or (h2_primitives and q3_history is None)
             or signal_mode is not None or spectral_tail is not None):
         policy = dict(plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND))
         if signal_mode is not None:
