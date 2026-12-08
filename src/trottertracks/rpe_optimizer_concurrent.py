@@ -7430,19 +7430,22 @@ class DistributedExecutor(ConcurrentExecutor):
                 return True, task
             return False, None
 
-        def current_job(row, *, request_saved=False, connection=None):
+        def current_job(row, *, request_saved=False, connection=None, revision=None):
             resolved, task = current_task()
             if resolved:
                 return True, task, None
-            if native:
+            if not native:
+                row = self.store.row(job.name)
+            elif revision is None or not self.store.unchanged_since(job.name, revision):
                 # Read/decode the fixed request outside the intake lock.
                 # This narrow read still checks the current durable owner.
+                # It is skipped when this process has not written the row
+                # since before `row` was read: only another process could
+                # have changed it, as it could right after this read.
                 owner = self.store.attempt_owner(job.name, connection=connection)
                 if (owner is None) != (row is None) or (
                         owner is not None and any(row.get(key) != value for key, value in owner.items())):
                     return True, row_changed, None
-            else:
-                row = self.store.row(job.name)
             if row and row['state'] == 'ACCEPTED':
                 return True, None, row
             if row and row['state'] not in ('QUEUED', 'CANCELLED'):
@@ -7460,6 +7463,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # The first ledger read only chooses what to prepare. Any ownership
         # recovery or actual registration rechecks the row under the lock.
         while True:
+            revision = self.store.change_revision() if native else None
             row = self.store.row(job.name)
             if (native and row and row['state'] == 'ACCEPTED'
                     and row['detail'].get('outcome_status') in (
@@ -7484,7 +7488,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 phase = 'row_' + (row['state'] if row else 'NONE')
                 with connection as db, self._defer_progress(), self._rpc_queue_lock(
                         'q3_enqueue_recovery', 'controller', phase=phase):
-                    resolved, task, row = current_job(row, request_saved=request_saved, connection=db)
+                    resolved, task, row = current_job(row, request_saved=request_saved, connection=db,
+                                                      revision=revision)
                 if task is row_changed:
                     continue
                 if resolved:
@@ -7549,10 +7554,11 @@ class DistributedExecutor(ConcurrentExecutor):
 
         def publish():
             nonlocal eligibility
+            revision = self.store.change_revision() if native else None
             row = self.store.row(job.name) if native else None
             connection = self.store._connection() if native else nullcontext()
             with connection as db, self._defer_progress(), self._rpc_queue_lock('q3_enqueue', 'controller'):
-                resolved, task, row = current_job(row, connection=db)
+                resolved, task, row = current_job(row, connection=db, revision=revision)
                 if resolved:
                     return task
                 if row and row['request'] != request:
@@ -7610,41 +7616,50 @@ class DistributedExecutor(ConcurrentExecutor):
                 return False
             if reserved['state'] == 'QUEUED':
                 self._materialize_task_request(reserved)
-            with (self.store._connection() as db, self._defer_progress(),
-                  self._rpc_queue_lock('q3_enqueue_publish', 'controller')):
+            with self.store._connection() as db:
+                # Read the owner before the shared lock (a slow NFS SQLite
+                # read). It is read again under the lock only if this process
+                # has written the row since; see current_job.
+                revision = self.store.change_revision()
+                advisory = self.store.attempt_owner(job.name, connection=db)
+                # The STOP and handoff markers are shared-filesystem reads
+                # too. A STOP that arrives after this check cancels the
+                # published task at the next check, like any queued task.
                 stopping = self._user_stop_requested()
-                task = s.tasks.get(job)
-                if task and task.status != 'CANCELLED' and not stopping and not s.failure:
-                    set_task_demand(s, task, task.demand or demand)
-                    s.cv.notify_all()
-                    return task
-                owner = self.store.attempt_owner(job.name, connection=db)
-                if owner is None or owner['state'] == 'CANCELLED':
-                    return False
-                if owner['state'] == 'ACCEPTED':
-                    return None
-                held = proposal['configuration_id'] in self.execution_holds.get(self.method, {})
-                if stopping or s.closed or s.failure or held:
-                    if owner['state'] == 'QUEUED' and self._queue_handoff_reason() is None:
-                        row = self.store.row(job.name)
-                        if row and not row['detail'].get('prelaunch_recovery'):
-                            reason = 'CANDIDATE_EXECUTION_HOLD'
-                            if stopping:
-                                reason = 'USER_STOP_REQUESTED'
-                            elif s.failure:
-                                reason = 'EXECUTOR_FAILURE'
-                            elif s.closed:
-                                reason = 'EXECUTOR_CLOSE'
-                            self.store.cancel(self.method, job.name, cancellation=dict(reason=reason))
-                    if s.failure:
-                        raise RuntimeError('Executor persistence failure: ' + s.failure)
-                    return None if held else False
-                if owner['state'] != 'QUEUED':
-                    return self._restore_task(self.store.row(job.name), proposal, demand)
-                if reserved['state'] != 'QUEUED':
-                    reserved = self.store.row(job.name)
-                    return publish_task(reserved)
-                return publish_task(reserved, request_saved=True)
+                with self._defer_progress(), self._rpc_queue_lock('q3_enqueue_publish', 'controller'):
+                    task = s.tasks.get(job)
+                    if task and task.status != 'CANCELLED' and not stopping and not s.failure:
+                        set_task_demand(s, task, task.demand or demand)
+                        s.cv.notify_all()
+                        return task
+                    owner = (advisory if self.store.unchanged_since(job.name, revision)
+                             else self.store.attempt_owner(job.name, connection=db))
+                    if owner is None or owner['state'] == 'CANCELLED':
+                        return False
+                    if owner['state'] == 'ACCEPTED':
+                        return None
+                    held = proposal['configuration_id'] in self.execution_holds.get(self.method, {})
+                    if stopping or s.closed or s.failure or held:
+                        if owner['state'] == 'QUEUED' and self._queue_handoff_reason() is None:
+                            row = self.store.row(job.name)
+                            if row and not row['detail'].get('prelaunch_recovery'):
+                                reason = 'CANDIDATE_EXECUTION_HOLD'
+                                if stopping:
+                                    reason = 'USER_STOP_REQUESTED'
+                                elif s.failure:
+                                    reason = 'EXECUTOR_FAILURE'
+                                elif s.closed:
+                                    reason = 'EXECUTOR_CLOSE'
+                                self.store.cancel(self.method, job.name, cancellation=dict(reason=reason))
+                        if s.failure:
+                            raise RuntimeError('Executor persistence failure: ' + s.failure)
+                        return None if held else False
+                    if owner['state'] != 'QUEUED':
+                        return self._restore_task(self.store.row(job.name), proposal, demand)
+                    if reserved['state'] != 'QUEUED':
+                        reserved = self.store.row(job.name)
+                        return publish_task(reserved)
+                    return publish_task(reserved, request_saved=True)
 
         if not native:
             return publish()

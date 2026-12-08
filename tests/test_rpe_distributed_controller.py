@@ -1743,7 +1743,128 @@ class ControllerFailures(unittest.TestCase):
               patch.object(view, '_rpc_queue_lock', side_effect=recording_lock)):
             self.assertIsNone(view._enqueue(proposal, demand=True))
         self.assertIn(('q3_enqueue_recovery', 'row_ACCEPTED'), held)
+        # No write by this controller since the row was read: the journal
+        # vouches for the owner without a second SQLite read under the lock.
+        self.assertEqual(owners, [])
+        # A write by this controller after the read makes the locked recheck read it.
+        held.clear()
+        original_row = ex.store.row
+
+        def row_then_write(job_id):
+            row = original_row(job_id)
+            if job_id == task.job.name:
+                ex.store.record_result_reuse(job_id, 'local')
+            return row
+
+        with (patch.object(ex.store, 'attempt_owner', side_effect=recording_owner),
+              patch.object(ex.store, 'row', side_effect=row_then_write),
+              patch.object(view, '_rpc_queue_lock', side_effect=recording_lock)):
+            self.assertIsNone(view._enqueue(proposal, demand=True))
+        self.assertIn(('q3_enqueue_recovery', 'row_ACCEPTED'), held)
         self.assertEqual(owners, [task.job.name])
+
+    def _record_owner_reads(self, ex, view):
+        """Record (job_ids, queue locks held) for each durable owner read."""
+        inside, reads = [], []
+        original_lock, original_owners = view._rpc_queue_lock, ex.store.attempt_owners
+
+        @contextmanager
+        def recording_lock(path, *args, **kwargs):
+            with original_lock(path, *args, **kwargs) as acquired:
+                inside.append(path)
+                try:
+                    yield acquired
+                finally:
+                    inside.pop()
+
+        def recording_owners(job_ids, **kwargs):
+            job_ids = list(job_ids)
+            reads.append((tuple(job_ids), tuple(inside)))
+            return original_owners(job_ids, **kwargs)
+
+        return reads, inside, recording_lock, recording_owners
+
+    def test_native_q3_publication_reads_the_owner_outside_the_queue_lock(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('owner-read-before-publication-lock')
+        job = view.job_dir(proposal).name
+        reads, inside, recording_lock, recording_owners = self._record_owner_reads(ex, view)
+        stop_checks, original_stop = [], view._user_stop_requested
+
+        def recording_stop():
+            stop_checks.append(tuple(inside))
+            return original_stop()
+
+        with (patch.object(view, '_rpc_queue_lock', side_effect=recording_lock),
+              patch.object(ex.store, 'attempt_owners', side_effect=recording_owners),
+              patch.object(view, '_user_stop_requested', side_effect=recording_stop)):
+            task = view._enqueue(proposal, demand=True)
+        self.assertEqual(task.status, 'QUEUED')
+        self.assertIn(((job,), ()), reads)
+        self.assertEqual([read for read in reads if job in read[0] and read[1]], [])
+        # Shared-filesystem STOP markers are not read under the publication lock.
+        self.assertTrue(stop_checks)
+        self.assertEqual([held for held in stop_checks if 'q3_enqueue_publish' in held], [])
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        self.assertEqual(assignment['job_id'], job)
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        self.assertEqual(view.answer(proposal)['status'], O.PASS)
+
+    def test_native_q3_publication_rereads_an_owner_this_controller_changed_after_reading(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('owner-cancelled-before-publication-lock')
+        job = view.job_dir(proposal).name
+        reads, _, recording_lock, recording_owners = self._record_owner_reads(ex, view)
+        cancelled = []
+
+        def read_then_cancel(job_ids, **kwargs):
+            owners = recording_owners(job_ids, **kwargs)
+            owner = owners.get(job)
+            if not cancelled and owner and owner['state'] == 'QUEUED' and not reads[-1][1]:
+                # Another controller thread retires the unpublished
+                # reservation after this read and before the publication lock.
+                cancelled.append(ex.store.cancel(view.method, job))
+            return owners
+
+        with (patch.object(view, '_rpc_queue_lock', side_effect=recording_lock),
+              patch.object(ex.store, 'attempt_owners', side_effect=read_then_cancel)):
+            self.assertIs(view._enqueue(proposal, demand=True), False)
+        self.assertEqual(cancelled, [True])
+        self.assertIn(((job,), ('q3_enqueue_publish',)), reads)
+        self.assertIsNone(ex.state.tasks.get(view.job_dir(proposal)))
+        self.assertEqual(ex.store.row(job)['state'], 'CANCELLED')
+
+    def test_native_q3_stop_after_the_publication_check_cancels_the_published_task(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('stop-after-publication-check')
+        job = view.job_dir(proposal).name
+        reads, inside, recording_lock, recording_owners = self._record_owner_reads(ex, view)
+        original_stop, stopped = view._user_stop_requested, []
+
+        def stop_after_check():
+            stopping = original_stop()
+            if not stopped and not inside and ((job,), ()) in reads:
+                # The STOP arrives after the publication's own check.
+                Q.atomic_json(ex.run_dir/'STOP_REQUESTED.json', {'reason': 'USER_REQUESTED_STOP'})
+                stopped.append(stopping)
+            return stopping
+
+        with (patch.object(view, '_rpc_queue_lock', side_effect=recording_lock),
+              patch.object(ex.store, 'attempt_owners', side_effect=recording_owners),
+              patch.object(view, '_user_stop_requested', side_effect=stop_after_check)):
+            task = view._enqueue(proposal, demand=True)
+        self.assertEqual(stopped, [False])
+        self.assertEqual(task.status, 'QUEUED')
+        # The next STOP check, by any thread, retires it like any queued task.
+        self.assertTrue(view._user_stop_requested())
+        self.assertEqual(task.status, 'CANCELLED')
+        row = ex.store.row(job)
+        self.assertEqual((row['state'], row['detail']['cancellation']['reason']),
+                         ('CANCELLED', 'USER_STOP_REQUESTED'))
+        self.assertEqual(ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments'], [])
 
     def test_local_manifest_completion_shares_inode_and_keeps_legacy_digest(self):
         from trottertracks.rpe_q3_worker import local_result_manifest
