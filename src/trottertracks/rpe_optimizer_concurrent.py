@@ -5246,6 +5246,19 @@ class DistributedExecutor(ConcurrentExecutor):
     def prefetch_standby(self, choice, proposals, *, retain_independent=False):
         self._awaiting_probe_revision = None
         proposals = list(proposals)
+        if (self.controller_parallel and self.live_readiness_pool is not None
+                and self._independent_local_host('local')
+                and self.distributed.get('work_conserving_search') is True
+                and self.state.budgets.get(self.method) == 'UNLIMITED'):
+            # Publish the chosen wave before scanning optional Q3 inputs.
+            # The refill still checks persisted ownership and eligibility.
+            super().prefetch_standby(choice, proposals, retain_independent=retain_independent)
+            window = self._live_readiness_window()
+            with self.state.cv:
+                remaining = tuple(islice(self.standby, window))
+            if remaining:
+                self._prefetch_input_readiness(remaining)
+            return
         self._prefetch_input_readiness(chain((choice,) if choice is not None else (), proposals))
         return super().prefetch_standby(choice, proposals, retain_independent=retain_independent)
 
