@@ -111,3 +111,22 @@ def test_maintenance_lock_is_retried_after_waiting_for_live_sampling(tmp_path, m
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with ExitStack() as locks, pytest.raises(BlockingIOError):
             compact.hold_maintenance(locks, lock)
+
+
+def test_batches_wait_for_strained_measurements_and_stop_after_a_failed_one(tmp_path, monkeypatch):
+    session = tmp_path/'session'
+    session.mkdir()
+    gateway = session/'STORAGE_USAGE_GATEWAY.json'
+    pause = tmp_path/'PAUSE'
+    gateway.write_text(json.dumps({'sampled_epoch': time.time()-100,
+                                   'report': {'accepting_new_jobs': True, 'measurement_seconds': 400.0}}))
+    assert sweep.blocked([session], pause) is None
+    assert sweep.blocked([session], pause, max_measurement=300).startswith('MEASUREMENT_STRAINED')
+    monkeypatch.setattr(sweep.time, 'sleep', lambda seconds: None)
+    before_batch = sweep.gate([session], pause, tmp_path, 'a'*20, timeout=3600, max_measurement=500)
+    before_batch()  # A failure before the sweep started does not stop it.
+    gateway.write_text(json.dumps({'sampled_epoch': time.time()+1,
+                                   'report': {'accepting_new_jobs': False, 'reason': 'STORAGE_USAGE_UNAVAILABLE'}}))
+    with pytest.raises(RuntimeError, match='measurement failed'):
+        before_batch()
+    assert pause.exists()

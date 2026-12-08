@@ -4,7 +4,10 @@
 Use inside an allocated PBS compute job. Before every batch the sweep waits
 while the pause file exists or a gated live session is not accepting new
 jobs or is measuring storage (by default for the whole sample; with
---sample-patience only once it has run that long). It refuses a
+--sample-patience only once it has run that long), and with --max-measurement
+while its last measurement took longer than that. If a gated session's
+measurement fails after the sweep started, the sweep creates the pause file
+and stops. It refuses a
 target namespace that any live session of any molecule still names in its
 SPEC, PROFILE, offline PLAN or part ROUND, and re-checks that periodically.
 
@@ -102,7 +105,7 @@ def lock_busy(lock):
     return False
 
 
-def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE):
+def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE, max_measurement=None):
     if pause is not None and pause.exists():
         return 'PAUSED'
     for session in sessions:
@@ -114,18 +117,47 @@ def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE):
             return 'NOT_ACCEPTING:'+session.name
         if type(started) in (int, float) and time.time()-started >= patience:
             return 'SLOW_STORAGE_SAMPLE:'+session.name
+        seconds = report.get('measurement_seconds')
+        if max_measurement and type(seconds) in (int, float) and seconds > max_measurement:
+            return 'MEASUREMENT_STRAINED:'+session.name
     if lock is not None and lock_busy(lock):
         return 'MAINTENANCE_LOCK_BUSY'
     return None
 
 
-def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=None, patience=SAMPLE_PATIENCE):
-    state = dict(checked=time.monotonic())
+def failed_measurement(sessions, since):
+    """A gated live session whose storage measurement failed after `since` (epoch)."""
+    for session in sessions:
+        if (session/'SESSION_END.json').exists():
+            continue
+        receipt = read(session/'STORAGE_USAGE_GATEWAY.json')
+        sampled = receipt.get('sampled_epoch')
+        if ((receipt.get('report') or {}).get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
+                and type(sampled) in (int, float) and sampled > since):
+            return session.name
+    return None
+
+
+def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=None, patience=SAMPLE_PATIENCE,
+         max_measurement=None):
+    state = dict(checked=time.monotonic(), since=time.time())
+
+    def stop_if_measurement_failed():
+        # Invalidated subtotals of a mutated RUN are re-measured; if the live sample
+        # then fails, stop for good (pause file) instead of resuming automatically.
+        failed = failed_measurement(sessions, state['since'])
+        if failed is not None:
+            if pause is not None:
+                pause.touch()
+            emit('STOPPED', reason='LIVE_STORAGE_MEASUREMENT_FAILED:'+failed)
+            raise RuntimeError('A live storage measurement failed during maintenance: '+failed)
 
     def before_batch():
         start = last = time.monotonic()
         noted = None
-        while (reason := blocked(sessions, pause, lock, patience)) is not None:
+        stop_if_measurement_failed()
+        while (reason := blocked(sessions, pause, lock, patience, max_measurement)) is not None:
+            stop_if_measurement_failed()
             now = time.monotonic()
             if reason != noted or now-last >= 60:
                 emit('WAITING', reason=reason)
@@ -254,6 +286,8 @@ def main():
     parser.add_argument('--wait-timeout', type=int, default=3600)
     parser.add_argument('--sample-patience', type=int, default=0,
                         help='Seconds a live storage sample may run before batches yield (0: always yield)')
+    parser.add_argument('--max-measurement', type=int,
+                        help='Wait while the last live storage measurement took longer than this (seconds)')
     parser.add_argument('--check-only', action='store_true', help='Only report the reader check')
     args = parser.parse_args()
     paths = (args.part, args.storage_lock, *args.gate_session, *([args.pause_file] if args.pause_file else []))
@@ -293,7 +327,8 @@ def main():
     if args.check_only:
         return 0
     before_batch = gate(args.gate_session, args.pause_file, molecules, namespace, timeout=args.wait_timeout,
-                        lock=args.storage_lock, schemas=schemas, patience=args.sample_patience)
+                        lock=args.storage_lock, schemas=schemas, patience=args.sample_patience,
+                        max_measurement=args.max_measurement)
     if args.operation != 'q3-zstd':
         totals = file_pack_sweep(part, args.storage_lock, operation=args.operation, before_batch=before_batch,
                                  workers=args.workers, limit=args.limit, base=args.base, attempt=args.attempt)
