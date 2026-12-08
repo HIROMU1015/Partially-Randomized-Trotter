@@ -95,7 +95,7 @@ def sampler_busy(storage_lock):
 RETRY_SECONDS = 5
 
 
-def hold_maintenance(stack, storage_lock, before_batch=None, attempts=120):
+def hold_maintenance(stack, storage_lock, before_batch=None, attempts=120, samplers=True):
     """Take the molecule maintenance lock and every live sampler lock, yielding between tries.
 
     Writing an ended RUN while a live scan runs changes that RUN's mutation
@@ -103,12 +103,17 @@ def hold_maintenance(stack, storage_lock, before_batch=None, attempts=120):
     full joint walk that can outlast its timeout. Holding the sampler locks
     keeps every publication between scans; a busy lock releases everything and
     waits for the gate before the next try.
+
+    Without `samplers` only the maintenance lock is taken. Use that only where
+    admission no longer depends on the storage measurement: a scan that
+    overlaps a write still sees the mutation marker and never caches that RUN's
+    subtotal, but it may run longer.
     """
     for attempt in range(attempts):
         trial = ExitStack()
         try:
             hold(trial, storage_lock)
-            for path in sampler_locks(storage_lock):
+            for path in sampler_locks(storage_lock) if samplers else ():
                 fcntl.flock(trial.enter_context(path.open('r+b')), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             trial.close()
@@ -134,12 +139,13 @@ ZSTD_SCOPES = ('transfers', 'archives', 'all')
 
 def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         job_id=None, after_job_id=None, selected_jobs=None, before_batch=None, zstd_scope='transfers',
-        batch_size=None):
+        batch_size=None, samplers=True):
     """With zstd, scope selects gzipped transfer proofs, older gzip archives or both.
 
     A Zstandard batch is prepared before `before_batch` is consulted: preparation
     only reads the ended part and writes node-local scratch, so a live gate that
     keeps writes out of storage scans no longer idles the sweep during them.
+    `samplers` is passed to `hold_maintenance`.
     """
     if zstd and restore:
         raise ValueError('Select either Zstandard compaction or restoration')
@@ -245,7 +251,7 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                         before_batch()
                 if not zstd or any('publication' in result for result in batch):
                     with ExitStack() as locks:
-                        hold_maintenance(locks, storage_lock, before_batch)
+                        hold_maintenance(locks, storage_lock, before_batch, samplers=samplers)
                         hold(locks, part/'OWNER.lock')
                         require_ended(part)
                         if settled_queue_identity(queue) != generation:

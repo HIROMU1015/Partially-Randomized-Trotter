@@ -227,3 +227,28 @@ def test_publications_wait_for_the_live_sampler_lock(tmp_path, monkeypatch):
         with sampler.open('r+b') as other, pytest.raises(BlockingIOError):
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # No scan can start during the publication.
     assert sweep.blocked([], None, lock) is None
+
+
+def test_publications_may_skip_the_live_sampler_lock_but_never_the_maintenance_lock(tmp_path, monkeypatch):
+    import fcntl
+    from contextlib import ExitStack
+    import compact_rpe_pbs_q3_results as compact
+    monkeypatch.setattr(compact.time, 'sleep', lambda seconds: None)
+    lock = tmp_path/'STORAGE_COPY_RECLAIM.lock'
+    lock.touch()
+    sampler = tmp_path/'STORAGE_COMPUTE_CLOCKED_0123456789abcdef.sampler.lock'
+    sampler.touch()
+    with sampler.open('r+b') as scan:
+        fcntl.flock(scan, fcntl.LOCK_EX)  # A live storage scan runs throughout.
+        assert sweep.blocked([], None, lock) == 'LIVE_SAMPLER_BUSY'
+        assert sweep.blocked([], None, lock, samplers=False) is None
+        with ExitStack() as locks:
+            compact.hold_maintenance(locks, lock, samplers=False)
+            with lock.open('r+b') as other, pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # Live cleanup still waits for the publication.
+        with lock.open('r+b') as cleanup:
+            fcntl.flock(cleanup, fcntl.LOCK_EX)  # Live cleanup runs.
+            assert sweep.blocked([], None, lock, samplers=False) == 'MAINTENANCE_LOCK_BUSY'
+            monkeypatch.setattr(compact.time, 'monotonic', iter(range(0, 10**6, 61)).__next__)
+            with ExitStack() as locks, pytest.raises(BlockingIOError):
+                compact.hold_maintenance(locks, lock, samplers=False)

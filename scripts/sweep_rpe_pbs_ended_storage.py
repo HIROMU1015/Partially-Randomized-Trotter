@@ -126,7 +126,7 @@ def lock_busy(lock):
     return False
 
 
-def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE, max_measurement=None):
+def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE, max_measurement=None, samplers=True):
     if pause is not None and pause.exists():
         return 'PAUSED'
     for session in sessions:
@@ -145,7 +145,7 @@ def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE, max_measuremen
             return 'MEASUREMENT_STRAINED:'+session.name
     if lock is not None and lock_busy(lock):
         return 'MAINTENANCE_LOCK_BUSY'
-    if lock is not None:
+    if lock is not None and samplers:
         from compact_rpe_pbs_q3_results import sampler_busy
         if sampler_busy(lock):
             return 'LIVE_SAMPLER_BUSY'
@@ -175,7 +175,7 @@ def failed_measurement(sessions, baseline):
 
 
 def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=None, patience=SAMPLE_PATIENCE,
-         max_measurement=None):
+         max_measurement=None, samplers=True):
     state = dict(checked=time.monotonic(), baseline=sampled_epochs(sessions))
 
     def stop_if_measurement_failed():
@@ -192,7 +192,7 @@ def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=N
         start = last = time.monotonic()
         noted = None
         stop_if_measurement_failed()
-        while (reason := blocked(sessions, pause, lock, patience, max_measurement)) is not None:
+        while (reason := blocked(sessions, pause, lock, patience, max_measurement, samplers)) is not None:
             stop_if_measurement_failed()
             now = time.monotonic()
             if reason != noted or now-last >= 60:
@@ -210,7 +210,7 @@ def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=N
 
 
 def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, limit=None, base=None,
-                    attempt=None, batch_size=16):
+                    attempt=None, batch_size=16, samplers=True):
     """Pack PF candidate work areas or settled worker attempt records of one ended part, or
     restore packs (all, one base directory, or the pack holding one attempt), in locked batches."""
     from collections import Counter
@@ -275,7 +275,7 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
                 if pending:
                     with ExitStack() as locks:
                         # Live sampling/cleanup has priority; wait for the gate between tries.
-                        hold_maintenance(locks, storage_lock, before_batch)
+                        hold_maintenance(locks, storage_lock, before_batch, samplers=samplers)
                         hold(locks, part/'OWNER.lock')
                         require_ended(part)
                         with historical_storage_mutation(part):
@@ -326,6 +326,9 @@ def main():
                         help='Seconds a live storage sample may run before batches yield (0: always yield)')
     parser.add_argument('--max-measurement', type=int,
                         help='Wait while the last live storage measurement took longer than this (seconds)')
+    parser.add_argument('--no-sampler-wait', action='store_true',
+                        help='Publish while live storage samplers scan; the maintenance lock is still taken. '
+                             'Only where admission no longer depends on storage measurement')
     parser.add_argument('--check-only', action='store_true', help='Only report the reader check')
     args = parser.parse_args()
     paths = (args.part, args.storage_lock, *args.gate_session, *([args.pause_file] if args.pause_file else []))
@@ -368,16 +371,17 @@ def main():
         return 0
     before_batch = gate(args.gate_session, args.pause_file, molecules, namespace, timeout=args.wait_timeout,
                         lock=args.storage_lock, schemas=schemas, patience=args.sample_patience,
-                        max_measurement=args.max_measurement)
+                        max_measurement=args.max_measurement, samplers=not args.no_sampler_wait)
     if args.operation != 'q3-zstd':
         totals = file_pack_sweep(part, args.storage_lock, operation=args.operation, before_batch=before_batch,
-                                 workers=args.workers, limit=args.limit, base=args.base, attempt=args.attempt)
+                                 workers=args.workers, limit=args.limit, base=args.base, attempt=args.attempt,
+                                 samplers=not args.no_sampler_wait)
         emit('FINISHED', part=str(part), operation=args.operation, **totals)
         return 1 if totals['failures'] else 0
     from compact_rpe_pbs_q3_results import run
     totals = run(part, args.storage_lock, zstd=True, zstd_scope=args.zstd_scope, limit=args.limit,
                  workers=args.workers, job_id=args.job_id, after_job_id=args.after_job_id,
-                 before_batch=before_batch, batch_size=args.batch)
+                 before_batch=before_batch, batch_size=args.batch, samplers=not args.no_sampler_wait)
     emit('FINISHED', part=str(part), operation=args.operation, **totals)
     return 1 if totals['failures'] else 0
 
