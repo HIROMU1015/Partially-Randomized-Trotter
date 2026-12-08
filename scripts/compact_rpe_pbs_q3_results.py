@@ -139,14 +139,19 @@ ZSTD_SCOPES = ('transfers', 'archives', 'all')
 
 def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         job_id=None, after_job_id=None, selected_jobs=None, before_batch=None, zstd_scope='transfers',
-        batch_size=None, samplers=True):
+        batch_size=None, samplers=True, progress=None):
     """With zstd, scope selects gzipped transfer proofs, older gzip archives or both.
 
     A Zstandard batch is prepared before `before_batch` is consulted: preparation
     only reads the ended part and writes node-local scratch, so a live gate that
     keeps writes out of storage scans no longer idles the sweep during them.
-    `samplers` is passed to `hold_maintenance`.
+    `samplers` is passed to `hold_maintenance`. Each DEFERRED and PROGRESS
+    event goes to `progress` (default: a JSON line on stdout); PROGRESS carries
+    the batch's `last_job_id`, a resume cursor for `after_job_id`.
     """
+    if progress is None:
+        def progress(event):
+            print(json.dumps(event), flush=True)
     if zstd and restore:
         raise ValueError('Select either Zstandard compaction or restoration')
     if zstd_scope not in ZSTD_SCOPES:
@@ -267,14 +272,14 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
             for row in batch:
                 if 'error' in row:
                     totals['failures'] += 1
-                    print(json.dumps(dict(event='DEFERRED', **row)), flush=True)
+                    progress(dict(event='DEFERRED', **row))
                     continue
                 if row.get('reclaimed_bytes'):
                     totals['archived'] += 1
                 for key in ('reclaimed_bytes', 'retained_bytes', 'restored_paths'):
                     totals[key] += row.get(key, 0)
-            print(json.dumps(dict(event='PROGRESS', scanned=offset+len(selection),
-                                  last_job_id=selection[-1][1], **totals)), flush=True)
+            progress(dict(event='PROGRESS', scanned=offset+len(selection),
+                          last_job_id=selection[-1][1], **totals))
     return totals
 
 

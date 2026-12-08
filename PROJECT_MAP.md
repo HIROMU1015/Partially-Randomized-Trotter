@@ -2,6 +2,8 @@
 
 [H2のDF最適化](scripts/h2_df/README.md) — H-chain共通最適化器でのFull PF・B0I・PR-DFの入力と検証。
 
+[独立PBS探索のRUN保存データの管理](docs/research/rpe_storage_lifecycle.md) — 終了RUNで残すもの・整理するもの、RUNの終了状態、保守スレッドによるRUN終了時の整理（`scripts/maintain_rpe_run_lifecycle.py`）。
+
 
 [H4の3方式・離散130条件](docs/research/h4_three_method_discrete_20261120/HANDOFF.md) — Full PF／B0Iの離散幅、PR-DFの離散κ、通常入口と保存候補の同一scope。
 

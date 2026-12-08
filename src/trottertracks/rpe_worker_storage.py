@@ -3400,9 +3400,15 @@ def _checked_ended_namespace_generation(run, *, measurement=False):
 
 def _ended_namespace_generation(run, *, measurement=False):
     try:
-        return _checked_ended_namespace_generation(run,measurement=measurement) or None
+        generation = _checked_ended_namespace_generation(run,measurement=measurement) or None
     except (OSError, ValueError, KeyError, TypeError):
-        return None
+        generation = None
+    if generation is None and not measurement:
+        # An interrupted RUN joins ended-RUN cleanup only through its current
+        # RUN_END record, after the hold and without an operator RUN_HOLD.
+        from .rpe_run_lifecycle import interrupted_generation
+        generation = interrupted_generation(run)
+    return generation
 
 
 def _compact_unkept_controller_packs(directory, scratch_root, local_root, *, before_publish,

@@ -1,5 +1,7 @@
 # 文書索引
 
+[独立PBS探索のRUN保存データの管理](research/rpe_storage_lifecycle.md)：終了RUNで残すもの・整理するもの、RUNの終了状態と中断RUNの保留、保守スレッドによる整理と今後の保存形式。
+
 [H4の3方式・離散130条件](research/h4_three_method_discrete_20261120/HANDOFF.md)：指定scope、16hの既存mapper再利用、離散κと保存候補の照合。
 
 [PBSのPR-DF修正と混在運用](research/rpe_reviewed_fleet_20261118/HANDOFF.md#mixed-df-portable)：通常releaseとの差分、非科学的な配置・保存要求の検査、LD8限定実行との境界。

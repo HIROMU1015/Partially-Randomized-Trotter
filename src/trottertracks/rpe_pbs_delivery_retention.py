@@ -33,6 +33,22 @@ def read(path):
 
 
 def require_ended(part):
+    """Refuse a part unless its RUN has ended, normally or as a held-over interrupted RUN.
+
+    A normal end needs the part's PBS_BLOCK_HANDOFF STOP and a successful exit
+    of every allocation session. Otherwise the part qualifies only through a
+    current RUN_END record of an INTERRUPTED RUN whose hold has passed (see
+    rpe_run_lifecycle); such parts still keep every unsettled item.
+    """
+    try:
+        _require_normally_ended(part)
+    except (OSError, ValueError, KeyError, TypeError):
+        from .rpe_run_lifecycle import closed_interrupted_part
+        if not closed_interrupted_part(part):
+            raise
+
+
+def _require_normally_ended(part):
     if (part.resolve() != part or part.parent.name != 'parts'
             or part.parent.parent.name != 'independent-search'
             or read(part/'STOP_REQUESTED.json').get('reason') != 'PBS_BLOCK_HANDOFF'):
