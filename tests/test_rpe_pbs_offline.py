@@ -3240,7 +3240,9 @@ def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,
     part.mkdir(parents=True)
     profile=dict(host_id='pbs0',slots=4,dp_workers=2,root='/fixed-provider',
         slot_policy=configured,pbs={'worker_root':str(ROOT),'worker_source':'a'*40,
-        'independent_root':str(part.parent.parent),'library_threads':1})
+        'independent_root':str(part.parent.parent),'library_threads':1,'compute_storage_sampling':True},
+        storage_limit=dict(roots=[str(tmp_path)],limit_bytes=100*rpe_pbs.GIB,
+                           sample_path=str(tmp_path/'usage.json')))
     resources=dict(cpu_count=4,maximum_slots=4,memory_bytes=12*rpe_pbs.GIB)
     legacy=O.OfflineSearch(plan,profile,allocation,resources)
     problem,before=O.part_documents(plan,unit,legacy.profile,part)
@@ -3258,6 +3260,9 @@ def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,
         policy=worker['slot_policy']
         assert (policy['pss_memory_accounting'],policy['dynamic_cold_q3_backfill'],
                 policy['dynamic_cold_compile_backfill'])==expected
+        assert worker['storage_limit']['admission_filesystem_only'] is True
+        assert worker['storage_limit']['limit_bytes']==100*rpe_pbs.GIB
+    assert 'admission_filesystem_only' not in before['executor']['distributed']['local_worker']['storage_limit']
     assert search._start_part(part,unit,4)
     assert read(part/'ROUND.json')==after
     assert read(part/'PROBLEM.json')==problem and len(commands)==1

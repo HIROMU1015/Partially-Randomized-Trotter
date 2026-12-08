@@ -1314,6 +1314,8 @@ def part_documents(plan, part, profile, path):
                 distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
         if selected.get('storage_limit') and nested.get('independent_storage_sample'):
             selected['storage_limit']['parent_compute_sample'] = nested['independent_storage_sample']
+            if common_root is not None:
+                selected['storage_limit']['admission_filesystem_only'] = True
             if overlay.get('worker_script'):
                 worker_script = Path(overlay['worker_script'])
     distributed.update(placement)
@@ -2718,6 +2720,7 @@ class OfflineSearch:
                                 old_quota['limit_bytes'] = new_limit
                             old_quota['roots'] = deepcopy(new_quota['roots'])
                             for key in ('sealed_roots', 'parallel_usage_scan', 'filesystem_only',
+                                        'admission_filesystem_only',
                                         'reclaim_ended_provider_sources', *RECLAIM_WATERMARK_FIELDS):
                                 if key in new_quota:
                                     old_quota[key] = deepcopy(new_quota[key])

@@ -2695,6 +2695,21 @@ def filesystem_only_report(identity, sample, *, measurement_only, cache_only):
     return result
 
 
+def filesystem_admission_report(policy):
+    """Keep the physical-space guard independent of the cleanup scan."""
+    minimum = policy['limit_bytes']//10
+    try:
+        free = _independent_free_sample(tuple(policy['roots']), int(time.monotonic()//SAMPLE_SECONDS))
+    except OSError:
+        free = None
+    if free is None:
+        reason = 'STORAGE_USAGE_UNAVAILABLE'
+    else:
+        reason = 'FILESYSTEM_SPACE_LOW' if free < minimum else None
+    return dict(filesystem_only=True, limit_bytes=None, used_bytes=None, filesystem_free_bytes=free,
+                filesystem_min_free_bytes=minimum, accepting_new_jobs=reason is None, reason=reason)
+
+
 def recover_allocation_storage_sample(policy, sample, data, prior, lease, *, failed):
     """Keep admitting from a bounded estimate while a real scan recovers."""
     if policy.get('filesystem_only') or not prior.get('report', {}).get('admission_sample'):
@@ -2811,6 +2826,8 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
 
 def parent_compute_storage_report(policy):
     """Observe the allocation's single capacity sampler; never run another du."""
+    if policy.get('admission_filesystem_only') is True:
+        return filesystem_admission_report(policy)
     return allocation_storage_report(policy, policy['parent_compute_sample'])
 
 
