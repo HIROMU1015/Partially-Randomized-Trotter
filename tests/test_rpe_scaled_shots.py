@@ -140,6 +140,43 @@ def test_independent_selector_keeps_an_owned_allocation_below_the_shot_floor():
     assert offered == [(6, 6)]
 
 
+@pytest.mark.parametrize('late_arrival', [False, True])
+def test_independent_selector_refills_before_a_large_registration_finishes(late_arrival):
+    method = 'FULL_PF'
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True, q3_execute_during_input_wait=True,
+                  scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    base = dict(method=method, ready=True, key={}, needs=[], M=0, prices=[F(1)] * 2)
+    wave = [dict(base, configuration_id=f'candidate-{i}', name=f'candidate-{i}', terminal_shot_minimum=11)
+            for i in range(130)]
+    wave.append(dict(base, configuration_id='earlier', name='earlier', terminal_shot_minimum=6))
+    pending = [wave] if late_arrival else []
+    registered, offered, adopted = [], [], []
+
+    def owners(configuration_id, vectors):
+        registered.append(configuration_id)
+        return set()
+
+    def standby(choice, proposals):
+        if choice is None and proposals:
+            offered.append(len(registered))
+            assert all(row['origin']['defer_until_selected'] is True for row in proposals)
+
+    def answer(proposal):
+        assert 'defer_until_selected' not in proposal['origin']
+        adopted.append((proposal['configuration_id'], len(registered)))
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=1, source='ARTIFICIAL')
+
+    def refresh():
+        return (pending.pop() if pending else []), {}
+
+    S.run(method, [] if late_arrival else wave, {}, SimpleNamespace(answer=answer), search, TAU, None,
+          small_point_admission=lambda point, *, wait: True, allocation_owners=owners,
+          refresh_ready=refresh, submit_standby=standby)
+
+    assert offered and 0 < offered[0] < len(wave) - 1
+    assert adopted[0] == ('earlier', len(wave) - 1)
+
+
 @pytest.mark.parametrize('common_controller',[False,True])
 def test_width_report_child_resumes_without_waiting_for_report_generation(tmp_path, monkeypatch, common_controller):
     if common_controller:

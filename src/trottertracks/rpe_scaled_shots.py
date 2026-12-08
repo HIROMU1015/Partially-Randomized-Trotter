@@ -1180,6 +1180,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     defer_standby_adoption = (finish_small and exploratory and budget is None and step_limit is None
                               and submit_standby is not None
                               and search.get('q3_execute_during_input_wait') is True)
+    # A resumed selector can receive thousands of ready configurations at once.
+    # Give the existing standby scheduler a chance to refill between metadata batches.
+    registration_batch = 64 if defer_standby_adoption and incremental_small else None
 
     def offer_standby(choice, standby):
         """Keep selection order while offering independent ready work to the queue."""
@@ -1221,6 +1224,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     staged_inputs = (prioritize_new_work and incremental_small and allocation_owners is not None
                      and small_point_admission is not None and not balance_horizons and not single_time_order)
     pending_initial = deque()
+    pending_ready_registrations = deque()
     refreshed_initial = set()
     if staged_inputs:
         historical = {cid for cid, _ in known.keys() | held_keys.keys()}
@@ -1256,6 +1260,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         batch = []
         while pending_initial and pending_initial[0][0] == point:
             batch.append(pending_initial.popleft()[1])
+            if len(batch) == registration_batch:
+                break
         return register_initial(batch)
 
     if not pending_initial and (handoff := register_initial(candidates)) is not None:
@@ -1272,9 +1278,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                               else 'USER_REQUESTED_STOP')
             break
         if refresh_ready is not None:
-            added, values = refresh_ready()
-            for key, value in values.items():
-                known.setdefault(key, value)
+            if not pending_ready_registrations:
+                added, values = refresh_ready()
+                for key, value in values.items():
+                    known.setdefault(key, value)
+                if registration_batch is not None:
+                    pending_ready_registrations.extend(added)
+            if registration_batch is not None:
+                added = [pending_ready_registrations.popleft()
+                         for _ in range(min(registration_batch, len(pending_ready_registrations)))]
             for index, c in enumerate(added):
                 if index % 16 == 0 and (handoff := deferred_report()) is not None:
                     return handoff
@@ -1383,6 +1395,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 if published is not None:
                     leverage_evidence = published
             series_dirty = False
+        if pending_ready_registrations:
+            # Unprocessed configurations can still move the scientific frontier.
+            # Dispatch only independent standby work until the batch is indexed.
+            if heads and (flagged_stop is None or not flagged_stop()):
+                offer_waiting_standby(heads)
+            continue
         active_input_waits = ()
         if incremental_small:
             waiting_front = min(waiting_history, default=None)
@@ -1410,6 +1428,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # lowest possible position in the shared k/M order.
             lower = min(p for p in (front, waiting_front, pending_initial[0][0]) if p is not None)
             small_point_admission(lower, wait=False)
+            if registration_batch is not None and heads and (flagged_stop is None or not flagged_stop()):
+                offer_waiting_standby(heads)
             if (handoff := register_next_point()) is not None:
                 return handoff
             continue
