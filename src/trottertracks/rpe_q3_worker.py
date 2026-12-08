@@ -1630,6 +1630,8 @@ class Worker:
             if cpu_percent is not None:
                 machine_cpus = resources.get('machine_cpu_count') or resources.get('allowed_cpu_count') or 0
                 resources['observed_live_cpu_cores'] = cpu_percent/100*machine_cpus
+            if phased_q3:
+                report[AuditPilot.PHASED_Q3] = True
             permits = AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
                                               state.get('task_resource_peaks', {}), pending_poll=pending_poll)
             headroom = report['pbs_live_headroom']
@@ -1647,8 +1649,6 @@ class Worker:
                                                                    'ready_q3_waiting_poll') if headroom[reason]])
             for attempt_id in permits:
                 self._permit_q3_execute(*ready_to_execute[attempt_id])
-            if phased_q3:
-                report[AuditPilot.PHASED_Q3] = True
             state.update(target_slots=report['capacity'], stage=report['stage'])
             self.slots = report['capacity']
         elif self.profile.get(AuditPilot.LIVE_HEADROOM) or self.profile.get(AuditPilot.POLICY):

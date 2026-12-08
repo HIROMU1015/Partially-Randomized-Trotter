@@ -497,6 +497,41 @@ class EligibilityQueue(unittest.TestCase):
         for name in ('expired', 'expired-during-poll', 'over-cpu', 'other'):
             self.assertEqual(ex.store.row(ids[name])['state'], 'QUEUED')
 
+    def test_live_pbs_backfills_an_unused_compile_offer_with_newly_ready_q3(self):
+        from trottertracks import rpe_local_audit_pilot as pilot
+
+        allocation = dict(job_id='job.pbs', allocation_dir='/pbs/a', memory_bytes=350*pilot.GIB)
+        local = dict(host_id='local', prefetch_before_poll=True, slots=3,
+                     parallel_hchain_readiness=True, **{pilot.UNIFIED: True, pilot.PBS_POLICY: allocation})
+        ex = self.executor(max_concurrent='auto', independent_local_search=True,
+                           execution_hosts=['local'], local_worker=local)
+        ex.state.budgets['METHOD'] = 'UNLIMITED'
+        view = ex.for_method('METHOD')
+        proposal = self.proposal('ready-after-offer')
+        facts = self.policy(ex, [(proposal, ['local'])])
+        view._enqueue(proposal, demand=True)
+        job = view.job_dir(proposal).name
+        report = dict(limits={}, readiness_headroom_limit=1, **{pilot.PHASED_Q3: True},
+                      feedback=dict(live_headroom_ready=[
+                          dict(job='compile-no-longer-available', cpu=2, age=0, seconds=1,
+                               **{'class': 'preparation:compile:HCHAIN_SCOPED:source'})]))
+        resources = dict(allocation_bounds_complete=True, allowed_cpu_count=12, observed_live_cpu_cores=8,
+                         machine_mem_available_bytes=100*pilot.GIB, machine_mem_total_bytes=350*pilot.GIB,
+                         clock=dict(monotonic=2))
+        with patch.dict(os.environ, PBS_JOBID='job.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/pbs/a'), patch.object(
+                ex, '_declared_task_cpu', return_value=1):
+            pilot.unified_offer(local, report, [], resources, deque([(1, 100*pilot.GIB)]), {})
+            self.assertEqual(report['pbs_live_headroom']['jobs'], ['compile-no-longer-available'])
+            poll = dict(host_id='local', slots=report['slots'], capacity=report['capacity'],
+                        source_sha=ex.optimizer_source, resource_report=report,
+                        native_readiness_checked_at={}, native_prefetch_active=True,
+                        native_preparation_prefetch_active=True)
+            self.assertEqual(ex.rpc('/v1/poll', poll)['assignments'], [])
+            assignment, = ex.rpc('/v1/poll', dict(poll, host_fingerprints={job: facts[job]['local']},
+                                                native_readiness_checked_at={job: time.monotonic()}))['assignments']
+        self.assertEqual(assignment['job_id'], job)
+        self.assertTrue(assignment[pilot.UNIFIED])
+
     def test_q3_waits_for_host_admission_and_claims_original_request_once(self):
         ex = self.executor(controller_parallel=True, live_q3_readiness=True,
                            local_worker=dict(host_id='local', slots=0))

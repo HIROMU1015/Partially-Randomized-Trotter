@@ -267,6 +267,7 @@ class LiveSelectionBudget:
     signal_classes: tuple[str, ...] = ()
     compile_launches: int = 0
     compile_classes: tuple[str, ...] = ()
+    preflight_replacements: int = 0
 
     @classmethod
     def from_offer(cls, offer):
@@ -279,9 +280,11 @@ class LiveSelectionBudget:
         signal_classes = values.get('signal_classes', ())
         compile_launches = values.get('compile_launches', 0)
         compile_classes = values.get('compile_classes', ())
+        preflight_replacements = values.get('preflight_replacements', 0)
         if (type(cpu) not in (int, float) or not math.isfinite(cpu) or cpu < 0
                 or any(type(value) is not int or value < 0 for value in
-                       (launches, preflights, admissions, signal_launches, compile_launches))
+                       (launches, preflights, admissions, signal_launches, compile_launches, preflight_replacements))
+                or preflight_replacements > launches
                 or not isinstance(measured, dict)
                 or any(type(value) not in (int, float) or not math.isfinite(value) or value < 1
                        for value in measured.values())
@@ -293,15 +296,20 @@ class LiveSelectionBudget:
                 or any(not is_hchain_compile_class(kind) for kind in compile_classes)):
             return None
         return cls(cpu, launches + signal_launches + compile_launches, preflights, admissions, measured,
-                   signal_launches, tuple(signal_classes), compile_launches, tuple(compile_classes))
+                   signal_launches, tuple(signal_classes), compile_launches, tuple(compile_classes),
+                   preflight_replacements)
 
     def fit(self, kind, declared_cpu, phased):
         launches = self.launches - self.signal_launches - self.compile_launches
-        if kind in self.signal_classes:
-            launches += self.signal_launches
+        if phased:
+            slots = self.preflights + min(self.preflight_replacements, launches)
+        elif kind in self.signal_classes:
+            slots = launches + self.signal_launches
         elif kind in self.compile_classes:
-            launches += self.compile_launches
-        if not self.admissions or not (self.preflights if phased else launches):
+            slots = launches + self.compile_launches
+        else:
+            slots = launches
+        if not self.admissions or not slots:
             return None
         cpu = 1 if phased else self.measured_cpu.get(kind, declared_cpu)
         return cpu if type(cpu) in (int, float) and 0 < cpu <= self.cpu else None
@@ -309,11 +317,13 @@ class LiveSelectionBudget:
     def charge(self, cpu, phased, *, kind=None):
         self.cpu -= cpu
         self.admissions -= 1
-        if phased:
+        if phased and self.preflights:
             self.preflights -= 1
         else:
             self.launches -= 1
-            if self.signal_launches and kind in self.signal_classes:
+            if phased:
+                self.preflight_replacements -= 1
+            elif self.signal_launches and kind in self.signal_classes:
                 self.signal_launches -= 1
             elif self.compile_launches and kind in self.compile_classes:
                 self.compile_launches -= 1
@@ -465,7 +475,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             signal_budget = max(0, signal_budget - max(0, reserved_launches - budget))
             budget = max(0, budget - reserved_launches)
             admission_budget = max(0, admission_budget - min(pending_budget.admissions, pending_slots))
-            preflight_budget = max(0, preflight_budget - min(pending_budget.preflights, pending_slots))
+            pending_preflights = pending_budget.preflights + pending_budget.preflight_replacements
+            preflight_budget = max(0, preflight_budget - min(pending_preflights, pending_slots))
         remaining_cpu -= reserved_cpu
     # These owners are already charged in the outer memory window. Only
     # completed same-class measurements can relax the inner cold-start ramp.
@@ -587,10 +598,15 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         # offer. A pending reply must protect them, including replacements
         # in the same envelope, without tying up unoffered launch slots.
         preflights_offered = preflight_budget-selection.preflights
+        launches_offered = len(chosen)-preflights_offered-extra_compile_launches-extra_signal_launches
         selection_budget = dict(cpu=min(initial_cpu, math.ceil(initial_cpu-remaining_cpu)),
-                                launches=len(chosen)-preflights_offered-extra_compile_launches-extra_signal_launches,
-                                preflights=preflights_offered, admissions=len(chosen),
-                                measured_cpu=selection.measured_cpu)
+                                launches=launches_offered, preflights=preflights_offered,
+                                admissions=len(chosen), measured_cpu=selection.measured_cpu)
+        if report.get(PHASED_Q3) is True and launches_offered and selection.preflights:
+            # If an ordinary launch is no longer claimable, its already
+            # funded slot can admit a newly ready dry-check. Measured
+            # compile and short-signal slots keep their class restrictions.
+            selection_budget['preflight_replacements'] = min(launches_offered, selection.preflights)
         if extra_signal_launches:
             selection_budget.update(signal_launches=extra_signal_launches, signal_classes=selection.signal_classes)
         if extra_compile_launches:

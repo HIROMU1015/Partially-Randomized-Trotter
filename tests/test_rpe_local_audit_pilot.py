@@ -277,10 +277,12 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     active = [dict(state='RUNNING', dp_workers=2, launch_observed=True, recent_live_launch=True)]*3
     peaks = {r['class']:dict(peak_rss_bytes=300*Pilot.GIB, dp_workers=r['cpu']) for r in candidates}
     def offer(free, *, jobs=active, used=6, raw_slots=0, observed_free=None, samples=peaks,
-              accepting=True, demand=candidates, pending=None):
+              accepting=True, demand=candidates, pending=None, phased=False):
         report = dict(capacity=len(jobs), occupied=len(jobs), slots=raw_slots,
                       limits=dict(memory_slots=len(jobs)), storage=dict(accepting_new_jobs=accepting),
                       feedback=dict(live_headroom_ready=demand))
+        if phased:
+            report.update({Pilot.PHASED_Q3: True, 'readiness_headroom_limit': 1})
         previous = free if observed_free is None else observed_free
         report['permits'] = Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=20,
             observed_live_cpu_cores=used, machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
@@ -354,6 +356,14 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     during = offer(120, jobs=[starting]*2+[prepared], pending=pending_dry_check)
     assert during['pbs_live_headroom']['poll_reserved_launches'] == 0
     assert during['permits'] == ['prepared']
+    compile_offer = offer(120, jobs=[], demand=[candidates[1]], phased=True)
+    replacement = Pilot.LiveSelectionBudget.from_offer(compile_offer['pbs_live_headroom'])
+    assert replacement.fit(next_q3['class'], 8, phased=True) == 1
+    replacement.charge(1, phased=True)
+    assert replacement.admissions == replacement.launches == 0
+    assert replacement.fit(candidates[1]['class'], 2, phased=False) is None
+    pending_compile = dict(slots=compile_offer['slots'], resource_report=compile_offer)
+    assert offer(120, jobs=[], demand=[next_q3], pending=pending_compile, phased=True)['slots'] == 0
     assert full['pbs_live_headroom']['ready_q3_waiting_startup'] == 1
     short = dict(prepared, state='TRANSFERRED', terminal_success=True, terminal_samples=5,
                  max_wall_seconds=10, peak_rss_bytes=Pilot.GIB//8)
@@ -498,7 +508,7 @@ def test_measured_compile_fills_unused_startup_headroom_without_lending_slots(mo
         terminal_jobs = [sample]
         if signal_sample:
             terminal_jobs.append(dict(terminal, resource_class=signal, max_wall_seconds=1, terminal_samples=5))
-        report = dict(limits={}, storage=dict(accepting_new_jobs=accepting),
+        report = dict(limits={}, storage=dict(accepting_new_jobs=accepting), **{Pilot.PHASED_Q3: True},
                       feedback=dict(live_headroom_ready=jobs, declared_task_class_resources=declared))
         Pilot.unified_offer(profile, report, [starting]*3+terminal_jobs,
             dict(allocation_bounds_complete=True, allowed_cpu_count=20, observed_live_cpu_cores=used,
@@ -523,7 +533,18 @@ def test_measured_compile_fills_unused_startup_headroom_without_lending_slots(mo
     budget = Pilot.LiveSelectionBudget.from_offer(ready)
     assert budget.fit(cold, 2, False) is None
     assert budget.fit(signal, 2, False) is None
+    assert budget.fit('q3:other', 1, phased=True) is None
     assert budget.fit(light, 2, False) == 2
+    mixed = {Pilot.LIVE_SELECTION_BUDGET: dict(ready[Pilot.LIVE_SELECTION_BUDGET],
+        launches=1, admissions=8, cpu=16, preflight_replacements=1)}
+    budget = Pilot.LiveSelectionBudget.from_offer(mixed)
+    assert budget.fit('q3:other', 1, phased=True) == 1
+    budget.charge(1, phased=True)
+    assert budget.fit(cold, 2, False) is None
+    assert budget.fit(light, 2, False) == 2
+    budget = Pilot.LiveSelectionBudget.from_offer(mixed)
+    budget.charge(2, phased=False, kind=cold)
+    assert budget.fit('q3:other', 1, phased=True) is None
     pending = dict(slots=7, resource_report=dict(pbs_live_headroom=ready))
     assert offer(pending=pending)['poll_reserved_launches'] == 7
     assert offer(pending=pending)['jobs'] == []
