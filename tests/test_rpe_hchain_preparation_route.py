@@ -468,6 +468,82 @@ def test_fixed_h4_price_entry_preloads_archive_then_runs_the_pinned_script(tmp_p
     assert result.stdout.strip() == 'fixed entry'
 
 
+@pytest.mark.parametrize('stage', ['compile', 'audit'])
+def test_archived_price_entry_uses_common_roundoff_policy(tmp_path, monkeypatch, stage):
+    from contextlib import nullcontext
+    from hashlib import sha256
+    from types import ModuleType
+
+    prices = hchain.transport_package_module('rpe_hchain_price_lowering')
+    scripts = tmp_path/'scripts'
+    provider = ModuleType('h4_scope_worker')
+    provider_file = scripts/'h2_df'/'h4_scope_worker.py'
+    provider_file.parent.mkdir(parents=True)
+    provider_file.write_bytes(b'# synthetic archived H4 provider\n')
+    provider.__file__ = str(provider_file)
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+    archived_sha = sha256(provider_file.read_bytes()).hexdigest()
+    monkeypatch.setattr(prices, 'ARCHIVED_H4_PRICE_PROVIDER_SHA256', archived_sha)
+    import trottertracks.rpe_preparation_queue as queue
+
+    monkeypatch.setattr(queue, 'ARCHIVED_H4_PRICE_PROVIDER_SHA256', archived_sha)
+    request = dict(original_contract={'binding': {'system': 'H4'}}, preparation=dict(
+        source={'files': {'scripts/h2_df/h4_scope_worker.py': archived_sha}},
+        provider='HCHAIN_SCOPED', stage=stage, command=['python', '-B',
+            '@TRANSPORT@/scripts/run_rpe_hchain_preparation.py', '--provider', '@SOURCE@/scripts/h2_df']))
+    assert queue.needs_fixed_h4_price_bootstrap(request, {})
+    assert not queue.needs_fixed_h4_price_bootstrap(dict(request, original_contract={'binding': {'system': 'H8'}}), {})
+    assert not queue.needs_fixed_h4_price_bootstrap(dict(request, preparation=dict(request['preparation'], stage='signal')), {})
+
+    entry = scripts/'run_rpe_hchain_preparation.py'
+    entry.write_text(
+        'import h4_scope_worker as provider\n'
+        'from pathlib import Path\n'
+        'import json, sys\n'
+        'cell = dict(prefix=7, method="PR")\n'
+        'value = provider.price(cell, 2, "archive")\n'
+        'assert provider.price(dict(cell, method="B0I"), 2, "archive") == {"original": "B0I"}\n'
+        'Path(sys.argv[sys.argv.index("--output")+1]).write_text(json.dumps(value))\n')
+    plan = tmp_path/'PLAN.json'
+    plan.write_text(json.dumps({'provider_contract': {'worker_module': 'h4_scope_worker'}}))
+    output = tmp_path/'price.json'
+    args = [str(hchain.__file__), '--fixed-price-entry', str(entry), '--provider', str(provider_file.parent),
+            '--stage', stage, '--plan', str(plan), '--output', str(output)]
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    monkeypatch.setattr(sys, 'argv', args)
+    circuits = object()
+    monkeypatch.setattr(hchain, 'load_fixed_h4_price_dependencies', lambda *args: circuits)
+    provider.controlled_zz = lambda selected: nullcontext() if selected is circuits else pytest.fail('wrong circuits')
+    saved_lambda = float.fromhex('0x1.5d3f2ff8b67ffp-14')
+    observed_lambda = float.fromhex('0x1.5d3f2ff8b6806p-14')
+    tail = SimpleNamespace(lambda_r=observed_lambda)
+    prep = SimpleNamespace(rte_preparation=SimpleNamespace(symbolic_tail=tail),
+                           extracted_identity_coefficient=float.fromhex('0x1.0000000000001p-2'))
+    provider.STATE = SimpleNamespace(ham=SimpleNamespace(constant=.125), preparations={7: prep},
+                                     tails={'7': {'lambda_R': saved_lambda, 'scalar': .25}},
+                                     prices={'7': 'pinned'})
+    provider.prepare_price_prefixes = lambda state, prefixes: None
+    provider.native_price = lambda state, cell, index, cohort, scalar: dict(scalar=scalar.hex(), index=index, cohort=cohort)
+
+    def strict_price(cell, index, cohort):
+        if cell['method'] == 'PR':
+            raise ValueError('EXACT_BINARY64')
+        return dict(original=cell['method'])
+
+    provider.price = strict_price
+    hchain.run_fixed_price_entry()
+    assert json.loads(output.read_text()) == dict(scalar=(.375).hex(), index=2, cohort='archive',
+                                                 price_input_source='pinned')
+    tail.lambda_r += 1e-15
+    with pytest.raises(ValueError, match='ABSOLUTE_ROUNDOFF'):
+        provider.price(dict(prefix=7, method='PR'), 2, 'archive')
+    provider.price = strict_price
+    monkeypatch.setattr(sys, 'argv', args)
+    provider_file.write_bytes(b'# other provider version\n')
+    with pytest.raises(ValueError, match='EXACT_BINARY64'):
+        hchain.run_fixed_price_entry()
+
+
 def test_h4_import_retry_recovers_missing_dependency_hashes_from_fixed_git(monkeypatch):
     from trottertracks import rpe_q3_coordinator as coordinator
 

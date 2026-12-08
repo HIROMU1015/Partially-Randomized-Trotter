@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+from .rpe_hchain_price_lowering import ARCHIVED_H4_PRICE_PROVIDER_SHA256
 from .rpe_q3_coordinator import digest
 from .rpe_q3_recovery import technical_exception_reason
 from .rpe_preparation_artifacts import input_manifest,artifact_path
@@ -55,10 +56,14 @@ def fixed_h4_price_request(request):
 
 
 def needs_fixed_h4_price_bootstrap(request, profile):
-    required = request['preparation'].get('required_adapter_files') or {}
+    if not fixed_h4_price_request(request):
+        return False
+    prep = request['preparation']
+    if prep['source']['files'].get('scripts/h2_df/h4_scope_worker.py') == ARCHIVED_H4_PRICE_PROVIDER_SHA256:
+        return True
+    required = prep.get('required_adapter_files') or {}
     files = (profile.get('preparation_adapter_manifest') or {}).get('files', {})
-    return (fixed_h4_price_request(request)
-            and required.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256
+    return (required.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256
             and files.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256)
 
 

@@ -1,5 +1,4 @@
 """H4 DF10 provider for the shared scoped preparation worker."""
-from contextlib import nullcontext
 from fractions import Fraction
 import hashlib
 import json
@@ -18,9 +17,10 @@ from h2_df_prices import candidate_inputs, features, price_models, ready_batch, 
 
 from trottertracks import pr_df_descriptor_extension as descriptor
 from trottertracks.rpe_h4_raw_inputs import H4_B0I_SCALAR_SOURCE, prefix_configuration
-from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ, controlled_zz, exploratory_plan as priced_plan
+from trottertracks.rpe_hchain_price_lowering import (CONTROLLED_ZZ, controlled_zz, exploratory_plan as priced_plan,
+                                                   price_fixed_pr)
 from trottertracks.rpe_hchain_preparation_validation import bind_plan
-from trottertracks.rpe_q3_evaluation import FIXED_RAW_TAYLOR_ORDERS, within_roundoff
+from trottertracks.rpe_q3_evaluation import FIXED_RAW_TAYLOR_ORDERS
 
 WORKER_DIR = 'scripts/h2_df'
 PACKAGES = {'numpy': '1.26.4', 'qiskit': '1.3.0'}
@@ -162,24 +162,12 @@ def prepare_price_prefixes(state, prefixes):
 
 def price(cell, index, cohort):
     from h2_df import h2_df_circuits as circuits
-    from run_pr_df_candidate_prices import require_tail_lambda
 
     state = STATE
     prefix, method = cell['prefix'], cell['method']
     prepare_price_prefixes(state, (prefix,))
-    prep = state.preparations[prefix]
-    tail = 0.0
-    lowering = nullcontext()
     if method == 'PR':
-        saved = state.tails[str(prefix)]
-        require_tail_lambda(saved['lambda_R'], prep.rte_preparation.symbolic_tail.lambda_r,
-                            reason='Native H4 tail differs from the fixed signal/price input', allow_roundoff=True)
-        tail = saved['scalar']
-        if not within_roundoff(tail, prep.extracted_identity_coefficient):
-            raise ValueError('Native H4 tail scalar differs from the fixed phase input')
-        lowering = controlled_zz(circuits)
-    elif method == 'B0I':
-        tail = descriptor.read(ROOT, state.scalar_sources[str(prefix)])
-    with lowering:
-        receipt = native_price(state, cell, index, cohort, state.ham.constant + tail)
+        return price_fixed_pr(state, cell, index, cohort, native_price=native_price, lowering=controlled_zz(circuits))
+    tail = descriptor.read(ROOT, state.scalar_sources[str(prefix)]) if method == 'B0I' else 0.0
+    receipt = native_price(state, cell, index, cohort, state.ham.constant + tail)
     return dict(receipt, price_input_source=state.prices[str(prefix)])

@@ -956,10 +956,11 @@ def load_fixed_h4_price_dependencies(provider, stage):
     circuits = importlib.import_module('h2_df.h2_df_circuits')
     if Path(circuits.__file__).resolve() != fixed_scripts/'h2_df_circuits.py':
         raise ValueError('H4 circuit dependencies are outside the fixed provider view')
+    return circuits
 
 
 def run_fixed_price_entry():
-    """Initialize imports, then run the exact entry pinned by the worker profile."""
+    """Run the pinned entry with the supported archived-provider compatibility fixes."""
     import importlib
     import runpy
 
@@ -977,7 +978,20 @@ def run_fixed_price_entry():
         provider = importlib.import_module('h4_scope_worker')
         if Path(provider.__file__).resolve().parent != provider_path:
             raise ValueError('H4 preparation worker is outside the fixed provider view')
-        load_fixed_h4_price_dependencies(provider, stage)
+        circuits = load_fixed_h4_price_dependencies(provider, stage)
+        prices = transport_package_module('rpe_hchain_price_lowering')
+        if hashlib.sha256(Path(provider.__file__).read_bytes()).hexdigest() == prices.ARCHIVED_H4_PRICE_PROVIDER_SHA256:
+            original_price = provider.price
+
+            def price(cell, index, cohort):
+                if cell['method'] != 'PR':
+                    return original_price(cell, index, cohort)
+                state = provider.STATE
+                provider.prepare_price_prefixes(state, (cell['prefix'],))
+                return prices.price_fixed_pr(state, cell, index, cohort, native_price=provider.native_price,
+                                             lowering=provider.controlled_zz(circuits))
+
+            provider.price = price
     except ImportError:
         write_startup_failure(output, plan_bytes, stage, 'provider_import', numerical_startup=False)
         raise
