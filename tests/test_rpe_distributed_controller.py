@@ -923,6 +923,38 @@ class ControllerFailures(unittest.TestCase):
         assert not [row for row in ex.store.events() if row['event'] == 'ASSIGN']
         assert len(ex.rpc('/v1/poll', offer)['assignments']) == 1
 
+    def test_native_claim_retired_during_commit_is_left_for_rollover_recovery(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'handoff-during-native-commit')
+        writing, release = threading.Event(), threading.Event()
+        transaction = ex.store._transaction
+
+        @contextmanager
+        def slow_commit(db, **kwargs):
+            with transaction(db, **kwargs):
+                yield db
+                if kwargs.get('write') and kwargs.get('claim_timings') is not None:
+                    writing.set()
+                    assert release.wait(5)
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={})
+        with (patch.object(ex.store, '_transaction', side_effect=slow_commit),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            pending = pool.submit(ex.rpc, '/v1/poll', offer)
+            try:
+                assert writing.wait(3)
+                with ex.state.cv:
+                    ex._release_rollover_waiters()
+            finally:
+                release.set()
+            assert pending.result(timeout=3)['assignments'] == []
+        owner = ex.store.row(task.job.name)
+        assert owner['state'] == 'ASSIGNED' and owner['attempt_id']
+        assert not (task.job/'LAUNCH.json').exists()
+        assert ex.state.metrics['launched'] == 0
+
     def test_native_claim_rolls_back_when_stop_arrives_before_commit(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}

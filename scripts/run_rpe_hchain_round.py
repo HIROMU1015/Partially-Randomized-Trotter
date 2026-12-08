@@ -1,6 +1,7 @@
 """Provide scoped H-chain candidates to the ordinary distributed round."""
 import base64
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
@@ -1050,19 +1051,22 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     ready = {method: [case for case in cases if all(cell['id'] in signals for cell in case['rounds'])]
              for method, cases in candidates.items()}
     finish_small = spec.get('executor', {}).get('distributed', {}).get('finish_small_scaled_points') is True
-    if publish is not None and finish_small and all(caps[method] == 'UNLIMITED' for method in methods):
-        # Until the signal fixes its terminal-shot floor, each placeholder
-        # can block the grid at the smallest k and its own M. Publish that
-        # M across methods before verifying any larger horizon.
-        horizon = lambda case: rows[case['id']]['M']
-        ordered = sorted((case for cases in ready.values() for case in cases), key=horizon)
-        for _, cases in groupby(ordered, key=horizon):
-            verify(cases)
-    else:
-        for method, cases in ready.items():
-            require_all = not final and caps[method] != 'UNLIMITED'
-            if not require_all or len(cases) == len(candidates[method]):
-                verify(cases, require_all=require_all)
+    # In an independent RUN the producer materializes these receipts
+    # immutably, in this same thread between readiness scans.
+    with (readiness.cache.published_scan() if readiness is not None else nullcontext()):
+        if publish is not None and finish_small and all(caps[method] == 'UNLIMITED' for method in methods):
+            # Until the signal fixes its terminal-shot floor, each placeholder
+            # can block the grid at the smallest k and its own M. Publish that
+            # M across methods before verifying any larger horizon.
+            horizon = lambda case: rows[case['id']]['M']
+            ordered = sorted((case for cases in ready.values() for case in cases), key=horizon)
+            for _, cases in groupby(ordered, key=horizon):
+                verify(cases)
+        else:
+            for method, cases in ready.items():
+                require_all = not final and caps[method] != 'UNLIMITED'
+                if not require_all or len(cases) == len(candidates[method]):
+                    verify(cases, require_all=require_all)
     elapsed = time.monotonic()-began
     if log is not None and (changed or elapsed >= 2):
         log(event='HCHAIN_SIGNAL_READY_TIMING', methods=sorted(changed), seconds=elapsed,

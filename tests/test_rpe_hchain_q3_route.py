@@ -403,10 +403,24 @@ def test_shared_signal_receipt_keeps_exact_route_and_rechecks_changed_file(tmp_p
         hchain.prepared_signals(provider, tmp_path, plan, dict(case, id='bad', rounds=[dict(cell, actual_step=0.2)]),
                                 interpreter=sys.executable, signal_cache=cache)
 
+    identities = []
+    identify = hchain.INPUTS.ArtifactCache._identity
+
+    def observed_identity(path):
+        identities.append(path)
+        return identify(path)
+
+    monkeypatch.setattr(hchain.INPUTS.ArtifactCache, '_identity', staticmethod(observed_identity))
+    with cache.published_scan():
+        assert hchain.prepared_signals(provider, tmp_path, plan, case, interpreter=sys.executable,
+                                       signal_cache=cache) == (baseline, old_route)
+        hchain.prepared_signals(provider, tmp_path, plan, dict(case, id='b'), interpreter=sys.executable,
+                                signal_cache=cache)
+    assert identities == [receipt]
     replacement = folder/'replacement.json'
     write(replacement, dict(original, owner='different'))
     replacement.replace(receipt)
-    with pytest.raises(ValueError, match='different physical schedule'):
+    with cache.published_scan(), pytest.raises(ValueError, match='different physical schedule'):
         hchain.prepared_signals(provider, tmp_path, plan, case, interpreter=sys.executable, signal_cache=cache)
     assert reads == [receipt, receipt]
 

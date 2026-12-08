@@ -9094,12 +9094,14 @@ class DistributedExecutor(ConcurrentExecutor):
         def register_claims(claimed_rows):
             nonlocal standby_claimed
             last_poll, last_waits = getattr(s, 'dispatch_wait_observations', {}).get(host, (poll_started, {}))
+            registered = []
             for row in claimed_rows:
                 task, standby = planned[row['job_id']]
-                if task.status != 'QUEUED':
+                if task.status != 'QUEUED' or s.tasks.get(task.job) is not task:
                     # A handoff may release its local waiters during commit.
                     # The exact durable owner can still be recovered by Resume.
                     continue
+                registered.append(row)
                 transition_task(s,task,'RUNNING'); task.started = True; task.speculative = not task.demand
                 s.clock += 1; s.owner_clock[task.owner] = s.clock; s.active += 1
                 s.peak_active = max(s.peak_active,s.active)
@@ -9119,6 +9121,7 @@ class DistributedExecutor(ConcurrentExecutor):
                        if 'queue_snapshot_scope' in claim_timings else {}),
                     **({'previous_dispatch_wait': preceding_wait, 'previous_dispatch_wait_age_seconds':
                         max(0., poll_started-last_poll)} if preceding_wait else {}))))
+            return registered
 
         def persist_claim(db, *, before_commit=None):
             claim_fingerprints = fingerprints
@@ -9443,8 +9446,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 planned_active, planned_capacity = s.active, self.capacity
                 planned_q3_revision = s.tasks.queued_q3_revision if isinstance(s.tasks, TaskIndex) else None
             elif planned and not self._user_stop_requested():
-                claimed = persist_claim(db)
-                register_claims(claimed)
+                claimed = register_claims(persist_claim(db))
 
         if planned and split_claim:
             rejection = None
@@ -9495,7 +9497,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     if not expired():
                         claimed = persist_claim(db, before_commit=can_commit)
                 with s.cv:
-                    register_claims(claimed)
+                    # A committed owner whose local waiter retired during
+                    # commit belongs to recovery, not this worker reply.
+                    claimed = register_claims(claimed)
                     if claimed:
                         s.cv.notify_all()
             finally:

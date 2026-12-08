@@ -233,15 +233,31 @@ class ScopedSignalInputCache:
         self.bindings = {}
         self.size = 0
         self.hits = 0
+        self.published_paths = None
+
+    @contextmanager
+    def published_scan(self):
+        """Check each shared receipt once while scanning one immutable publication."""
+        self.published_paths = set()
+        try:
+            yield
+        finally:
+            self.published_paths = None
 
     def read(self, path):
+        previous = self.entries.get(path)
+        if previous is not None and self.published_paths is not None and path in self.published_paths:
+            self.entries.move_to_end(path)
+            self.hits += 1
+            return previous[1]
         identify = INPUTS.ArtifactCache._identity
         try:
             identity = identify(path)
         except ValueError:
             return self.provider.read(path)  # A legacy reference may be a symlink.
-        previous = self.entries.get(path)
         if previous is not None and previous[0] == identity:
+            if self.published_paths is not None:
+                self.published_paths.add(path)
             self.entries.move_to_end(path)
             self.hits += 1
             return previous[1]
@@ -259,6 +275,8 @@ class ScopedSignalInputCache:
                 self.size -= old[2]
             self.entries[path] = (identity, receipt, None)
             self.size += size
+            if self.published_paths is not None:
+                self.published_paths.add(path)
         return receipt
 
     def verified(self, path, cell, owner, contract, method):
