@@ -672,17 +672,34 @@ class WorkerTests(unittest.TestCase):
         report, payload = dict(slots=0, readiness_headroom_limit=1), dict(host_fingerprints={})
         worker._prefetch_before_poll(report, payload)
         assert set(offers) == {'q3', 'preparation'}
+        old_q3 = offers['q3']
+        old_q3.set_exception(OSError('fixture: one prefetch lane timed out'))
+        worker._prefetch_before_poll(report, payload)
+        assert offers['q3'] is not old_q3
+        assert payload['native_prefetch_active'] is True
+        assert payload['native_preparation_prefetch_active'] is True
         q3 = dict(job_id='q', request_sha256='q-fixed', request={'route': {'kind':'hchain_scoped_q3'}})
+        next_q3 = dict(q3, job_id='q2', request_sha256='q2-fixed')
         prep = dict(job_id='p', request_sha256='p-fixed', request={'route': {'kind':'preparation'}})
         offers['preparation'].set_result(dict(eligibility_challenges=[prep], separate_preparation=True))
         worker._prefetch_before_poll(report, payload)
         assert checks == ['p'] and not offers['q3'].done()
-        offers['q3'].set_result(dict(eligibility_challenges=[q3]))
+        offers['q3'].set_result(dict(eligibility_challenges=[q3, next_q3]))
         worker._prefetch_before_poll(report, payload)
         assert worker._native_prefetch_request is offers['q3']
         worker._native_probes.clear()
         worker._prefetch_before_poll(report, payload)
         assert checks == ['p', 'q']
+        assert worker._native_prefetch_request is offers['q3']
+        worker._native_probes.clear()
+        worker._prefetch_before_poll(report, payload)
+        assert checks == ['p', 'q', 'q2']
+        worker._native_preparation_prefetch_request = Future()
+        worker._native_preparation_prefetch_request.set_result(dict(eligibility_challenges=[prep],
+            _prefetch_received_monotonic=time.monotonic()-W.NATIVE_READINESS_SECONDS-1))
+        worker._prefetch_before_poll(report, payload)
+        assert worker._native_preparation_prefetch_request is None
+        assert checks == ['p', 'q', 'q2']
         worker._native_prefetch_request = Future()
         worker._native_prefetch_request.set_result(dict(stop=True))
         worker._prefetch_before_poll(report, payload)
@@ -2652,6 +2669,8 @@ def test_independent_prefix_budget_caps_only_resolved_execution(tmp_path):
 
 
 def test_independent_mailbox_move_keeps_owner_index_but_discards_foreign_aggregate(tmp_path,monkeypatch):
+    from concurrent.futures import Future
+
     profile,assignment=fixture(str(tmp_path))
     profile['host_id']=assignment['host_id']='local'
     profile['mailbox_indexed_spool']=True
@@ -2702,6 +2721,15 @@ def test_independent_mailbox_move_keeps_owner_index_but_discards_foreign_aggrega
         assert summary['measured_compile_cpu_samples'] == 2
         assert summary['measured_compile_cpu_total'] == 2.81
         assert summary['average_cpu_cores'] == 1.5
+        # The foreground can see a replayed completion before the background
+        # restore of the same transferred attempt returns.
+        attempt = second.work/'compile'/'measured-again'
+        second._terminal_rebuild_future = Future()
+        second._terminal_rebuild_future.set_result([(attempt, {}, second._terminal_identity(attempt),
+                                                     (second._terminal_resources[attempt], None))])
+        second._rebuild_terminal_metadata(None)
+        assert summary['measured_compile_cpu_samples'] == 2
+        assert summary['measured_compile_cpu_total'] == 2.81
         # A completed observation measured here names this node's type.
         monkeypatch.setattr(W.Resources,'current_node_type',lambda:{'cpu_model':'fixture'})
         observation={}

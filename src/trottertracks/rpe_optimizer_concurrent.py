@@ -8445,7 +8445,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         eligibility_challenges=[], capacity_feedback=self._dispatch_capacity_feedback(host))
 
         dedicated_q3_prefetch = native_readiness and value.get('native_prefetch_active') is True
-        dedicated_preparation_prefetch = (dedicated_q3_prefetch
+        dedicated_preparation_prefetch = (native_readiness
                                           and value.get('native_preparation_prefetch_active') is True
                                           and pilot_profile.get('parallel_hchain_readiness') is True)
 

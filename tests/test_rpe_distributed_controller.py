@@ -769,7 +769,7 @@ class ControllerFailures(unittest.TestCase):
             return [challenge]
 
         common = dict(host_id='local', source_sha=self.source)
-        offer = dict(common, slots=1, capacity=3, native_prefetch_active=True,
+        offer = dict(common, slots=1, capacity=3, native_prefetch_active=False,
                      native_preparation_prefetch_active=True, native_readiness_checked_at={},
                      resource_report={'readiness_headroom_limit': 3})
         with (patch.object(ex, '_pending_preparation_challenges', side_effect=select) as preparation,

@@ -1278,6 +1278,8 @@ class Worker:
                 return
             self._terminal_rebuild_future = None
             for attempt, assignment, identity, summary in future.result():
+                if attempt in self._terminal_resources:
+                    continue  # The foreground already accounted for this receipt.
                 if identity is None:
                     self.records[attempt] = assignment
                 elif identity == self._terminal_identity(attempt):
@@ -2171,7 +2173,7 @@ class Worker:
             return result
         return self._check_readiness_batch(challenges, report)
 
-    def _submit_native_readiness(self, challenges, report, *, failed=()):
+    def _submit_native_readiness(self, challenges, report, *, failed=(), retain_unsubmitted=False):
         stop = getattr(self, '_native_readiness_stop', None)
         if stop is not None and stop.is_set():
             return
@@ -2201,11 +2203,14 @@ class Worker:
                           if Preparation.is_preparation(item) == prefer_preparation), None)
             if index is not None:
                 challenges.insert(0, challenges.pop(index))
-        for item in challenges:
+        remaining = iter(challenges)
+        for item in remaining:
             job = item['job_id']
             preparation = Preparation.is_preparation(item)
             if len(pending) >= limit:
                 if live_limit is not None or not mixed_readiness:
+                    if retain_unsubmitted:
+                        return [item, *remaining]
                     break
                 pending_of_kind = preparation_pending if preparation else q3_pending
                 if pending_of_kind:
@@ -2214,6 +2219,8 @@ class Worker:
             if job in pending or job in failed or (job in cache and not refresh_selected):
                 continue
             if preparation and preparation_pending >= preparation_limit:
+                if retain_unsubmitted:
+                    return [item, *remaining]
                 continue
             if mixed_readiness and runtime_cache is None:
                 from .rpe_plan_readiness import RuntimeProbeBatch
@@ -2718,6 +2725,7 @@ class Worker:
                 requests.reverse()
         pending = self._native_probes
         limit = report.get('readiness_headroom_limit', max(1, report['slots']))
+        now = time.monotonic()
         replies = []
         for scope, name, active in requests:
             request = getattr(self, name, None)
@@ -2726,10 +2734,11 @@ class Worker:
             try:
                 response = request.result()
             except (OSError, ValueError, urllib.error.URLError):
-                # Restore ordinary discovery for the failed lane.
                 setattr(self, name, None)
-                setattr(self, active, False)
                 if scope is None:
+                    # A combined worker can fall back to ordinary discovery.
+                    # Scoped requests retry independently of the claim RPC.
+                    setattr(self, active, False)
                     self._native_preparation_prefetch_active = False
                 continue
             if response.get('stop'):
@@ -2742,15 +2751,22 @@ class Worker:
             setattr(self, active, True)
             if scope is None:
                 self._native_preparation_prefetch_active = response.get('separate_preparation') is True
+            elif now - response.setdefault('_prefetch_received_monotonic', now) >= NATIVE_READINESS_SECONDS:
+                setattr(self, name, None)
+                continue
             replies.append((name, response))
         for name, response in replies:
             if split and len(pending) >= limit and response.get('eligibility_challenges'):
                 # Keep the completed reply for the next available slot.
                 continue
-            setattr(self, name, None)
             before = len(pending)
-            self._prefetch_delivered_readiness(response, report, failed=payload.get('readiness_errors', ()))
+            unsubmitted = self._prefetch_delivered_readiness(response, report,
+                failed=payload.get('readiness_errors', ()), retain_unsubmitted=split)
             self._native_prefetch_checks += len(pending) - before
+            if unsubmitted:
+                response['eligibility_challenges'] = unsubmitted
+            else:
+                setattr(self, name, None)
         payload['native_prefetch_active'] = self._native_prefetch_active
         if getattr(self, '_native_preparation_prefetch_active', False):
             payload['native_preparation_prefetch_active'] = True
@@ -2800,7 +2816,7 @@ class Worker:
         # to discover the next queued request even when that stock looks full.
         return max(1, target - stock - checking)
 
-    def _prefetch_delivered_readiness(self, response, report, *, failed=()):
+    def _prefetch_delivered_readiness(self, response, report, *, failed=(), retain_unsubmitted=False):
         """Start a delivered metadata wave without waiting for execution slots."""
         admission = response.get('host_admission') or {}
         if (getattr(self, '_native_readiness', None) is None
@@ -2810,8 +2826,8 @@ class Worker:
             return
         assigned = {item['job_id'] for item in response.get('assignments', ())}
         challenges = response.get('eligibility_challenges', self.eligibility_challenges)
-        self._submit_native_readiness(
-            [item for item in challenges if item['job_id'] not in assigned], report, failed=failed)
+        return self._submit_native_readiness([item for item in challenges if item['job_id'] not in assigned],
+                                             report, failed=failed, retain_unsubmitted=retain_unsubmitted)
 
     def run(self, *, once=False, drain=False, controller_owner_pid=None):
         polled = False
