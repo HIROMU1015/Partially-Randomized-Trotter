@@ -2760,6 +2760,52 @@ class ControllerFailures(unittest.TestCase):
             with patch.object(DistributedExecutor, '_fill_standby', settled):
                 self.repeated_standby_cycles(ex)
 
+    def test_native_launch_feedback_does_not_wait_for_full_queue_report(self):
+        from trottertracks import rpe_local_audit_pilot as Pilot
+
+        local = dict(host_id='local', prefetch_before_poll=True, slots=2, **{
+            Pilot.UNIFIED: True, Pilot.PBS_POLICY: dict(job_id='fixture.pbs',
+                allocation_dir='/fixture/pbs', memory_bytes=350*Pilot.GIB)})
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], work_conserving_search=True)
+        ex.distributed['local_worker'] = local
+        task = self.enqueue(ex, 'ready-during-report')
+        self.enqueue(ex, 'unchecked-during-report')
+        sha = ex.store.row(task.job.name)['request_sha256']
+        ex.hosts['local'] = dict(native_readiness=True, resource_report=dict(separate_task_resources=True))
+        ex._record_native_readiness({task.job.name: dict(request_sha256=sha,
+                           facts=dict(request_sha256=sha), checked_at=time.monotonic())})
+        entered, release = threading.Event(), threading.Event()
+
+        def diagnostic(_snapshot):
+            entered.set()
+            assert release.wait(5)
+
+        with (patch.dict(os.environ, PBS_JOBID='fixture.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/fixture/pbs'),
+              patch.object(DistributedExecutor, '_report_queue_snapshot', autospec=True, side_effect=diagnostic),
+              patch.object(DistributedExecutor, '_declared_task_cpu', return_value=1)):
+            ex._timing_queue()
+            try:
+                assert entered.wait(3)
+                ex._schedule_live_ready_feedback('local')
+                with ex.state.cv:
+                    assert ex.state.cv.wait_for(lambda: getattr(ex.state, 'live_ready_feedback', None), timeout=3)
+                feedback = ex._dispatch_capacity_feedback('local')
+                assert [item['job'] for item in feedback['live_headroom_ready']] == [task.job.name]
+                assert ex.state.queue_observation_active
+                # Revoking a proof must remove demand even if a full report
+                # from before the revocation is still available.
+                ex._record_native_readiness({task.job.name: dict(request_sha256=sha,
+                    facts=None, checked_at=time.monotonic())})
+                ex.state.next_live_ready_feedback = 0
+                ex._schedule_live_ready_feedback('local')
+                with ex.state.cv:
+                    assert ex.state.cv.wait_for(lambda: not ex.state.live_ready_feedback_active, timeout=3)
+                assert ex._dispatch_capacity_feedback('local')['live_headroom_ready'] == []
+            finally:
+                release.set()
+                with ex.state.cv:
+                    assert ex.state.cv.wait_for(lambda: not ex.state.queue_observation_active, timeout=3)
+
     def test_work_conserving_records_distinct_idle_slot_reasons(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         from trottertracks.rpe_q3_timing import read_lines

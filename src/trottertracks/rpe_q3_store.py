@@ -1254,13 +1254,18 @@ class JobStore:
         with self._connection(write=True) as db:
             return self._reserve_row(db, reservation)
 
-    def reserve_many(self, reservations):
+    def reserve_many(self, reservations, *, current=None):
         """Reserve independent requests in order, with one durable commit.
 
         Each reservation still uses the single-request identity, eligibility and
         budget checks. Return its committed row, None (hold), or input error.
         """
-        return self._write_many(reservations, self._reserve_row)
+        def reserve(db, item):
+            if current is None or current(item['job_id']):
+                return self._reserve_row(db, item)
+            return None
+
+        return self._write_many(reservations, reserve)
 
     def _reserve_row(self, db, item):
         if not self._reserve(db, **item):
@@ -1372,12 +1377,13 @@ class JobStore:
                 db.execute('BEGIN IMMEDIATE')
                 return apply(db, db.execute(query,(job_id,)).fetchone())
 
-    def set_eligibility_many(self, decisions):
+    def set_eligibility_many(self, decisions, *, current=None):
         """Refresh a bounded readiness batch in one durable transaction."""
         if not decisions:
             return {}
         with self._connection(write=True) as db:
-            return {job:self.set_eligibility(job,decision,_db=db) for job,decision in decisions.items()}
+            return {job:self.set_eligibility(job,decision,_db=db) for job,decision in decisions.items()
+                    if current is None or current(job)}
 
     def cancel(self, method, job_id, *, cancellation=None):
         with self._connection(write=True) as db:
