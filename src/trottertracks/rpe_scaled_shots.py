@@ -540,7 +540,7 @@ def incumbent_leverage_evidence(name, groups, cutoff, threshold):
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
-        refresh_completions=None, answer_now=None, await_dispatch=None,
+        refresh_completions=None, answer_now=None, answer_accepted=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
@@ -1588,6 +1588,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         # heads keep the ordinary work-conserving standby path.
         early_answer = can_read_early and is_free
         answer = answer_now(choice) if early_answer else None
+        if (not early_answer and defer_standby_adoption and answer_accepted is not None
+                and (rank_owned is None or lookahead_key(choice) in rank_owned)):
+            # The chosen head already passed the global point gate. Use its
+            # durable result before rebuilding the standby ranking.
+            answer = answer_accepted(choice)
+            early_answer = answer is not None
         revealed_head = (early_answer and answer is not None and
                          answer.get('status') in evaluated)
         if submit_standby is not None and science_approved and not capped and not revealed_head:

@@ -1978,6 +1978,42 @@ def test_ready_standby_can_run_during_earlier_input_wait_without_adoption():
     assert events == [('offer', 'active'), ('prepared', 'missing'), ('adopt', 'active')]
 
 
+def test_accepted_head_is_adopted_before_refilling_standby_at_the_next_point():
+    method = 'FULL_PF'
+    base = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)])
+    active = dict(base, configuration_id='active', name='active', ready=True, terminal_shot_minimum=11)
+    waiting = dict(base, configuration_id='waiting', name='waiting', ready=False, needs=['SIGNAL'])
+    pending = {'waiting'}
+    events = []
+
+    def await_ready():
+        if not pending:
+            return False
+        pending.clear()
+        events.append('inputs_resolved')
+        return True
+
+    def accepted(row):
+        if row['smallest_grid_k'] == 0:
+            events.append('accepted')
+            return dict(status=O.FAIL, MSE_lower=TAU*2, MSE_upper=TAU*3, calls=0, source='ARTIFICIAL')
+        return None
+
+    def answer(row):
+        events.append(('new', row['smallest_grid_k']))
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=1, source='ARTIFICIAL')
+
+    def standby(choice, proposals):
+        if choice is not None:
+            events.append(('refill', choice['smallest_grid_k']))
+
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True, q3_execute_during_input_wait=True,
+                  scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False))
+    S.run(method, [active, waiting], {}, SimpleNamespace(answer=answer), search, TAU, None,
+          submit_standby=standby, answer_accepted=accepted, await_ready=await_ready,
+          input_registrations_pending=lambda: bool(pending), input_registration_scope=lambda: frozenset(pending))
+    assert events == ['inputs_resolved', 'accepted', ('refill', 1), ('new', 1)]
+
 
 def test_ready_independent_series_refill_across_horizons_in_priority_order():
     method = 'FULL_PF'

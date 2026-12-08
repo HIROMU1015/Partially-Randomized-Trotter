@@ -3,6 +3,7 @@
 import argparse
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
@@ -229,6 +230,7 @@ class ScopedSignalInputCache:
     def __init__(self, provider):
         self.provider = provider
         self.entries = OrderedDict()
+        self.bindings = {}
         self.size = 0
         self.hits = 0
 
@@ -253,11 +255,39 @@ class ScopedSignalInputCache:
         limit = 64 * 1024**2
         if size <= limit:
             while self.size + size > limit or len(self.entries) >= 32768:
-                _, (old, _) = self.entries.popitem(last=False)
+                _, (old, _, _) = self.entries.popitem(last=False)
                 self.size -= old[2]
-            self.entries[path] = (identity, receipt)
+            self.entries[path] = (identity, receipt, None)
             self.size += size
         return receipt
+
+    def verified(self, path, cell, owner, contract, method):
+        raw = self.read(path)
+        entry = self.entries.get(path)
+        binding = self.bindings.get(method)
+        if binding != (owner, contract):
+            self.bindings[method] = binding = (owner, deepcopy(contract))
+        if entry is not None and entry[1] is raw and (saved := entry[2]) is not None:
+            if saved[0] is binding and raw['candidate'] == cell:
+                return raw, saved[1], saved[2]
+        provenance, closure = verify_signal_input(raw, cell, owner, contract, method)
+        if entry is not None and entry[1] is raw:
+            self.entries[path] = (*entry[:2], (binding, provenance, closure))
+        return raw, provenance, closure
+
+
+def verify_signal_input(raw, cell, owner, contract, method):
+    from trottertracks.rpe_df_closure_screening import recorded_closure
+    from trottertracks.rpe_h4_raw_inputs import q3_signal_provenance
+
+    if raw['owner'] != owner:
+        raise ValueError('Scoped signal belongs to a different physical schedule')
+    EVALUATION.validate_prepared_signal(raw, cell)
+    provenance = q3_signal_provenance(raw, cell, contract, method)
+    closure = recorded_closure(raw) if method == 'PR_DF' else None
+    if closure is not None and closure['status'] not in ('UNMEASURED', 'WITHIN_STRICT_TOLERANCE'):
+        raise ValueError('Scoped Q3 requires a provider-bound allowance for a non-strict closure')
+    return provenance, closure
 
 
 def prepared_signals(provider, run, plan, case, *, interpreter, signal_cache=None):
@@ -271,26 +301,22 @@ def prepared_signals(provider, run, plan, case, *, interpreter, signal_cache=Non
 
 
 def prepared_signal_inputs(provider, run, plan, case, *, signal_cache=None, retained_bytes=None):
-    from trottertracks.rpe_df_closure_screening import recorded_closure
-    from trottertracks.rpe_h4_raw_inputs import q3_signal_provenance
     from trottertracks.rpe_method_optimizer import enc
 
     cid, method = case['id'], case['method']
     horizon = case.get('M', plan['scope']['M'])
-    provider_contract = declared_provider_contract(plan['binding'], plan.get('provider_contract'))
+    provider_contract = declared_provider_contract(plan['binding'], plan.get('provider_contract')) or {}
     h = float(exact_price(plan['scope']['h']))
     signals, rounds, closure = [], [], {}
-    read_signal = provider.read if signal_cache is None else signal_cache.read
     for cell in case['rounds']:
-        raw = read_signal(run / 'signals' / (cell['id'] + '.json'))
-        if raw['owner'] != plan['owner']:
-            raise ValueError('Scoped signal belongs to a different physical schedule')
-        EVALUATION.validate_prepared_signal(raw, cell)
-        provenance = q3_signal_provenance(raw, cell, provider_contract or {}, method)
-        if method == 'PR_DF':
-            closure[str(cell['m'])] = recorded_closure(raw)
-            if closure[str(cell['m'])]['status'] not in ('UNMEASURED', 'WITHIN_STRICT_TOLERANCE'):
-                raise ValueError('Scoped Q3 requires a provider-bound allowance for a non-strict closure')
+        path = run / 'signals' / (cell['id'] + '.json')
+        if signal_cache is None:
+            raw = provider.read(path)
+            provenance, round_closure = verify_signal_input(raw, cell, plan['owner'], provider_contract, method)
+        else:
+            raw, provenance, round_closure = signal_cache.verified(path, cell, plan['owner'], provider_contract, method)
+        if round_closure is not None:
+            closure[str(cell['m'])] = round_closure
         signal_row = dict(m=cell['m'], candidate=cell, signal=raw['signal'])
         if (diagnostics := raw.get('signal_diagnostics')) and diagnostics.get('head_unitarity_exceeds_tolerance'):
             signal_row['signal_diagnostics'] = diagnostics

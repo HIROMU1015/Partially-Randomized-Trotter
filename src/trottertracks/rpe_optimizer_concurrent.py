@@ -10062,6 +10062,22 @@ class DistributedExecutor(ConcurrentExecutor):
         # availability and the ordinary method budget.
         return self._standby_has_capacity() or not queued_count(self.state,'demand',self.method)
 
+    def answer_accepted(self, proposal):
+        """Adopt an eligible head whose existing attempt has already been accepted."""
+        if self._user_stop_requested():
+            return dict(status='STOP_REQUESTED', calls=0)
+        job = self.job_dir(proposal)
+        owner = self.store.attempt_owner(job.name)
+        if owner is None or owner['state'] != 'ACCEPTED':
+            return None
+        with self.state.cv:
+            task = self.state.tasks.get(job)
+            if task is not None and not task.event.is_set():
+                return None  # The transfer has yet to publish its validated files.
+        if self._wait_candidate_preparation(proposal, wait=False) is not None:
+            return None
+        return self.answer(proposal, allow_new=False)
+
     def answer_now(self, proposal):
         """Advance one independent scaled allocation without waiting for its worker."""
         if self._user_stop_requested():

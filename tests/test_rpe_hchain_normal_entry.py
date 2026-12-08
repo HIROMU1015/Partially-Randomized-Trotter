@@ -53,6 +53,16 @@ def test_waited_signals_prefer_the_candidate_with_fewest_pending_batches():
     assert hchain.rank_waited_signal_inputs(ranks, waiting, cases, {'other'}, requests) is ranks
 
 
+def test_waited_signal_batch_prefers_releasing_more_candidates_at_the_same_point():
+    ranks = dict(one=(0, 0, 1), shared=(0, 0, 2), high=(1, 0, 1))
+    cases = [dict(id=str(index), rounds=[dict(id=job)]) for index, job in
+             enumerate(('one', 'shared', 'shared', 'high', 'high'))]
+    pending = set(ranks)
+    requests = {job: dict(preparation=dict(stage='signal', outputs=[f'signals/{job}.json'])) for job in ranks}
+    focused = hchain.rank_waited_signal_inputs(ranks, {case['id'] for case in cases}, cases, pending, requests)
+    assert sorted(pending, key=focused.__getitem__) == ['shared', 'one', 'high']
+
+
 def pool(tmp_path, **extra):
     limit = dict(limit_bytes=50 * GIB, roots=[str(tmp_path)], sample_path=str(tmp_path / "storage.json"))
     return dict(ssh_alias="ARTIFICIAL_ONLY", remote_root=str(tmp_path / "pbs"), transport_source="transport",

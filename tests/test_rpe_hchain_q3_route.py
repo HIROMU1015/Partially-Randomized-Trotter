@@ -260,6 +260,51 @@ def test_signal_publication_clears_the_smallest_horizon_across_methods(tmp_path,
         assert published == []
 
 
+def test_live_signals_recheck_only_affected_candidates_and_retry_a_failed_receipt(tmp_path, monkeypatch):
+    import run_rpe_hchain_round as runner
+
+    method = 'PR_DF'
+    signals = tmp_path/'signals'
+    signals.mkdir()
+    (signals/'shared.json').touch()
+    cases = [dict(id=cid, method=method, rounds=[dict(id=name) for name in names]) for cid, names in (
+        ('first', ['shared']), ('late', ['shared', 'late']), ('retry', ['shared']), ('unrelated', ['elsewhere']))]
+    rows = {c['id']: dict(ready=False, M=0) for c in cases}
+    seen, published = [], []
+    attempts = {'retry'}
+
+    def prepare(provider, run, plan, case, *, interpreter, signal_cache):
+        identifier = case['id']
+        seen.append(identifier)
+        assert signal_cache is readiness.cache
+        if identifier in attempts:
+            attempts.remove(identifier)
+            raise ValueError('incomplete receipt')
+        return dict(configuration_id=identifier, signal_packet='packet'), dict(configuration_ids=[identifier])
+
+    monkeypatch.setattr(runner, 'prepared_signals', prepare)
+    readiness = runner.ScopedSignalReadiness(None)
+    routes, expected = {method: []}, {}
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+
+    def install(active_cases=cases):
+        return runner.install_signal_ready(None, dict(cases=active_cases), tmp_path, rows, routes, expected, spec, (),
+            final=False, publish=lambda candidates, *_: published.extend(candidates), readiness=readiness)
+
+    assert install() == {method}
+    assert (seen, published) == (['first', 'retry'], ['first'])
+    assert rows['retry']['preparation_hold'] == 'incomplete receipt'
+    (signals/'late.json').touch()
+    assert install() == {method}
+    assert (seen, published) == (['first', 'retry', 'late', 'retry'], ['first', 'late', 'retry'])
+    assert install() == set()
+    # A changed case plan can refer to an input already present on disk.
+    added = dict(id='added', method=method, rounds=[dict(id='shared')])
+    rows['added'] = dict(ready=False, M=0)
+    assert install([*cases, added]) == {method}
+    assert published[-1] == 'added'
+
+
 @pytest.mark.parametrize('fallback', [False, True])
 def test_pbs_price_readiness_uses_priority_as_order_without_excluding_ready_cases(tmp_path, monkeypatch, fallback):
     from types import SimpleNamespace
@@ -311,7 +356,7 @@ def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):
     assert ex.route('a') is fallback and ex.route('b') is fallback
 
 
-def test_shared_signal_receipt_keeps_exact_route_and_rechecks_changed_file(tmp_path):
+def test_shared_signal_receipt_keeps_exact_route_and_rechecks_changed_file(tmp_path, monkeypatch):
     method = 'FULL_PF'
     cell = dict(id='same-cell', m=0, q=1, R_outer=1, actual_step=0.1)
     case = dict(id='a', method=method, formula='2nd', prefix=4, width_over_h=1, rounds=[cell])
@@ -339,12 +384,24 @@ def test_shared_signal_receipt_keeps_exact_route_and_rechecks_changed_file(tmp_p
     old_route = hchain.prepared_route(baseline, None, owner=plan['owner'], target=plan['target'],
                                      binding=plan['binding'], interpreter=sys.executable)
     reads.clear()
+    checks = []
+    verify = hchain.verify_signal_input
+
+    def validate(raw, cell, *args):
+        checks.append(cell)
+        return verify(raw, cell, *args)
+
+    monkeypatch.setattr(hchain, 'verify_signal_input', validate)
     cache = hchain.ScopedSignalInputCache(provider)
     assert hchain.prepared_signals(provider, tmp_path, plan, case, interpreter=sys.executable,
                                    signal_cache=cache) == (baseline, old_route)
     hchain.prepared_signals(provider, tmp_path, plan, dict(case, id='b'), interpreter=sys.executable,
                            signal_cache=cache)
     assert reads == [receipt]
+    assert checks == [cell]
+    with pytest.raises(ValueError, match='differs from the selected round'):
+        hchain.prepared_signals(provider, tmp_path, plan, dict(case, id='bad', rounds=[dict(cell, actual_step=0.2)]),
+                                interpreter=sys.executable, signal_cache=cache)
 
     replacement = folder/'replacement.json'
     write(replacement, dict(original, owner='different'))

@@ -882,18 +882,21 @@ def rank_waited_signal_inputs(ranks, waiting, cases, pending, requests):
         return ranks
     producers = pending_signal_outputs(pending & ranks.keys(), requests)
     remaining = {}
+    releases = Counter()
     for case in cases:
         if case['id'] not in waiting:
             continue
         jobs = {producers.get(f"signals/{cell['id']}.json") for cell in case['rounds']}
         jobs.discard(None)
+        if len(jobs) == 1:
+            releases[next(iter(jobs))] += 1
         for job in jobs:
             remaining[job] = min(remaining.get(job, len(jobs)), len(jobs))
     if not remaining:
         return ranks
     # The first two keys are horizon and stage. Keep both and preserve all
     # existing ties, including the ordinary circuit-size ranking.
-    return {job: (*rank[:2], remaining.get(job, math.inf), *rank[2:]) if rank[1] == 0 else rank
+    return {job: (*rank[:2], remaining.get(job, math.inf), -releases[job], *rank[2:]) if rank[1] == 0 else rank
             for job, rank in ranks.items()}
 
 
@@ -944,8 +947,38 @@ def preparation_priorities(graph, executor, plan, run, worker, screen=None, *, s
         ranks[job] = rank
     return ranks
 
+class ScopedSignalReadiness:
+    """Track the affected configurations between live signal publications."""
+
+    def __init__(self, provider):
+        self.cache = ScopedSignalInputCache(provider)
+        self.cases = None
+        self.signals = set()
+        self.excluded = set()
+        self.retry = set()
+
+    def affected(self, cases, signals, excluded):
+        if self.cases is not cases:
+            self.cases = cases
+            self.by_id = {case['id']: (index, case) for index, case in enumerate(cases)}
+            self.by_signal = defaultdict(set)
+            for case in cases:
+                for cell in case['rounds']:
+                    self.by_signal[cell['id']].add(case['id'])
+            affected = self.by_id.values()
+        else:
+            configurations = self.retry | (self.excluded - set(excluded))
+            for signal in signals - self.signals:
+                configurations.update(self.by_signal.get(signal, ()))
+            affected = sorted(self.by_id[cid] for cid in configurations if cid in self.by_id)
+        self.signals = signals
+        self.excluded = set(excluded)
+        self.retry.clear()
+        return (case for _, case in affected)
+
+
 def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, *, final,
-                         publish=None, signal_published=None, log=None):
+                         publish=None, signal_published=None, log=None, readiness=None):
     began = time.monotonic()
     changed = set()
     publication_delays = []
@@ -954,13 +987,19 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     except OSError:
         return changed
     methods = spec['methods']
+    caps = spec['max_new_q3_per_method']
+    if any(caps[method] != 'UNLIMITED' for method in methods):
+        readiness = None
     candidates = {method: [] for method in methods}
-    for case in plan['cases']:
+    cases = plan['cases'] if readiness is None else readiness.affected(plan['cases'], signals, excluded)
+    for case in cases:
         cid = case['id']
         if case['method'] in candidates and cid not in excluded and not rows[cid]['ready']:
             candidates[case['method']].append(case)
     price_cases = set(plan.get('exploratory_price_cases') or ())
-    signal_cache = ScopedSignalInputCache(provider) if publish is not None else None
+    signal_cache = (readiness.cache if readiness is not None else
+                    ScopedSignalInputCache(provider) if publish is not None else None)
+    initial_cache_hits = signal_cache.hits if signal_cache is not None else 0
 
     def install_batch(prepared, *, stream=False):
         published = {}
@@ -999,6 +1038,8 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
                 batch.append((case, entry, route))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 rows[case['id']]['preparation_hold'] = str(error)
+                if readiness is not None:
+                    readiness.retry.add(case['id'])
             if stream and len(batch) >= stream_chunk:
                 install_batch(batch, stream=True)
                 batch.clear()
@@ -1008,7 +1049,6 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
 
     ready = {method: [case for case in cases if all(cell['id'] in signals for cell in case['rounds'])]
              for method, cases in candidates.items()}
-    caps = spec['max_new_q3_per_method']
     finish_small = spec.get('executor', {}).get('distributed', {}).get('finish_small_scaled_points') is True
     if publish is not None and finish_small and all(caps[method] == 'UNLIMITED' for method in methods):
         # Until the signal fixes its terminal-shot floor, each placeholder
@@ -1026,9 +1066,11 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     elapsed = time.monotonic()-began
     if log is not None and (changed or elapsed >= 2):
         log(event='HCHAIN_SIGNAL_READY_TIMING', methods=sorted(changed), seconds=elapsed,
+            checked_candidates=sum(map(len, candidates.values())),
+            ready_candidates=sum(map(len, ready.values())),
             observed_candidates=len(publication_delays),
             acceptance_to_ready_max=max(publication_delays, default=None),
-            shared_signal_reads_reused=signal_cache.hits if signal_cache is not None else 0)
+            shared_signal_reads_reused=signal_cache.hits - initial_cache_hits if signal_cache is not None else 0)
     return changed
 
 
@@ -1055,7 +1097,7 @@ def exploratory_price_candidates(results, *, adaptive):
 
 
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
-                  publish_signals=None, signal_published=None, log=None):
+                  publish_signals=None, signal_published=None, log=None, signal_readiness=None):
     methods = spec["methods"]
     installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
     caps = spec["max_new_q3_per_method"]
@@ -1064,7 +1106,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     price_cases = plan.get('exploratory_price_cases')
     if price_cases is not None:
         changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, final=final,
-                                       publish=publish_signals, signal_published=signal_published, log=log)
+                                       publish=publish_signals, signal_published=signal_published, log=log,
+                                       readiness=signal_readiness)
         installed = {cid for cid in price_cases if rows[cid]['prices'] is not None or not rows[cid]['ready']} | set(excluded)
         plan = provider.select_cases(plan, [case for case in plan['cases'] if case['id'] in price_cases])
         finite = []  # Signal admission, above, already owns finite-method ordering.
@@ -2040,6 +2083,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         live_price = (live_unlimited and exploratory and initial_price_plan is not None
                       and 'UNLIMITED' in price_budgets and all(cap in (0, 'UNLIMITED') for cap in price_budgets))
         signal_published = {}
+        signal_readiness = ScopedSignalReadiness(provider) if startup_timing and live_unlimited and exploratory else None
         input_waits = {}
         input_wait_updates = SimpleQueue() if startup_timing and live_unlimited and finish_small and exploratory else None
         published_ranks = dict(ranks, **dynamic_ranks)
@@ -2180,7 +2224,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     changed = install_ready(provider, plan, run, rows, updated_routes, updated_expected, spec,
                                              final=not pending, excluded=excluded,
                                              publish_signals=publish_early if startup_timing and live_unlimited else None,
-                                             signal_published=signal_published, log=executor.log if startup_timing else None)
+                                             signal_published=signal_published, log=executor.log if startup_timing else None,
+                                             signal_readiness=signal_readiness)
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise

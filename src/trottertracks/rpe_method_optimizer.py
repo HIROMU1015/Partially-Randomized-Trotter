@@ -2619,6 +2619,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
                                         await_ready=await_ready if parallel_history or (finish_small and ready_source is not None) else None,
                                         answer_now=answer_now, await_dispatch=await_dispatch,
+                                        answer_accepted=getattr(ex, 'answer_accepted', None) if executor is not None else None,
                                         on_feasible=on_feasible, price_work_pending=price_work_pending,
                                         on_method_cost_limit=on_method_cost_limit,
                                         retire_allocations=getattr(ex, 'retire_queued_allocations', None) if executor is not None else None,

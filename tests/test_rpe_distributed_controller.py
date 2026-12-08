@@ -3593,7 +3593,9 @@ class ControllerFailures(unittest.TestCase):
         view = executor.for_method('PR_PAULI')
         proposal = dict(self.proposal('deferred-standby'), origin=dict(kind=S.RULE, M=1))
         standby = dict(proposal, origin=dict(proposal['origin'], defer_until_selected=True))
+        self.assertIsNone(view.answer_accepted(proposal))
         task = view._enqueue(standby)
+        self.assertIsNone(view.answer_accepted(proposal))
         assignment, = self.poll(executor)['assignments']
         self.assertTrue(assignment['request']['origin']['defer_until_selected'])
         executor.rpc('/v1/complete', self.completion(assignment))
@@ -3606,7 +3608,8 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(list(view.read_scaled_completions(None,
             boundary_proposals={task.job: proposal}, stopped=lambda: False)), [])
         self.assertIsNone(resumed.store.row(task.job.name)['adopted_epoch'])
-        view.answer(proposal)
+        answer = view.answer_accepted(proposal)
+        self.assertIn(answer['status'], (O.PASS, O.FAIL, 'INCONCLUSIVE'))
         self.assertIsNotNone(resumed.store.row(task.job.name)['adopted_epoch'])
         self.assertEqual(resumed.store.counts('PR_PAULI'), 1)
 
