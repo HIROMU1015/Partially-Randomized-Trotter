@@ -426,7 +426,8 @@ def configure_allocation_worker(profile, launcher):
             members = set(package.namelist())
         # Same-name modules in the fixed checkout must not shadow an
         # explicitly packaged operational update.
-        for name in ('rpe_hchain_mapper', 'rpe_pbs_offline', 'rpe_dry_check_recovery', 'rpe_pbs_attempt_control'):
+        for name in ('rpe_hchain_mapper', 'rpe_pbs_offline', 'rpe_dry_check_recovery', 'rpe_pbs_attempt_control',
+                     'rpe_pbs_release_interruption'):
             if 'trottertracks/'+name+'.py' in members:
                 load_bundled_module(launcher, name)
     from trottertracks import rpe_pbs_worker as pbs

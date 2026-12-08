@@ -16,6 +16,7 @@ COMMON_MODULES = {
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
     'trottertracks/rpe_hchain_mapper.py': 'rpe_hchain_mapper.py',
     'trottertracks/rpe_pbs_attempt_control.py': 'rpe_pbs_attempt_control.py',
+    'trottertracks/rpe_pbs_release_interruption.py': 'rpe_pbs_release_interruption.py',
     'trottertracks/rpe_process_tags.py': 'rpe_process_tags.py',
     'trottertracks/_pbs_storage_report.py': 'rpe_worker_storage.py',
     'trottertracks/_pipeline_preparation_artifacts.py': 'rpe_preparation_artifacts.py',
