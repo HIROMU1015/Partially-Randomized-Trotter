@@ -677,6 +677,35 @@ class EligibilityQueue(unittest.TestCase):
             ex.rpc('/v1/poll', dict(poll, slots=0, observe_only=True))
             publish(far_id)
             ex._refresh_live_ready_feedback('local')
+            budget = pilot.LiveSelectionBudget.from_offer(poll['resource_report']['pbs_live_headroom'])
+            self.assertIsNotNone(ex._published_native_offer_snapshot([far_id], budget, {}))
+            ex.set_hchain_preparation_priority({}, kappa=({far['configuration_id']: (2, False, 4)}, {}))
+            self.assertIsNone(ex._published_native_offer_snapshot([far_id], budget, {}))
+            ex._refresh_live_ready_feedback('local')
+
+            def change_kappa(owners):
+                ex.set_hchain_preparation_priority({}, kappa=({far['configuration_id']: (1, False, 4)}, {}))
+                return owner_inputs(owners)
+
+            with patch.object(ex.store, 'allocation_owner_inputs', side_effect=change_kappa):
+                response = ex.rpc('/v1/poll', poll)
+            self.assertEqual(response.get('dispatch_deferred'), 'QUEUE_SNAPSHOT_CHANGED')
+            self.assertEqual(response['assignments'], [])
+            self.assertIsNone(ex.store.row(far_id)['attempt_id'])
+            ex._refresh_live_ready_feedback('local')
+            claim = ex.store.claim
+
+            def change_kappa_after_plan(*args, **kwargs):
+                ex.set_hchain_preparation_priority({}, kappa=({}, {}))
+                return claim(*args, **kwargs)
+
+            with patch.object(ex.store, 'claim', side_effect=change_kappa_after_plan) as commit:
+                response = ex.rpc('/v1/poll', poll)
+            commit.assert_called_once()
+            self.assertEqual(response.get('dispatch_deferred'), 'QUEUE_SNAPSHOT_CHANGED')
+            self.assertEqual(response['assignments'], [])
+            self.assertIsNone(ex.store.row(far_id)['attempt_id'])
+            ex._refresh_live_ready_feedback('local')
             with (patch.object(ex, '_native_offer_snapshot', side_effect=AssertionError('read the full queue')),
                   patch.object(ex, '_declared_task_cpu', side_effect=revoke_during_resource_plan) as revoke):
                 self.assertEqual(ex.rpc('/v1/poll', poll)['assignments'], [])

@@ -2133,6 +2133,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         published_kappa = ({}, {})
         completed_kappa = {}
         settled = {}
+        held_kappa = frozenset()
+        selector_kappa_holds = set()
 
         def publish_preparation_priorities():
             nonlocal published_ranks, published_kappa
@@ -2142,7 +2144,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 cases, pending, requests)
             kappa = ({}, {})
             if prioritize_kappa:
-                candidates = adaptive.work_priorities(dict(completed_kappa, **settled), excluded)
+                candidates = adaptive.work_priorities(dict(completed_kappa, **settled),
+                    excluded | held_kappa | selector_kappa_holds, configurations=rows)
                 prep = kappa_preparation_priorities(plan, worker, rows, pending, requests, candidates)
                 kappa = candidates, prep
             if updated != published_ranks or kappa != published_kappa:
@@ -2253,7 +2256,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     observations = SimpleQueue()
 
                     def observe_preparation(method, observation, queue=observations):
-                        if (live_price if observation.get('price_needed') else live_kappa and method == 'PR_DF'):
+                        if 'kappa_hold' in observation:
+                            enabled = prioritize_kappa
+                        elif observation.get('price_needed'):
+                            enabled = live_price
+                        else:
+                            enabled = live_kappa and method == 'PR_DF'
+                        if enabled:
                             queue.put(observation)
 
                     options['on_preparation_progress'] = observe_preparation
@@ -2295,15 +2304,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             while not executor._user_stop_requested():
                 signal_order_dirty = False
                 signals_arrived = False
+                if live_kappa:
+                    holds = frozenset(getattr(executor, 'execution_holds', {}).get('PR_DF', {}))
+                    signal_order_dirty = prioritize_kappa and holds != held_kappa
+                    held_kappa = holds
                 if rewatch_preparations(executor.store, withheld, pending):
-                    signal_order_dirty = bool(input_waits)
+                    signal_order_dirty |= bool(input_waits or published_kappa[1])
                 now = time.monotonic()
                 if now-last_owned_watch >= 2:
                     last_owned_watch = now
                     if rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
                                                   seen_audits, seen_adaptive_signals, withheld):
                         refresh = priority_dirty = True
-                        signal_order_dirty = bool(input_waits)
+                        signal_order_dirty |= bool(input_waits or published_kappa[1])
                 if (startup_timing and live_unlimited and exploratory and distributed.get('local_worker')
                         and pending and now-last_live_signal_watch >= 1):
                     last_live_signal_watch = now
@@ -2377,12 +2390,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     input_waits.clear()
                     results.update((method, value) for method, value in observed.items()
                                    if not value.get('rollover_report_deferred'))
-                    if prioritize_kappa and 'PR_DF' in observed and not observed['PR_DF'].get('rollover_report_deferred'):
-                        completed_kappa = {row['configuration_id']: row
-                                           for row in observed['PR_DF'].get('by_configuration', ())}
-                        signal_order_dirty = True
+                    if live_kappa and 'PR_DF' in observed and not observed['PR_DF'].get('rollover_report_deferred'):
+                        completed_kappa.update((row['configuration_id'], row)
+                                               for row in observed['PR_DF'].get('by_configuration', ()))
+                        signal_order_dirty |= prioritize_kappa
                     observations = None
                     settled.clear()
+                    selector_kappa_holds.clear()
                     live_price_cases.clear()
                     if exploratory:
                         refresh = True  # The completed Q3 wave can make new price groups relevant.
@@ -2429,12 +2443,21 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         and not controller_rollover_for_run(run)):
                     new_prices = set()
                     updated_ids = set()
+                    updated_holds = False
                     while not observations.empty():
                         observation = observations.get_nowait()
                         cid = observation['configuration_id']
                         if cid not in rows or cid in excluded:
                             continue
-                        if observation.get('price_needed'):
+                        if 'kappa_hold' in observation:
+                            blocked = observation['kappa_hold']
+                            if blocked != (cid in selector_kappa_holds):
+                                if blocked:
+                                    selector_kappa_holds.add(cid)
+                                else:
+                                    selector_kappa_holds.discard(cid)
+                                updated_holds = True
+                        elif observation.get('price_needed'):
                             if rows[cid]['prices'] is None and cid not in live_price_cases:
                                 new_prices.add(cid)
                         elif settled.get(cid) != observation:
@@ -2444,13 +2467,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         live_price_cases.update(new_prices)
                         refresh = True
                         executor.log(event='HCHAIN_LIVE_PRICE_NEEDED', candidates=len(new_prices))
-                    if updated_ids and advance_adaptive({'PR_DF': {'by_configuration': settled.values()}},
-                                                        updated_ids=updated_ids):
+                    if updated_ids and advance_adaptive(
+                            adaptive.live_outcomes(completed_kappa, settled, rows, updated_ids,
+                                                   excluded | held_kappa | selector_kappa_holds),
+                            updated_ids=updated_ids):
                         if live_source is not None and pending:
                             live_source.begin_registration()
                         refresh = True
                         executor.log(event='HCHAIN_LIVE_KAPPA_ADVANCED', settled=len(settled))
-                    elif updated_ids and prioritize_kappa:
+                    elif (updated_ids or updated_holds) and prioritize_kappa:
                         publish_preparation_priorities()
                 if future is None and (refresh or initial_ready) and receipt_pruning_enabled:
                     if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):

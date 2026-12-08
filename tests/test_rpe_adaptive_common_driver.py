@@ -150,6 +150,35 @@ def test_restore_worker_rejects_foreign_family_and_replays_exact_ids(tmp_path):
     assert restored.physical_cases==cases.physical_cases
 
 
+def test_live_kappa_reuses_independent_prior_grid_with_current_signal_and_prices(tmp_path):
+    from trottertracks.rpe_method_optimizer import PASS
+
+    plan, mapper = fixture('H6')
+    adaptive = AdaptiveCases(plan, plan['cases'], mapper, tmp_path/'ADAPTIVE_CASES.json', 'fixed')
+    earlier = {case['id']: dict(configuration_id=case['id'], minimum_status='GRID_MINIMUM_CONFIRMED',
+        best={'cost': cost}, allocations=[dict(status=PASS, smallest_grid_k=0)],
+        signal_source='verified-'+case['id'], prices=[1, 1])
+        for case, cost in zip(plan['cases'][:2], (12, 8), strict=True)}
+    configs = {cid: dict(ready=True, signal_source=row['signal_source'], prices=[1, 1])
+               for cid, row in earlier.items()}
+    first = plan['cases'][0]['id']
+    current = plan['cases'][2]['id']
+    fresh = {current:dict(configuration_id=current, minimum_status='GRID_MINIMUM_CONFIRMED', best={'cost':5})}
+
+    def outcomes(**changes):
+        return adaptive.live_outcomes(changes.get('earlier', earlier), fresh,
+                                      changes.get('configs', configs), {current}, changes.get('excluded', set()))
+
+    for stale in (dict(configs=dict(configs, **{first:dict(configs[first], prices=[2, 2])})),
+                  dict(configs=dict(configs, **{first:dict(configs[first], signal_source='other')})),
+                  dict(earlier=dict(earlier, **{first:dict(earlier[first], allocations=[
+                      dict(status='COST_PRUNED', smallest_grid_k=0, reason='METHOD_INCUMBENT_COST')])})),
+                  dict(excluded={first})):
+        assert adaptive.frontier(outcomes(**stale))[0]['status'] == 'WAITING_FOR_POINT'
+    [added] = adaptive.advance(outcomes(), updated_ids={current})
+    assert _frac(added['kappa']) == 8
+
+
 def test_fixed_provider_aliases_do_not_reserve_new_signal_or_q3(tmp_path):
     plan,mapper=fixture('H6')
     plan['adaptive_kappa_mapper']={'1':encode(Fraction(1,100))}

@@ -6,6 +6,7 @@ logical κ points are selected by the same rule as the physical-schedule driver.
 from collections import defaultdict
 from copy import deepcopy
 import json
+import math
 from pathlib import Path
 
 from .rpe_kappa_schedule import _frac
@@ -50,6 +51,25 @@ def _kappa_evidence(row):
     return point, settled
 
 
+def _kappa_grid_blockers(row, statuses):
+    pending = [allocation for allocation in row.get('allocations', ())
+               if allocation.get('status') in statuses and allocation.get('smallest_grid_k') is not None]
+    best = row.get('best') or {}
+    if not pending or best.get('cost') is None:
+        return pending
+    best_k = best.get('smallest_grid_k')
+    cutoff = (_frac(best['cost']), math.inf if best_k is None else _frac(best_k))
+    return [a for a in pending if a.get('cost') is None
+            or (_frac(a['cost']), _frac(a['smallest_grid_k'])) < cutoff]
+
+
+def unresolved_kappa_hold(row):
+    """Only unavailable or inconclusive competitors prevent a priority boost."""
+    return (row.get('minimum_status') in ('OUTSIDE_QUALIFIED_EVALUATOR_DOMAIN', 'STRICT_CLOSURE_VALIDATION_REQUIRED')
+            or bool(row.get('technical_recovery_only') or row.get('execution_hold'))
+            or bool(_kappa_grid_blockers(row, ('INCONCLUSIVE', 'TECHNICAL_HOLD', 'UNKNOWN'))))
+
+
 def kappa_frontier(cases, results, aliases=None, *, maximum=None):
     """Next exact κ per physical family, with unresolved results kept separate.
 
@@ -65,11 +85,8 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None):
         family = family_key(case)
         physical_id = aliases.get(case['id'], case['id'])
         row = indexed.get(physical_id, {})
-        best = row.get('best')
         point, settled = _kappa_evidence(row)
-        blockers = [a for a in row.get('allocations', ()) if a.get('status') == 'INCONCLUSIVE'
-                    and a.get('smallest_grid_k') is not None and (not best or a.get('cost') is None or
-                    (_frac(a['cost']), _frac(a['smallest_grid_k'])) < (_frac(best['cost']), _frac(best['smallest_grid_k'])))]
+        blockers = _kappa_grid_blockers(row, ('INCONCLUSIVE',))
         pending = (dict(configuration_id=case['id'], kappa=str(_frac(case['kappa'])),
                         reason='INCONCLUSIVE_COMPETITOR', count=len(blockers)) if blockers and not settled else None)
         point.update(blocker=pending, kappa=_frac(case['kappa']), physical_id=physical_id)
@@ -176,24 +193,53 @@ class AdaptiveCases:
         return kappa_frontier(cases, results, self.aliases,
                               maximum=None if maximum is None else _frac(maximum))
 
-    def work_priorities(self, outcomes, excluded):
+    def live_outcomes(self, completed, settled, configurations, updated_ids, excluded):
+        """Carry independent earlier results into an ordinary live κ decision."""
+        from .rpe_scaled_shots import independent_kappa_grid
+
+        families = {self.family_by_id[cid] for cid in updated_ids if cid in self.family_by_id}
+        ids = {self.aliases.get(case['id'], case['id'])
+               for family in families for case in self.cases_by_family[family]}
+        outcomes = []
+        for cid in sorted(ids - excluded):
+            if cid in settled:
+                outcomes.append(settled[cid])
+                continue
+            row = completed.get(cid)
+            current = configurations.get(cid)
+            if (row and current and current.get('ready') and current.get('signal_source')
+                    and not current.get('preparation_hold')
+                    and current['signal_source'] == row.get('signal_source')
+                    and current.get('prices') is not None and current['prices'] == row.get('prices')
+                    and not row.get('technical_recovery_only')
+                    and not (row.get('adaptive_shots') or {}).get('stop')
+                    and _kappa_evidence(row)[1] and independent_kappa_grid(row.get('allocations', ()))):
+                outcomes.append(row)
+        return {'PR_DF': {'by_configuration': outcomes}}
+
+    def work_priorities(self, outcomes, excluded, *, configurations=None):
         """Prefer families closer to their next ordinary adaptive decision."""
         families = {self.family_by_id[cid] for cid in outcomes if cid in self.family_by_id}
         ranks = {}
+        configurations = {} if configurations is None else configurations
         for family in families:
             ids = {self.aliases.get(case['id'], case['id']) for case in self.cases_by_family[family]}
             pending, costs = set(), []
+            held = False
             for cid in ids:
-                point, _ = _kappa_evidence(outcomes.get(cid, {}))
+                row = outcomes.get(cid, {})
+                point, _ = _kappa_evidence(row)
                 if point['status'] == 'PENDING':
                     pending.add(cid)
+                    held |= (cid in excluded or bool(configurations.get(cid, {}).get('preparation_hold'))
+                             or unresolved_kappa_hold(row))
                     continue
                 cost = point.get('cost_lower', point.get('best'))
                 if cost is None:
                     cost = point.get('closure_screening_cost')
                 if cost is not None:
                     costs.append(cost)
-            if not pending or pending == ids or pending.intersection(excluded):
+            if held or not pending or pending == ids:
                 continue
             rank = (len(pending), not costs, min(costs, default=0))
             ranks.update(dict.fromkeys(pending, rank))

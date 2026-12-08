@@ -909,6 +909,17 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(events, [('q3', 'settled'), ('prepare', 'settled'), ('q3', 'uncertain'),
                                   ('q3', 'unpriced'), ('prepare', 'unpriced')])
 
+    def test_kappa_priority_gets_inconclusive_competitor_before_wave_finishes(self):
+        method = 'PR_DF'
+        candidate = dict(self.candidate('uncertain', [5, 5]), method=method)
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False)
+        events = []
+        backend = O.FixtureBackend(lambda *_: (TAU/2, 2*TAU), TAU)
+        S.run(method, [candidate], {}, backend, dict(scaled_shots=policy, exploratory_cost=True,
+              finish_small_scaled_points=True), TAU, None, kappa_priorities=lambda: {},
+              on_preparation_progress=lambda _, row: events.append(row))
+        assert events == [dict(configuration_id='uncertain', kappa_hold=True)]
+
     def test_preparation_progress_does_not_price_saved_distant_allocation(self):
         method = 'PR_DF'
         candidate = dict(self.candidate('c', None), method=method)

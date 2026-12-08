@@ -87,6 +87,13 @@ def test_kappa_work_prioritizes_completion_within_existing_preparation_and_q3_ti
     assert ranks['short'][0] == 1 and ranks['slow'][0] == 2
     assert 'unstarted' not in ranks and 'alias' not in ranks
     assert {'slow', 'other'}.isdisjoint(adaptive.work_priorities(outcomes, {'other'}))
+    for status in ('UNKNOWN', 'TECHNICAL_HOLD', 'INCONCLUSIVE', 'IN_PROGRESS'):
+        result = dict(outcomes, other=dict(allocations=[dict(status=status, smallest_grid_k=0)]))
+        ranked = adaptive.work_priorities(result, set())
+        assert ('slow' in ranked) is (status == 'IN_PROGRESS')
+        assert 'short' in ranked
+    assert 'slow' not in adaptive.work_priorities(outcomes, set(),
+        configurations={'other': {'preparation_hold': 'fixed signal unavailable'}})
 
     worker = SimpleNamespace(design_key=lambda design: 'cheap', group_key=lambda cell: cell['id'])
     plan = dict(cases=list(cases.values()), designs=[

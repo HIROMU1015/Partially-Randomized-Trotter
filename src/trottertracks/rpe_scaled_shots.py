@@ -537,6 +537,19 @@ def incumbent_leverage_evidence(name, groups, cutoff, threshold):
     return evidence
 
 
+def independent_kappa_grid(allocations):
+    """An entire κ grid settled by evidence independent of other candidates."""
+    from .rpe_method_optimizer import PASS, FAIL
+
+    points = [row for row in allocations if row.get('smallest_grid_k') is not None]
+    return bool(points) and all(
+        not row.get('conflicting_results') and (
+            row['status'] in (PASS, FAIL, TERMINAL_MSE_PRUNED)
+            or (row['status'] == 'COST_PRUNED' and row.get('reason') in (
+                'OWN_GRID_PASS_COST_OR_TIE', 'OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')))
+        for row in points)
+
+
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
@@ -1073,6 +1086,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             holds.append(dict(row))
         if row['status'] == 'UNKNOWN' and answer.get('failure_scope') == 'GLOBAL':
             fatal = True
+        if (name == 'PR_DF' and kappa_priorities is not None and on_preparation_progress is not None
+                and group is not None
+                and (row['status'] in ('TECHNICAL_HOLD', 'UNKNOWN', 'INCONCLUSIVE') or group.get('kappa_hold'))):
+            from .rpe_hchain_adaptive_scope import unresolved_kappa_hold
+
+            blocked = unresolved_kappa_hold(dict(allocations=group['rows'], best=best_for(group, True)))
+            if blocked != group.get('kappa_hold', False):
+                group['kappa_hold'] = blocked
+                on_preparation_progress(name, dict(configuration_id=c['configuration_id'], kappa_hold=blocked))
         if (on_preparation_progress is not None and exploratory and c.get('prices') is None
                 and c['configuration_id'] not in held_configurations and not c.get('technical_recovery_only')
                 and row['smallest_grid_k'] is not None and row['status'] in (O.PASS, 'INCONCLUSIVE')):
@@ -1091,13 +1113,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         # Advance early only on evidence that is independent of other
         # configurations' incumbents. Method-cost closures, unresolved rows
         # and technical recovery still go through the ordinary wave summary.
-        points = [row for row in group['rows'] if row['smallest_grid_k'] is not None]
-        if not points or any(
-                row.get('conflicting_results') or not (
-                    row['status'] in (O.PASS, O.FAIL, TERMINAL_MSE_PRUNED)
-                    or (row['status'] == 'COST_PRUNED' and row['reason'] in (
-                        'OWN_GRID_PASS_COST_OR_TIE', 'OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')))
-                for row in points):
+        if not independent_kappa_grid(group['rows']):
             return
         best = best_for(group, True)
         verdict = 'NO_GRID_POINT_MEETS_LIMIT'

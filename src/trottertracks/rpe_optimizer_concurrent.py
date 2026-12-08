@@ -3162,7 +3162,10 @@ class DistributedExecutor(ConcurrentExecutor):
             return None
         try:
             order = getattr(state, 'live_ready_dispatch_order', None)
-            if order is None:
+            kappa = getattr(state, 'hchain_kappa_priorities', None)
+            # The priority table is replaced atomically. A publication
+            # still being refreshed cannot supply work in a superseded order.
+            if order is None or getattr(state, 'live_ready_dispatch_kappa', None) is not kappa:
                 return None
             _, cached = state.live_ready_queue_rows
             queued = {task.job.name: task for task in tasks_with_status(state, 'QUEUED')}
@@ -3193,7 +3196,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 return None
             queue = [queued[job] for job in order if job in selected]
             rows = {task.job.name: cached[task.job.name] for task in queue}
-            return (queue, rows), getattr(state.tasks, 'queued_q3_revision', None)
+            return (queue, rows), getattr(state.tasks, 'queued_q3_revision', None), kappa
         finally:
             state.cv.release()
 
@@ -7825,6 +7828,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if not (state.closed or state.failure):
                     state.live_ready_queue_rows = revision, rows
                     state.live_ready_dispatch_order = order
+                    state.live_ready_dispatch_kappa = getattr(snapshot.state, 'hchain_kappa_priorities', None)
             # Publish the claim view before resource forecasts and feedback.
             # The claim itself rechecks proof, dependencies and ownership.
             history = tuple(summary.get(key, 0) for key in
@@ -8594,16 +8598,17 @@ class DistributedExecutor(ConcurrentExecutor):
                               and self.pbs_manager is None and self._independent_local_host(host))
         using_published_queue = False
         published_q3_revision = None
+        published_kappa = None
         dispatch_queue_version = None
 
         def dispatch_snapshot():
-            nonlocal dispatch_queue_version, using_published_queue, published_q3_revision
+            nonlocal dispatch_queue_version, using_published_queue, published_q3_revision, published_kappa
             if deadline is None:
                 return self._ready_queue_snapshot(defer_if_busy=retryable_offer), 'QUEUE_LOCK_BUSY'
             if published_dispatch:
                 published = self._published_native_offer_snapshot(offered, live_budget, errors)
                 if published is not None:
-                    snapshot, published_q3_revision = published
+                    snapshot, published_q3_revision, published_kappa = published
                     using_published_queue = True
                     claim_timings.update(queue_snapshot_scope='PUBLISHED_READY',
                                          queue_snapshot_rows=len(snapshot[1]))
@@ -9206,6 +9211,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 return defer_offer('claim', assignments, reason='OFFER_EXPIRED')
             if dispatch_queue_version is not None and dispatch_queue_version != self._native_queue_version():
                 return defer_offer('claim', assignments, reason='QUEUE_SNAPSHOT_CHANGED')
+            if using_published_queue and published_kappa is not getattr(s, 'hchain_kappa_priorities', None):
+                return defer_offer('claim', assignments, reason='QUEUE_SNAPSHOT_CHANGED')
             if (published_q3_revision is not None and published_q3_revision != s.tasks.queued_q3_revision
                     and any(task.rule['kind'] != 'preparation' for task in eligible)):
                 # A newly queued or reclassified Q3 may have moved the
@@ -9501,6 +9508,7 @@ class DistributedExecutor(ConcurrentExecutor):
             if planned and split_claim:
                 planned_active, planned_capacity = s.active, self.capacity
                 planned_q3_revision = s.tasks.queued_q3_revision if isinstance(s.tasks, TaskIndex) else None
+                planned_kappa = getattr(s, 'hchain_kappa_priorities', None)
             elif planned and not self._user_stop_requested():
                 claimed = register_claims(persist_claim(db))
 
@@ -9530,6 +9538,8 @@ class DistributedExecutor(ConcurrentExecutor):
                             rejection = 'QUEUE_SNAPSHOT_CHANGED'
                         elif self.hosts[host]['poll_started'] != poll_started:
                             rejection = 'OFFER_REPLACED'
+                        elif planned_kappa is not getattr(s, 'hchain_kappa_priorities', None):
+                            rejection = 'QUEUE_SNAPSHOT_CHANGED'
                         elif (isinstance(s.tasks, TaskIndex) and s.tasks.queued_q3_revision != planned_q3_revision
                               and any(planned[job][0].rule['kind'] != 'preparation' for job in selected_ids)):
                             rejection = 'QUEUE_SNAPSHOT_CHANGED'
