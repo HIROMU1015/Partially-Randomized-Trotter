@@ -42,17 +42,30 @@ def preparation_job_id(request, *, source_manifest=None, dependencies=()):
 
 PROVIDER_IMPORT_FAILURE = 'HCHAIN_PROVIDER_IMPORT'
 _LEGACY_H4_FINGERPRINT_IMPORT = "ModuleNotFoundError: No module named 'trottertracks.resource_applicability.h6_hash_reuse_v1'"
+_LEGACY_H4_PRICE_RUNNER_SHA256 = '98a7274c38fc0f213b3dd21e001170d3cb3dc9217eafbdf82d25bf2705d39a93'
+_HCHAIN_PREPARATION_RUNNER = 'scripts/run_rpe_hchain_preparation.py'
+
+
+def fixed_h4_price_request(request):
+    prep = request['preparation']
+    return (request.get('original_contract', {}).get('binding', {}).get('system') == 'H4'
+            and prep.get('provider') == 'HCHAIN_SCOPED' and prep.get('stage') in ('compile', 'audit')
+            and (prep.get('command') or [])[2:5] == ['@TRANSPORT@/'+_HCHAIN_PREPARATION_RUNNER,
+                                                   '--provider', '@SOURCE@/scripts/h2_df'])
+
+
+def needs_fixed_h4_price_bootstrap(request, profile):
+    required = request['preparation'].get('required_adapter_files') or {}
+    files = (profile.get('preparation_adapter_manifest') or {}).get('files', {})
+    return (fixed_h4_price_request(request)
+            and required.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256
+            and files.get(_HCHAIN_PREPARATION_RUNNER) == _LEGACY_H4_PRICE_RUNNER_SHA256)
 
 
 def legacy_h4_price_import_failure(request, outcome):
     """Identify the one old H4 load-order failure from the saved outcome."""
-    prep = request['preparation']
     diagnostic = outcome.get('failure_diagnostic') or {}
-    command = prep.get('command') or []
-    return (request.get('original_contract', {}).get('binding', {}).get('system') == 'H4'
-            and prep.get('provider') == 'HCHAIN_SCOPED' and prep.get('stage') in ('compile', 'audit')
-            and command[2:5] == ['@TRANSPORT@/scripts/run_rpe_hchain_preparation.py',
-                                 '--provider', '@SOURCE@/scripts/h2_df']
+    return (fixed_h4_price_request(request)
             and outcome.get('status') == 'PREPARATION_FAILED'
             and outcome.get('request_id') == request['request_id']
             and outcome.get('failure_summary') == _LEGACY_H4_FINGERPRINT_IMPORT
@@ -113,11 +126,12 @@ def ended_technical_preparation(executor, job_id, *, allow_provider_import=False
             return dict(row=row, reason=PROVIDER_IMPORT_FAILURE, artifacts=artifacts,
                         adapter_commit=diagnostic['adapter_commit'])
         if (allow_provider_import and legacy_h4_price_import_failure(request, outcome)
+                and not provider.get('fixed_price_bootstrap')
                 and not (directory/'HCHAIN_PRICE_PROGRESS.jsonl').exists()):
             profile = ((row.get('eligibility') or {}).get('execution_profiles') or {}).get(row['host_id'])
             manifest = (profile or {}).get('preparation_adapter_manifest') or {}
             commit = manifest.get('commit')
-            runner = 'scripts/run_rpe_hchain_preparation.py'
+            runner = _HCHAIN_PREPARATION_RUNNER
             expected_runner = (preparation.get('required_adapter_files') or {}).get(runner)
             actual_runner = (manifest.get('files') or {}).get(runner)
             if (isinstance(commit, str) and len(commit) == 40 and all(c in '0123456789abcdef' for c in commit)

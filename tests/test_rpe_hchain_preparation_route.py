@@ -289,11 +289,12 @@ def test_cli_passes_spectral_signal_callback_from_provider(tmp_path, monkeypatch
     assert callbacks == [prepare_tail_spectra]
 
 
-@pytest.mark.parametrize('legacy_h4', [False, True])
-def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_replacement(tmp_path, monkeypatch, legacy_h4):
+@pytest.mark.parametrize('route', ['modern', 'legacy_h4', 'legacy_h4_fixed_adapter'])
+def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_replacement(tmp_path, monkeypatch, route):
     import subprocess
     from run_rpe_hchain_round import rewatch_preparation_imports
     from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    from trottertracks.rpe_preparation_queue import _LEGACY_H4_PRICE_RUNNER_SHA256
     from trottertracks.rpe_preparation_worker import hchain_startup_failure, select_preparation_profile
     from trottertracks.rpe_q3_coordinator import digest
     from trottertracks.rpe_q3_store import JobStore
@@ -301,6 +302,8 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     provider = tmp_path/'provider'
     provider.mkdir()
     (provider/'h6_scope_worker.py').write_text('import unavailable_hchain_fixture_dependency\n')
+    legacy_h4 = route != 'modern'
+    local_transport = route == 'legacy_h4_fixed_adapter'
     plan = dict(owner='fixture', binding={'system': 'H4' if legacy_h4 else 'H6'}, scope={'price_paths': 1},
                 adaptive_price_calibration=True,
                 designs=[dict(anchors=[dict(id='leaf', method='FULL', R_outer=None)], holdout=None)])
@@ -310,10 +313,12 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     source = dict(commit='a'*40, files={})
     request = hchain.preparation_request(plan, cache.put_file(plan_path), 'compile', [['leaf', 0]],
                                         source=source, assets={})
+    runner = 'scripts/run_rpe_hchain_preparation.py'
     if legacy_h4:
         request['preparation']['command'][4] = '@SOURCE@/scripts/h2_df'
+    if local_transport:
+        request['preparation']['required_adapter_files'][runner] = _LEGACY_H4_PRICE_RUNNER_SHA256
     request = normalize_preparation_request(request)
-    runner = 'scripts/run_rpe_hchain_preparation.py'
     evaluator = 'src/trottertracks/rpe_hchain_adaptive_price.py'
     fixed_files = request['preparation']['required_adapter_files']
     old_commit = 'e'*40 if legacy_h4 else 'old'
@@ -332,10 +337,11 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     method = 'PREPARATION:compile'
     queue = JobStore(tmp_path/'queue.sqlite3')
     monkeypatch.setattr(queue, 'eligible', lambda *_: True)
-    recorded_profile = profile('original-host', old_commit)
+    host = 'local' if local_transport else 'original-host'
+    recorded_profile = profile(host, old_commit)
     assert queue.reserve(method, job, request, 3, True,
-                         eligibility={'execution_profiles': {'original-host': recorded_profile}})
-    launch, = queue.claim('original-host', 1)
+                         eligibility={'execution_profiles': {host: recorded_profile}})
+    launch, = queue.claim(host, 1)
     attempt = launch['attempt_id']
     folder = tmp_path/'jobs'/method/job
     folder.mkdir(parents=True)
@@ -383,7 +389,8 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
         return replacement
 
     executor = SimpleNamespace(store=queue, run_dir=tmp_path, artifact_cache=cache,
-        distributed={'preparation_profiles': {'original-host': recorded_profile}},
+        distributed={'preparation_profiles': {host: recorded_profile}},
+        _independent_local_host=lambda name: local_transport and name == 'local',
         state=SimpleNamespace(approved=True), _user_stop_requested=lambda: False, submit_preparation=submit)
     budgets = {'compile': 3}
     output = tmp_path/'results'
@@ -410,20 +417,55 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
         (folder/'OUTCOME.json').write_text(json.dumps(altered))
         assert ended_technical_preparation(executor, job, allow_provider_import=True) is None
         (folder/'OUTCOME.json').write_text(json.dumps(outcome))
+    if local_transport:
+        executor.distributed['preparation_profiles'].pop('replacement-host')
+        assert hchain.recover_failed_batch(executor, job, output, budgets)['status'] == 'PREPARATION_RETRY_WAITING_FOR_SOURCE'
+        executor.distributed['worker_script'] = str(ROOT/'scripts/run_rpe_q3_worker.py')
     retry = hchain.recover_failed_batch(executor, job, output, budgets)
     assert retry['status'] == 'TECHNICAL_RETRY_PENDING'
     replacement, = issued
     assert replacement['original_contract'] == request['original_contract']
     for field in ('command', 'inputs', 'outputs', 'source'):
         assert replacement['preparation'][field] == request['preparation'][field]
-    assert replacement['preparation']['required_adapter_files'] == dict(fixed_files, **{runner:'0'*64})
+    expected_runner = fixed_files[runner] if local_transport else '0'*64
+    assert replacement['preparation']['required_adapter_files'] == dict(fixed_files, **{runner:expected_runner})
     assert replacement['preparation']['required_adapter_files'][evaluator] == fixed_files[evaluator]
     assert replacement['preparation']['supersedes_preparation']['attempt_id'] == attempt
     assert queue.row(job) == original
-    with pytest.raises(ValueError, match='selected replacement adapter'):
-        select_preparation_profile(recorded_profile, replacement)
+    if local_transport:
+        assert select_preparation_profile(recorded_profile, replacement) == recorded_profile
+    else:
+        with pytest.raises(ValueError, match='selected replacement adapter'):
+            select_preparation_profile(recorded_profile, replacement)
     assert hchain.recover_failed_batch(executor, job, output, budgets)['job_id'] == retry['job_id']
     assert len(issued) == 1
+
+
+def test_fixed_h4_price_entry_preloads_archive_then_runs_the_pinned_script(tmp_path):
+    import subprocess
+
+    scripts = tmp_path/'scripts'
+    provider = scripts/'h2_df'
+    provider.mkdir(parents=True)
+    (provider/'h4_scope_worker.py').write_text('def prepare_price_prefixes(): pass\n')
+    (provider/'h2_scope_backend.py').write_text(
+        'def use_archived_fingerprint():\n    import os\n    os.environ["FIXTURE_ARCHIVE_READY"] = "1"\n')
+    (provider/'h2_df_circuits.py').write_text(
+        'import os\nassert os.environ["FIXTURE_ARCHIVE_READY"] == "1"\n')
+    entry = scripts/'run_rpe_hchain_preparation.py'
+    entry.write_text(
+        'from pathlib import Path\nimport os, sys\n'
+        'from h2_df import h2_df_circuits\n'
+        'assert sys.argv[0] == __file__ and os.environ["OMP_NUM_THREADS"] == "1"\n'
+        'assert Path(h2_df_circuits.__file__).parent.parent == Path(__file__).parent\n'
+        'print("fixed entry")\n')
+    plan = tmp_path/'PLAN.json'
+    plan.write_text(json.dumps({'provider_contract': {'worker_module': 'h4_scope_worker'}}))
+    result = subprocess.run([sys.executable, '-B', str(ROOT/'scripts'/entry.name),
+        '--fixed-price-entry', str(entry), '--provider', str(provider), '--stage', 'compile',
+        '--plan', str(plan), '--output', str(tmp_path/'work')], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'fixed entry'
 
 
 def test_h4_import_retry_recovers_missing_dependency_hashes_from_fixed_git(monkeypatch):

@@ -180,7 +180,7 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
     return dict(tasks=tasks)
 
 
-def replacement_adapter(distributed, row, spec, failed_commit, *, repair_runner=False):
+def replacement_adapter(distributed, row, spec, failed_commit, *, repair_runner=False, local_transport=False):
     """Find updated transport that preserves the fixed provider and evaluator."""
     from trottertracks.rpe_preparation_worker import select_preparation_profile
 
@@ -230,6 +230,23 @@ def replacement_adapter(distributed, row, spec, failed_commit, *, repair_runner=
                 name == runner or files[name] == sha for name, sha in required.items()):
             return dict(commit=manifest['commit'], files={name: files[name] for name in required})
 
+    # Independent PBS can keep the old adapter pinned and prepare the missing
+    # import through the current local transport, alongside the fixed entry.
+    local_script = distributed.get('worker_script')
+    if (repair_runner and local_transport and 'local' in hosts
+            and local_script and Path(local_script).resolve() == Path(__file__).resolve().with_name('run_rpe_q3_worker.py')):
+        from trottertracks.rpe_preparation_queue import needs_fixed_h4_price_bootstrap
+
+        try:
+            profile = select_preparation_profile(profiles['local'], request)
+        except ValueError:
+            return None
+        manifest = profile.get('preparation_adapter_manifest') or {}
+        files = manifest.get('files', {})
+        if (manifest.get('commit') == failed_commit and all(files.get(name) == sha for name,sha in required.items())
+                and needs_fixed_h4_price_bootstrap(dict(row['request'], preparation=spec), profile)):
+            return dict(commit=manifest['commit'], files=required)
+
 
 def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
     """Preserve complete leaves and queue the missing targets of one ended failure."""
@@ -267,8 +284,10 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
         if (budget == 0 or not executor.state.approved or executor._user_stop_requested()
                 or any((directory / name).exists() for name in spec['outputs'])):
             return None
+        repair_runner = failure.get('repair_runner', False)
+        local_transport = repair_runner and getattr(executor, '_independent_local_host', lambda _: False)('local')
         adapter = replacement_adapter(executor.distributed, row, spec, failure['adapter_commit'],
-                                      repair_runner=failure.get('repair_runner', False))
+                                      repair_runner=repair_runner, local_transport=local_transport)
         if adapter is None:
             return dict(status='PREPARATION_RETRY_WAITING_FOR_SOURCE', job_id=job_id,
                         adapter_commit=failure['adapter_commit'], reason=failure['reason'])
@@ -862,9 +881,38 @@ def load_fixed_h4_price_dependencies(provider, stage):
         raise ValueError('H4 circuit dependencies are outside the fixed provider view')
 
 
+def run_fixed_price_entry():
+    """Initialize imports, then run the exact entry pinned by the worker profile."""
+    import importlib
+    import runpy
+
+    entry = Path(sys.argv[2]).resolve()
+    args = sys.argv[3:]
+    provider_path = Path(args[args.index('--provider')+1]).resolve()
+    stage = args[args.index('--stage')+1]
+    plan_bytes = Path(args[args.index('--plan')+1]).read_bytes()
+    output = Path(args[args.index('--output')+1])
+    if (entry.name != Path(__file__).name or stage not in ('compile','audit')
+            or (json.loads(plan_bytes).get('provider_contract') or {}).get('worker_module') != 'h4_scope_worker'):
+        raise ValueError('Fixed price bootstrap requires the legacy H4 price entry')
+    sys.path[:1] = [str(provider_path), str(entry.parent)]
+    try:
+        provider = importlib.import_module('h4_scope_worker')
+        if Path(provider.__file__).resolve().parent != provider_path:
+            raise ValueError('H4 preparation worker is outside the fixed provider view')
+        load_fixed_h4_price_dependencies(provider, stage)
+    except ImportError:
+        write_startup_failure(output, plan_bytes, stage, 'provider_import', numerical_startup=False)
+        raise
+    sys.argv = [str(entry), *args]
+    runpy.run_path(str(entry), run_name='__main__')
+
+
 def main():
     os.environ.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       QISKIT_PARALLEL="FALSE", RAYON_NUM_THREADS="1")
+    if sys.argv[1:2] == ['--fixed-price-entry']:
+        return run_fixed_price_entry()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", type=Path, required=True)
     parser.add_argument("--assets", type=Path, required=True)
