@@ -716,7 +716,7 @@ PREPARATION_OPERATOR_STOP = 'OPERATOR_PBS_ATTEMPT_STOP'
 
 
 def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None,
-                            same_run_interrupted_only=False, retry_release_signal=False):
+                            same_run_interrupted_only=False, retry_release_signal=False, preserve_signal_leaves=False):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
@@ -846,9 +846,10 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                    for d in (worker,job,transfer)):
                 continue
             outputs=prep['outputs']
+            preserve = preserve_signal_leaves and retry_release_signal and operator_interruption and method == 'PREPARATION:signal'
             if (not isinstance(outputs,list) or not outputs or any(not isinstance(n,str)
                     or Path(n).is_absolute() or '..' in Path(n).parts or not n
-                    or (worker/n).exists() for n in outputs)):
+                    or (worker/n).exists() and not preserve for n in outputs)):
                 continue
             # The same-RUN release reconciler already owns this exact
             # attempt lock throughout its proof and queue transaction.
