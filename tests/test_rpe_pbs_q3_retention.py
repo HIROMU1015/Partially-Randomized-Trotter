@@ -330,6 +330,39 @@ def test_zstd_batches_are_prepared_before_the_live_gate_is_consulted(ended_gzip_
         compact(part, storage_lock, zstd=True, batch_size=0)
 
 
+def test_zstd_publishes_a_batch_of_attempts_concurrently(ended_gzip_proof):
+    part, storage_lock, *_ = ended_gzip_proof
+    jobs = []
+    for index in range(1, 7):
+        jid, attempt = f'{index:020x}', f'{index:032x}'
+        stage, job, worker = (part/'distributed/transfers'/jid/attempt, part/'jobs/PR_DF'/jid,
+                              part/'worker'/jid/attempt)
+        for base in (stage, job, worker):
+            base.mkdir(parents=True)
+        source = stage/'HCHAIN_RESULT.json.gz'
+        write_compressed_proof(source, {'proof': list(range(index, index+3000))*60})
+        for base in (job, worker):
+            (base/source.name).hardlink_to(source)
+        for name in ('OUTCOME.json', 'PROCESS_RETURN.json'):
+            (stage/name).write_text('{}')
+            (job/name).hardlink_to(stage/name)
+        completion = staged_result_digest({path.name: path for path in stage.iterdir()})
+        request = {'request_id': jid}
+        (job/'REQUEST.json').write_text(json.dumps(request))
+        with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+            db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?)',
+                       ('PR_DF', jid, 'ACCEPTED', attempt, completion, digest(request)))
+        jobs.append((stage, job, completion, source.read_bytes()))
+    stats = compact(part, storage_lock, zstd=True, workers=4, batch_size=4)
+    assert stats['failures'] == 0 and stats['archived'] == 7
+    for stage, job, completion, original in jobs:
+        proof = retained_proofs(stage, job)['HCHAIN_RESULT.json.gz']
+        assert proof.encoding == rpe_q3_retention.ZSTD and all(not path.exists() for path in proof.paths)
+        with proof.open() as stream:
+            assert stream.read() == original  # The exact gzip bytes are reproduced.
+        assert verified_staged_result(stage, job, completion, use_archive=True)
+
+
 def test_zstd_archive_keeps_original_on_encoder_or_input_change(ended_gzip_proof, monkeypatch):
     part, storage_lock, stage, job, source, completion = ended_gzip_proof
     original = source.read_bytes()

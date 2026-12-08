@@ -252,7 +252,10 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                             raise ValueError('Ended Q3 ledger changed before compaction')
                         with historical_storage_mutation(part):
                             if zstd:
-                                batch = [publish(result) if 'publication' in result else result for result in batch]
+                                # Each publication writes and syncs only its own attempt's paths;
+                                # publishing them concurrently shortens the live sampler's wait.
+                                batch = list(pool.map(
+                                    lambda result: publish(result) if 'publication' in result else result, batch))
                             else:
                                 batch = list(pool.map(process, selection))
             for row in batch:
