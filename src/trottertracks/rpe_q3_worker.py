@@ -878,6 +878,20 @@ class Worker:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self.lock.close(); raise ValueError('Another polling worker owns this work_dir')
+        if (part := PBSAttempt.independent_worker_part(self.work)) is not None:
+            # Record the actual flock owner, not a controller's attempted launch.
+            allocation = os.environ.get('RPE_PBS_Q3_ALLOCATION_DIR')
+            job = os.environ.get('PBS_JOBID')
+            owner = {}
+            if local_pbs and allocation and job and Path(allocation).parent == part.parents[2]/'allocations':
+                owner = dict(allocation=Path(allocation).name, pbs_job_id=job, clock_id=stamp()['clock_id'])
+            try:
+                self.lock.truncate(0)
+                self.lock.write(json.dumps(owner))
+                self.lock.flush()
+            except BaseException:
+                self.lock.close()
+                raise
         self._indexed_spool=profile.get('mailbox_indexed_spool') is True
         # A native PBS restart commonly sees thousands of terminal leaves.
         # Reuse the existing verified terminal facts under the spool lock.
@@ -1145,6 +1159,7 @@ class Worker:
                   overlap_offered_slots=(report.get('pbs_overlap_pilot') or {}).get('slots', 0),
                   **({'live_launch_window': headroom['launch_window'],
                       'live_signal_launch_window': headroom.get('signal_launch_window', headroom['launch_window']),
+                      'live_extra_compile_launches': headroom.get('extra_compile_launches', 0),
                       'live_launches_pending': headroom['pending_launches'],
                       'live_launches_observed_early': headroom.get('early_observed_launches', 0),
                       'live_preflight_pending': headroom.get('preflight_pending', 0),
@@ -1289,6 +1304,9 @@ class Worker:
                 summary[key]=max(summary.get(key,0),job.get(key,0))
             for key in ('peak_pss_bytes','peak_pss_charge_bytes','pss_samples','max_wall_seconds'):
                 if job.get(key,0)>0:summary[key]=max(summary.get(key,0),job[key])
+            if (AuditPilot.is_hchain_compile_class(kind) and job.get('peak_rss_bytes', 0) > 0
+                    and job.get('max_wall_seconds', 0) > 0):
+                summary['measured_compile_samples'] = summary.get('measured_compile_samples', 0) + 1
             if (average := job.get('average_cpu_cores')) is not None:
                 summary['average_cpu_cores'] = max(summary.get('average_cpu_cores', 0), average)
         if prefix:self._terminal_prefixes.add(prefix)
