@@ -70,16 +70,58 @@ def hold(stack, path):
             time.sleep(2)
 
 
-def hold_maintenance(stack, storage_lock, before_batch=None, attempts=30):
-    """Take the molecule maintenance lock, yielding to live sampling between tries."""
+def sampler_locks(storage_lock):
+    """Shared live storage sampler locks next to the molecule maintenance lock.
+
+    The leading storage worker holds `STORAGE_COMPUTE_CLOCKED_<policy>.sampler.lock`
+    for a whole scan and for its ended-RUN renewals; other allocations only
+    follow its receipt while the lock is busy.
+    """
+    return sorted(path for path in storage_lock.parent.glob('STORAGE_COMPUTE_CLOCKED_*.sampler.lock')
+                  if path.is_file() and not path.is_symlink())
+
+
+def sampler_busy(storage_lock):
+    """Probe without waiting whether a live storage scan of the molecule runs."""
+    for path in sampler_locks(storage_lock):
+        with path.open('r+b') as probe:  # NFS emulates flock with write locks.
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    return False
+
+
+RETRY_SECONDS = 5
+
+
+def hold_maintenance(stack, storage_lock, before_batch=None, attempts=120):
+    """Take the molecule maintenance lock and every live sampler lock, yielding between tries.
+
+    Writing an ended RUN while a live scan runs changes that RUN's mutation
+    marker, so the scan cannot reuse its per-RUN subtotals and falls back to a
+    full joint walk that can outlast its timeout. Holding the sampler locks
+    keeps every publication between scans; a busy lock releases everything and
+    waits for the gate before the next try.
+    """
     for attempt in range(attempts):
+        trial = ExitStack()
         try:
-            hold(stack, storage_lock)
-            return
+            hold(trial, storage_lock)
+            for path in sampler_locks(storage_lock):
+                fcntl.flock(trial.enter_context(path.open('r+b')), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            trial.close()
             if before_batch is None or attempt == attempts-1:
                 raise
             before_batch()
+            time.sleep(RETRY_SECONDS)  # The gate may pass while the next scan is starting.
+            continue
+        except BaseException:
+            trial.close()
+            raise
+        stack.enter_context(trial)
+        return
 
 
 def archive_bytes(proofs):

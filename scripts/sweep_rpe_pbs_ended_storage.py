@@ -145,6 +145,10 @@ def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE, max_measuremen
             return 'MEASUREMENT_STRAINED:'+session.name
     if lock is not None and lock_busy(lock):
         return 'MAINTENANCE_LOCK_BUSY'
+    if lock is not None:
+        from compact_rpe_pbs_q3_results import sampler_busy
+        if sampler_busy(lock):
+            return 'LIVE_SAMPLER_BUSY'
     return None
 
 

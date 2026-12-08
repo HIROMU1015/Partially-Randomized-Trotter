@@ -1720,6 +1720,11 @@ H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が
     - `SESSION_END.json` が無くても、PBSがそのセッションの物理割当の終了（`ALLOCATION_END.json`：同じjob ID・物理トークン・ジョブ名で状態がF/X）を記録していれば、読み手には数えない。READER_CHECKの `scheduler_ended_sessions` に出す。
     - これは読み手の判定だけである。そのセッションのRUN自身は `require_ended()` を通らないので、整理の対象にならない。
   - 保守用ロック（`STORAGE_COPY_RECLAIM.lock`）は、稼働中の容量計測と整理が優先する。取れないときは一時停止条件の確認を挟んで取り直す。
+  - 公開（元ファイルの置換・削除）の間は、同じディレクトリの共有サンプラーロック（`STORAGE_COMPUTE_CLOCKED_*.sampler.lock`）もすべて取る。
+    - 理由：稼働側の走査中に終了済みRUNへ書き込むと、そのRUNの変更印が変わる。走査はRUNごとの小計を再利用できなくなり、全体の走査に切り替わって打ち切り時間を超えることがある。2026-12-08のH8で、ゲートを通さない往復確認がこれを起こした。
+    - サンプラーロックが使われている間（走査中）は、すべてのロックを放して一時停止条件の確認を待ち、取り直す。一時停止条件にも `LIVE_SAMPLER_BUSY` として加えた。
+    - 計測用のロック（`STORAGE_COMPUTE_CLOCKED_*.lock`）は取らない。取ると、受付側の非ブロッキングの確認が計測待ちと判定することがある。
+    - `compact_rpe_pbs_q3_results.py` を直接使う復元・圧縮も同じロックを取るので、走査中は待たずに失敗する。
 
 終了済みpartのファイルパック（`RPE_PBS_FILE_PACK_V1`、`trottertracks/rpe_pbs_file_pack.py`）は、上のsweepの `--operation` で扱う。
 - `pf-workspace-pack`：旧PF候補作業領域ごとに、単独リンクの計画・信号/compile入力・依頼・Git indexをZstandard（水準10）のtarにまとめる。

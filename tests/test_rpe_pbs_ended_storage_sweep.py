@@ -194,3 +194,36 @@ def test_a_failed_measurement_present_at_start_only_waits(tmp_path, monkeypatch)
     before_batch = sweep.gate([session], tmp_path/'PAUSE', tmp_path, 'a'*20, timeout=3600)
     before_batch()  # Waited for the recovered receipt instead of stopping.
     assert not (tmp_path/'PAUSE').exists()
+
+
+def test_publications_wait_for_the_live_sampler_lock(tmp_path, monkeypatch):
+    import fcntl
+    from contextlib import ExitStack
+    import compact_rpe_pbs_q3_results as compact
+    monkeypatch.setattr(compact.time, 'sleep', lambda seconds: None)
+    lock = tmp_path/'STORAGE_COPY_RECLAIM.lock'
+    lock.touch()
+    sampler = tmp_path/'STORAGE_COMPUTE_CLOCKED_0123456789abcdef.sampler.lock'
+    sampler.touch()
+    (tmp_path/'STORAGE_COMPUTE_CLOCKED_0123456789abcdef.lock').touch()  # The measurement lock is not taken.
+    assert compact.sampler_locks(lock) == [sampler]
+    assert sweep.blocked([], None, lock) is None
+    scan = sampler.open('r+b')
+    fcntl.flock(scan, fcntl.LOCK_EX)  # A live storage scan runs.
+    assert sweep.blocked([], None, lock) == 'LIVE_SAMPLER_BUSY'
+    with ExitStack() as locks, pytest.raises(BlockingIOError):
+        compact.hold_maintenance(locks, lock)
+    with lock.open('r+b') as other:  # A refused try keeps no maintenance lock.
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    waits = []
+
+    def before_batch():
+        waits.append(1)
+        scan.close()  # The scan finished.
+
+    with ExitStack() as locks:
+        compact.hold_maintenance(locks, lock, before_batch)
+        assert waits == [1]
+        with sampler.open('r+b') as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # No scan can start during the publication.
+    assert sweep.blocked([], None, lock) is None
