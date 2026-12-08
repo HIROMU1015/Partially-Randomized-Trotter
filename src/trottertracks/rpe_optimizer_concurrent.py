@@ -1015,7 +1015,10 @@ class ConcurrentExecutor(O.Executor):
             if self.expected_for(proposal['configuration_id'],compact)==req['expected']:
                 req['route']=compact
             req['completion_transport_version']='REFERENCE_ORIGINAL_REQUEST_V1'
-        if rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_compressed_proof') is True:
+        if rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_zstd_proof') is True:
+            # New RUNs whose Q3 adapter is this release: written once, never re-encoded.
+            req['hchain_proof_storage']='ZSTD_JSON_V1'
+        elif rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_compressed_proof') is True:
             req['hchain_proof_storage']='GZIP_JSON_V1'
         if (rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_cas_inputs') is True
                 and hasattr(self, 'artifact_cache')):
@@ -2118,6 +2121,13 @@ class DistributedExecutor(ConcurrentExecutor):
         self.rpc_server = None
         super().__init__(*args, **kwargs)
         from .rpe_pbs_attempt_control import controller_rollover_part, local_controller_rollover_run
+        from .rpe_publication_checks import PublicationChecks
+        from .rpe_readiness_records import ReadinessRecords
+
+        self.publication_checks = PublicationChecks(
+            self.run_dir, index=distributed.get('publication_check_index') is True)
+        self.readiness_records = ReadinessRecords(
+            self.run_dir, store=distributed.get('readiness_record_store') is True)
 
         if (distributed.get('local_worker') or {}).get('host_id') == 'local':
             if self.local_pbs_horizon and controller_rollover_part() == self.run_dir:
@@ -9904,7 +9914,7 @@ class DistributedExecutor(ConcurrentExecutor):
         raise ValueError(reason)
 
     def _publish_transfer(self, row, *, startup=False):
-        from .rpe_q3_coordinator import publish_staged_files, publication_directory_stamp as signature, atomic_json
+        from .rpe_q3_coordinator import publish_staged_files, publication_directory_stamp as signature
 
         job = self.run_dir/'jobs'/row['method']/row['job_id']
         stage = self.run_dir/'distributed'/'transfers'/row['job_id']/row['attempt_id']
@@ -9919,7 +9929,11 @@ class DistributedExecutor(ConcurrentExecutor):
         if not stage.exists():
             if (job/'OUTCOME.json').exists(): return
             raise ValueError('Accepted completion is missing its transfer directory')
-        marker = self.run_dir/'distributed'/'publication_checks'/row['job_id']/(row['attempt_id']+'.json')
+        checks = getattr(self, 'publication_checks', None)
+        if checks is None:  # an executor assembled without __init__ (recovery tools, fixtures)
+            from .rpe_publication_checks import PublicationChecks
+            checks = self.publication_checks = PublicationChecks(
+                self.run_dir, index=getattr(self, 'distributed', {}).get('publication_check_index') is True)
         if startup and (job/'OUTCOME.json').is_file() and (job/'PROCESS_RETURN.json').is_file():
             # An accepted transfer's directory entries are immutable. Reuse
             # a previously verified link walk only while *all* source and
@@ -9927,7 +9941,7 @@ class DistributedExecutor(ConcurrentExecutor):
             # remain unchanged. A replaced/deleted child updates its parent.
             identity = row.get('completion_sha256')
             try:
-                saved = json.loads(marker.read_bytes())
+                saved = checks.read(row['job_id'], row['attempt_id'])
                 if identity and saved.get('completion_sha256') == identity:
                     paths = [(stage, saved['stage']), (job, saved['job'])]
                     now_ns=time.time_ns()
@@ -9959,8 +9973,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 if identity and all(signature(root/name)==stamp for root,stamps in ((stage,stage_dirs),(job,job_dirs))
                                     for name,stamp in stamps.items()):
                     try:
-                        marker.parent.mkdir(parents=True,exist_ok=True)
-                        atomic_json(marker,dict(completion_sha256=identity,stage=stage_dirs,job=job_dirs))
+                        checks.save(row['job_id'], row['attempt_id'],
+                                    dict(completion_sha256=identity,stage=stage_dirs,job=job_dirs))
                     except OSError:
                         pass  # A missing acceleration record is not a hold.
                 return True
@@ -9971,8 +9985,7 @@ class DistributedExecutor(ConcurrentExecutor):
         captured = publish_staged_files(stage, job, capture_signature=True)
         if captured and row.get('completion_sha256'):
             try:
-                marker.parent.mkdir(parents=True,exist_ok=True)
-                atomic_json(marker,dict(completion_sha256=row['completion_sha256'],**captured))
+                checks.save(row['job_id'], row['attempt_id'], dict(completion_sha256=row['completion_sha256'],**captured))
             except OSError:pass  # acceleration only
 
     def recover_scaled_completions(self):

@@ -97,7 +97,7 @@ def test_worker_recovery_reuses_ended_sessions_and_never_infers_oom(tmp_path):
         (directory/'WORKER_EXECUTE.log').write_text(diagnostic+'\n')
         assert worker_exit(directory,row,ended=False) is None
         assert worker_exit(directory,row,ended=True)['reason']==reason
-    for name in ('STOP.json','HCHAIN_RESULT.json.gz','RESULT.json','COLLECTED_OUTCOME.json'):
+    for name in ('STOP.json','HCHAIN_RESULT.json.gz','HCHAIN_RESULT.json.zst','RESULT.json','COLLECTED_OUTCOME.json'):
         marker=directory/name; marker.touch()
         assert worker_exit(directory,row,ended=True) is None
         marker.unlink()

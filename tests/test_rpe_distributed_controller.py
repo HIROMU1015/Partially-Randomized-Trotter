@@ -3617,6 +3617,37 @@ class ControllerFailures(unittest.TestCase):
                 self.assertEqual([e['event'] for e in events].count('ACCEPT'), 2)
                 self.assertEqual([e['event'] for e in events].count('ADOPT'), 2)
 
+    def test_new_run_publication_checks_share_one_index(self):
+        from trottertracks.rpe_publication_checks import INDEX
+        executor = self.executor(publication_check_index=True)
+        self.enqueue(executor, 'first')
+        assigned = self.poll(executor)['assignments'][0]
+        executor.rpc('/v1/complete', self.completion(assigned))
+        stage = self.run/'distributed'/'transfers'/assigned['job_id']/assigned['attempt_id']
+        index = self.run/'distributed'/INDEX
+        self.assertFalse((self.run/'distributed'/'publication_checks').exists())
+        rows = [json.loads(line) for line in index.read_bytes().splitlines()]
+        self.assertEqual([(r['job_id'], r['attempt_id']) for r in rows], [(assigned['job_id'], assigned['attempt_id'])])
+        stable = max(stamp[-1] for root in ('stage', 'job') for stamp in rows[0][root].values())+2_000_000_000
+        self.close_one(executor)
+        with index.open('ab') as stream:
+            stream.write(b'{"job_id":"interrupted"')  # a crash during an append
+        rglob = Path.rglob
+        def no_transfer_walk(path, pattern):
+            if path == stage:
+                raise AssertionError('unchanged publication must not walk files')
+            return rglob(path, pattern)
+        with patch('trottertracks.rpe_optimizer_concurrent.time.time_ns', return_value=stable), \
+             patch.object(Path, 'rglob', no_transfer_walk):
+            resumed = self.executor(publication_check_index=True)
+        resumed.publication_checks.save('j'*20, 'a'*32, dict(completion_sha256='0'*64, stage={}, job={}))
+        self.close_one(resumed)
+        lines = index.read_bytes().splitlines()
+        self.assertEqual(lines[1], b'{"job_id":"interrupted"')
+        self.assertEqual(json.loads(lines[2])['job_id'], 'j'*20)
+        self.assertEqual(self.executor(publication_check_index=True).publication_checks.read('j'*20, 'a'*32),
+                         dict(completion_sha256='0'*64, stage={}, job={}))
+
     def test_controller_restart_publishes_accepted_staging_without_new_attempt(self):
         executor = self.executor()
         proposal = self.proposal('first')

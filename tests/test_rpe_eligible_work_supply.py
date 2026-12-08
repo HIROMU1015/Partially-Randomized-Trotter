@@ -1,6 +1,7 @@
 from fractions import Fraction
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from threading import Condition
@@ -52,6 +53,40 @@ def test_controller_scope_hold_skips_input_delivery_and_host_probes(tmp_path):
     assert decision['controller_scope'] == hold
     assert not decision['eligible_host_ids']
     assert (tmp_path/'distributed/q3-readiness/job/CONTROLLER_SCOPE.json').is_file()
+
+
+def test_new_run_readiness_receipts_share_one_compressed_store(tmp_path):
+    import zlib
+    from trottertracks.rpe_readiness_records import STORE, ReadinessRecords, saved_receipts
+    request = dict(method='PR_DF', route={'kind': 'prdf_d2_common_entry'})
+    executor = Mock()
+    executor.distributed = dict(local_worker={'host_id': 'local'}, readiness_record_store=True)
+    executor.source_manifest = {}
+    executor.run_dir = tmp_path
+    executor._host_admission_policy.return_value = ({}, None)
+    executor.state.closed = False
+    hold = dict(reason='COUNT_ONLY_SCOPE_EXCEEDED', scientific_evaluation_calls=0)
+    with patch.object(rpe_live_q3_readiness, 'controller_scope_hold', return_value=hold):
+        rpe_live_q3_readiness.probe(executor, request, 'job', dict(eligible_host_ids=[]))
+    assert not (tmp_path/'distributed/q3-readiness').exists()
+    saved = saved_receipts(tmp_path)
+    assert list(saved) == [('job', 'CONTROLLER_SCOPE.json')] and saved['job', 'CONTROLLER_SCOPE.json']['scope'] == hold
+
+    records = ReadinessRecords(tmp_path, store=True)
+    receipt = dict(assignment={'job_id': 'other'}, observations={'local': dict(status='PASS', readiness_seconds=1.5)},
+                   complete=True)
+    assert records.read('other') is None
+    records.write('other', receipt)
+    records.write('other', dict(receipt, complete=False))
+    assert ReadinessRecords(tmp_path, store=True).read('other') == dict(receipt, complete=False)
+    legacy = ReadinessRecords(tmp_path/'legacy', store=False)
+    legacy.write('other', receipt)
+    stored = sqlite3.connect(tmp_path/'distributed'/STORE).execute(
+        "SELECT document FROM receipts WHERE job_id='other'").fetchone()[0]
+    # The same JSON text as an older RUN's per-job file, compressed.
+    assert zlib.decompress(stored) == (tmp_path/'legacy/distributed/q3-readiness/other/READINESS.json').read_bytes().replace(
+        b'"complete": true', b'"complete": false')
+    assert saved_receipts(tmp_path/'legacy') == {('other', 'READINESS.json'): receipt}
 
 
 def test_legacy_local_scope_cannot_veto_an_adaptive_host_probe(tmp_path):

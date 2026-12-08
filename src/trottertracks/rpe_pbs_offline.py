@@ -249,7 +249,8 @@ def local_handoff_scope(plan,receipt):
     distributed=spec['executor'].get('distributed') or {}
     local=distributed.get('local_worker')
     if not local:raise ValueError('No fixed RomuTail local worker in the original plan')
-    for key in ('pbs','pbs_pinned_settings','relay','pbs_offline_plan','legacy_relay_command'):
+    # The local host's Q3 adapter writes the gzip proof format (no zstd tool is required there).
+    for key in ('pbs','pbs_pinned_settings','relay','pbs_offline_plan','legacy_relay_command','hchain_zstd_proof'):
         distributed.pop(key,None)
     distributed['execution_hosts']=[local['host_id']]
     if 'preparation_profiles' in distributed:
@@ -258,6 +259,8 @@ def local_handoff_scope(plan,receipt):
         if field in distributed:distributed[field]={key:[host for host in hosts if host==local['host_id']] for key,hosts in distributed[field].items()}
     if spec.get('hchain'):
         spec['hchain']['pbs_nodes']=0;spec['hchain'].pop('pbs_offline_search',None)
+        # A local child is read by local tools that expect the ordinary report.
+        spec['hchain'].pop('compressed_round_reports',None)
     spec['round_id']=str(spec['round_id'])+'-romutail-handoff-'+receipt['unit']
     # Adoption/start of this child is separately scoped by the normal entry.
     spec['science_approved']=False
@@ -1298,8 +1301,10 @@ def part_documents(plan, part, profile, path):
                     cpu.pop('classes', None)
                     cpu.pop('from_dp_workers', None)
         if adapter := overlay.get('q3_adapter'):
-            # A separately pinned historical adapter may only accept inline JSON.
+            # A separately pinned historical adapter may only accept inline JSON
+            # and the gzip proof format.
             distributed.pop('hchain_cas_inputs', None)
+            distributed.pop('hchain_zstd_proof', None)
             if (not spec.get('hchain') or overlay.get('base_source') != settings['source']
                     or set(adapter) != {'adapter_root', 'adapter_manifest'}):
                 raise ValueError('Q3 adapter selection does not match the fixed H-chain plan')
@@ -1310,6 +1315,8 @@ def part_documents(plan, part, profile, path):
             if common_root is None:
                 raise ValueError('Q3 storage update requires the common controller')
             bind_q3_storage_adapter(selected, storage_adapter)
+            # A bound storage adapter has its own fixed proof format.
+            distributed.pop('hchain_zstd_proof', None)
             if fixed_h68_storage_bridge(storage_adapter):
                 distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
         if storage_policy := selected.get('storage_limit'):

@@ -539,6 +539,17 @@ def accepts_probe(executor, host, policy, error):
             and ((observed.get('resource_report') or {}).get('storage') or {}).get('accepting_new_jobs', True))
 
 
+def readiness_records(executor):
+    """The executor's receipt layout (shared by its method views)."""
+    from .rpe_readiness_records import ReadinessRecords
+
+    records = getattr(executor, 'readiness_records', None)
+    if not isinstance(records, ReadinessRecords):  # an executor assembled without __init__
+        records = executor.readiness_records = ReadinessRecords(
+            executor.run_dir, store=(getattr(executor, 'distributed', None) or {}).get('readiness_record_store') is True)
+    return records
+
+
 def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, targets=None):
     """Obtain real-input dry checks for new jobs before reserving a slot."""
     def check_open():
@@ -557,12 +568,12 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
                           and request['route'].get('horizon_risk_source'))
     if hold is not None and not horizon_can_differ:
         decision.update(reasons=[hold['reason']], execution_profiles={}, host_decisions={}, controller_scope=hold)
-        record = executor.run_dir/'distributed'/'q3-readiness'/job_id/'READINESS.json'
+        records = readiness_records(executor)
+        record = records.path(job_id)
         # Keep host observations already saved by an earlier controller version.
         with _RECEIPT_LOCKS[hash(record) % len(_RECEIPT_LOCKS)]:
             if not executor.state.closed:
-                record.parent.mkdir(parents=True, exist_ok=True)
-                Q.atomic_json(record.with_name('CONTROLLER_SCOPE.json'), dict(assignment=assignment, scope=hold))
+                records.write(job_id, dict(assignment=assignment, scope=hold), 'CONTROLLER_SCOPE.json')
         return dict(decision, decision_sha256=Q.digest(decision))
     assignment['input_hashes'] = controller_input_hashes(executor, request)
     check_open()
@@ -700,10 +711,11 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
         return dict(value, decision_sha256=Q.digest(value))
 
     observations = {}
-    record = executor.run_dir/'distributed'/'q3-readiness'/job_id/'READINESS.json'
+    records = readiness_records(executor)
+    record = records.path(job_id)
     previous = {}
-    if targets is not None and record.is_file():
-        saved = json.loads(record.read_bytes())
+    saved = records.read(job_id) if targets is not None else None
+    if saved is not None:
         if (saved.get('assignment') == assignment or saved.get('assignment_sha256')==Q.digest(assignment)):
             previous = saved.get('observations', {})
 
@@ -712,7 +724,6 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
         # Serialize replacements of the same receipt without the queue lock.
         with _RECEIPT_LOCKS[hash(record) % len(_RECEIPT_LOCKS)]:
             if not executor.state.closed:
-                record.parent.mkdir(parents=True, exist_ok=True)
                 snapshot=dict(assignment=assignment,observations={**previous,**observations},complete=complete)
                 # A preclaim readiness receipt retains the complete request.
                 # Once the durable queue owns exactly those bytes, a repeated
@@ -723,7 +734,7 @@ def probe(executor, request, job_id, decision, *, publish=None, dispatch=None, t
                     snapshot['assignment']={k:v for k,v in assignment.items() if k!='request'}
                     snapshot['assignment_sha256']=Q.digest(assignment)
                     snapshot['request_ref']={'job_id':job_id,'sha256':assignment['request_sha256'],'source':'QUEUE.sqlite3'}
-                Q.atomic_json(record,snapshot)
+                records.write(job_id, snapshot)
 
     decision.update(input_hashes=assignment['input_hashes'], execution_profiles={}, host_decisions={})
 

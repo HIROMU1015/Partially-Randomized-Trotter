@@ -227,9 +227,22 @@ def ended_molecule(tmp_path, storage_lock):
     records = controller_records(part, [row[1], *settled, pending])
     (part/'ROUND_RESULT.json').write_text(json.dumps(dict(rows=[dict(value=n % 7) for n in range(20000)])))
     report = json.loads((part/'ROUND_RESULT.json').read_bytes())
+    superseded = superseded_attempt(part, row[1])
     return types.SimpleNamespace(root=root, molecule=root/'H4', run=run, part=part, lock=storage_lock,
                                  stage=stage, job=job, source=source, completion=completion,
-                                 records=records, pending=pending, report=report)
+                                 records=records, pending=pending, report=report, superseded=superseded)
+
+
+def superseded_attempt(part, jid, attempt='f'*32, *, state='SUPERSEDED'):
+    """A worker attempt that completed, was requeued, and lost to the accepted attempt."""
+    directory = part/'worker'/jid/attempt
+    directory.mkdir(parents=True)
+    (directory/'ASSIGNMENT.json').write_text(json.dumps(dict(job_id=jid, attempt_id=attempt)))
+    retired = dict(event='Q3_TECHNICAL_REQUEUED', host_id='pbs0', job_id=jid, attempt_id=attempt)
+    (directory/'WORKER_STATE.json').write_text(json.dumps(dict(state=state, detail=dict(retired_attempt=retired))))
+    proof = directory/'HCHAIN_RESULT.json.gz'
+    write_compressed_proof(proof, {'superseded': list(range(2000))})
+    return proof
 
 
 def test_lifecycle_pass_compacts_settled_storage_and_restores_exactly(ended_molecule):
@@ -261,6 +274,11 @@ def test_lifecycle_pass_compacts_settled_storage_and_restores_exactly(ended_mole
     assert all(entry['done'] and 'error' not in entry for entry in steps.values())
     assert steps['q3-zstd']['totals']['archived'] == 1
     assert steps['readiness-pack']['totals']['files'] == 10
+    assert steps['superseded-proofs']['totals']['proofs'] == 1
+    assert not case.superseded.exists()
+    logged, = [json.loads(line) for line in (case.part/L.SUPERSEDED_LOG).read_bytes().splitlines()]
+    assert logged['path'] == case.superseded.relative_to(case.part).as_posix()
+    assert logged['retired_attempt']['event'] == 'Q3_TECHNICAL_REQUEUED' and len(logged['sha256']) == 64
     assert M.lifecycle_pass(case.molecule, case.lock, active_namespace=active)['status'] == 'IDLE'
     assert not (active/L.END_RECORD).exists()
 
@@ -287,7 +305,7 @@ def test_lifecycle_pass_resumes_after_its_budget_and_finishes_partial_packs(ende
     monkeypatch.setattr(M, 'STEP_ACTIONS', {name: counted(name) for name in M.STEPS})
     first = M.lifecycle_pass(case.molecule, case.lock, stop=lambda: 'attempt-records-pack' in calls)
     assert first['status'] == 'STOPPED' and first['reason'] == 'PASS_BUDGET'
-    assert calls == ['q3-zstd', 'attempt-records-pack']
+    assert calls == ['q3-zstd', 'superseded-proofs', 'attempt-records-pack']
     progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
     assert progress['parts']['example']['q3-zstd']['after_job_id'] == 'a'*20 and not progress['complete']
 
@@ -303,7 +321,8 @@ def test_lifecycle_pass_resumes_after_its_budget_and_finishes_partial_packs(ende
     with monkeypatch.context() as patch:
         patch.setattr(Path, 'unlink', interrupted)
         second = M.lifecycle_pass(case.molecule, case.lock)
-    assert second['status'] == 'COMPLETE' and calls[0] == 'pf-workspace-pack'
+    # The budget stopped the records pack before its batch (the superseded attempt's records).
+    assert second['status'] == 'COMPLETE' and calls[0] == 'attempt-records-pack'
     progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
     assert 'interrupted retirement' in progress['parts']['example']['readiness-pack']['error']
 
@@ -413,3 +432,26 @@ def test_lifecycle_pass_writes_few_ended_runs_per_pass(tmp_path, storage_lock):
     third = M.lifecycle_pass(molecule, storage_lock)
     assert third['status'] == 'IDLE' and third['deferred'] == {name: 'HELD' for name in names}
     assert [row['recorded'] for row in M.status(molecule)] == [True]*3
+
+
+def test_superseded_proofs_select_only_untransferred_replaced_attempts(tmp_path):
+    run, part = ended_run(tmp_path/'runs')
+    row, stage, job, source, _ = accepted_proof(part)
+    jid = row[1]
+    lost = superseded_attempt(part, jid, 'f'*32)
+    running = superseded_attempt(part, jid, 'e'*32, state='COMPLETED_PENDING_TRANSFER')
+    staged = superseded_attempt(part, jid, 'd'*32)
+    (part/'distributed/transfers'/jid/('d'*32)).mkdir()  # the controller started receiving it
+    linked = superseded_attempt(part, jid, 'c'*32)
+    os.link(linked, tmp_path/'kept-elsewhere')
+    other = superseded_attempt(part, '9'*20, 'f'*32)  # its job is not accepted
+    write_ledger(part, [row, ('PR_DF', '9'*20, 'QUEUED', None, None, 'y')])
+    selected = L.superseded_proofs(part)
+    assert selected == [(jid, 'f'*32, [lost])]
+    freed = L.remove_superseded_proofs(part, selected)
+    assert freed > 0 and not lost.exists()
+    assert all(path.exists() for path in (running, staged, linked, other, source))
+    assert L.superseded_proofs(part) == []
+    (part/'worker'/jid/('f'*32)/'WORKER_STATE.json').write_text(json.dumps(dict(state='TRANSFERRED')))
+    with pytest.raises(ValueError, match='no longer SUPERSEDED'):
+        L.remove_superseded_proofs(part, selected)
