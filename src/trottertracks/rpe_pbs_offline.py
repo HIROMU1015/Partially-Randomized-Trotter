@@ -1183,6 +1183,16 @@ def fixed_h68_storage_bridge(update):
             and 'scripts/rpe_hchain_q3.py' in update['adapter_manifest']['files'])
 
 
+@lru_cache(maxsize=8)
+def common_signal_adapter(root, source):
+    from .rpe_hchain_mapper import adapter_capability_files
+
+    files = adapter_capability_files(root, signal_backend=True, validate=True,
+                                     early_signal=True, shared_signal_primitives=True)
+    return dict(preparation_adapter_root=str(root),
+                preparation_adapter_manifest=dict(commit=source, files=files))
+
+
 def part_documents(plan, part, profile, path):
     settings = plan['settings']
     substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
@@ -1256,6 +1266,13 @@ def part_documents(plan, part, profile, path):
         common_root = common_controller_root(plan, profile)
         if common_root is not None:
             worker_script = common_root/'scripts/run_rpe_q3_worker.py'
+            if (spec.get('hchain') and not uses_fixed_h2_shot_grid(plan)
+                    and any(rule.get('stage') == 'signal' and rule.get('provider') == 'HCHAIN_SCOPED'
+                            for rule in selected.get('preparation_profiles', ())
+                            if rule.get('profile', {}).get('preparation_adapter_manifest'))
+                    and (common_root/'src/trottertracks/rpe_hchain_signal_primitives.py').is_file()):
+                release = offline_controller_release(plan, nested)
+                selected['common_signal_adapter'] = common_signal_adapter(common_root, release['worker_source'])
             restore_h4_large_shot_pf_adapter(problem,spec,selected)
             if (profile.get('pbs') or {}).get('library_threads',1)==1:
                 parallel_hchain_compile_profile(problem, spec, selected)
@@ -2611,6 +2628,10 @@ class OfflineSearch:
                         migrate_shared_cache_fields(old_profile,new_profile)
                         if common_controller_root(self.plan,self.profile):
                             migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
+                            if 'common_signal_adapter' in new_profile:
+                                old_profile['common_signal_adapter'] = deepcopy(new_profile['common_signal_adapter'])
+                            else:
+                                old_profile.pop('common_signal_adapter', None)
                             migrate_parallel_hchain_compile_profile(old_profile, new_profile,
                                 source=_parallel_compile_source(problem, spec))
                             if new_profile.get('parallel_hchain_readiness') is True:

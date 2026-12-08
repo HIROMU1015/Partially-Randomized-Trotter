@@ -110,7 +110,7 @@ def test_new_scoped_compile_uses_two_cpus_and_migrates_only_matching_profiles(sy
     executor._independent_local_host = lambda host: host == 'local'
     executor._configured_preparation_profile = lambda _: new
     saved = dict(execution_profiles={'local': previous}, eligible_host_ids=['local'])
-    assert executor._parallel_compile_readiness_update(request, saved)['eligible_host_ids'] == []
+    assert executor._preparation_runtime_readiness_update(request, saved)['eligible_host_ids'] == []
 
 
 def test_h8_parallel_compile_rechecks_only_unowned_previous_cpu_proof():
@@ -133,11 +133,38 @@ def test_h8_parallel_compile_rechecks_only_unowned_previous_cpu_proof():
     ex.store=SimpleNamespace(save_preparation_readiness=lambda x:saved.append(x),
         set_eligibility=set_eligibility,row=lambda job:dict(row,eligibility=updated[-1]))
     for wrong in (dict(row,attempt_id='owned'),dict(row,state='RUNNING'),dict(row,detail={'prelaunch_recovery':True})):
-        assert ex._restore_parallel_compile_readiness(wrong) is None
-    result=ex._restore_parallel_compile_readiness(row)
+        assert ex._restore_changed_preparation_readiness(wrong) is None
+    result=ex._restore_changed_preparation_readiness(row)
     assert result['state']=='QUEUED' and not result['eligibility']['eligible_host_ids']
     assert result['contract']==row['contract'] and result['request']==request
     assert saved[-1]['job']['decision']==updated[-1]
+
+
+def test_legacy_spectral_signal_uses_common_adapter_only_for_new_ownership():
+    _, _, old = h8_profiles()
+    historical = old['preparation_profiles'][0]['profile']
+    historical.update(task_cpu_count=2, preparation_adapter_root='/old',
+                      preparation_adapter_manifest={'commit':'a'*40, 'files':{}})
+    new = deepcopy(old)
+    new['common_signal_adapter'] = P.common_signal_adapter(Path(__file__).resolve().parents[1], 'b'*40)
+    request = dict(preparation=dict(provider='HCHAIN_SCOPED',stage='signal',
+        source={'commit':P._H8_PARALLEL_PRICE_SOURCE},
+        command=['--spectral-signals','--targets','["a"]']))
+    previous = preparation_profile_core(select_preparation_profile(old, {'request':request}))
+    selected = select_preparation_profile(new, {'request':request})
+    assert selected['preparation_adapter_manifest']['commit'] == 'b'*40
+    assert 'src/trottertracks/rpe_hchain_signal_primitives.py' in selected['preparation_adapter_manifest']['files']
+    assert selected['root'] == historical['root'] and selected['task_cpu_count'] == 2
+    assignment = dict(request=request, attempt_id='owned', host_execution_profile=previous,
+                      host_execution_profile_sha256=digest(previous))
+    assert preparation_profile_core(select_preparation_profile(new, assignment)) == previous
+    pinned = dict(preparation=dict(request['preparation'], required_adapter_commit='a'*40))
+    assert select_preparation_profile(new, {'request':pinned})['preparation_adapter_root'] == '/old'
+    executor = object.__new__(O.DistributedExecutor)
+    executor._independent_local_host = lambda host: host == 'local'
+    executor._configured_preparation_profile = lambda _: new
+    saved = dict(execution_profiles={'local': previous}, eligible_host_ids=['local'])
+    assert executor._preparation_runtime_readiness_update(request, saved)['eligible_host_ids'] == []
 
 
 def test_q3_headroom_for_existing_pending_proof_has_bounded_grace():
@@ -375,7 +402,7 @@ def test_h8_unreserved_stale_serial_readiness_is_invalidated_before_reservation(
     ex.preparation_pending={'unreserved':deepcopy(record),'owned':deepcopy(record)}
     saved=[]
     ex.store=SimpleNamespace(save_preparation_readiness=lambda updates:saved.append(deepcopy(updates)))
-    ex._restore_unreserved_parallel_compile_readiness({'owned':('PREPARATION:compile','RUNNING')})
+    ex._restore_unreserved_preparation_readiness({'owned':('PREPARATION:compile','RUNNING')})
     assert list(saved[0])==['unreserved']
     assert ex.preparation_pending['owned']==record
     updated=ex.preparation_pending['unreserved']

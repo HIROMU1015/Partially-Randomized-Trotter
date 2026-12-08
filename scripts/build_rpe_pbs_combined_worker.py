@@ -14,6 +14,7 @@ Q3_TRANSPORT = 'trottertracks/_collection_q3_worker.py'
 PREPARATION = 'trottertracks/_pipeline_pbs_preparation_batch.py'
 COMMON_MODULES = {
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
+    'trottertracks/rpe_hchain_mapper.py': 'rpe_hchain_mapper.py',
     'trottertracks/rpe_pbs_attempt_control.py': 'rpe_pbs_attempt_control.py',
     'trottertracks/rpe_process_tags.py': 'rpe_process_tags.py',
     'trottertracks/_pbs_storage_report.py': 'rpe_worker_storage.py',

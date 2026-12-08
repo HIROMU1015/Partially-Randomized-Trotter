@@ -1455,6 +1455,8 @@ class ConcurrentExecutor(O.Executor):
                     if between_cycles:
                         continue
                     raise
+            if replay is None and (request.get('origin') or {}).get('defer_until_selected') is True:
+                continue  # The ordinary answer path adopts it when selected.
             cid = request['configuration_id']
             key = cid, O.interleave(request['N_X'], request['N_Y'])
             proposal = boundary_proposals[job] if between_cycles else proposal_for(key)
@@ -2173,7 +2175,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.state.approved,self.contract,Q.digest(self.source_manifest),
                         held_methods=self.pbs_held_methods | (set(self.state.budgets)-self.routes.keys()))
                     if restored:self.log(event='HOST_ELIGIBILITY_RESERVATIONS_RESTORED',count=len(restored))
-            self._restore_unreserved_parallel_compile_readiness()
+            self._restore_unreserved_preparation_readiness()
             active_rows,accepted_rows=self.store.resume_rows()
             with self.state.cv:
                 for row in active_rows:
@@ -4839,32 +4841,44 @@ class DistributedExecutor(ConcurrentExecutor):
                     return saved
         return self._eligibility_for(request,job,blocking=False,previous=saved,queued=True)
 
-    def _parallel_compile_readiness_update(self,request,saved):
-        """Refresh a scoped compile proof when only its CPU reservation changed."""
-        from .rpe_preparation_worker import select_preparation_profile,preparation_profile_core
-        preparation=request.get('preparation') or {}
+    def _preparation_runtime_readiness_update(self,request,saved):
+        """Refresh proofs whose unassigned execution profile can be upgraded."""
+        from .rpe_preparation_worker import select_preparation_profile, preparation_profile_core
+        preparation = request.get('preparation') or {}
+        stage = preparation.get('stage')
         if (not self._independent_local_host('local')
-                or preparation.get('provider')!='HCHAIN_SCOPED' or preparation.get('stage')!='compile'):
+                or preparation.get('provider') != 'HCHAIN_SCOPED' or stage not in ('compile', 'signal')):
             return None
-        previous=(saved.get('execution_profiles') or {}).get('local')
-        if not previous or previous.get('task_cpu_count')!=1:return None
+        previous = (saved.get('execution_profiles') or {}).get('local')
+        if not previous or (stage == 'compile' and previous.get('task_cpu_count') != 1):
+            return None
         try:
-            selected=preparation_profile_core(select_preparation_profile(
-                self._configured_preparation_profile('local'),{'request':request}))
-        except (OSError,ValueError,KeyError,TypeError):
+            configured = self._configured_preparation_profile('local')
+            signal = configured.get('common_signal_adapter')
+            if stage == 'signal' and not signal:
+                return None
+            selected = preparation_profile_core(select_preparation_profile(configured, {'request': request}))
+        except (OSError, ValueError, KeyError, TypeError):
             return None
-        if selected.get('task_cpu_count')!=2 or dict(previous,task_cpu_count=2)!=selected:
-            return None
+        if stage == 'compile':
+            if selected.get('task_cpu_count') != 2 or dict(previous, task_cpu_count=2) != selected:
+                return None
+        else:
+            replacement = dict(previous, **signal)
+            if 'task_cpu_count' in selected:
+                replacement['task_cpu_count'] = selected['task_cpu_count']
+            if selected == previous or replacement != selected:
+                return None
         return dict(saved,eligible_host_ids=[],host_fingerprints={},execution_profiles={},
                     reasons=['NO_REQUEST_SPECIFIC_HOST_EVIDENCE'])
 
-    def _restore_unreserved_parallel_compile_readiness(self,saved_jobs=None):
+    def _restore_unreserved_preparation_readiness(self,saved_jobs=None):
         # A previous controller can persist a PASS before reserving the row.
-        # Do not let that old serial proof claim new work after the handoff.
+        # Refresh the proof before the old profile can claim new work.
         if not self._independent_local_host('local'):return
         candidates={}
         for job,record in self.preparation_pending.items():
-            decision=self._parallel_compile_readiness_update(record['request'],record.get('decision') or {})
+            decision=self._preparation_runtime_readiness_update(record['request'],record.get('decision') or {})
             if decision is not None:
                 candidates[job]=dict(record,decision=decision,reports={},failures={},failure_epochs={},
                                      probe_started_epoch=time.time())
@@ -4877,13 +4891,13 @@ class DistributedExecutor(ConcurrentExecutor):
             self.store.save_preparation_readiness(updates)
             self.preparation_pending.update(updates)
 
-    def _restore_parallel_compile_readiness(self,row):
+    def _restore_changed_preparation_readiness(self,row):
         """Refresh only an unassigned durable reservation, not its owner."""
         if (row.get('state')!='QUEUED' or row.get('attempt_id') is not None
                 or row['detail'].get('prelaunch_recovery')):
             return None
         request=row['request']
-        decision=self._parallel_compile_readiness_update(request,row.get('eligibility') or {})
+        decision=self._preparation_runtime_readiness_update(request,row.get('eligibility') or {})
         if decision is None:return None
         job=row['job_id']
         pending=self.preparation_pending.get(job)
@@ -4902,7 +4916,7 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _restore_queued_row(self,row,policy):
         from .rpe_q3_store import resume_readiness_pending
-        if (restored:=self._restore_parallel_compile_readiness(row)) is not None:
+        if (restored:=self._restore_changed_preparation_readiness(row)) is not None:
             return restored
         decision=self._restore_queued_eligibility(row,policy)
         recheck=(self._independent_local_host('local') and row.get('attempt_id') is None

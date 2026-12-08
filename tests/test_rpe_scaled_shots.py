@@ -1907,6 +1907,60 @@ def test_higher_ready_point_waits_only_for_a_matching_candidate(related):
     assert next(row for row in result['by_configuration'] if row['configuration_id'] == 'missing')['needs'] == ['SIGNAL']
 
 
+def test_ready_standby_can_run_during_earlier_input_wait_without_adoption():
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False)
+    base = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)])
+    active = dict(base, configuration_id='active', name='active', ready=True, terminal_shot_minimum=12)
+    missing = dict(base, configuration_id='missing', name='missing', ready=False, needs=['SIGNAL'])
+    pending = {'missing'}
+    events = []
+
+    def standby(choice, proposals):
+        if choice is None and proposals and pending:
+            assert all(row['origin']['defer_until_selected'] is True for row in proposals)
+            events.append(('offer', proposals[0]['configuration_id']))
+
+    def await_ready():
+        if not pending:
+            return False
+        events.append(('prepared', 'missing'))
+        pending.clear()
+        return True
+
+    def answer(row):
+        assert 'defer_until_selected' not in row['origin']
+        events.append(('adopt', row['configuration_id']))
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    S.run(method, [active, missing], {}, SimpleNamespace(answer=answer),
+          dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True,
+               q3_execute_during_input_wait=True), TAU, None, await_ready=await_ready,
+          input_registrations_pending=lambda: bool(pending), input_registration_scope=lambda: frozenset(pending),
+          submit_standby=standby)
+    assert events == [('offer', 'active'), ('prepared', 'missing'), ('adopt', 'active')]
+
+
+def test_prior_history_requires_adoption_for_a_deferred_result(tmp_path):
+    import sqlite3
+
+    from trottertracks.rpe_accepted_history import can_import_q3_history
+    from trottertracks.rpe_q3_store import digest
+
+    job = tmp_path/'jobs'/'FULL_PF'/'job-id'
+    ledger = tmp_path/'distributed'/'QUEUE.sqlite3'
+    ledger.parent.mkdir()
+    request = dict(origin={'defer_until_selected':True})
+    with sqlite3.connect(ledger) as db:
+        db.execute('CREATE TABLE jobs(job_id, state, request_sha256, adopted_epoch)')
+        db.execute('INSERT INTO jobs VALUES (?, ?, ?, NULL)', (job.name, 'ACCEPTED', digest(request)))
+    assert not can_import_q3_history(job, request)
+    with sqlite3.connect(ledger) as db:
+        db.execute('UPDATE jobs SET adopted_epoch = 200')
+    assert can_import_q3_history(job, request)
+    assert not can_import_q3_history(job, dict(request, configuration_id='different'))
+
+
 def test_published_history_for_another_candidate_does_not_hold_the_ready_q3(tmp_path, monkeypatch):
     from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
     from trottertracks.rpe_preparation_round import ReadySnapshotSource
