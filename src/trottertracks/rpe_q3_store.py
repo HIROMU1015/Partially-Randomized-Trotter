@@ -1430,7 +1430,7 @@ class JobStore:
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *,
               assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None,
-              connection=None, offer_deadline=None):
+              connection=None, offer_deadline=None, before_commit=None):
         if not isinstance(host_id, str) or not host_id:
             raise ValueError('Nonempty host_id required')
         if type(slots) is not int or slots < 0:
@@ -1513,6 +1513,9 @@ class JobStore:
                     break
             if current_owners is not None:
                 revision = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+            if selected and before_commit is not None and not before_commit(selected):
+                db.rollback()
+                return []
         if current_owners is not None:
             self._remember_owned_rows(revision, (*current_owners, *new_owners), claimed=selected)
         return selected

@@ -851,7 +851,8 @@ class ControllerFailures(unittest.TestCase):
             with ex.state.cv:
                 response = pool.submit(ex.rpc, '/v1/poll', offer).result(timeout=2)
                 self.assertEqual(response['dispatch_deferred'], 'QUEUE_LOCK_BUSY')
-                self.assertEqual(response['deferred_phase'], 'record_offer')
+                self.assertIn(response['deferred_phase'], ('queue_snapshot', 'claim'))
+                self.assertEqual(ex.hosts['local']['resource_report'], offer['resource_report'])
                 self.assertEqual(response['assignments'], [])
                 self.assertIsNone(ex.store.row(task.job.name)['attempt_id'])
         response = ex.rpc('/v1/poll', offer)
@@ -859,6 +860,115 @@ class ControllerFailures(unittest.TestCase):
         assignment, = response['assignments']
         self.assertEqual(assignment['job_id'], task.job.name)
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'], assignment['attempt_id'])
+
+    def test_native_claim_does_not_hold_queue_during_sqlite_write(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'slow-native-write')
+        writing, release = threading.Event(), threading.Event()
+        transaction = ex.store._transaction
+
+        @contextmanager
+        def slow_commit(db, **kwargs):
+            with transaction(db, **kwargs):
+                yield db
+                if kwargs.get('write') and kwargs.get('claim_timings') is not None:
+                    writing.set()
+                    assert release.wait(5)
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={})
+        with (patch.object(ex.store, '_transaction', side_effect=slow_commit),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            pending = pool.submit(ex.rpc, '/v1/poll', offer)
+            try:
+                assert writing.wait(3)
+                assert ex.state.cv.acquire(timeout=1)
+                ex.state.cv.release()
+                assert task.status == 'QUEUED'
+            finally:
+                release.set()
+            assignment, = pending.result(timeout=3)['assignments']
+        assert ex.store.row(task.job.name)['attempt_id'] == assignment['attempt_id']
+
+    def test_native_claim_discards_an_offer_replaced_during_sqlite_wait(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'replaced-resource-offer')
+        writing, release = threading.Event(), threading.Event()
+        transaction = ex.store._transaction
+
+        @contextmanager
+        def slow_begin(db, **kwargs):
+            if kwargs.get('write') and kwargs.get('claim_timings') is not None:
+                writing.set()
+                assert release.wait(5)
+            with transaction(db, **kwargs):
+                yield db
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={})
+        with (patch.object(ex.store, '_transaction', side_effect=slow_begin),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            try:
+                pending = pool.submit(ex.rpc, '/v1/poll', offer)
+                assert writing.wait(3)
+                observed = ex.rpc('/v1/poll', dict(offer, slots=0, observe_only=True))
+                assert observed['assignments'] == []
+            finally:
+                release.set()
+            reply = pending.result(timeout=3)
+        assert reply['dispatch_deferred'] == 'OFFER_REPLACED'
+        assert ex.store.row(task.job.name)['attempt_id'] is None
+        assert not [row for row in ex.store.events() if row['event'] == 'ASSIGN']
+        assert len(ex.rpc('/v1/poll', offer)['assignments']) == 1
+
+    def test_native_claim_rolls_back_when_stop_arrives_before_commit(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'stop-during-native-write')
+        connection = ex.store.claim_connection
+
+        @contextmanager
+        def stopped_connection(timings):
+            with connection(timings) as db:
+                (self.run/'STOP_REQUESTED.json').write_text(json.dumps({'reason': 'USER_REQUESTED_STOP'}))
+                yield db
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={})
+        with patch.object(ex.store, 'claim_connection', side_effect=stopped_connection):
+            reply = ex.rpc('/v1/poll', offer)
+        assert reply['host_admission']['accepting'] is False
+        assert reply['assignments'] == []
+        assert ex.store.row(task.job.name)['state'] == 'CANCELLED'
+        assert not [row for row in ex.store.events() if row['event'] == 'ASSIGN']
+
+    def test_native_snapshot_can_read_in_background_and_reuse_its_result(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        task = self.enqueue(ex, 'background-snapshot')
+        started, release = threading.Event(), threading.Event()
+        snapshot = ex._ready_queue_snapshot
+
+        def read(**kwargs):
+            started.set()
+            assert release.wait(5)
+            return snapshot(**kwargs)
+
+        with patch.object(ex, '_ready_queue_snapshot', side_effect=read) as pending:
+            try:
+                first = ex._native_offer_snapshot((), time.monotonic()+3, background=True)
+                assert started.wait(2)
+                assert first == (None, 'QUEUE_SNAPSHOT_PENDING', None, None)
+                second = ex._native_offer_snapshot((), time.monotonic()+3, background=True)
+                assert second == first
+            finally:
+                release.set()
+            ex.native_dispatch_snapshot.result(timeout=3)
+            result, _, reused, _ = ex._native_offer_snapshot((), time.monotonic()+3, background=True)
+            assert reused
+            assert [item.job.name for item in result[0]] == [task.job.name]
+            assert pending.call_count == 1
 
     def test_native_offer_returns_before_a_stalled_snapshot_and_keeps_the_job(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
@@ -1513,6 +1623,24 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(resumed.for_method('PR_PAULI').answer(self.proposal('first'))['status'], O.PASS)
         self.assertTrue(resumed.rpc('/v1/complete', self.completion(replay))['duplicate'])
         self.assertEqual(sum(e['event'] == 'ADOPT' for e in resumed.store.events()), 2)
+
+    def test_native_replay_reads_the_ledger_only_for_unreceived_owners(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'native-missing-receipt')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={})
+        first, = ex.rpc('/v1/poll', offer)['assignments']
+        owners = ex.store.owned_rows()
+        with patch.object(ex.store, '_connection',
+                          side_effect=AssertionError('already received owner must not be read')):
+            receipt = [[first[key] for key in ('job_id', 'attempt_id', 'request_sha256')]]
+            assert ex._replay_assignments('local', {}, receipt, 1, owners) == []
+            assert ex._replay_assignments('local', {}, [], 0, owners) == []
+        replay, = ex._replay_assignments('local', {}, [], 1, owners)
+        assert replay['attempt_id'] == first['attempt_id']
+        assert replay['job_id'] == task.job.name
+        assert sum(row['event'] == 'ASSIGN' for row in ex.store.events()) == 1
 
     def test_native_durable_owner_does_not_consume_next_delivery_window(self):
         executor=self.executor(capacity=2)

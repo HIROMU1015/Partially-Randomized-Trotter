@@ -542,7 +542,10 @@ class EligibilityQueue(unittest.TestCase):
                         source_sha=ex.optimizer_source, resource_report=report,
                         native_readiness_checked_at={}, native_prefetch_active=True,
                         native_preparation_prefetch_active=True)
-            self.assertEqual(ex.rpc('/v1/poll', poll)['assignments'], [])
+            first = ex.rpc('/v1/poll', poll)
+            self.assertEqual(first['assignments'], [])
+            if first.get('dispatch_deferred') == 'QUEUE_SNAPSHOT_PENDING':
+                ex.native_dispatch_snapshot.result(timeout=3)
             assignment, = ex.rpc('/v1/poll', dict(poll, host_fingerprints={job: facts[job]['local']},
                                                 native_readiness_checked_at={job: time.monotonic()}))['assignments']
         self.assertEqual(assignment['job_id'], job)
