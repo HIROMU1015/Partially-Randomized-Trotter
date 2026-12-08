@@ -585,6 +585,16 @@ def test_measured_compile_fills_live_cpu_slack_under_a_node_wide_growth_guard(mo
     assert budget.fit(cold, 2, False) is None
     assert budget.fit(light, 2, False) == 2
 
+    cpu_sample = dict(completed, measured_compile_cpu_samples=5, measured_compile_cpu_total=5*1.311)
+    cpu_offer = offer(sample=cpu_sample)
+    cpu_budget = Pilot.LiveSelectionBudget.from_offer(cpu_offer['pbs_live_headroom'])
+    assert cpu_budget.fit(light, 2, False) == pytest.approx(1.25*1.311)
+    assert cpu_budget.fit(cold, 2, False) == 2
+    assert cpu_offer['slots'] == 37
+    assert offer(sample=dict(cpu_sample, measured_compile_cpu_samples=4))['slots'] == report['slots']
+    assert offer(sample=dict(cpu_sample, measured_compile_cpu_total=float('inf')))['slots'] == report['slots']
+    assert offer(sample=cpu_sample, free=66)['slots'] == 0
+
     mixed = offer(phased=True)
     mixed_budget = Pilot.LiveSelectionBudget.from_offer(mixed['pbs_live_headroom'])
     assert mixed['slots'] == 31 and mixed_budget.compile_launches == 30

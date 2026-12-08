@@ -363,11 +363,12 @@ def short_signal_samples(jobs, demand):
     return measured
 
 
-def measured_light_compile_bounds(jobs, demand, declared, *, pending_classes=()):
+def measured_light_compile_resources(jobs, demand, declared, *, pending_classes=()):
     wanted = {row['class'] for row in demand if is_hchain_compile_class(row['class'])}
     wanted.update(pending_classes)
     wanted.update(job.get('resource_class') for job in jobs if job['state'] in Resources.OCCUPIED)
     measured = {}
+    cpu = {}
     for job in jobs:
         kind = job.get('resource_class')
         if (kind not in wanted or not is_hchain_compile_class(kind) or job['state'] != 'TRANSFERRED'
@@ -381,7 +382,14 @@ def measured_light_compile_bounds(jobs, demand, declared, *, pending_classes=())
         explicit = (declared.get(kind) or {}).get('explicit_memory_bytes', 0)
         if 0 < rss and 3 * charge <= 2 * PBS_MEMORY_FLOOR and explicit <= PBS_MEMORY_FLOOR:
             measured[kind] = math.ceil(max(measured.get(kind, 0), 1.5 * charge, explicit))
-    return measured
+            cpu_samples = job.get('measured_compile_cpu_samples', 0)
+            cpu_total = job.get('measured_compile_cpu_total', 0)
+            if (cpu_samples >= 5 and type(cpu_total) in (int, float)
+                    and math.isfinite(cpu_total) and cpu_total > 0):
+                # Use completed averages for this exact local class, with
+                # the same margin as measured Q3 CPU demand.
+                cpu[kind] = max(cpu.get(kind, 1.), 1.25 * (cpu_total / cpu_samples))
+    return measured, cpu
 
 
 def measured_compile_room(free, guard, launch_guard, starting, preflight, general_slots, bounds, classes):
@@ -414,6 +422,16 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     guard = max(needed_headroom(points), task_guard)
     cpus = resources.get('allowed_cpu_count') or 0
     measured_cpu = resources.get('observed_live_cpu_cores')
+    demand = report['feedback'].get('live_headroom_ready', ())
+    pending_slots = pending_poll['slots'] if pending_poll else 0
+    pending_budget = (LiveSelectionBudget.from_offer(pending_poll['resource_report'].get('pbs_live_headroom'))
+                      if pending_slots else None)
+    compile_bounds, compile_cpu = {}, {}
+    if measured_cpu is not None and (profile.get('slot_policy') or {}).get('dynamic_cold_compile_backfill', True):
+        compile_bounds, compile_cpu = measured_light_compile_resources(
+            jobs, demand, report['feedback'].get('declared_task_class_resources') or {},
+            pending_classes=pending_budget.compile_classes if pending_budget else ())
+    compile_classes = {row['class'] for row in demand if row['class'] in compile_bounds}
     preflight = [job for job in occupied if job.get(PHASED_Q3) in ('checking', 'ready')]
     starting = [job for job in occupied
                 if (job.get(PHASED_Q3) not in ('checking', 'ready')
@@ -423,7 +441,10 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         job for job in occupied if job.get(PHASED_Q3) not in ('checking', 'ready'))
     used_cpu = measured_cpu or 0
     for job in account:
-        expected = Resources._class_cpu_charge(peaks.get(job.get('resource_class')) or job, cpus)
+        kind = job.get('resource_class')
+        expected = compile_cpu.get(kind)
+        if expected is None:
+            expected = Resources._class_cpu_charge(peaks.get(kind) or job, cpus)
         # Charge only the part of a starting task's CPU demand that the
         # current node observation has not already seen.
         observed = (job.get('observed_cpu_cores') or 0) if measured_cpu is not None else 0
@@ -431,7 +452,6 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     if measured_cpu is None:
         used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
-    demand = report['feedback'].get('live_headroom_ready', ())
     memory_window = 0
     if free is not None and free > guard:
         # Reserve the full pressure margin up front. Use the less reactive
@@ -467,15 +487,6 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     preflight_budget = max(0, report.get('readiness_headroom_limit', cpus)-len(preflight))
     reserved_launches = reserved_cpu = 0
     available_before_poll = remaining_cpu
-    pending_slots = pending_poll['slots'] if pending_poll else 0
-    pending_budget = (LiveSelectionBudget.from_offer(pending_poll['resource_report'].get('pbs_live_headroom'))
-                      if pending_slots else None)
-    compile_bounds = {}
-    if measured_cpu is not None and (profile.get('slot_policy') or {}).get('dynamic_cold_compile_backfill', True):
-        compile_bounds = measured_light_compile_bounds(
-            jobs, demand, report['feedback'].get('declared_task_class_resources') or {},
-            pending_classes=pending_budget.compile_classes if pending_budget else ())
-    compile_classes = {row['class'] for row in demand if row['class'] in compile_bounds}
     pacing_reservations = 0
     if pending_slots:
         # The controller may still claim up to the launch/CPU budget it saw.
@@ -599,6 +610,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     if reason == 'LIVE_HEADROOM_READY':
         measured_cpu_by_class = {kind: Resources._class_cpu_charge(sample, cpus)
                                  for kind, sample in peaks.items() if sample}
+        measured_cpu_by_class.update(compile_cpu)
         selection = LiveSelectionBudget(remaining_cpu, budget + signal_budget + compile_budget, preflight_budget,
                                         admission_budget, measured_cpu_by_class, signal_budget, tuple(short_signals),
                                         compile_budget, tuple(sorted(compile_classes)))

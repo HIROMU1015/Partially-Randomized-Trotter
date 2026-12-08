@@ -643,6 +643,52 @@ class WorkerTests(unittest.TestCase):
         assert 'native_preparation_prefetch_active' not in offer
         assert worker._poll_readiness(report, True)['readiness_errors'] == {'failed': 'fixture: check failed'}
 
+    def test_split_prefetch_applies_ready_reply_and_saves_the_other_when_full(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_split_prefetch = True
+        worker._native_prefetch_active = worker._native_preparation_prefetch_active = True
+        worker._native_prefetch_checks = 0
+        worker.source_sha, worker.stop = 'fixed', threading.Event()
+        worker._native_probes, worker._native_proofs = {}, {}
+        worker.eligibility_challenges = []
+        offers, checks = {}, []
+
+        def request(fn, endpoint, payload):
+            assert endpoint == '/v1/prefetch'
+            future = Future()
+            offers[payload['prefetch_scope']] = future
+            return future
+
+        def check(fn, item, report, cache):
+            checks.append(item['job_id'])
+            return Future()
+
+        worker._native_prefetch = SimpleNamespace(submit=request)
+        worker._native_readiness = SimpleNamespace(submit=check)
+        report, payload = dict(slots=0, readiness_headroom_limit=1), dict(host_fingerprints={})
+        worker._prefetch_before_poll(report, payload)
+        assert set(offers) == {'q3', 'preparation'}
+        q3 = dict(job_id='q', request_sha256='q-fixed', request={'route': {'kind':'hchain_scoped_q3'}})
+        prep = dict(job_id='p', request_sha256='p-fixed', request={'route': {'kind':'preparation'}})
+        offers['preparation'].set_result(dict(eligibility_challenges=[prep], separate_preparation=True))
+        worker._prefetch_before_poll(report, payload)
+        assert checks == ['p'] and not offers['q3'].done()
+        offers['q3'].set_result(dict(eligibility_challenges=[q3]))
+        worker._prefetch_before_poll(report, payload)
+        assert worker._native_prefetch_request is offers['q3']
+        worker._native_probes.clear()
+        worker._prefetch_before_poll(report, payload)
+        assert checks == ['p', 'q']
+        worker._native_prefetch_request = Future()
+        worker._native_prefetch_request.set_result(dict(stop=True))
+        worker._prefetch_before_poll(report, payload)
+        assert worker.stop.is_set()
+        assert worker._native_prefetch_request is None
+
     def test_native_q3_refill_tracks_turnover_and_only_counts_usable_proofs(self):
         from collections import deque
 
@@ -2642,6 +2688,20 @@ def test_independent_mailbox_move_keeps_owner_index_but_discards_foreign_aggrega
         second._cache_terminal_summary(second.work/'local-done'/'second',
             dict(job,measurement_host='node-b'),None,None)
         assert second._terminal_class_resources['fixture']['terminal_samples']==2
+        compile_class = 'preparation:compile:HCHAIN_SCOPED:source:2:::family:shape:2:8:9:2:7'
+        compile_job = dict(job, resource_class=compile_class, max_wall_seconds=12)
+        for attempt, sample in (
+            ('missing', dict(compile_job, measurement_host='node-b')),
+            ('foreign', dict(compile_job, average_cpu_cores=1.9)),
+            ('measured', dict(compile_job, measurement_host='node-b', average_cpu_cores=1.31)),
+            ('measured-again', dict(compile_job, measurement_host='node-b', average_cpu_cores=1.5)),
+        ):
+            second._cache_terminal_summary(second.work/'compile'/attempt, sample, None, None)
+        summary = second._terminal_class_resources[compile_class]
+        assert summary['measured_compile_samples'] == 3
+        assert summary['measured_compile_cpu_samples'] == 2
+        assert summary['measured_compile_cpu_total'] == 2.81
+        assert summary['average_cpu_cores'] == 1.5
         # A completed observation measured here names this node's type.
         monkeypatch.setattr(W.Resources,'current_node_type',lambda:{'cpu_model':'fixture'})
         observation={}

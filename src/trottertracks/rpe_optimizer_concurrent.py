@@ -6,7 +6,7 @@ launch; running scientific workers are never cancelled to discard lookahead.
 """
 from collections import Counter, defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from fractions import Fraction
 from io import BytesIO
 from copy import copy, deepcopy
@@ -1914,7 +1914,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.launch_marker_lock = threading.Lock()
         self.worker_state_batch_lock = threading.Lock()
         self.worker_state_write_lock = threading.Lock()
-        self.prefetch_lock = threading.Lock()
+        self.prefetch_locks = {kind: threading.Lock() for kind in ('q3', 'preparation')}
         self.prefetch_tasks = ()
         self.prefetch_q3_challenges = {}
         self.native_readiness_lock = threading.Lock()
@@ -2257,6 +2257,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 profile = dict(profile)
                 profile.setdefault('root', str(self.computation_root))
                 profile.setdefault('work_dir', str(run/'distributed'/'server2-worker'))
+                if (self._independent_local_host(profile.get('host_id'))
+                        and profile.get('prefetch_before_poll') is True
+                        and profile.get('parallel_hchain_readiness') is True):
+                    profile['split_readiness_prefetch'] = True
                 # Only controller-launched local workers use the central CAS.
                 profile['central_artifact_cache_directory'] = str(self.artifact_cache.root)
                 if distributed.get('local_result_manifest') is True:
@@ -5672,7 +5676,7 @@ class DistributedExecutor(ConcurrentExecutor):
             host_reasons=reasons,probe_host_ids=sorted(targets))
 
     def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None,
-                                        refresh_due=None, advisory=False):
+                                        refresh_due=None, advisory=False, max_challenges=None):
         if host not in self._preparation_probe_targets():return []
         pending = self.preparation_pending.copy()
         ids = list(pending)
@@ -5688,6 +5692,10 @@ class DistributedExecutor(ConcurrentExecutor):
             from .rpe_q3_resources import preparation_readiness_limit
             offer = self.hosts.get(host, {}).get('resource_report') or {}
             target = preparation_readiness_limit(profile, offer)
+        if max_challenges is not None:
+            target = min(target, max_challenges)
+        if target < 1:
+            return []
         challenges, changed, examined = [], set(), 0
         feedback = getattr(getattr(self, 'state', None), 'queue_feedback', {}).get(host, {})
         preferred = [job for job in feedback.get('audit_prefetch_jobs', ()) if job in pending][:max(0, target-1)]
@@ -8170,14 +8178,25 @@ class DistributedExecutor(ConcurrentExecutor):
             if path == '/v1/artifacts/put': return dict(ok=True, **self.artifact_cache.put(value.get('blobs', {})))
             raise ValueError('Unknown artifact RPC endpoint')
         if path == '/v1/prefetch':
-            # A timed-out advisory caller may retry while SQLite is still
-            # serving the previous request. Keep only one such reader.
-            if not self.prefetch_lock.acquire(blocking=False):
-                return dict(eligibility_challenges=[], prefetch_deferred=True)
-            try:
-                return self._prefetch_candidates(host, value)
-            finally:
-                self.prefetch_lock.release()
+            scope = value.get('prefetch_scope')
+            if scope not in (None, 'q3', 'preparation'):
+                raise ValueError('Unknown readiness prefetch scope')
+            # Repeated requests of one kind share a reader. A legacy
+            # combined request uses both locks and stays compatible.
+            kinds = (scope,) if scope is not None else self.prefetch_locks
+            started = time.monotonic()
+            with ExitStack() as locks:
+                for kind in kinds:
+                    lock = self.prefetch_locks[kind]
+                    if not lock.acquire(blocking=False):
+                        return dict(eligibility_challenges=[], prefetch_deferred=True)
+                    locks.callback(lock.release)
+                response = self._prefetch_candidates(host, value)
+            seconds = time.monotonic()-started
+            if scope is not None and seconds >= 2:
+                self.log(event='PREFETCH_PHASE_TIMING', scope=scope, host_id=host, seconds=seconds,
+                         challenges=len(response['eligibility_challenges']))
+            return response
         if path == '/v1/readiness':
             if not self._native_readiness_enabled(host) or value.get('source_sha') != self.optimizer_source:
                 raise ValueError('Readiness publication requires the independent worker and fixed SOURCE')
@@ -8293,6 +8312,7 @@ class DistributedExecutor(ConcurrentExecutor):
         q3_limit = value.get('q3_limit', limit)
         fingerprints = value.get('host_fingerprints') or {}
         inflight = value.get('readiness_inflight') or {}
+        scope = value.get('prefetch_scope')
         separate_preparation = (value.get('separate_preparation') is True
                                 and profile.get('parallel_hchain_readiness') is True)
         refresh_due = value.get('audit_readiness_refresh') or {}
@@ -8313,22 +8333,26 @@ class DistributedExecutor(ConcurrentExecutor):
         challenges = []
         if (limit and value.get('accepting_new_jobs') is True and admission['accepting']
                 and admission['max_slots'] != 0 and not getattr(self, 'hchain_priority_pending', False)):
-            limit = min(limit, profile.get('slots', limit))
-            # Read a recent view if another poll is committing. The metadata
-            # selector still verifies queued state and request identity.
-            if self.state.cv.acquire(blocking=False):
-                try:
-                    self.prefetch_tasks = tasks_with_status(self.state, 'QUEUED')
-                finally:
-                    self.state.cv.release()
-            if q3_limit:
-                challenges = self._independent_q3_challenge(host, fingerprints, limit=min(q3_limit, limit),
-                                                            inflight=inflight, tasks=self.prefetch_tasks)
-            self.prefetch_q3_challenges[host] = (time.monotonic(), challenges)
-            preparation = self._pending_preparation_challenges(host, limit, fingerprints=fingerprints,
-                                                               inflight=inflight, advisory=not separate_preparation,
-                                                               **({'refresh_due': refresh_due} if refresh_due else {}))
-            challenges = challenges + preparation
+            ordinary_limit = min(limit, profile.get('slots', limit))
+            if scope != 'preparation':
+                # Read a recent view if another poll is committing. The
+                # selector still verifies queued state and request identity.
+                if self.state.cv.acquire(blocking=False):
+                    try:
+                        self.prefetch_tasks = tasks_with_status(self.state, 'QUEUED')
+                    finally:
+                        self.state.cv.release()
+                if q3_limit:
+                    challenges = self._independent_q3_challenge(host, fingerprints, limit=min(q3_limit, ordinary_limit),
+                                                                inflight=inflight, tasks=self.prefetch_tasks)
+                self.prefetch_q3_challenges[host] = (time.monotonic(), challenges)
+            if scope != 'q3':
+                preparation_limit = limit if scope == 'preparation' else ordinary_limit
+                preparation = self._pending_preparation_challenges(host, preparation_limit, fingerprints=fingerprints,
+                    inflight=inflight, advisory=not separate_preparation,
+                    **({'refresh_due': refresh_due} if refresh_due else {}),
+                    **({'max_challenges': limit} if scope == 'preparation' else {}))
+                challenges = challenges + preparation
         if stopping():
             return dict(stop=True, eligibility_challenges=[])
         return dict(stop=False, host_admission=admission, eligibility_challenges=challenges,
