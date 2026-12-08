@@ -2230,7 +2230,14 @@ def test_shared_headroom_default_is_limited_to_allocated_independent_width_searc
     monkeypatch.setattr(controller.sys, 'argv', [str(controller.ROOT), str(tmp_path), 'a'*40, entry])
     monkeypatch.setattr(controller.sys, 'path', list(sys.path))
     monkeypatch.setattr(rpe_controller_context, 'bind', lambda *_: None)
-    monkeypatch.setattr(controller.subprocess, 'check_output', lambda *a, **k: 'a'*40+'\n')
+    objects = tmp_path/'objects'
+    objects.mkdir()
+    monkeypatch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES', '')
+    git_outputs = {
+        ('git', 'rev-parse', 'HEAD'): 'a'*40+'\n',
+        ('git', 'rev-parse', '--git-path', 'objects'): str(objects)+'\n',
+    }
+    monkeypatch.setattr(controller.subprocess, 'check_output', lambda command, **_: git_outputs[tuple(command)])
     targets = []
     monkeypatch.setattr(controller.runpy, 'run_path', lambda path, **_: targets.append(Path(path).name))
     controller.main()
