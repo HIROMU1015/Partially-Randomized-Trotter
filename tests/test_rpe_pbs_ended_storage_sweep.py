@@ -42,6 +42,9 @@ def test_batches_wait_for_pause_and_live_admission(tmp_path, monkeypatch):
     gateway.write_text(json.dumps({'report': {'accepting_new_jobs': False}}))
     assert sweep.blocked([session], pause).startswith('NOT_ACCEPTING')
     gateway.write_text(json.dumps({'report': {'accepting_new_jobs': True}}))
+    (session/'STORAGE_SAMPLE_IN_PROGRESS.json').write_text(json.dumps({'started_epoch': time.time()-10}))
+    assert sweep.blocked([session], pause) is None
+    assert sweep.blocked([session], pause, patience=0).startswith('SLOW_STORAGE_SAMPLE')
     (session/'STORAGE_SAMPLE_IN_PROGRESS.json').write_text(json.dumps({'started_epoch': time.time()-1000}))
     assert sweep.blocked([session], pause).startswith('SLOW_STORAGE_SAMPLE')
     (session/'SESSION_END.json').write_text('{}')

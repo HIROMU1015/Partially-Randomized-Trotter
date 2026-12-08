@@ -3,7 +3,8 @@
 
 Use inside an allocated PBS compute job. Before every batch the sweep waits
 while the pause file exists or a gated live session is not accepting new
-jobs (or its storage sample has been running unusually long). It refuses a
+jobs or is measuring storage (by default for the whole sample; with
+--sample-patience only once it has run that long). It refuses a
 target namespace that any live session of any molecule still names in its
 SPEC, PROFILE, offline PLAN or part ROUND, and re-checks that periodically.
 
@@ -101,7 +102,7 @@ def lock_busy(lock):
     return False
 
 
-def blocked(sessions, pause, lock=None):
+def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE):
     if pause is not None and pause.exists():
         return 'PAUSED'
     for session in sessions:
@@ -111,20 +112,20 @@ def blocked(sessions, pause, lock=None):
         started = read(session/'STORAGE_SAMPLE_IN_PROGRESS.json').get('started_epoch')
         if report.get('accepting_new_jobs') is not True:
             return 'NOT_ACCEPTING:'+session.name
-        if type(started) in (int, float) and time.time()-started >= SAMPLE_PATIENCE:
+        if type(started) in (int, float) and time.time()-started >= patience:
             return 'SLOW_STORAGE_SAMPLE:'+session.name
     if lock is not None and lock_busy(lock):
         return 'MAINTENANCE_LOCK_BUSY'
     return None
 
 
-def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=None):
+def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=None, patience=SAMPLE_PATIENCE):
     state = dict(checked=time.monotonic())
 
     def before_batch():
         start = last = time.monotonic()
         noted = None
-        while (reason := blocked(sessions, pause, lock)) is not None:
+        while (reason := blocked(sessions, pause, lock, patience)) is not None:
             now = time.monotonic()
             if reason != noted or now-last >= 60:
                 emit('WAITING', reason=reason)
@@ -251,6 +252,8 @@ def main():
     parser.add_argument('--limit', type=int)
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--wait-timeout', type=int, default=3600)
+    parser.add_argument('--sample-patience', type=int, default=0,
+                        help='Seconds a live storage sample may run before batches yield (0: always yield)')
     parser.add_argument('--check-only', action='store_true', help='Only report the reader check')
     args = parser.parse_args()
     paths = (args.part, args.storage_lock, *args.gate_session, *([args.pause_file] if args.pause_file else []))
@@ -290,7 +293,7 @@ def main():
     if args.check_only:
         return 0
     before_batch = gate(args.gate_session, args.pause_file, molecules, namespace, timeout=args.wait_timeout,
-                        lock=args.storage_lock, schemas=schemas)
+                        lock=args.storage_lock, schemas=schemas, patience=args.sample_patience)
     if args.operation != 'q3-zstd':
         totals = file_pack_sweep(part, args.storage_lock, operation=args.operation, before_batch=before_batch,
                                  workers=args.workers, limit=args.limit, base=args.base, attempt=args.attempt)
