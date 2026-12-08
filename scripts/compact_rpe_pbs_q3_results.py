@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 
 from trottertracks.rpe_pbs_delivery_retention import require_ended
 from trottertracks.rpe_q3_coordinator import digest
-from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proof
+from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proofs
 from trottertracks.rpe_worker_storage import historical_storage_mutation
 
 
@@ -75,10 +75,16 @@ def archive_bytes(proofs):
     return sum(path.stat().st_blocks for path in paths)*512
 
 
+ZSTD_SCOPES = ('transfers', 'archives', 'all')
+
+
 def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
-        job_id=None, after_job_id=None, selected_jobs=None, before_batch=None):
+        job_id=None, after_job_id=None, selected_jobs=None, before_batch=None, zstd_scope='transfers'):
+    """With zstd, scope selects gzipped transfer proofs, older gzip archives or both."""
     if zstd and restore:
         raise ValueError('Select either Zstandard compaction or restoration')
+    if zstd_scope not in ZSTD_SCOPES:
+        raise ValueError('Unknown Zstandard scope')
     require_ended(part)
     queue, generation, rows = accepted(part)
 
@@ -99,22 +105,26 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                 raise ValueError('Published Q3 request differs from accepted owner')
             if scratch is not None:
                 from rpe_hchain_pbs_history import TransferValidationCache
-                from trottertracks.rpe_q3_retention import prepare_zstd_proof
+                from trottertracks.rpe_q3_retention import prepare_zstd_files, prepare_zstd_proof
 
                 before = TransferValidationCache._signature(stage, job)
                 if before is None:
                     raise ValueError('Cannot verify the ended Q3 transfer identity')
-                prepared = prepare_zstd_proof(stage, job, completion, scratch/jid)
+                prepared = kind = None
+                if zstd_scope != 'transfers':
+                    prepared, kind = prepare_zstd_files(stage, job, completion, scratch/(jid+'.files')), 'files'
+                if prepared is None and zstd_scope != 'archives':
+                    prepared, kind = prepare_zstd_proof(stage, job, completion, scratch/jid), 'transfer'
                 if prepared is None:
                     return {}
                 if TransferValidationCache._signature(stage, job) != before:
                     raise ValueError('Ended Q3 transfer changed during compression')
-                return dict(publication=(stage, job, before, prepared))
+                return dict(publication=(stage, job, before, prepared, kind))
             if restore:
                 from trottertracks.rpe_q3_coordinator import verified_staged_result
                 if not verified_staged_result(stage, job, completion, use_archive=True):
                     raise ValueError('Retained Q3 result does not match the accepted transfer')
-                return dict(restored_paths=sum(restore_proof(proof) for proof in archive.values()))
+                return dict(restored_paths=restore_proofs(archive))
             previous_bytes = archive_bytes(archive)
             reclaimed = archive_accepted_proof(stage, job, completion)
             if not reclaimed:
@@ -127,14 +137,19 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
 
     def publish(row):
         from rpe_hchain_pbs_history import TransferValidationCache
-        from trottertracks.rpe_q3_retention import publish_zstd_proof
+        from trottertracks.rpe_q3_retention import publish_zstd_files, publish_zstd_proof
 
-        stage, job, before, prepared = row['publication']
+        stage, job, before, prepared, kind = row['publication']
         try:
             if TransferValidationCache._signature(stage, job) != before:
                 raise ValueError('Ended Q3 transfer changed before archive publication')
             previous_bytes = archive_bytes(retained_proofs(stage, job))
-            reclaimed = publish_zstd_proof(prepared, job.parent.name)
+            if kind == 'files':
+                # The superseded gzip frames were part of the previous archive.
+                reclaimed = publish_zstd_files(prepared, job.parent.name)
+                previous_bytes -= reclaimed
+            else:
+                reclaimed = publish_zstd_proof(prepared, job.parent.name)
             if not reclaimed:
                 return {}
             return dict(reclaimed_bytes=reclaimed,
@@ -196,6 +211,8 @@ def main():
     mode.add_argument('--apply', action='store_true', help='Use after archive-aware readers are in service')
     mode.add_argument('--restore', action='store_true', help='Restore original names before using a legacy reader')
     parser.add_argument('--zstd', action='store_true', help='Repack completed gzip proofs with Zstandard')
+    parser.add_argument('--zstd-scope', choices=ZSTD_SCOPES, default='transfers',
+                        help='transfers: gzipped transfer proofs; archives: older gzip archives; all: both')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--job-id')
     selection.add_argument('--after-job-id')
@@ -207,6 +224,8 @@ def main():
         parser.error('Use the molecule storage maintenance lock and a positive limit')
     if args.zstd and not args.apply:
         parser.error('--zstd requires --apply')
+    if args.zstd_scope != 'transfers' and not args.zstd:
+        parser.error('--zstd-scope requires --zstd')
     if any(value is not None and not re.fullmatch(r'[a-f0-9]{20}', value)
            for value in (args.job_id, args.after_job_id)):
         parser.error('Expected a 20-digit hexadecimal job ID')
@@ -214,7 +233,7 @@ def main():
     on_compute_node()
     os.nice(10)
     totals = run(args.part, args.storage_lock, restore=args.restore, limit=args.limit, zstd=args.zstd,
-                 job_id=args.job_id, after_job_id=args.after_job_id)
+                 job_id=args.job_id, after_job_id=args.after_job_id, zstd_scope=args.zstd_scope)
     print(json.dumps(dict(event='FINISHED', part=str(args.part), **totals)), flush=True)
     return bool(totals['failures'])
 

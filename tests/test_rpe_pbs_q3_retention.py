@@ -428,3 +428,158 @@ def test_pbs_export_defers_damaged_archive_and_publishes_intact_result(tmp_path,
     assert search.export(part) == 1
     assert set(json.loads(manifest.read_text())) == {'FULL_PF/' + row[1] for row in rows}
     assert search._delta_export_pending[part.name] == 0
+
+
+@pytest.fixture
+def ended_gzip_archive(tmp_path):
+    """An ended part whose accepted PF proof already uses the gzip archive."""
+    if shutil.which('zstd') is None:
+        pytest.skip('Zstandard CLI is unavailable')
+    jid, attempt = 'a'*20, 'b'*32
+    part = tmp_path/'independent-search/parts/example'
+    session = tmp_path/'allocations/worker'
+    session.mkdir(parents=True)
+    (session/'SESSION_START.json').write_text('{"job_id":"synthetic","epoch":1}')
+    (session/'SESSION_END.json').write_text('{"reason":"WORKER_EXIT","returncode":0,"epoch":2}')
+    stage = part/'distributed/transfers'/jid/attempt
+    job = part/'jobs/FULL_PF'/jid
+    worker = part/'worker'/jid/attempt
+    originals = {
+        name: json.dumps({'name': name, 'proof': [[index, index*0.5] for index in range(4000)]*value}).encode()
+        for name, value in [('RESULT.json', 8), ('API_RETURN.json', 8), ('PARTIAL_COARSE.json', 2)]
+    }
+    for directory in (stage, job, worker):
+        (directory/jid).mkdir(parents=True)
+    for name, payload in originals.items():
+        raw = stage/jid/name
+        raw.write_bytes(payload)
+        raw.chmod(0o440)
+        for directory in (job, worker):
+            (directory/jid/name).hardlink_to(raw)
+    for name in ('OUTCOME.json', 'PROCESS_RETURN.json'):
+        (stage/name).write_text('{}')
+        (job/name).hardlink_to(stage/name)
+    completion = staged_result_digest({path.relative_to(stage).as_posix(): path
+                                       for path in stage.rglob('*') if path.is_file()})
+    request = {'request_id': jid}
+    (job/'REQUEST.json').write_text(json.dumps(request))
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('CREATE TABLE jobs(method,job_id,state,attempt_id,completion_sha256,request_sha256)')
+        db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?)',
+                   ('FULL_PF', jid, 'ACCEPTED', attempt, completion, digest(request)))
+    (part/'STOP_REQUESTED.json').write_text('{"reason":"PBS_BLOCK_HANDOFF"}')
+    (part/'OWNER.lock').touch()
+    storage_lock = tmp_path/'STORAGE_COPY_RECLAIM.lock'
+    storage_lock.touch()
+    assert compact(part, storage_lock)['archived'] == 1
+    archive = retained_proofs(stage, job)
+    assert json.loads(next(iter(archive.values())).marker.read_bytes())['schema'] == 'RPE_Q3_PROOF_GZIP_V2'
+    return SimpleNamespace(part=part, storage_lock=storage_lock, stage=stage, job=job, jid=jid,
+                           completion=completion, originals=originals)
+
+
+def test_zstd_files_repacks_gzip_archive_and_restores_exact_members(ended_gzip_archive):
+    case = ended_gzip_archive
+    stage, job, jid, completion = case.stage, case.job, case.jid, case.completion
+    gzip_archive = retained_proofs(stage, job)
+    cache_path = case.part/'PBS_RELEASE_TRANSFER_CACHE.json'
+    signature, newest, _ = TransferValidationCache._signature(stage, job)
+    # A cache written by the previous validator still applies to an unchanged archive.
+    cache_path.write_text(json.dumps({
+        'validator': '088ee355aca32a7122848639308b86ab09d00db7aeefb35795f671aeb856b294',
+        'entries': {str(stage): {'completion': completion, 'signature': signature}},
+    }))
+    cache = TransferValidationCache(cache_path)
+    cache.cache_mtime = newest + 1_000_000_000
+    assert cache.verify(stage, job, completion) and cache.hits == 1
+
+    # Unrelated leftovers of an interrupted earlier publication are replaced.
+    stray = next(iter(gzip_archive.values())).marker.with_suffix('.zst')
+    stray.write_bytes(b'unpublished')
+    assert compact(case.part, case.storage_lock, zstd=True)['archived'] == 0
+    stats = compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives')
+    assert stats['failures'] == 0 and stats['archived'] == 1
+    assert stats['reclaimed_bytes'] > stats['retained_bytes'] > 0
+    archive = retained_proofs(stage, job)
+    assert set(archive) == set(gzip_archive) == {f'{jid}/{name}' for name in case.originals}
+    marker = json.loads(next(iter(archive.values())).marker.read_bytes())
+    assert marker['schema'] == rpe_q3_retention.ZSTD_FILES
+    for name, proof in archive.items():
+        assert proof.encoding == rpe_q3_retention.ZSTD_FILES and proof.blob.suffix == '.zst'
+        assert not gzip_archive[name].blob.exists()
+        assert (proof.raw_size, proof.sha256, proof.mode) == (
+            gzip_archive[name].raw_size, gzip_archive[name].sha256, gzip_archive[name].mode)
+        with proof.open() as stream:
+            assert stream.read() == case.originals[Path(name).name]
+    assert verified_staged_result(stage, job, completion)
+    assert cache.verify(stage, job, completion) and (cache.hits, cache.misses) == (1, 1)
+    assert compact(case.part, case.storage_lock, zstd=True, zstd_scope='all')['archived'] == 0
+    assert compact(case.part, case.storage_lock)['archived'] == 0
+
+    damaged = archive[f'{jid}/API_RETURN.json'].blob
+    frame = damaged.read_bytes()
+    damaged.write_bytes(frame[:-10])
+    with pytest.raises(OSError, match='Cannot decode'):
+        verified_staged_result(stage, job, completion)
+    damaged.write_bytes(frame)
+
+    assert compact(case.part, case.storage_lock, restore=True)['restored_paths'] == 9
+    assert not any(path.exists() for proof in archive.values() for path in (proof.marker, proof.blob))
+    for name in case.originals:
+        paths = archive[f'{jid}/{name}'].paths
+        assert all(path.samefile(paths[0]) and path.read_bytes() == case.originals[name]
+                   and path.stat().st_mode & 0o777 == 0o440 for path in paths)
+    assert verified_staged_result(stage, job, completion)
+    assert compact(case.part, case.storage_lock)['archived'] == 1
+
+
+def test_zstd_files_keeps_gzip_archive_when_shared_or_inconsistent(ended_gzip_archive, tmp_path):
+    case = ended_gzip_archive
+    stage, job, jid = case.stage, case.job, case.jid
+    archive = retained_proofs(stage, job)
+    shared = archive[f'{jid}/PARTIAL_COARSE.json'].blob
+    outside = tmp_path/'outside.gz'
+    outside.hardlink_to(shared)
+    assert compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives')['archived'] == 0
+    assert retained_proofs(stage, job) == archive
+    outside.unlink()
+
+    # A valid gzip frame with different content must never be re-encoded.
+    damaged = archive[f'{jid}/RESULT.json'].blob
+    original = damaged.read_bytes()
+    damaged.chmod(0o640)
+    damaged.write_bytes(gzip.compress(b'{"different":true}', mtime=0))
+    stats = compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives')
+    assert stats['failures'] == 1 and stats['archived'] == 0
+    assert retained_proofs(stage, job) == archive
+    damaged.write_bytes(original)
+
+    # Ordinary names restored for a legacy reader keep the gzip archive.
+    restore = archive[f'{jid}/RESULT.json']
+    assert rpe_q3_retention.restore_proof(restore) == 3
+    assert compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives')['archived'] == 0
+    assert all(path.exists() for path in restore.paths)
+
+
+def test_zstd_files_finishes_interrupted_retirement(ended_gzip_archive, monkeypatch):
+    case = ended_gzip_archive
+    stage, job = case.stage, case.job
+    gzip_archive = retained_proofs(stage, job)
+    unlink = Path.unlink
+
+    def interrupted(path, *args, **kwargs):
+        if path.suffix == '.gz' and path.parent.parent.name == rpe_q3_retention.ARCHIVE:
+            raise OSError('interrupted before the gzip frames were retired')
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as publishing:
+        publishing.setattr(Path, 'unlink', interrupted)
+        assert compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives')['failures'] == 1
+    archive = retained_proofs(stage, job)
+    assert {proof.encoding for proof in archive.values()} == {rpe_q3_retention.ZSTD_FILES}
+    assert all(proof.blob.exists() for proof in gzip_archive.values())
+    assert verified_staged_result(stage, job, case.completion)
+    stats = compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives')
+    assert stats['archived'] == 1 and stats['reclaimed_bytes'] > 0
+    assert not any(proof.blob.exists() for proof in gzip_archive.values())
+    assert verified_staged_result(stage, job, case.completion)
