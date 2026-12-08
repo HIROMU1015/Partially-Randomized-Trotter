@@ -96,6 +96,21 @@ class ControllerFailures(unittest.TestCase):
         resumed=self.executor()
         self.assertEqual(resumed.store.row(job)['state'],'QUEUED')
 
+    def test_queue_observer_feedback_only_observes_a_stop(self):
+        executor = self.executor(capacity=2)
+        queued = self.enqueue(executor, 'queued-during-observation')
+        self.poll(executor, 0)
+        Q.atomic_json(self.run/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF'))
+        with patch.object(executor, '_user_stop_requested',
+                          side_effect=AssertionError('the observer applied a STOP')):
+            feedback = executor._capacity_feedback_batch()
+        self.assertIn('server1', feedback)
+        self.assertEqual(queued.status, 'QUEUED')
+        self.assertFalse(queued.event.is_set())
+        self.assertEqual(executor.state.metrics['queued_retained'], 0)
+        self.assertTrue(executor._user_stop_requested())
+        self.assertEqual(executor.state.metrics['queued_retained'], 1)
+
     def test_controller_rollover_admits_new_work_and_adopts_live_owner_once(self):
         first = self.executor(capacity=2)
         old = self.enqueue(first, 'running-on-old-controller')
@@ -105,8 +120,11 @@ class ControllerFailures(unittest.TestCase):
         first.rpc('/v1/state', dict(host_id='server1', job_id=old.job.name,
             attempt_id=original['attempt_id'], state='RUNNING', detail={}))
         first._controller_rollover_part = self.run
-        (self.run/'STOP_REQUESTED.json').write_text(json.dumps(dict(
-            reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
+        # Publish the marker atomically, as the PBS rollover does. The queue
+        # observer thread may read it at any moment; a half-written marker
+        # is not a handoff and would cancel the queued reservation.
+        Q.atomic_json(self.run/'STOP_REQUESTED.json', dict(
+            reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1)))
         with patch('trottertracks.rpe_optimizer_concurrent.time.time', return_value=time.time()+600):
             first._check_worker_contact()
         with patch.object(first.store, 'row', side_effect=AssertionError('rollover read a queued row')):
@@ -1809,6 +1827,29 @@ class ControllerFailures(unittest.TestCase):
         saved = self.run/'distributed'/'transfers'/task.job.name/assignment['attempt_id']/name
         self.assertEqual(saved.read_bytes(), original)
 
+    def test_worker_contact_check_reads_queue_owners_off_the_shared_lock(self):
+        executor = self.executor()
+        task = self.enqueue(executor, 'contact-check')
+        self.poll(executor)
+        owned_rows = executor.store.owned_rows
+        locked = []
+        caller = threading.get_ident()
+        def observed_owned_rows():
+            if threading.get_ident() == caller:  # not the background monitor's own check
+                locked.append(executor.state.cv._is_owned())
+            return owned_rows()
+        with patch.object(executor.store, 'owned_rows', side_effect=observed_owned_rows):
+            executor._check_worker_contact()
+            # Recent contact: one advisory read, none under the shared lock.
+            self.assertEqual(locked, [False])
+            self.assertEqual(executor.state.tasks[task.job].status, 'RUNNING')
+            with patch('trottertracks.rpe_optimizer_concurrent.time.time', return_value=time.time()+600):
+                executor._check_worker_contact()
+        # A suspected loss is confirmed by a locked read before it is applied.
+        self.assertEqual(locked, [False, False, True])
+        held = executor.for_method('PR_PAULI').answer(self.proposal('contact-check'))
+        self.assertEqual(held['reason'], 'WORKER_CONTACT_LOST')
+
     def test_lost_worker_contact_yields_only_owned_attempt_and_recovers_after_restart(self):
         executor = self.executor()
         first = self.enqueue(executor, 'first')
@@ -3194,6 +3235,31 @@ class ControllerFailures(unittest.TestCase):
                 self.assertEqual(len(observed), len(set(observed)))
         finally:
             gate.set()
+
+    def test_live_standby_checks_stop_markers_off_the_shared_lock(self):
+        ex = self.executor(capacity=4, controller_queue_first=True, work_conserving_search=True,
+            live_q3_readiness=True, host_eligibility=dict(schema='RPE_Q3_HOST_ELIGIBILITY_V1', jobs={}))
+        view = ex.for_method('PR_PAULI')
+        ex.state.budgets['PR_PAULI'] = 2
+        locked = []
+        stop_requested = view._user_stop_requested
+        def observed_stop():
+            if sys._getframe(1).f_code.co_name == '_fill_standby':
+                locked.append(ex.state.cv._is_owned())
+            return stop_requested()
+        view._user_stop_requested = observed_stop
+        def check(executor, request, job, decision, *, publish):
+            return dict(decision, eligible_host_ids=['server1'], host_fingerprints={'server1': 'fixture'})
+        with patch('trottertracks.rpe_live_q3_readiness.probe', side_effect=check):
+            view.prefetch_standby(None, [self.proposal('stop-check-a'), self.proposal('stop-check-b')])
+            end = time.monotonic() + 3
+            while time.monotonic() < end and ex.store.counts('PR_PAULI') < 2:
+                with ex.state.cv:
+                    ex.state.cv.wait_for(view._standby_can_fill, timeout=.1)
+                view._fill_standby()
+        self.assertEqual(ex.store.counts('PR_PAULI'), 2)
+        self.assertTrue(locked)
+        self.assertNotIn(True, locked)
 
     def repeated_standby_cycles(self, ex, cycles=3):
         """Offer one standby several times; count only work after the first cycle."""

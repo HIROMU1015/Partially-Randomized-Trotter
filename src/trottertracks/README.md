@@ -79,3 +79,7 @@
 
 [収録ファイル・保存版と確認範囲](../../docs/research/main_server_results_collection_20261103.md)から、過去の公開成果と元SOURCEを辿る。
 既存mainの科学ファイルは上書きせず、研究test関連の原版は実行contextと分けて保存する。新科学計算は行っていない。
+
+## 共有ロックの箇所別計測（2026-12-09）
+
+[`rpe_lock_profile.py`](rpe_lock_profile.py)：制御プロセスの共有ロック（`state.cv`）について、取得箇所ごとの保持時間・待ち時間・取得失敗回数を集計する。`rpe_optimizer_concurrent` の監視スレッドが60秒ごとに `PROGRESS.jsonl` へ `SHARED_LOCK_PROFILE` を記録する。環境変数 `RPE_SHARED_LOCK_PROFILE=0` で無効にできる。
