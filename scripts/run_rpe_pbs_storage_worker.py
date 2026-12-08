@@ -634,18 +634,28 @@ def main():
         return
     if args[:1] == ['--supervise-attempt']:
         _, transport_root, attempt = args
-        sys.path.insert(0, str(Path(transport_root)/'src'))
+        transport_root = Path(transport_root).resolve()
+        os.environ['RPE_PBS_TRANSPORT_ROOT'] = str(transport_root)
+        sys.path.insert(0, str(transport_root/'src'))
         import trottertracks
         trottertracks.__path__.append(str(launcher)+'/trottertracks')
         configure_artifact_transport(launcher)
-        from trottertracks import _collection_q3_worker, rpe_q3_worker
+        from trottertracks import _collection_q3_worker
+        from trottertracks.rpe_host_profiles import fixed_q3_command
+
         original_command = _collection_q3_worker._adapter_command
 
         def adapter_command(profile, attempt, mode, output):
             command = original_command(profile, attempt, mode, output)
-            manifest = Path(attempt)/'ADAPTER_SOURCE.json'
-            if mode in ('dry-check', 'execute') and manifest.is_file():
-                return rpe_q3_worker.pinned_prdf_intake_command(command, attempt, mode, rpe_q3_worker.read(manifest))
+            if command[3:4] == ['--fixed-adapter']:
+                return command
+            attempt = Path(attempt)
+            manifest = attempt/'ADAPTER_SOURCE.json'
+            if manifest.is_file():
+                assignment = _collection_q3_worker.read(attempt/'ASSIGNMENT.json')
+                return fixed_q3_command(command, mode, _collection_q3_worker.read(manifest),
+                                        transport_root=transport_root,
+                                        route_kind=assignment['request']['route']['kind'])
             return command
 
         _collection_q3_worker._adapter_command = adapter_command
