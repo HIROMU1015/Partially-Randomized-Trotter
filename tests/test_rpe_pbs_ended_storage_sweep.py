@@ -81,3 +81,30 @@ def test_a_referencing_session_is_acceptable_only_if_its_code_reads_the_schema(t
     archives = sweep.operation_schemas('q3-zstd', 'archives')
     assert sweep.live_references(tmp_path/'molecules', old, archives)[1] != []
     assert sweep.live_references(tmp_path/'molecules', old, sweep.operation_schemas('pf-workspace-pack', None))[1]
+
+
+def test_maintenance_lock_is_retried_after_waiting_for_live_sampling(tmp_path, monkeypatch):
+    import fcntl
+    from contextlib import ExitStack
+    import compact_rpe_pbs_q3_results as compact
+    lock = tmp_path/'STORAGE_COPY_RECLAIM.lock'
+    lock.touch()
+    monkeypatch.setattr(compact.time, 'sleep', lambda seconds: None)
+    clock = iter(range(0, 10**6, 100))
+    monkeypatch.setattr(compact.time, 'monotonic', lambda: next(clock))
+    holder = lock.open('rb')
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    waits = []
+
+    def before_batch():
+        waits.append(1)
+        if len(waits) == 2:
+            holder.close()  # Live sampling finished.
+
+    with ExitStack() as locks:
+        compact.hold_maintenance(locks, lock, before_batch)
+    assert len(waits) == 2
+    with lock.open('rb') as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with ExitStack() as locks, pytest.raises(BlockingIOError):
+            compact.hold_maintenance(locks, lock)

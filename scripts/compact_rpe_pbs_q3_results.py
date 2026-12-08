@@ -70,6 +70,18 @@ def hold(stack, path):
             time.sleep(2)
 
 
+def hold_maintenance(stack, storage_lock, before_batch=None, attempts=30):
+    """Take the molecule maintenance lock, yielding to live sampling between tries."""
+    for attempt in range(attempts):
+        try:
+            hold(stack, storage_lock)
+            return
+        except BlockingIOError:
+            if before_batch is None or attempt == attempts-1:
+                raise
+            before_batch()
+
+
 def archive_bytes(proofs):
     paths = {path for proof in proofs.values() for path in (proof.marker, proof.blob)}
     return sum(path.stat().st_blocks for path in paths)*512
@@ -179,7 +191,7 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                     batch = list(pool.map(lambda row: process(row, local), selection))
                 if not zstd or any('publication' in result for result in batch):
                     with ExitStack() as locks:
-                        hold(locks, storage_lock)
+                        hold_maintenance(locks, storage_lock, before_batch)
                         hold(locks, part/'OWNER.lock')
                         require_ended(part)
                         if settled_queue_identity(queue) != generation:

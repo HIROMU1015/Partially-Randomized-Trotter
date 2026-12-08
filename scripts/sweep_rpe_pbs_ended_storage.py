@@ -142,7 +142,7 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
     from contextlib import ExitStack
     import subprocess
     import tempfile
-    from compact_rpe_pbs_q3_results import hold
+    from compact_rpe_pbs_q3_results import hold, hold_maintenance
     from trottertracks import rpe_pbs_file_pack as packs
     from trottertracks.rpe_pbs_delivery_retention import require_ended
     from trottertracks.rpe_worker_storage import historical_storage_mutation
@@ -183,15 +183,8 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
                     result[1] is not None or result[0][1] is not None)]
                 if pending:
                     with ExitStack() as locks:
-                        for attempt in range(30):
-                            try:
-                                hold(locks, storage_lock)
-                                break
-                            except BlockingIOError:
-                                # Live sampling/cleanup has priority; wait for the gate again.
-                                if attempt == 29:
-                                    raise
-                                before_batch()
+                        # Live sampling/cleanup has priority; wait for the gate between tries.
+                        hold_maintenance(locks, storage_lock, before_batch)
                         hold(locks, part/'OWNER.lock')
                         require_ended(part)
                         with historical_storage_mutation(part):
