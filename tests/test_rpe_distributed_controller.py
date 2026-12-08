@@ -2796,6 +2796,27 @@ class ControllerFailures(unittest.TestCase):
         reasons = {event.get('hosts', {}).get('waiting-host', {}).get('idle_reason') for event in snapshots}
         self.assertTrue({'CANDIDATE_SHORTAGE', 'PREPARATION_WAIT', 'ELIGIBLE_HOST_SHORTAGE', 'ASSIGNMENT_WAIT'} <= reasons)
 
+    def test_zero_demand_offer_records_idle_reason_when_live_cpu_is_available(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'],
+                           live_ready_refill=True, work_conserving_search=True)
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+
+        def observe(available_cpu, wait_counts=None):
+            report = dict(
+                feedback=dict(capacity_ready_jobs=0, wait_counts=wait_counts or {}),
+                pbs_live_headroom=dict(wait='NO_READY_DEMAND', observed_cpu_cores=10,
+                                       available_cpu=available_cpu))
+            with patch.object(ex, '_timing_queue'):
+                ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=0,
+                                       capacity=0, resource_report=report))
+            ex._report_queue_snapshot()
+            snapshots = [json.loads(line) for line in (self.run/'PROGRESS.jsonl').read_text().splitlines()]
+            return [row for row in snapshots if row['event'] == 'QUEUE_WAIT_STATE'][-1]['hosts']['local']
+
+        assert observe(2)['idle_reason'] == 'CANDIDATE_SHORTAGE'
+        assert observe(2, {'WORKER_READINESS_CHECK_WAIT': 1})['idle_reason'] == 'WORKER_READINESS_CHECK_WAIT'
+        assert 'idle_reason' not in observe(0)
+
     def test_retransmit_after_accept_before_publish_releases_waiter_once(self):
         executor = self.executor()
         task = self.enqueue(executor, 'first')

@@ -7521,12 +7521,27 @@ class DistributedExecutor(ConcurrentExecutor):
                     observation['cpu_supply'] = cpu
                 free = self._offer_free(host, admission, admission_error, owned=owned_attempts)
                 observation.update(owned=owned[host], fresh_free_slots=free)
-                storage = (self.hosts[host].get('resource_report') or {}).get('storage')
+                info = self.hosts[host]
+                report = info.get('resource_report') or {}
+                storage = report.get('storage')
                 if storage is not None:
                     observation['storage'] = storage
                     if not storage['accepting_new_jobs']:
                         observation['idle_reason'] = storage['reason']
-                if free:
+                live = report.get('pbs_live_headroom') or {}
+                if (work_conserving and not free and not observation.get('idle_reason')
+                        and self._offer_fresh(host) and info.get('accepting_new_jobs', True)
+                        and live.get('wait') == 'NO_READY_DEMAND'
+                        and live.get('observed_cpu_cores') is not None and (live.get('available_cpu') or 0) >= 1):
+                    # A demand-limited offer has zero slots even with CPU free.
+                    # Use the pending queue and worker checks to explain it.
+                    checking_readiness = observation['capacity_feedback_wait_counts'].get('WORKER_READINESS_CHECK_WAIT')
+                    observation['idle_reason'] = (
+                        'WORKER_READINESS_CHECK_WAIT' if checking_readiness else
+                        'PREPARATION_WAIT' if waiting_preparation else
+                        'PREPARATION_BUDGET_HOLD' if budget_blocked else
+                        'NO_READY_DEMAND' if ready else 'CANDIDATE_SHORTAGE')
+                elif free:
                     compatible = self._match_ready_jobs(ready, {host: free}, owned=owned_attempts)
                     if work_conserving:
                         blocked_by_resources = (cpu is not None and cpu['compatible_ready_jobs']

@@ -383,6 +383,43 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert offer(120, demand=[dict(lighter, cpu=30), older])['pbs_live_headroom']['jobs'] == ['heavy']
 
 
+def test_unified_launch_pacing_recovers_after_an_isolated_memory_drop(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    demand = [dict(job='next', cpu=2, age=0, seconds=20, **{'class': 'q3:synthetic'})]
+    starting = dict(state='STARTING', dp_workers=2)
+    previous = [(i*.5, 170*Pilot.GIB) for i in range(20)]
+    dip = (10., int(167.5*Pilot.GIB))
+
+    def offer(history, now, free, jobs=(starting,)):
+        report = dict(limits={}, feedback=dict(live_headroom_ready=demand))
+        Pilot.unified_offer(profile, report, jobs,
+            dict(allocation_bounds_complete=True, allowed_cpu_count=96, observed_live_cpu_cores=60,
+                 machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=int(free*Pilot.GIB),
+                 clock=dict(monotonic=now)),
+            deque(history), {})
+        return report['pbs_live_headroom']
+
+    just_fell = offer(previous, 10, 167.5)
+    assert just_fell['launch_window'] == 1
+    assert just_fell['jobs'] == []
+    recovered = previous + [dip] + [(i*.5, 170*Pilot.GIB) for i in range(21, 25)]
+    resumed = offer(recovered, 12.5, 170)
+    assert resumed['launch_window'] == 2
+    assert resumed['jobs'] == ['next']
+    assert resumed['guard_bytes'] == just_fell['guard_bytes']
+    assert offer(recovered, 15, 170)['launch_window'] == 1  # sparse readings
+    assert offer(recovered, 12.5, 170, jobs=[dict(
+        state='RUNNING', launch_observed=True, startup_rss_growth_bytes=165*Pilot.GIB)])['jobs'] == []
+
+    falling = previous + [(10+i*.5, int((167.5-2.5*i)*Pilot.GIB)) for i in range(14)]
+    assert offer(falling, 17, 132.5)['launch_window'] == 1
+    close_to_limit = [(t, free-100*Pilot.GIB) for t, free in previous]
+    assert offer(close_to_limit, 10, 67.5)['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+
+
 def test_short_measured_signals_expand_only_their_live_launch_budget(monkeypatch):
     monkeypatch.setenv('PBS_JOBID', 'job.pbs')
     monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')

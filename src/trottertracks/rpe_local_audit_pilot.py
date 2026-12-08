@@ -43,6 +43,8 @@ AUDIT = 'PREPARATION:audit'
 GIB = 2**30
 PBS_MEMORY_FLOOR = 8 * GIB
 MONITOR_INTERVAL = .5
+LAUNCH_TREND_SECONDS = 5
+LAUNCH_FAST_WINDOW_SECONDS = 2
 PRESSURE_TARGET_SECONDS = 3
 PRICE_AUDIT_SAMPLE_INTERVAL = 10
 PRICE_AUDIT_IDLE_SECONDS = 15 * 60
@@ -127,13 +129,30 @@ def pbs_headroom(binding, resources, *, include_deficit=False):
     return available if include_deficit else max(0, available)
 
 
-def needed_headroom(points):
-    deltas = [(max(0, old-new), end-start) for (start,old),(end,new) in zip(points, points[1:])
+def needed_headroom(points, *, for_launch_pacing=False):
+    deltas = [(end, max(0, old-new), end-start) for (start,old),(end,new) in zip(points, points[1:])
               if end > start]
     if not deltas:
         return PBS_MEMORY_FLOOR
-    rate = max(delta/elapsed for delta,elapsed in deltas)
-    jump = max(delta for delta,_ in deltas)
+    rate = max(drop / elapsed for _, drop, elapsed in deltas)
+    jump = max(drop for _, drop, _ in deltas)
+    if for_launch_pacing:
+        now = points[-1][0]
+        if (now-points[0][0] >= LAUNCH_TREND_SECONDS and
+                all(elapsed <= LAUNCH_FAST_WINDOW_SECONDS for end, _, elapsed in deltas
+                    if now-end <= LAUNCH_TREND_SECONDS)):
+            # Keep a fresh jump at its full rate. Once it has passed, use
+            # sustained loss for the rate and keep the full jump in bytes.
+            recent_rate = max((drop / elapsed for end, drop, elapsed in deltas
+                               if now-end <= LAUNCH_FAST_WINDOW_SECONDS), default=0)
+            sustained_rate = 0
+            for index, (end, free) in enumerate(points):
+                for start, before in points[:index]:
+                    elapsed = end-start
+                    if elapsed < LAUNCH_TREND_SECONDS:
+                        break
+                    sustained_rate = max(sustained_rate, (before-free) / elapsed)
+            rate = min(rate, max(recent_rate, sustained_rate))
     return PBS_MEMORY_FLOOR + math.ceil(jump + rate*(PBS.STOP_GRACE_SECONDS+1+MONITOR_INTERVAL))
 
 
@@ -365,8 +384,9 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     # Node-wide free memory can look flat when an older task frees memory
     # as a new one grows. Also account for measured growth of early starts.
     early = [job for job in occupied if 'startup_rss_growth_bytes' in job]
-    guard = max(needed_headroom(list(history)),
-                PBS_MEMORY_FLOOR + sum(job['startup_rss_growth_bytes'] for job in early))
+    points = list(history)
+    task_guard = PBS_MEMORY_FLOOR + sum(job['startup_rss_growth_bytes'] for job in early)
+    guard = max(needed_headroom(points), task_guard)
     cpus = resources.get('allowed_cpu_count') or 0
     measured_cpu = resources.get('observed_live_cpu_cores')
     preflight = [job for job in occupied if job.get(PHASED_Q3) in ('checking', 'ready')]
@@ -387,7 +407,14 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
     demand = report['feedback'].get('live_headroom_ready', ())
-    memory_window = max(1, (free-guard)//guard) if free is not None and free > guard else 0
+    memory_window = 0
+    if free is not None and free > guard:
+        # Reserve the full pressure margin up front. Use the less reactive
+        # rate only to size launches funded by the remaining memory.
+        launch_guard = guard
+        if guard > task_guard:
+            launch_guard = max(needed_headroom(points, for_launch_pacing=True), task_guard)
+        memory_window = max(1, (free-guard)//launch_guard)
     observed_wave = sum(1 for job in occupied if job.get('launch_observed') is True
                         and job.get('recent_live_launch') is True and 'startup_rss_growth_bytes' not in job)
     # Grow the initial batch sublinearly with spare memory. Increase it as
