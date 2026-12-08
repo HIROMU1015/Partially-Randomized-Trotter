@@ -1,0 +1,317 @@
+"""Lossless packs of selected unique files under one directory of an ended PBS part.
+
+A pack replaces regular, singly linked files below one base directory by a
+Zstandard-compressed tar in `<part>/storage-packs/`, described by a JSON
+manifest with every member's relative path, size, SHA-256, mode and mtime.
+Packs are written and verified in compute-local scratch, published under the
+caller's locks, and the originals are removed only after the manifest is
+durable. `restore_pack` recreates every original path with its exact bytes,
+mode and mtime, verifies each SHA-256, and then retires the pack.
+
+Older readers do not know packs: use them only for parts no live session
+reads, and restore before such a part is read again.
+"""
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+
+SCHEMA = 'RPE_PBS_FILE_PACK_V1'
+STORE = 'storage-packs'
+LEVEL = 10
+# Large PF plan, signal/compile input, request and Git index files. Owner and
+# progress markers (STATUS/STOP/STARTED/RESULT/...) are never selected, so
+# glob-based owner checks still observe an ended candidate's state.
+PF_DATA_NAMES = frozenset(('PLAN.json', 'D_PLAN.json', 'PF_SIGNALS.INPUT.json', 'PF_COMPILE.INPUT.json',
+                           'CONFIGURATION.json', 'REQUEST.json', 'ORIGINAL_OWNER_REQUEST.json'))
+PF_AREAS = ('pf_auto/candidates/*', 'pf_auto/price-recovery/candidates/*',
+            'pf_auto/price-recovery/*/candidates/*')
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _regular(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.resolve() != path:
+        raise ValueError('File pack requires a regular, unaliased path: '+str(path))
+    return info
+
+
+def _sync(directory):
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _key(part, base):
+    relative = base.relative_to(part).as_posix()
+    if base.resolve() != base or relative.startswith('..') or relative in ('', '.'):
+        raise ValueError('Unexpected file pack base: '+str(base))
+    return hashlib.sha256(relative.encode()).hexdigest()[:32], relative
+
+
+def pf_workspace_bases(part):
+    """Candidate work areas of an ended PF part, in a stable order."""
+    bases = set()
+    for pattern in PF_AREAS:
+        bases.update(path for path in part.glob(pattern) if path.is_dir() and not path.is_symlink()
+                     and re.fullmatch(r'[0-9a-f]{64}', path.name))
+    return sorted(bases)
+
+
+def pf_workspace_files(base, *, minimum=16384):
+    """Singly linked PF data files and Git indexes below one candidate area."""
+    selected = []
+    for directory, folders, files in os.walk(base):
+        folders[:] = sorted(name for name in folders if not (Path(directory)/name).is_symlink())
+        for name in sorted(files):
+            path = Path(directory)/name
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size < minimum:
+                continue
+            relative = path.relative_to(base).as_posix()
+            if name in PF_DATA_NAMES or relative == '.git/index' or relative.endswith('/.git/index'):
+                selected.append(path)
+    return selected
+
+
+class _Hashing:
+    def __init__(self, stream):
+        self.stream = stream
+        self.sha = hashlib.sha256()
+        self.size = 0
+
+    def read(self, size=-1):
+        data = self.stream.read(size)
+        self.sha.update(data)
+        self.size += len(data)
+        return data
+
+
+def _manifest(store, key):
+    return store/(key+'.json'), store/(key+'.tar.zst')
+
+
+def _check_members(archive, members):
+    """Stream the compressed tar and require exactly the recorded member bytes."""
+    expected = {member['path']: member for member in members}
+    seen = set()
+    process = subprocess.Popen(['zstd', '-qdc', '--', str(archive)], stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=process.stdout, mode='r|') as tar:
+            for info in tar:
+                member = expected.get(info.name)
+                if member is None or info.name in seen or not info.isreg() or info.size != member['size']:
+                    raise ValueError('Unexpected member in file pack: '+info.name)
+                stream = _Hashing(tar.extractfile(info))
+                while stream.read(1024**2):
+                    pass
+                if stream.sha.hexdigest() != member['sha256']:
+                    raise ValueError('File pack member differs: '+info.name)
+                seen.add(info.name)
+    finally:
+        process.stdout.close()
+        if process.wait(timeout=600) != 0:
+            raise ValueError('Cannot decode file pack '+str(archive))
+    if seen != expected.keys():
+        raise ValueError('File pack is incomplete: '+str(archive))
+
+
+def prepare_pack(part, base, files, scratch, *, level=LEVEL):
+    """Write and verify one pack in compute-local scratch; nothing shared changes."""
+    key, relative = _key(part, base)
+    if not files:
+        return None
+    members, identities, allocated = [], {}, 0
+    plain = scratch/(key+'.tar')
+    with tarfile.open(plain, 'x', format=tarfile.PAX_FORMAT) as tar:
+        for path in files:
+            name = path.relative_to(base).as_posix()
+            before = _regular(path)
+            if before.st_nlink != 1:
+                raise ValueError('File pack member has other links: '+str(path))
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = before.st_size, stat.S_IMODE(before.st_mode), before.st_mtime
+            with path.open('rb') as original:
+                stream = _Hashing(original)
+                tar.addfile(info, stream)
+            if _identity(_regular(path)) != _identity(before) or stream.size != before.st_size:
+                raise ValueError('File changed while packing: '+str(path))
+            members.append(dict(path=name, size=before.st_size, sha256=stream.sha.hexdigest(),
+                                mode=stat.S_IMODE(before.st_mode), mtime_ns=before.st_mtime_ns))
+            identities[name] = _identity(before)
+            allocated += before.st_blocks*512
+    archive = scratch/(key+'.tar.zst')
+    subprocess.run(['zstd', '-q', f'-{level}', '--check', '-o', str(archive), '--', str(plain)],
+                   check=True, timeout=1800)
+    plain.unlink()
+    if archive.stat().st_size + 8192 >= allocated:
+        return None  # Not worth a pack plus manifest.
+    _check_members(archive, members)
+    with archive.open('rb') as stream:
+        archive_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return dict(key=key, base=relative, members=members, identities=identities, archive=archive,
+                archive_sha256=archive_sha, level=level, allocated=allocated)
+
+
+def publish_pack(part, prepared):
+    """Use under the ended part's locks. Returns (reclaimed bytes, retained bytes)."""
+    from .rpe_q3_coordinator import atomic_json
+
+    base = part/prepared['base']
+    if _key(part, base)[0] != prepared['key']:
+        raise ValueError('Unexpected file pack key')
+    store = part/STORE
+    store.mkdir(mode=0o700, exist_ok=True)
+    if store.resolve() != store:
+        raise ValueError('Unexpected file pack store')
+    manifest, archive = _manifest(store, prepared['key'])
+    if manifest.exists() or manifest.is_symlink():
+        raise ValueError('Directory already has a file pack: '+prepared['base'])
+    for member in prepared['members']:
+        info = _regular(base/member['path'])
+        if _identity(info) != prepared['identities'][member['path']] or info.st_nlink != 1:
+            raise ValueError('File changed before pack publication: '+member['path'])
+    with tempfile.NamedTemporaryFile(dir=store, prefix='.pack-') as output:
+        with prepared['archive'].open('rb') as local:
+            shutil.copyfileobj(local, output, length=1024**2)
+        output.flush()
+        os.fsync(output.fileno())
+        output.seek(0)
+        if hashlib.file_digest(output, 'sha256').hexdigest() != prepared['archive_sha256']:
+            raise ValueError('Published file pack differs from the verified pack')
+        # Without a manifest an existing archive is an unpublished leftover.
+        archive.unlink(missing_ok=True)
+        os.link(output.name, archive)
+    _sync(store)
+    _sync(part)
+    atomic_json(manifest, dict(schema=SCHEMA, base=prepared['base'], archive=archive.name,
+                               archive_sha256=prepared['archive_sha256'], zstd_level=prepared['level'],
+                               members=prepared['members']))
+    reclaimed = finish_pack(part, manifest, identities=prepared['identities'])
+    return reclaimed, archive.stat().st_blocks*512 + manifest.stat().st_blocks*512
+
+
+def read_manifest(part, manifest):
+    data = json.loads(manifest.read_bytes())
+    if (not isinstance(data, dict) or data.get('schema') != SCHEMA or not isinstance(data.get('members'), list)
+            or not data['members'] or not isinstance(data.get('base'), str)):
+        raise ValueError('Invalid file pack manifest: '+str(manifest))
+    base = part/data['base']
+    key, _ = _key(part, base)
+    if manifest != _manifest(part/STORE, key)[0] or data.get('archive') != key+'.tar.zst':
+        raise ValueError('File pack manifest does not match its directory: '+str(manifest))
+    for member in data['members']:
+        name = member.get('path') if isinstance(member, dict) else None
+        if (not isinstance(name, str) or Path(name).is_absolute() or '..' in Path(name).parts
+                or not re.fullmatch(r'[a-f0-9]{64}', str(member.get('sha256')))
+                or type(member.get('size')) is not int or type(member.get('mode')) is not int
+                or type(member.get('mtime_ns')) is not int):
+            raise ValueError('Invalid file pack member in '+str(manifest))
+    return data, base, part/STORE/data['archive']
+
+
+def _digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def finish_pack(part, manifest, *, identities=None):
+    """Remove originals that a durable manifest already holds (also after an interruption).
+
+    An original is removed only if it still has the packed identity, or (when
+    finishing an interrupted publication) its bytes match the recorded SHA-256.
+    """
+    data, base, _ = read_manifest(part, manifest)
+    identities = identities or {}
+    reclaimed, parents = 0, set()
+    for member in data['members']:
+        path = base/member['path']
+        try:
+            info = _regular(path)
+        except FileNotFoundError:
+            continue
+        if info.st_nlink != 1 or info.st_size != member['size'] or (
+                _identity(info) != identities.get(member['path']) and _digest(path) != member['sha256']):
+            raise ValueError('Original differs from its file pack: '+str(path))
+        reclaimed += info.st_blocks*512
+        path.unlink()
+        parents.add(path.parent)
+    for parent in sorted(parents):
+        _sync(parent)
+    return reclaimed
+
+
+def restore_pack(part, manifest):
+    """Recreate every member at its original path, verified, then retire the pack."""
+    data, base, archive = read_manifest(part, manifest)
+    members = {member['path']: member for member in data['members']}
+    present = {}
+    for name, member in members.items():
+        path = base/name
+        if path.exists() or path.is_symlink():
+            _regular(path)
+            if _digest(path) != member['sha256']:
+                raise ValueError('Existing file differs from its file pack: '+str(path))
+            present[name] = path
+    restored, parents = 0, set()
+    if len(present) != len(members):
+        if _digest(archive) != data['archive_sha256']:
+            raise ValueError('File pack archive differs from its manifest: '+str(archive))
+        process = subprocess.Popen(['zstd', '-qdc', '--', str(archive)], stdout=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=process.stdout, mode='r|') as tar:
+                for info in tar:
+                    member = members.get(info.name)
+                    if member is None or not info.isreg():
+                        raise ValueError('Unexpected member in file pack: '+info.name)
+                    if info.name in present:
+                        continue
+                    target = base/info.name
+                    if target.parent.resolve() != target.parent or not target.parent.is_relative_to(base):
+                        raise ValueError('Unexpected file pack restore path: '+str(target))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.pack-restore-') as output:
+                        stream = _Hashing(tar.extractfile(info))
+                        while chunk := stream.read(1024**2):
+                            output.write(chunk)
+                        if (stream.size, stream.sha.hexdigest()) != (member['size'], member['sha256']):
+                            raise ValueError('Restored file differs from its file pack: '+str(target))
+                        os.fchmod(output.fileno(), member['mode'])
+                        output.flush()
+                        os.fsync(output.fileno())
+                        os.utime(output.fileno(), ns=(member['mtime_ns'], member['mtime_ns']))
+                        os.link(output.name, target)
+                    present[info.name] = target
+                    parents.add(target.parent)
+                    restored += 1
+        finally:
+            process.stdout.close()
+            if process.wait(timeout=600) != 0:
+                raise ValueError('Cannot decode file pack '+str(archive))
+    if present.keys() != members.keys():
+        raise ValueError('File pack did not restore every member: '+str(manifest))
+    for parent in sorted(parents):
+        _sync(parent)
+    manifest.unlink()
+    _sync(manifest.parent)
+    archive.unlink(missing_ok=True)
+    _sync(manifest.parent)
+    return restored
+
+
+def manifests(part):
+    store = part/STORE
+    return sorted(store.glob('*.json')) if store.is_dir() else []

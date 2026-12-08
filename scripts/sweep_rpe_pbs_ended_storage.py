@@ -95,11 +95,88 @@ def gate(sessions, pause, molecules, namespace, *, timeout):
     return before_batch
 
 
+def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, limit=None, base=None,
+                    batch_size=16):
+    """Pack (or restore) PF candidate work areas of one ended part in locked batches."""
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    import subprocess
+    import tempfile
+    from compact_rpe_pbs_q3_results import hold
+    from trottertracks import rpe_pbs_file_pack as packs
+    from trottertracks.rpe_pbs_delivery_retention import require_ended
+    from trottertracks.rpe_worker_storage import historical_storage_mutation
+
+    require_ended(part)
+    packed = {}
+    for manifest in packs.manifests(part):
+        packed[packs.read_manifest(part, manifest)[1]] = manifest
+    if operation == 'file-pack-restore':
+        items = [(path, manifest) for path, manifest in sorted(packed.items())
+                 if base is None or path == part/base]
+    else:
+        items = [(path, packed.get(path)) for path in packs.pf_workspace_bases(part)
+                 if base is None or path == part/base]
+    if limit is not None:
+        items = items[:limit]
+    totals = Counter(scanned=0, packed=0, finished=0, restored_files=0, reclaimed_bytes=0, retained_bytes=0,
+                     failures=0)
+
+    def prepare(item, scratch):
+        path, manifest = item
+        if manifest is not None or operation == 'file-pack-restore':
+            return item, None, None
+        try:
+            directory = scratch/packs._key(part, path)[0]
+            directory.mkdir()
+            return item, packs.prepare_pack(part, path, packs.pf_workspace_files(path), directory), None
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return item, None, error
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for offset in range(0, len(items), batch_size):
+            before_batch()
+            batch = items[offset:offset+batch_size]
+            with tempfile.TemporaryDirectory(prefix='rpe-file-pack-', dir='/tmp') as scratch:
+                results = list(pool.map(lambda item: prepare(item, Path(scratch)), batch))
+                pending = [result for result in results if result[2] is None and (
+                    result[1] is not None or result[0][1] is not None)]
+                if pending:
+                    with ExitStack() as locks:
+                        hold(locks, storage_lock)
+                        hold(locks, part/'OWNER.lock')
+                        require_ended(part)
+                        with historical_storage_mutation(part):
+                            for (path, manifest), prepared, _ in pending:
+                                try:
+                                    if operation == 'file-pack-restore':
+                                        totals['restored_files'] += packs.restore_pack(part, manifest)
+                                    elif prepared is not None:
+                                        reclaimed, retained = packs.publish_pack(part, prepared)
+                                        totals.update(packed=1, reclaimed_bytes=reclaimed, retained_bytes=retained)
+                                    else:
+                                        reclaimed = packs.finish_pack(part, manifest)
+                                        totals.update(finished=1 if reclaimed else 0, reclaimed_bytes=reclaimed)
+                                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                                    results.append(((path, manifest), None, error))
+            for (path, _), _, error in results:
+                if error is not None:
+                    totals['failures'] += 1
+                    emit('DEFERRED', base=path.relative_to(part).as_posix(), error=type(error).__name__,
+                         detail=str(error)[:200])
+            totals['scanned'] = offset+len(batch)
+            emit('PROGRESS', last_base=batch[-1][0].relative_to(part).as_posix(), **totals)
+    return dict(totals)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--part', type=Path, required=True)
     parser.add_argument('--storage-lock', type=Path, required=True)
-    parser.add_argument('--operation', choices=('q3-zstd',), required=True)
+    parser.add_argument('--operation', choices=('q3-zstd', 'pf-workspace-pack', 'file-pack-restore'),
+                        required=True)
+    parser.add_argument('--base', help='Restrict a file-pack operation to this part-relative directory')
     parser.add_argument('--zstd-scope', choices=('transfers', 'archives', 'all'), default='archives')
     parser.add_argument('--gate-session', type=Path, action='append', default=[],
                         help='Live allocation whose admission and storage sampling take priority')
@@ -133,6 +210,11 @@ def main():
     if args.check_only:
         return 0
     before_batch = gate(args.gate_session, args.pause_file, molecules, namespace, timeout=args.wait_timeout)
+    if args.operation != 'q3-zstd':
+        totals = file_pack_sweep(part, args.storage_lock, operation=args.operation, before_batch=before_batch,
+                                 workers=args.workers, limit=args.limit, base=args.base)
+        emit('FINISHED', part=str(part), operation=args.operation, **totals)
+        return 1 if totals['failures'] else 0
     from compact_rpe_pbs_q3_results import run
     totals = run(part, args.storage_lock, zstd=True, zstd_scope=args.zstd_scope, limit=args.limit,
                  workers=args.workers, job_id=args.job_id, after_job_id=args.after_job_id,
