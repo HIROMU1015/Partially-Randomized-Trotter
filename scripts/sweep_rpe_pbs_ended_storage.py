@@ -35,8 +35,14 @@ def emit(event, **values):
     print(json.dumps(dict(event=event, epoch=time.time(), **values)), flush=True)
 
 
-def live_references(molecules, namespace):
-    """Return (live sessions checked, live sessions whose settings name namespace)."""
+def live_references(molecules, namespace, schemas=None):
+    """Return (live sessions checked, live sessions that would read namespace but cannot).
+
+    A session whose SPEC/PROFILE/PLAN/ROUND names the namespace may read it.
+    With `schemas`, such a session is acceptable only if its controller code
+    defines every archive schema the operation can write; file packs pass
+    None because no reader understands them.
+    """
     checked, found = [], []
     for molecule in sorted(path for path in molecules.iterdir() if path.is_dir()):
         for directory in sorted(molecule.iterdir()):
@@ -54,9 +60,29 @@ def live_references(molecules, namespace):
                 settings.extend(read(part/'ROUND.json') for part in (directory/'independent-search/parts').glob('*'))
                 session = f'{molecule.name}/{directory.name}/{allocation.name}'
                 checked.append(session)
-                if namespace in json.dumps(settings, default=str):
+                if namespace in json.dumps(settings, default=str) and not reads_schemas(allocation, schemas):
                     found.append(session)
     return checked, found
+
+
+def reads_schemas(allocation, schemas):
+    if not schemas:
+        return False
+    root = read(allocation/'CONTROLLER_ROLLOVER.json').get('worker_root')
+    try:
+        source = (Path(root)/'src/trottertracks/rpe_q3_retention.py').read_text() if root else ''
+    except OSError:
+        return False
+    return all(repr(schema) in source for schema in schemas)
+
+
+def operation_schemas(operation, scope):
+    if operation != 'q3-zstd':
+        return None
+    from trottertracks import rpe_q3_retention as retention
+    transfers = {retention.ZSTD, retention.ZSTD_LEGACY_GZIP}
+    archives = {retention.ZSTD_FILES}
+    return sorted(transfers if scope == 'transfers' else archives if scope == 'archives' else transfers | archives)
 
 
 def lock_busy(lock):
@@ -86,7 +112,7 @@ def blocked(sessions, pause, lock=None):
     return None
 
 
-def gate(sessions, pause, molecules, namespace, *, timeout, lock=None):
+def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=None):
     state = dict(checked=time.monotonic())
 
     def before_batch():
@@ -101,7 +127,7 @@ def gate(sessions, pause, molecules, namespace, *, timeout, lock=None):
                 raise TimeoutError('Maintenance did not resume within its window: '+reason)
             time.sleep(10)
         if time.monotonic()-state['checked'] >= READER_RECHECK:
-            _, found = live_references(molecules, namespace)
+            _, found = live_references(molecules, namespace, schemas)
             if found:
                 raise RuntimeError('A live session now references the target: '+', '.join(found))
             state['checked'] = time.monotonic()
@@ -224,14 +250,15 @@ def main():
     from rpe_pbs_file_assignment import on_compute_node
     on_compute_node()
     os.nice(10)
-    checked, found = live_references(molecules, namespace)
-    emit('READER_CHECK', namespace=namespace, live_sessions=checked, referencing=found)
+    schemas = operation_schemas(args.operation, args.zstd_scope)
+    checked, found = live_references(molecules, namespace, schemas)
+    emit('READER_CHECK', namespace=namespace, live_sessions=checked, referencing=found, written_schemas=schemas)
     if found:
         return 3
     if args.check_only:
         return 0
     before_batch = gate(args.gate_session, args.pause_file, molecules, namespace, timeout=args.wait_timeout,
-                        lock=args.storage_lock)
+                        lock=args.storage_lock, schemas=schemas)
     if args.operation != 'q3-zstd':
         totals = file_pack_sweep(part, args.storage_lock, operation=args.operation, before_batch=before_batch,
                                  workers=args.workers, limit=args.limit, base=args.base)

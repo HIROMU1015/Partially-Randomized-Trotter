@@ -63,3 +63,21 @@ def test_batches_wait_while_live_maintenance_holds_the_lock(tmp_path):
         fcntl.flock(holder, fcntl.LOCK_EX)
         assert sweep.blocked([], None, lock) == 'MAINTENANCE_LOCK_BUSY'
     assert sweep.blocked([], None, lock) is None
+
+
+def test_a_referencing_session_is_acceptable_only_if_its_code_reads_the_schema(tmp_path):
+    old = 'a'*20
+    allocation = _session(tmp_path/'molecules', 'H4', 'b'*20, 'x'*32,
+                          settings={'profile': {'predecessors': [old]}})
+    code = tmp_path/'code/src/trottertracks'
+    code.mkdir(parents=True)
+    (allocation/'CONTROLLER_ROLLOVER.json').write_text(json.dumps({'worker_root': str(tmp_path/'code')}))
+    (code/'rpe_q3_retention.py').write_text("ZSTD = 'RPE_Q3_PROOF_ZSTD_V1'\n")
+    transfers = sweep.operation_schemas('q3-zstd', 'transfers')
+    assert sweep.live_references(tmp_path/'molecules', old, transfers)[1] == ['H4/'+'b'*20+'/'+'x'*32]
+    (code/'rpe_q3_retention.py').write_text(
+        "ZSTD = 'RPE_Q3_PROOF_ZSTD_V1'\nZSTD_LEGACY_GZIP = 'RPE_Q3_PROOF_ZSTD_LEGACY_GZIP_V1'\n")
+    assert sweep.live_references(tmp_path/'molecules', old, transfers)[1] == []
+    archives = sweep.operation_schemas('q3-zstd', 'archives')
+    assert sweep.live_references(tmp_path/'molecules', old, archives)[1] != []
+    assert sweep.live_references(tmp_path/'molecules', old, sweep.operation_schemas('pf-workspace-pack', None))[1]
