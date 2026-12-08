@@ -130,3 +130,67 @@ def test_batches_wait_for_strained_measurements_and_stop_after_a_failed_one(tmp_
     with pytest.raises(RuntimeError, match='measurement failed'):
         before_batch()
     assert pause.exists()
+
+
+def _scheduler_end(allocation, *, job_id='269455.CPUcluster-PRISM', physical='9'*32, state='F'):
+    (allocation/'SESSION_START.json').write_text(json.dumps({'epoch': 1.0, 'job_id': job_id}))
+    (allocation/'PILOT.json').write_text(json.dumps({'token': physical}))
+    (allocation/'ALLOCATION_END.json').write_text(json.dumps({
+        'token': allocation.name, 'physical_token': physical, 'job_id': job_id, 'job_state': state,
+        'job_name': 'RPE'+physical[:12]}))
+
+
+def test_sessions_whose_pbs_allocation_provably_ended_are_not_readers(tmp_path):
+    old = 'a'*20
+    stale = _session(tmp_path, 'H6', 'b'*20, 'x'*32, settings={'profile': {'predecessors': [old]}})
+    assert sweep.live_references(tmp_path, old)[1] == ['H6/'+'b'*20+'/'+'x'*32]
+    _scheduler_end(stale)
+    skipped = []
+    assert sweep.live_references(tmp_path, old, None, skipped) == ([], [])
+    assert skipped == ['H6/'+'b'*20+'/'+'x'*32]
+    # Evidence for another PBS job, or a job PBS still runs, keeps the session a reader.
+    _scheduler_end(stale, state='R')
+    assert sweep.live_references(tmp_path, old)[1] == ['H6/'+'b'*20+'/'+'x'*32]
+    _scheduler_end(stale)
+    (stale/'SESSION_START.json').write_text(json.dumps({'epoch': 1.0, 'job_id': '269664.CPUcluster-PRISM'}))
+    assert sweep.live_references(tmp_path, old)[1] == ['H6/'+'b'*20+'/'+'x'*32]
+
+
+def test_samples_stamped_by_a_node_clock_ahead_of_the_sweep_still_block(tmp_path):
+    session = tmp_path/'session'
+    session.mkdir()
+    (session/'STORAGE_USAGE_GATEWAY.json').write_text(json.dumps({'report': {'accepting_new_jobs': True}}))
+    (session/'STORAGE_SAMPLE_IN_PROGRESS.json').write_text(json.dumps({'started_epoch': time.time()+600}))
+    assert sweep.blocked([session], None, patience=0).startswith('SLOW_STORAGE_SAMPLE')
+    assert sweep.blocked([session], None, patience=205) is None
+
+
+def test_failed_measurements_are_judged_on_the_sampling_node_clock(tmp_path, monkeypatch):
+    session = tmp_path/'session'
+    session.mkdir()
+    gateway = session/'STORAGE_USAGE_GATEWAY.json'
+    pause = tmp_path/'PAUSE'
+    # The sampling node's clock runs 20 minutes behind the sweep's.
+    behind = time.time()-1200
+    gateway.write_text(json.dumps({'sampled_epoch': behind-300, 'report': {'accepting_new_jobs': True}}))
+    monkeypatch.setattr(sweep.time, 'sleep', lambda seconds: None)
+    before_batch = sweep.gate([session], pause, tmp_path, 'a'*20, timeout=3600)
+    before_batch()
+    gateway.write_text(json.dumps({'sampled_epoch': behind,
+                                   'report': {'accepting_new_jobs': False, 'reason': 'STORAGE_USAGE_UNAVAILABLE'}}))
+    with pytest.raises(RuntimeError, match='measurement failed'):
+        before_batch()
+    assert pause.exists()
+
+
+def test_a_failed_measurement_present_at_start_only_waits(tmp_path, monkeypatch):
+    session = tmp_path/'session'
+    session.mkdir()
+    gateway = session/'STORAGE_USAGE_GATEWAY.json'
+    failed = {'sampled_epoch': 100.0, 'report': {'accepting_new_jobs': False, 'reason': 'STORAGE_USAGE_UNAVAILABLE'}}
+    gateway.write_text(json.dumps(failed))
+    monkeypatch.setattr(sweep.time, 'sleep', lambda seconds: gateway.write_text(json.dumps(
+        {'sampled_epoch': 200.0, 'report': {'accepting_new_jobs': True}})))
+    before_batch = sweep.gate([session], tmp_path/'PAUSE', tmp_path, 'a'*20, timeout=3600)
+    before_batch()  # Waited for the recovered receipt instead of stopping.
+    assert not (tmp_path/'PAUSE').exists()

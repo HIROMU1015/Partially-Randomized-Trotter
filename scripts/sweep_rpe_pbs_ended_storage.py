@@ -45,13 +45,30 @@ def emit(event, **values):
     print(json.dumps(dict(event=event, epoch=time.time(), **values)), flush=True)
 
 
-def live_references(molecules, namespace, schemas=None):
+def scheduler_ended(allocation):
+    """PBS proved this session's physical allocation finished (F/X) although no SESSION_END was written.
+
+    The same evidence the fleet accepts for ended inventories: none of the
+    session's processes can still run, so it reads nothing. It is not a
+    cleanup seal; require_ended() still refuses such a session's own RUN.
+    """
+    proof = read(allocation/'ALLOCATION_END.json')
+    if not proof:
+        return False
+    from rpe_pbs_gateway import matches_scheduler_end
+    return matches_scheduler_end(proof, allocation.name, read(allocation/'PILOT.json').get('token'),
+                                 read(allocation/'SESSION_START.json').get('job_id'))
+
+
+def live_references(molecules, namespace, schemas=None, skipped=None):
     """Return (live sessions checked, live sessions that would read namespace but cannot).
 
     A session whose SPEC/PROFILE/PLAN/ROUND names the namespace may read it.
     With `schemas`, such a session is acceptable only if its controller code
     defines every archive schema the operation can write; file packs pass
-    None because no reader understands them.
+    None because no reader understands them. Sessions without SESSION_END
+    whose PBS allocation provably ended are not readers; they are appended
+    to `skipped` when a list is given.
     """
     checked, found = [], []
     for molecule in sorted(path for path in molecules.iterdir() if path.is_dir()):
@@ -60,6 +77,10 @@ def live_references(molecules, namespace, schemas=None):
                 continue
             for allocation in sorted((directory/'allocations').glob('*')):
                 if not (allocation/'SESSION_START.json').is_file() or (allocation/'SESSION_END.json').exists():
+                    continue
+                if scheduler_ended(allocation):
+                    if skipped is not None:
+                        skipped.append(f'{molecule.name}/{directory.name}/{allocation.name}')
                     continue
                 spec = read(allocation/'SPEC.json')
                 profile = spec.get('profile') or read(allocation/'PROFILE.json')
@@ -115,7 +136,9 @@ def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE, max_measuremen
         started = read(session/'STORAGE_SAMPLE_IN_PROGRESS.json').get('started_epoch')
         if report.get('accepting_new_jobs') is not True:
             return 'NOT_ACCEPTING:'+session.name
-        if type(started) in (int, float) and time.time()-started >= patience:
+        # Without patience any sample in progress blocks, even one stamped by a node
+        # whose clock runs ahead of this one.
+        if type(started) in (int, float) and (patience <= 0 or time.time()-started >= patience):
             return 'SLOW_STORAGE_SAMPLE:'+session.name
         seconds = report.get('measurement_seconds')
         if max_measurement and type(seconds) in (int, float) and seconds > max_measurement:
@@ -125,27 +148,36 @@ def blocked(sessions, pause, lock=None, patience=SAMPLE_PATIENCE, max_measuremen
     return None
 
 
-def failed_measurement(sessions, since):
-    """A gated live session whose storage measurement failed after `since` (epoch)."""
+def sampled_epochs(sessions):
+    """{session: sampled_epoch of its current gateway receipt}, on the receipt writer's own clock."""
+    return {session: read(session/'STORAGE_USAGE_GATEWAY.json').get('sampled_epoch') for session in sessions}
+
+
+def failed_measurement(sessions, baseline):
+    """A gated live session with a failed storage measurement newer than its `baseline` receipt.
+
+    Comparing receipts of one session with each other avoids clock offsets
+    between the node running the sweep and the node that sampled.
+    """
     for session in sessions:
         if (session/'SESSION_END.json').exists():
             continue
         receipt = read(session/'STORAGE_USAGE_GATEWAY.json')
-        sampled = receipt.get('sampled_epoch')
+        sampled, before = receipt.get('sampled_epoch'), baseline.get(session)
         if ((receipt.get('report') or {}).get('reason') == 'STORAGE_USAGE_UNAVAILABLE'
-                and type(sampled) in (int, float) and sampled > since):
+                and type(sampled) in (int, float) and (type(before) not in (int, float) or sampled > before)):
             return session.name
     return None
 
 
 def gate(sessions, pause, molecules, namespace, *, timeout, lock=None, schemas=None, patience=SAMPLE_PATIENCE,
          max_measurement=None):
-    state = dict(checked=time.monotonic(), since=time.time())
+    state = dict(checked=time.monotonic(), baseline=sampled_epochs(sessions))
 
     def stop_if_measurement_failed():
         # Invalidated subtotals of a mutated RUN are re-measured; if the live sample
         # then fails, stop for good (pause file) instead of resuming automatically.
-        failed = failed_measurement(sessions, state['since'])
+        failed = failed_measurement(sessions, state['baseline'])
         if failed is not None:
             if pause is not None:
                 pause.touch()
@@ -320,8 +352,10 @@ def main():
              files=[str(path.relative_to(args.to)) for path in written])
         return 0
     schemas = operation_schemas(args.operation, args.zstd_scope)
-    checked, found = live_references(molecules, namespace, schemas)
-    emit('READER_CHECK', namespace=namespace, live_sessions=checked, referencing=found, written_schemas=schemas)
+    skipped = []
+    checked, found = live_references(molecules, namespace, schemas, skipped)
+    emit('READER_CHECK', namespace=namespace, live_sessions=checked, referencing=found, written_schemas=schemas,
+         scheduler_ended_sessions=skipped)
     if found:
         return 3
     if args.check_only:

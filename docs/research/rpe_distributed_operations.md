@@ -1704,7 +1704,12 @@ H-chainの独立RUNを停止・引継ぎする際、HCHAIN_SCOPED準備試行が
     - そのセッションが容量計測をしている間（既定）。`--sample-patience 秒` を指定した場合は、計測がその秒数以上続いたとき
     - `--max-measurement 秒` を指定した場合、直近の計測にその秒数より長くかかったとき
   - sweepの開始後にそのセッションの計測が失敗した（`STORAGE_USAGE_UNAVAILABLE`）ときは、`--pause-file` を作って終了する。変更したRUNの小計は次の計測で測り直されるので、自動では再開しない。
+    - 失敗の新旧は、開始時のそのセッションの受領記録（`sampled_epoch`）と比べて判定する。計測したノードとsweepのノードの時計がずれていても、取りこぼさない。
+    - 開始時点で既に失敗していた場合は、受付が戻るまで待つだけで、停止はしない。
+  - 計測中の印（`STORAGE_SAMPLE_IN_PROGRESS.json`）は、既定（`--sample-patience 0`）ではノードの時計に関係なく一時停止の条件になる。`--sample-patience` に正の値を指定した場合だけ、経過時間をsweepのノードの時計で測るので、計測を書くノードと同じノードで動かす。
   - 参照の確認は180秒ごとに繰り返す。
+    - `SESSION_END.json` が無くても、PBSがそのセッションの物理割当の終了（`ALLOCATION_END.json`：同じjob ID・物理トークン・ジョブ名で状態がF/X）を記録していれば、読み手には数えない。READER_CHECKの `scheduler_ended_sessions` に出す。
+    - これは読み手の判定だけである。そのセッションのRUN自身は `require_ended()` を通らないので、整理の対象にならない。
   - 保守用ロック（`STORAGE_COPY_RECLAIM.lock`）は、稼働中の容量計測と整理が優先する。取れないときは一時停止条件の確認を挟んで取り直す。
 
 終了済みpartのファイルパック（`RPE_PBS_FILE_PACK_V1`、`trottertracks/rpe_pbs_file_pack.py`）は、上のsweepの `--operation` で扱う。
