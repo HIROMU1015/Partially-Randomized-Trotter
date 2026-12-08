@@ -9,6 +9,7 @@ SPEC, PROFILE, offline PLAN or part ROUND, and re-checks that periodically.
 """
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -58,7 +59,17 @@ def live_references(molecules, namespace):
     return checked, found
 
 
-def blocked(sessions, pause):
+def lock_busy(lock):
+    """Probe without waiting: live storage sampling and cleanup hold this lock."""
+    with lock.open('rb') as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def blocked(sessions, pause, lock=None):
     if pause is not None and pause.exists():
         return 'PAUSED'
     for session in sessions:
@@ -70,16 +81,18 @@ def blocked(sessions, pause):
             return 'NOT_ACCEPTING:'+session.name
         if type(started) in (int, float) and time.time()-started >= SAMPLE_PATIENCE:
             return 'SLOW_STORAGE_SAMPLE:'+session.name
+    if lock is not None and lock_busy(lock):
+        return 'MAINTENANCE_LOCK_BUSY'
     return None
 
 
-def gate(sessions, pause, molecules, namespace, *, timeout):
+def gate(sessions, pause, molecules, namespace, *, timeout, lock=None):
     state = dict(checked=time.monotonic())
 
     def before_batch():
         start = last = time.monotonic()
         noted = None
-        while (reason := blocked(sessions, pause)) is not None:
+        while (reason := blocked(sessions, pause, lock)) is not None:
             now = time.monotonic()
             if reason != noted or now-last >= 60:
                 emit('WAITING', reason=reason)
@@ -144,7 +157,15 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
                     result[1] is not None or result[0][1] is not None)]
                 if pending:
                     with ExitStack() as locks:
-                        hold(locks, storage_lock)
+                        for attempt in range(30):
+                            try:
+                                hold(locks, storage_lock)
+                                break
+                            except BlockingIOError:
+                                # Live sampling/cleanup has priority; wait for the gate again.
+                                if attempt == 29:
+                                    raise
+                                before_batch()
                         hold(locks, part/'OWNER.lock')
                         require_ended(part)
                         with historical_storage_mutation(part):
@@ -185,7 +206,7 @@ def main():
     parser.add_argument('--job-id')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--workers', type=int, default=4)
-    parser.add_argument('--wait-timeout', type=int, default=1800)
+    parser.add_argument('--wait-timeout', type=int, default=3600)
     parser.add_argument('--check-only', action='store_true', help='Only report the reader check')
     args = parser.parse_args()
     paths = (args.part, args.storage_lock, *args.gate_session, *([args.pause_file] if args.pause_file else []))
@@ -209,7 +230,8 @@ def main():
         return 3
     if args.check_only:
         return 0
-    before_batch = gate(args.gate_session, args.pause_file, molecules, namespace, timeout=args.wait_timeout)
+    before_batch = gate(args.gate_session, args.pause_file, molecules, namespace, timeout=args.wait_timeout,
+                        lock=args.storage_lock)
     if args.operation != 'q3-zstd':
         totals = file_pack_sweep(part, args.storage_lock, operation=args.operation, before_batch=before_batch,
                                  workers=args.workers, limit=args.limit, base=args.base)

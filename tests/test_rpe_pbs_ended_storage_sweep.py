@@ -52,3 +52,14 @@ def test_batches_wait_for_pause_and_live_admission(tmp_path, monkeypatch):
     before_batch = sweep.gate([session], None, tmp_path, 'a'*20, timeout=0)
     with pytest.raises(TimeoutError, match='SLOW_STORAGE_SAMPLE'):
         before_batch()
+
+
+def test_batches_wait_while_live_maintenance_holds_the_lock(tmp_path):
+    import fcntl
+    lock = tmp_path/'STORAGE_COPY_RECLAIM.lock'
+    lock.touch()
+    assert sweep.blocked([], None, lock) is None
+    with lock.open('rb') as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        assert sweep.blocked([], None, lock) == 'MAINTENANCE_LOCK_BUSY'
+    assert sweep.blocked([], None, lock) is None
