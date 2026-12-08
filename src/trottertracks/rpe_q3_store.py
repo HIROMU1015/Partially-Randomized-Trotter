@@ -334,7 +334,7 @@ class JobStore:
         with self._connection() as db:
             return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
 
-    def save_preparation_readiness(self, updates):
+    def save_preparation_readiness(self, updates, *, current=None):
         # A NULL overrides the legacy JSON checkpoint. A new SQLite-only run
         # needs no tombstone for a discarded readiness record.
         legacy = any(record is None for record in updates.values()) and self.path.with_name('PREPARATION_PENDING.json').exists()
@@ -343,6 +343,11 @@ class JobStore:
         removed = [(job,) for job, record in updates.items() if record is None and not legacy]
         if not values and not removed:return
         with self._connection(write=True) as database:
+            if current is not None:
+                # A pending proof may have been discarded or replaced while
+                # the background publisher waited for the durable writer.
+                values = [(job, value) for job, value in values if current(job)]
+                removed = [job for job in removed if current(job)]
             if values:database.executemany('INSERT OR REPLACE INTO preparation_readiness VALUES (?, ?)', values)
             if removed:database.executemany('DELETE FROM preparation_readiness WHERE job_id=?', removed)
 
@@ -1392,11 +1397,16 @@ class JobStore:
                 db.execute('BEGIN IMMEDIATE')
                 return apply(db, db.execute(query,(job_id,)).fetchone())
 
-    def set_eligibility_many(self, decisions, *, current=None):
+    def set_eligibility_many(self, decisions, *, current=None, preserve_prelaunch_recovery=False):
         """Refresh a bounded readiness batch in one durable transaction."""
         if not decisions:
             return {}
         with self._connection(write=True) as db:
+            if preserve_prelaunch_recovery:
+                protected = {row[0] for row in db.execute(
+                    "SELECT job_id FROM jobs WHERE job_id IN (SELECT value FROM json_each(?)) "
+                    "AND json_extract(detail, '$.prelaunch_recovery')=1", (json.dumps(list(decisions)),))}
+                decisions = {job: decision for job, decision in decisions.items() if job not in protected}
             return {job:self.set_eligibility(job,decision,_db=db) for job,decision in decisions.items()
                     if current is None or current(job)}
 

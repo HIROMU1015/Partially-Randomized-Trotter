@@ -1237,6 +1237,37 @@ class ControllerFailures(unittest.TestCase):
         self.assertNotIn(job, ex.state.tasks)
         self.assertFalse((job/'LAUNCH.json').exists())
 
+    def test_independent_q3_request_read_leaves_dispatch_open(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ready = self.enqueue(ex, 'ready-during-request-read')
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('slow-request-read')
+        job = view.job_dir(proposal)
+        entered, release = threading.Event(), threading.Event()
+        load = ex.store.row
+        reads = 0
+
+        def slow_read(job_id):
+            nonlocal reads
+            if job_id == job.name:
+                reads += 1
+                if reads == 2:
+                    self.assertFalse(ex.state.cv._is_owned())
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+            return load(job_id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(ex.store, 'row', slow_read):
+            pending = pool.submit(view._enqueue, proposal)
+            try:
+                self.assertTrue(entered.wait(3))
+                poll = pool.submit(ex.rpc, '/v1/poll', dict(host_id='local', slots=2, source_sha=self.source))
+                assigned, = poll.result(timeout=3)['assignments']
+                self.assertEqual(assigned['job_id'], ready.job.name)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=3).job, job)
+
     def test_independent_q3_receipts_share_one_commit_before_acknowledgement(self):
         ex = self.executor(capacity=4, independent_local_search=True, execution_hosts=['local'])
         for i in range(4):

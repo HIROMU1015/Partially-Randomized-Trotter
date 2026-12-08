@@ -1174,7 +1174,8 @@ class Worker:
                       'live_offered_slots': report['slots'],
                       'live_q3_admission': {key: headroom[key] for key in (
                           'measured_extra_permits', 'ready_q3_waiting_startup', 'ready_q3_waiting_poll',
-                          'poll_reserved_launches', 'poll_reserved_cpu') if key in headroom},
+                          'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations')
+                          if key in headroom},
                       'live_q3_wait_seconds': self._live_q3_wait_seconds.copy()
                       if hasattr(self, '_live_q3_wait_seconds') else {}} if headroom else {}),
                   **({'audit_prefetch_ready': feedback['audit_prefetch_ready'],
@@ -1452,6 +1453,8 @@ class Worker:
         unified = AuditPilot.unified_binding(self.profile) is not None
         previous_startup_rss = getattr(self, '_live_startup_rss', {})
         startup_rss = {}
+        previous_launches = getattr(self, '_live_launch_records', {})
+        launch_records = {}
         phased_q3 = unified and getattr(self, '_native_launch', None) is not None
         ready_to_execute = {}
         background_pss = unified and getattr(self, '_native_pss_sampling', None) is not None
@@ -1568,14 +1571,21 @@ class Worker:
             if type(saved.get('task_memory_bytes')) is int and saved['task_memory_bytes']>0:
                 job['declared_memory_bytes']=saved['task_memory_bytes']
             if resource == 'RUNNING' and unified:
-                launch = PBSAttempt.read(attempt/'WORKER_LAUNCH.json') or {}
+                # The launch file is written once per attempt. Cache only
+                # complete evidence matching its currently owned supervisor.
+                launch = previous_launches.get(attempt)
+                if launch is None or pid is None or launch['supervisor_pid'] != pid:
+                    launch = PBSAttempt.read(attempt/'WORKER_LAUNCH.json') or {}
                 epoch = launch.get('epoch')
                 age = time.time()-epoch if type(epoch) in (int, float) else 0
+                owned_launch = (pid is not None and launch.get('supervisor_pid') == pid
+                                and type(launch.get('pid')) is int and launch['pid'] > 0
+                                and type(epoch) in (int, float) and age >= 0)
+                if owned_launch:
+                    launch_records[attempt] = launch
                 job['launch_observed'] = bool(sample['rss_bytes'] and age >= PBSAttempt.STOP_GRACE_SECONDS)
                 job['recent_live_launch'] = 0 <= age < 3*PBSAttempt.STOP_GRACE_SECONDS
-                if (type(epoch) in (int, float) and 0 <= age < PBSAttempt.STOP_GRACE_SECONDS
-                        and pid is not None and launch.get('supervisor_pid') == pid
-                        and type(launch.get('pid')) is int and launch['pid'] > 0
+                if (owned_launch and age < PBSAttempt.STOP_GRACE_SECONDS
                         and sample['rss_bytes'] > 0 and sample.get('cpu_sample_consistent') is True):
                     identity = (pid, launch['pid'], epoch, observed['clock_id'])
                     point = startup_rss_observation(attempt, assignment, sample, observed, identity,
@@ -1591,6 +1601,7 @@ class Worker:
                     self._bind_observation_host(observation,job['measurement_host'])
                 preparation_observations.append(observation)
         self._live_startup_rss = startup_rss
+        self._live_launch_records = launch_records
         jobs.extend(getattr(self,'_terminal_class_resources',self._terminal_resources).values())
         preparation_observations.extend(self._terminal_preparation_observations.values())
         feedback_path = self.capacity_state_dir / 'CAPACITY_FEEDBACK.json'
@@ -1686,7 +1697,7 @@ class Worker:
                     ) if key in feedback}
                     detail['live_headroom'] = {key: headroom[key] for key in (
                         'free_bytes', 'guard_bytes', 'launch_window', 'pending_launches', 'extra_compile_launches',
-                        'poll_reserved_launches', 'poll_reserved_cpu',
+                        'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations',
                     ) if key in headroom}
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],

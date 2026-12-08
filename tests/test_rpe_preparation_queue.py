@@ -289,8 +289,9 @@ class PreparationQueue(Base.ControllerFailures):
         from concurrent.futures import ThreadPoolExecutor
         import threading
         from unittest.mock import patch
+        from trottertracks.rpe_preparation_artifacts import read_preparation_readiness
 
-        for change in ('none', 'new-proof', 'stop'):
+        for change in ('none', 'new-proof', 'stop', 'slow-request', 'slow-readiness-save'):
             with self.subTest(change=change):
                 self.run = Path(self.tmp.name)/f'commit-{change}'
                 ex = self.executor(independent_local_search=True, execution_hosts=['local'])
@@ -300,16 +301,35 @@ class PreparationQueue(Base.ControllerFailures):
                 entered, release = threading.Event(), threading.Event()
                 proof_current = True
                 commit = ex.store.reserve_many
+                materialize = ex._materialize_task_request
+                save_readiness = ex.store.save_preparation_readiness
                 q3 = self.enqueue(ex, f'assign-during-commit-{change}')
+
+                def pause():
+                    assert not ex.state.cv._is_owned()
+                    entered.set()
+                    assert release.wait(5)
 
                 def paused_commit(*args, **kwargs):
                     assert not ex.state.cv._is_owned()
                     rows = commit(*args, **kwargs)
-                    entered.set()
-                    assert release.wait(5)
+                    if change not in ('slow-request', 'slow-readiness-save'):
+                        pause()
                     return rows
 
+                def paused_request(row):
+                    if change == 'slow-request' and row['job_id'] == job:
+                        pause()
+                    materialize(row)
+
+                def paused_save(updates, **kwargs):
+                    if change == 'slow-readiness-save' and job in updates and kwargs.get('current') is not None:
+                        pause()
+                    return save_readiness(updates, **kwargs)
+
                 with (patch.object(ex.store, 'reserve_many', side_effect=paused_commit),
+                      patch.object(ex, '_materialize_task_request', side_effect=paused_request),
+                      patch.object(ex.store, 'save_preparation_readiness', side_effect=paused_save),
                       patch.object(ex, '_preparation_probe_targets', return_value=['local']),
                       ThreadPoolExecutor(max_workers=1) as publisher):
                     publication = publisher.submit(ex._refresh_pending_preparation, 'local', reports,
@@ -317,7 +337,8 @@ class PreparationQueue(Base.ControllerFailures):
                     try:
                         assert entered.wait(3)
                         assert ex.store.row(job)['attempt_id'] is None
-                        assert not any(task.job.name == job for task in ex.state.tasks.values())
+                        if change != 'slow-readiness-save':
+                            assert not any(task.job.name == job for task in ex.state.tasks.values())
                         offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=3,
                                      native_readiness_checked_at={}, native_prefetch_active=True)
                         claimed, = ex.rpc('/v1/poll', offer)['assignments']
@@ -326,6 +347,8 @@ class PreparationQueue(Base.ControllerFailures):
                             proof_current = False
                         elif change == 'stop':
                             (ex.run_dir/'STOP_REQUESTED.json').touch()
+                        elif change == 'slow-readiness-save':
+                            ex.discard_pending_preparation(job)
                     finally:
                         release.set()
                     publication.result(timeout=3)
@@ -341,6 +364,8 @@ class PreparationQueue(Base.ControllerFailures):
                     assert ex.store.preparation_reservations() == {'compile': 1}
                 if change != 'stop':
                     assert any(task.job.name == job and task.status == 'QUEUED' for task in ex.state.tasks.values())
+                if change == 'slow-readiness-save':
+                    assert job not in read_preparation_readiness(ex.run_dir/'distributed')
                 (ex.run_dir/'STOP_REQUESTED.json').unlink(missing_ok=True)
                 self.close_one(ex)
 
