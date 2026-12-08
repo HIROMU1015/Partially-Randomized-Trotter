@@ -1723,6 +1723,56 @@ def test_ended_pf_signal_handoff_keeps_read_only_cache_failure(tmp_path, fault):
             unresolved=[], technical_preparation_holds=holds), {'round':{}})
 
 
+@pytest.mark.parametrize('fault', [None, 'other-node', 'supervisor-started', 'other-error'])
+def test_ended_preparation_handoff_keeps_missing_workdir_failure(tmp_path, monkeypatch, fault):
+    from contextlib import closing
+    from trottertracks.rpe_q3_recovery import PREPARATION_WORKDIR_HOLD, UNCERTAIN_LAUNCH, ended_preparation_holds
+    from trottertracks.rpe_q3_store import JobStore
+
+    part = tmp_path/'independent-search/parts/package'
+    queue = part/'distributed/QUEUE.sqlite3'
+    store = JobStore(queue)
+    jid, method = 'prep-fixture', 'PREPARATION:signal'
+    request = dict(request_id=jid, method='HCHAIN', route=dict(kind='artificial'),
+                   preparation=dict(provider='HCHAIN_SCOPED', stage='signal', outputs=['signal.json']))
+    assert store.reserve(method, jid, request, 1, True)
+    row, = store.claim('local', 1)
+    attempt = row['attempt_id']
+    worker = part/'worker'/jid/attempt
+    identity = dict(job_id=jid, attempt_id=attempt, request_sha256=row['request_sha256'])
+    detail = dict(reason=UNCERTAIN_LAUNCH, automatic_retry=False)
+    store.update('local', jid, attempt, 'UNKNOWN', detail)
+    put(part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF'))
+    put(worker/'ASSIGNMENT.json', dict(identity, request=request))
+    put(worker/'ORIGINAL_REQUEST.json', request)
+    put(worker/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
+    cwd = str(tmp_path/'missing-source')
+    put(worker/'WORKER_PROFILE.json', dict(root=cwd, host_id='local'))
+    (worker/'WORKER_SUPERVISOR.log').touch()
+    if fault == 'supervisor-started':
+        put(worker/'SUPERVISOR_STARTED.json', dict(pid=1))
+    missing = '/other-source' if fault == 'other-error' else cwd
+    (part/'distributed/LOCAL_WORKER.log').write_text(
+        "Traceback (most recent call last):\n"
+        '  File "worker.py", line 42, in _launch\n'
+        "    process = subprocess.Popen(command, cwd=profile['root'], env=env)\n"
+        f"FileNotFoundError: [Errno 2] No such file or directory: {missing!r}\n"
+    )
+    monkeypatch.setenv('PBS_JOBID', '2.pbs' if fault == 'other-node' else '1.pbs')
+    sessions = {'pbs': dict(session='old-session', session_start={'job_id': '1.pbs'},
+                            session_end=dict(reason='WORKER_EXIT', returncode=0))}
+    with closing(sqlite3.connect(queue)) as db:
+        holds = list(ended_preparation_holds(part, db, sessions))
+    assert store.row(jid)['state'] == 'UNKNOWN'
+    if fault:
+        assert not holds
+    else:
+        hold, = holds
+        assert hold['reason'] == PREPARATION_WORKDIR_HOLD and hold['attempt_id'] == attempt
+        assert rpe_pbs.settled_package_inventory(dict(counts={method: {'UNKNOWN': 1}},
+            unresolved=[], technical_preparation_holds=holds), {'round': {'hchain': True}})
+
+
 @pytest.mark.parametrize('hosts', [('pbs-a',), HOSTS])
 @pytest.mark.parametrize('change_storage',[False,True])
 def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, monkeypatch, hosts, change_storage):

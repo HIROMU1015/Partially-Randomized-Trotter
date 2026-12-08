@@ -291,6 +291,7 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
         for worker in distributed['pbs']['workers']:
             for rule in worker['profile']['preparation_profiles']:
                 if rule['provider'] == 'HCHAIN_SCOPED':
+                    rule['profile']['root'] = str(remote_transport)
                     rule['profile'].setdefault('preparation_paths', {})['hchain_assets'] = str(remote_assets)
     if predecessor is None or h2_migration:
         offline.update(code_root=str(remote_transport), source=commit)
