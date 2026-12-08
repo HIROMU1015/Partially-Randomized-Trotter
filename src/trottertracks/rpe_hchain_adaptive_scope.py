@@ -27,6 +27,29 @@ def seed_scope(scope, *, width_increment=1):
     return result
 
 
+def _kappa_evidence(row):
+    best = row.get('best')
+    complete = not row.get('unresolved_competitors') and not (row.get('adaptive_shots') or {}).get('wait')
+    verdict = row.get('minimum_status')
+    settled = complete and ((best is not None and verdict in ('GRID_MINIMUM_CONFIRMED', 'PROVISIONAL_GRID_MINIMUM'))
+                           or (best is None and verdict == 'NO_GRID_POINT_MEETS_LIMIT'))
+    status = adaptive_point_status(best, settled)
+    point = dict(status=status, best=_frac(best['cost']) if status == 'FEASIBLE' else None)
+    if status == 'FEASIBLE' and verdict == 'PROVISIONAL_GRID_MINIMUM':
+        point.update(status='PROVISIONAL_FEASIBLE', closure_screening_cost=point['best'], best=None)
+    elif complete and (screened := row.get('closure_screening_best')):
+        point.update(status='CLOSURE_SCREENING_FEASIBLE', closure_screening_cost=_frac(screened['cost']), best=None)
+    lower = row.get('adaptive_cost_lower_bound')
+    if complete and verdict == 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED' and lower is not None:
+        cost = None if best is None else _frac(best['cost'])
+        lower = _frac(lower)
+        if cost is not None and cost <= lower:
+            point.update(status='FEASIBLE', best=cost)
+        else:
+            point.update(status='COST_LIMITED', best=cost, cost_lower=lower)
+    return point, settled
+
+
 def kappa_frontier(cases, results, aliases=None, *, maximum=None):
     """Next exact κ per physical family, with unresolved results kept separate.
 
@@ -43,30 +66,13 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None):
         physical_id = aliases.get(case['id'], case['id'])
         row = indexed.get(physical_id, {})
         best = row.get('best')
-        complete = not row.get('unresolved_competitors') and not (row.get('adaptive_shots') or {}).get('wait')
-        verdict = row.get('minimum_status')
-        settled = complete and ((best is not None and verdict in ('GRID_MINIMUM_CONFIRMED', 'PROVISIONAL_GRID_MINIMUM'))
-                               or (best is None and verdict == 'NO_GRID_POINT_MEETS_LIMIT'))
-        status = adaptive_point_status(best, settled)
+        point, settled = _kappa_evidence(row)
         blockers = [a for a in row.get('allocations', ()) if a.get('status') == 'INCONCLUSIVE'
                     and a.get('smallest_grid_k') is not None and (not best or a.get('cost') is None or
                     (_frac(a['cost']), _frac(a['smallest_grid_k'])) < (_frac(best['cost']), _frac(best['smallest_grid_k'])))]
         pending = (dict(configuration_id=case['id'], kappa=str(_frac(case['kappa'])),
                         reason='INCONCLUSIVE_COMPETITOR', count=len(blockers)) if blockers and not settled else None)
-        point = dict(blocker=pending, kappa=_frac(case['kappa']), status=status, physical_id=physical_id,
-                     best=_frac(best['cost']) if status == 'FEASIBLE' else None)
-        if status == 'FEASIBLE' and verdict == 'PROVISIONAL_GRID_MINIMUM':
-            point.update(status='PROVISIONAL_FEASIBLE', closure_screening_cost=point['best'], best=None)
-        elif complete and (screened := row.get('closure_screening_best')):
-            point.update(status='CLOSURE_SCREENING_FEASIBLE', closure_screening_cost=_frac(screened['cost']), best=None)
-        lower = row.get('adaptive_cost_lower_bound')
-        if complete and verdict == 'METHOD_COST_DOMINATED_CONFIGURATION_UNRESOLVED' and lower is not None:
-            cost = None if best is None else _frac(best['cost'])
-            lower = _frac(lower)
-            if cost is not None and cost <= lower:
-                point.update(status='FEASIBLE', best=cost)
-            else:
-                point.update(status='COST_LIMITED', best=cost, cost_lower=lower)
+        point.update(blocker=pending, kappa=_frac(case['kappa']), physical_id=physical_id)
         families[family].append(point)
     frontier = []
     for (formula, prefix, width, order, horizon), points in sorted(families.items(), key=lambda item: str(item[0])):
@@ -169,6 +175,29 @@ class AdaptiveCases:
         cases = self.cases if families is None else (c for key in families for c in self.cases_by_family[key])
         return kappa_frontier(cases, results, self.aliases,
                               maximum=None if maximum is None else _frac(maximum))
+
+    def work_priorities(self, outcomes, excluded):
+        """Prefer families closer to their next ordinary adaptive decision."""
+        families = {self.family_by_id[cid] for cid in outcomes if cid in self.family_by_id}
+        ranks = {}
+        for family in families:
+            ids = {self.aliases.get(case['id'], case['id']) for case in self.cases_by_family[family]}
+            pending, costs = set(), []
+            for cid in ids:
+                point, _ = _kappa_evidence(outcomes.get(cid, {}))
+                if point['status'] == 'PENDING':
+                    pending.add(cid)
+                    continue
+                cost = point.get('cost_lower', point.get('best'))
+                if cost is None:
+                    cost = point.get('closure_screening_cost')
+                if cost is not None:
+                    costs.append(cost)
+            if not pending or pending == ids or pending.intersection(excluded):
+                continue
+            rank = (len(pending), not costs, min(costs, default=0))
+            ranks.update(dict.fromkeys(pending, rank))
+        return ranks
 
     def advance(self, results, *, updated_ids=None):
         added = []

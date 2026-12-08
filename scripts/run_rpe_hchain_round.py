@@ -860,11 +860,16 @@ def dispatch_preparation_order(kind, cell, base_priority, cost=None, *, small_pr
     return (2, 1, *size, *base_priority)
 
 
-def install_preparation_priorities(executor, ranks):
+def install_preparation_priorities(executor, ranks, *, kappa=None):
     if hasattr(executor, 'set_hchain_preparation_priority'):
-        executor.set_hchain_preparation_priority(ranks)
+        if kappa is None:
+            executor.set_hchain_preparation_priority(ranks)
+        else:
+            executor.set_hchain_preparation_priority(ranks, kappa=kappa)
     else:
         executor.hchain_preparation_priority = ranks
+        if kappa is not None:
+            executor.state.hchain_kappa_priorities = kappa
 
 
 def pending_signal_outputs(pending, requests):
@@ -875,6 +880,39 @@ def pending_signal_outputs(pending, requests):
             for output in preparation['outputs']:
                 producers[output] = job
     return producers
+
+
+def kappa_preparation_priorities(plan, worker, rows, pending, requests, candidates):
+    """Map an unfinished κ point to its already-requested signal and price jobs."""
+    if not candidates or not pending:
+        return {}
+    signals = pending_signal_outputs(pending, requests)
+    prices = defaultdict(set)
+    for job in pending:
+        preparation = requests.get(job, {}).get('preparation', {})
+        if preparation.get('stage') in ('compile', 'audit'):
+            for name in preparation['outputs']:
+                if name.startswith('prices/') and name.endswith('.json'):
+                    prices[Path(name).stem.rsplit('-', 1)[0]].add(job)
+    if not (signals or prices):
+        return {}
+    designs = {worker.design_key(design): design for design in plan['designs']} if prices else {}
+    ranks = {}
+    for case in plan['cases']:
+        cid = case['id']
+        if cid not in candidates:
+            continue
+        jobs = set()
+        if not rows[cid]['ready']:
+            jobs.update(job for cell in case['rounds'] if (job := signals.get(f"signals/{cell['id']}.json")))
+        if designs and rows[cid]['prices'] is None:
+            for dependency in price_dependencies(plan, worker, case, designs):
+                jobs.update(prices.get(dependency, ()))
+        remaining, *cost = candidates[cid]
+        rank = (remaining, len(jobs), *cost)
+        for job in jobs:
+            ranks[job] = min(ranks.get(job, rank), rank)
+    return ranks
 
 
 def rank_waited_signal_inputs(ranks, waiting, cases, pending, requests):
@@ -2083,6 +2121,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                           and all(spec['max_new_q3_per_method'][method] == 'UNLIMITED'
                                   for method in search_methods))
         live_kappa = live_unlimited and adaptive is not None and budgets.get('signal') == 'UNLIMITED'
+        prioritize_kappa = live_kappa and finish_small and startup_timing
         price_budgets = [budgets.get(stage, 0) for stage in ('compile', 'audit')]
         live_price = (live_unlimited and exploratory and initial_price_plan is not None
                       and 'UNLIMITED' in price_budgets and all(cap in (0, 'UNLIMITED') for cap in price_budgets))
@@ -2091,16 +2130,25 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         input_waits = {}
         input_wait_updates = SimpleQueue() if startup_timing and live_unlimited and finish_small and exploratory else None
         published_ranks = dict(ranks, **dynamic_ranks)
+        published_kappa = ({}, {})
+        completed_kappa = {}
+        settled = {}
 
         def publish_preparation_priorities():
-            nonlocal published_ranks
+            nonlocal published_ranks, published_kappa
             updated = rank_waited_signal_inputs(dict(ranks, **dynamic_ranks),
                 {cid for ids in input_waits.values() for cid in ids
                  if cid in rows and cid not in excluded and not rows[cid]['ready']},
                 cases, pending, requests)
-            if updated != published_ranks:
-                install_preparation_priorities(executor, updated)
+            kappa = ({}, {})
+            if prioritize_kappa:
+                candidates = adaptive.work_priorities(dict(completed_kappa, **settled), excluded)
+                prep = kappa_preparation_priorities(plan, worker, rows, pending, requests, candidates)
+                kappa = candidates, prep
+            if updated != published_ranks or kappa != published_kappa:
+                install_preparation_priorities(executor, updated, kappa=kappa if kappa != published_kappa else None)
                 published_ranks = updated
+                published_kappa = kappa
 
         def advance_adaptive(outcomes, *, updated_ids=None):
             nonlocal cases, initial_price_plan, plan
@@ -2127,7 +2175,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             future = None
             live_source = None
             observations = None
-            settled = {}
             live_price_cases = set()
             idle_marker = run/'HCHAIN_IDLE_WAIT.json'
             idle_marker.unlink(missing_ok=True)
@@ -2291,7 +2338,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         for name in receipt.get('artifacts', ()):
                             if name.startswith('signals/') and name.endswith('.json'):
                                 signal_published.setdefault(Path(name).stem, completed_at)
-                    signal_order_dirty |= bool(input_waits)
+                    signal_order_dirty |= bool(input_waits or published_kappa[1])
                     priority_dirty = True
                     refresh = True
                     if receipt['status'] == 'TECHNICAL_RETRY_PENDING':
@@ -2330,6 +2377,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     input_waits.clear()
                     results.update((method, value) for method, value in observed.items()
                                    if not value.get('rollover_report_deferred'))
+                    if prioritize_kappa and 'PR_DF' in observed and not observed['PR_DF'].get('rollover_report_deferred'):
+                        completed_kappa = {row['configuration_id']: row
+                                           for row in observed['PR_DF'].get('by_configuration', ())}
+                        signal_order_dirty = True
                     observations = None
                     settled.clear()
                     live_price_cases.clear()
@@ -2399,6 +2450,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             live_source.begin_registration()
                         refresh = True
                         executor.log(event='HCHAIN_LIVE_KAPPA_ADVANCED', settled=len(settled))
+                    elif updated_ids and prioritize_kappa:
+                        publish_preparation_priorities()
                 if future is None and (refresh or initial_ready) and receipt_pruning_enabled:
                     if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):
                         executor.replay_prior_q3(wait=False)

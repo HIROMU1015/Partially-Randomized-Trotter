@@ -211,6 +211,19 @@ def reorder_measured_q3(queue, grid, rows, estimates):
             queue[index] = task
 
 
+def prioritize_kappa_q3(queue, ranks, proposal, *, lane):
+    """Reorder κ work within the same grid point and dispatch lane."""
+    peers = defaultdict(list)
+    for index, item in enumerate(queue):
+        if (key := lane(item)) is not None:
+            cid = proposal(item).get('configuration_id')
+            peers[key].append((index, ranks.get(cid, (math.inf,)), item))
+    for entries in peers.values():
+        if any(rank[0] != math.inf for _, rank, _ in entries):
+            for (index, _, _), (_, _, item) in zip(entries, sorted(entries, key=lambda entry: entry[1])):
+                queue[index] = item
+
+
 def _count_table_workload(request):
     nx, ny = request.get('N_X', ()), request.get('N_Y', ())
     if not nx or len(nx) != len(ny) or any(type(n) is not int or n < 1 for n in (*nx, *ny)):

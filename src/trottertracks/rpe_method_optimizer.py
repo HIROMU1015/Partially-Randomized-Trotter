@@ -2643,6 +2643,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         input_registration_scope=input_registration_scope,
                                         on_preparation_progress=on_preparation_progress,
                                         on_preparation_input_wait=on_preparation_input_wait,
+                                        kappa_priorities=(lambda: getattr(getattr(ex, 'state', None),
+                                            'hchain_kappa_priorities', ({}, {}))[0])
+                                        if executor is not None and name == 'PR_DF' else None,
                                         defer_rollover_report=report_can_wait if defer_rollover_report else None)
                     if leverage_sink is not None:
                         leverage_sink({})

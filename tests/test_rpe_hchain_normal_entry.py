@@ -63,6 +63,75 @@ def test_waited_signal_batch_prefers_releasing_more_candidates_at_the_same_point
     assert sorted(pending, key=focused.__getitem__) == ['shared', 'one', 'high']
 
 
+def test_kappa_work_prioritizes_completion_within_existing_preparation_and_q3_tiers():
+    from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
+    from trottertracks.rpe_scaled_shots import RULE
+
+    cases = {cid: dict(id=cid, rounds=[dict(id=cid)]) for cid in
+             ('short', 'cheap', 'slow', 'other', 'unstarted')}
+    adaptive = object.__new__(AdaptiveCases)
+    adaptive.cases_by_family = {
+        'short': [{'id': 's1'}, {'id': 's2'}, cases['short'], {'id': 'alias'}],
+        'cheap': [{'id': 'c1'}, {'id': 'c2'}, cases['cheap']],
+        'slow': [{'id': 'l1'}, cases['slow'], cases['other']],
+        'unstarted': [cases['unstarted']],
+    }
+    adaptive.family_by_id = {case['id']: family for family, members in adaptive.cases_by_family.items()
+                             for case in members}
+    adaptive.aliases = {'alias': 'short'}
+    outcomes = {cid: dict(minimum_status='PROVISIONAL_GRID_MINIMUM', best={'cost': cost})
+                for cid, cost in [('s1', 10), ('s2', 20), ('c1', 3), ('l1', 1)]}
+    outcomes['c2'] = dict(minimum_status='NO_GRID_POINT_MEETS_LIMIT')
+    ranks = adaptive.work_priorities(outcomes, set())
+    assert ranks['cheap'] < ranks['short'] < ranks['slow'] == ranks['other']
+    assert ranks['short'][0] == 1 and ranks['slow'][0] == 2
+    assert 'unstarted' not in ranks and 'alias' not in ranks
+    assert {'slow', 'other'}.isdisjoint(adaptive.work_priorities(outcomes, {'other'}))
+
+    worker = SimpleNamespace(design_key=lambda design: 'cheap', group_key=lambda cell: cell['id'])
+    plan = dict(cases=list(cases.values()), designs=[
+        dict(mode='FIT', anchors=[{'id':'price'}], holdout={'id':'probe'})])
+    rows = {cid: dict(ready=cid=='cheap', prices=None) for cid in cases}
+    requests = {job: dict(preparation=dict(stage=stage, outputs=[path])) for job, stage, path in (
+        ('s', 'signal', 'signals/short.json'), ('l', 'signal', 'signals/slow.json'),
+        ('c', 'compile', 'prices/price-0.json'), ('a', 'audit', 'prices/probe-0.json'),
+        ('deferred', 'audit', 'prices/probe-1.json'),
+        ('unrelated', 'audit', 'prices/other-0.json'))}
+    preparation = hchain.kappa_preparation_priorities(plan, worker, rows, set(requests), requests, ranks)
+    assert set(preparation) == {'s', 'l', 'c', 'a', 'deferred'}
+    assert preparation['c'] == preparation['a']
+    assert preparation['s'] < preparation['l']
+
+    executor = object.__new__(DistributedExecutor)
+    executor.state = SimpleNamespace(cv=Condition(), owner_clock={})
+    executor.distributed = {'finish_small_scaled_points': True}
+    executor._independent_local_host = lambda host: host == 'local'
+    executor.pbs_manager = None
+    base_ranks = {'s': (12, 0, 50), 'l': (12, 0, 1), 'earlier': (11, 0, 50),
+                  'c': (12, 1, 10), 'a': (12, 2, 0, 50), 'small-cost': (12, 1, 1),
+                  'deferred': (12, 3, 2, 0, 50)}
+    view = executor.for_method('PR_DF')
+    executor.set_hchain_preparation_priority(base_ranks, kappa=(ranks, preparation))
+    assert view.state.hchain_kappa_priorities == (ranks, preparation)
+
+    def task(name, stage, *, M=12, k=0, demand=True, enqueue=0, configuration_id=None):
+        proposal = {} if stage == 'preparation' else dict(configuration_id=configuration_id or name, cost=enqueue,
+            vector=(2, 2) * (M + 1), origin=dict(kind=RULE, M=M, aliases=[dict(kind='GRID', k=k, divisor=4)]))
+        return SimpleNamespace(job=Path(name), owner='PR_DF', view=SimpleNamespace(method='PR_DF'),
+            demand=demand, enqueue=enqueue, rule={'kind':stage}, status='QUEUED', proposal=proposal)
+
+    tasks = [task(name, 'preparation') for name in base_ranks] + [
+        task('slow', 'q3', enqueue=0), task('cheap', 'q3', enqueue=1),
+        task('short', 'q3', enqueue=2), task('small-k', 'q3', k=-1, enqueue=3),
+        task('standby', 'q3', demand=False, configuration_id='cheap', enqueue=4),
+    ]
+    queue = executor._ready_queue(tasks=tasks, readiness=dict.fromkeys(base_ranks, True))
+    prep_order = [item.job.name for item in queue if item.rule['kind'] == 'preparation']
+    q3_order = [item.job.name for item in queue if item.rule['kind'] != 'preparation']
+    assert prep_order == ['earlier', 's', 'c', 'a', 'l', 'small-cost', 'deferred']
+    assert q3_order == ['small-k', 'cheap', 'short', 'slow', 'standby']
+
+
 def pool(tmp_path, **extra):
     limit = dict(limit_bytes=50 * GIB, roots=[str(tmp_path)], sample_path=str(tmp_path / "storage.json"))
     return dict(ssh_alias="ARTIFICIAL_ONLY", remote_root=str(tmp_path / "pbs"), transport_source="transport",

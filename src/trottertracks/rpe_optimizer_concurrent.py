@@ -2790,10 +2790,12 @@ class DistributedExecutor(ConcurrentExecutor):
                          request_compatible_slots=usable,
                          reason='MATCHED_READY_REQUESTS_TO_PARTICIPATING_FRESH_ELIGIBLE_SLOTS')
 
-    def set_hchain_preparation_priority(self, ranks):
+    def set_hchain_preparation_priority(self, ranks, *, kappa=None):
         """Publish the complete rank table before enabling any new claims."""
         with self.state.cv:
             self.hchain_preparation_priority = dict(ranks)
+            if kappa is not None:
+                self.state.hchain_kappa_priorities = kappa
             self.hchain_priority_pending = False
             self.state.cv.notify_all()
 
@@ -2852,6 +2854,8 @@ class DistributedExecutor(ConcurrentExecutor):
         manager = getattr(self, 'pbs_manager', None)
         offline_priority = manager.offline_priority() if hasattr(manager, 'offline_priority') else {}
         finish_small = self.distributed.get('finish_small_scaled_points') is True
+        kappa_candidates, kappa_preparations = getattr(self.state, 'hchain_kappa_priorities', ({}, {}))
+        stage_index = int(finish_small)
 
         def priority(task):
             preparation = task.rule['kind'] == 'preparation'
@@ -2872,6 +2876,12 @@ class DistributedExecutor(ConcurrentExecutor):
             if preparation and hchain is not None:
                 default = (float('inf'), 3) if finish_small else (3,)
                 priority_key = hchain.get(task.job.name, default)
+                if kappa_preparations:
+                    # Keep cost-deferred prices after ordinary work even if
+                    # one happens to share a probe with a prioritized family.
+                    kappa = ((math.inf,) if priority_key[stage_index] == 3 else
+                             kappa_preparations.get(task.job.name, (math.inf,)))
+                    priority_key = (*priority_key[:stage_index], kappa, *priority_key[stage_index:])
             else:
                 priority_key = (0,)
             return (getattr(task, 'optional_price_validation', False), rank,
@@ -2907,8 +2917,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 if stage not in ('compile', 'audit'):
                     continue
                 base = priority(task)
-                stage_index = int(finish_small and getattr(self, 'hchain_preparation_priority', None) is not None)
-                tier = base[3][:stage_index + (2 if base[3][stage_index] == 2 else 1)]
+                if getattr(self, 'hchain_preparation_priority', None) is None:
+                    tier = base[3][:1]
+                else:
+                    phase = stage_index + bool(kappa_preparations)
+                    tier = base[3][:phase + (2 if base[3][phase] == 2 else 1)]
                 lane = (*base[:3], stage, tier)
                 if examined[lane] >= window:
                     continue
@@ -3075,6 +3088,12 @@ class DistributedExecutor(ConcurrentExecutor):
 
                 for i, task in zip(positions, sorted((queue[i] for i in positions), key=point)):
                     queue[i] = task
+                if kappa_candidates:
+                    from .rpe_q3_timing import prioritize_kappa_q3
+
+                    prioritize_kappa_q3(queue, kappa_candidates, lambda task: task.proposal,
+                        lane=lambda task: (point(task), task.demand) if task.view.method == 'PR_DF'
+                        and task.proposal.get('origin', {}).get('kind') == RULE else None)
         return queue
 
     def _ready_queue_snapshot(self, *, defer_if_busy=False):
@@ -3183,6 +3202,7 @@ class DistributedExecutor(ConcurrentExecutor):
         if isinstance(state.tasks, TaskIndex):
             return (state.tasks.queued_revision, state.clock, self.pbs_held_methods,
                     getattr(self, 'hchain_preparation_priority', None),
+                    getattr(state, 'hchain_kappa_priorities', None),
                     getattr(state, 'q3_incumbent_leverage_evidence', None),
                     getattr(state, 'width_preparation_progress_priority', False))
         return None

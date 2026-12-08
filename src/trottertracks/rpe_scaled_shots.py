@@ -547,11 +547,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
         input_registration_scope=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
-        allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None):
+        allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None,
+        kappa_priorities=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
-    from .rpe_q3_timing import balance_q3_horizons, progressive_q3_order, short_q3_order
+    from .rpe_q3_timing import balance_q3_horizons, prioritize_kappa_q3, progressive_q3_order, short_q3_order
     from .rpe_schedule_search import coarse_priority
 
     if threshold != Fraction(EPSILON)**2:
@@ -1202,6 +1203,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if choice is not None:
                 ordinary.add(lookahead_key(choice))
             standby.extend(row for row in ready_backfill if lookahead_key(row) not in ordinary)
+        if finish_small and kappa_priorities is not None and (ranks := kappa_priorities()):
+            prioritize_kappa_q3(standby, ranks, lambda row: row,
+                lane=lambda row: (point_order(row), bool(row['origin'].get('defer_until_selected'))))
         last_standby = standby
         extra = [r for r in lookaheads if lookahead_key(r) not in registered] if science_approved else []
         offered_lookaheads = {lookahead_key(r) for r in extra}
@@ -1569,6 +1573,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         else:
             proposals.sort(key=lambda row: (*reservation_priority(row), *scaled_reservation_order(
                 row, dispatch_key(row), progressive=progressive)))
+        if finish_small and rank_owned is not None and kappa_priorities is not None and (ranks := kappa_priorities()):
+            prioritize_kappa_q3(proposals, ranks, lambda row: row,
+                lane=lambda row: (point_order(row), reservation_priority(row)))
         # A yielded job still owns its allocation and counts against the queue
         # budget. At the cap, keep collecting existing jobs ahead of new work.
         capped = budget is not None and spent + used >= budget
