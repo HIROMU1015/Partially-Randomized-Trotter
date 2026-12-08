@@ -281,7 +281,7 @@ class Q3PriorityTimings:
         self.refreshed = float('-inf')
         self.refreshing = False
         self.observations = {}
-        self._estimate = lru_cache(maxsize=4096)(self._estimate_uncached)
+        self._snapshot = None
 
     def refresh(self, *, background=False):
         with self.lock:
@@ -321,32 +321,45 @@ class Q3PriorityTimings:
             with self.lock:
                 if samples is not None:
                     self.observations = samples
-                    self._estimate.cache_clear()
                 self.refreshed = time.monotonic()
                 self.refreshing = False
 
-    def _estimate_uncached(self, family, cpu, cells):
-        references = self.observations.get((family, cpu), ())
-        if not references:
-            return None
-        return _estimate_q3_wall_seconds(cells, references)['seconds']
+    def _build_estimator(self, observations):
+        class_only = self.class_only
+
+        @lru_cache(maxsize=4096)
+        def estimate_cells(family, cpu, cells):
+            references = observations.get((family, cpu), ())
+            if not references:
+                return None
+            return _estimate_q3_wall_seconds(cells, references)['seconds']
+
+        def estimate(request, profile):
+            from .rpe_host_profiles import q3_cpu_measurement_key
+
+            if profile is None:
+                return None
+            cpu = profile.get('task_cpu_count') or profile.get('dp_workers')
+            if class_only:
+                key = q3_cpu_measurement_key(request, profile, timing_class=True)
+                return observations.get(key, {}).get(cpu)
+            work = _count_table_workload(request)
+            family = q3_cpu_measurement_key(request, profile, timing_family=True)
+            if work is None or family is None or type(cpu) is not int or cpu <= 0:
+                return None
+            return estimate_cells(family, cpu, work['count_table_cells'])
+
+        return estimate
+
+    def snapshot_estimator(self):
+        """Pin a completed refresh and its estimate cache for one ranking pass."""
+        with self.lock:
+            if self._snapshot is None or self._snapshot[0] is not self.observations:
+                self._snapshot = (self.observations, self._build_estimator(self.observations))
+            return self._snapshot[1]
 
     def estimate(self, request, profile):
-        from .rpe_host_profiles import q3_cpu_measurement_key
-
-        if profile is None:
-            return None
-        cpu = profile.get('task_cpu_count') or profile.get('dp_workers')
-        if self.class_only:
-            key = q3_cpu_measurement_key(request, profile, timing_class=True)
-            with self.lock:
-                return self.observations.get(key, {}).get(cpu)
-        work = _count_table_workload(request)
-        family = q3_cpu_measurement_key(request, profile, timing_family=True)
-        if work is None or family is None or type(cpu) is not int or cpu <= 0:
-            return None
-        with self.lock:
-            return self._estimate(family, cpu, work['count_table_cells'])
+        return self.snapshot_estimator()(request, profile)
 
 
 def forecast_q3_queue(run, *, job_ids=()):

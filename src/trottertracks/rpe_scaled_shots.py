@@ -1499,8 +1499,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 return handoff
             continue
         last_readiness_probe = None
-        # Recompute the advisory ranking from the current ledger before each
-        # sort. Pruning, recovery and dispatch still use their exact checks.
+        # Sort with current ownership and the latest completed timing snapshot.
+        # Pruning, recovery and dispatch still use their exact checks.
         rank_owned = None
         if reservation_free_many is not None and budget is None and step_limit is None:
             rank_owned = reservation_free_many(proposals) if len(proposals) > 1 else set()

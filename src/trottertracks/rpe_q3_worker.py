@@ -1666,10 +1666,23 @@ class Worker:
         self._record_pbs_utilization(report, jobs, overlap_enabled=tuning.get('pbs_overlap_pilot') is True)
         if report['mode'] == 'AUTO':
             if previous.get('target_slots') != state.get('target_slots') or previous.get('stage') != report['stage']:
+                feedback = report['feedback']
+                headroom = report.get('pbs_live_headroom')
+                detail = {}
+                if headroom is not None:
+                    # The current feedback file already holds the full queue.
+                    # Capacity changes can occur several times per second.
+                    feedback = {key: feedback[key] for key in (
+                        'ready_jobs_now', 'capacity_ready_jobs', 'wait_counts', 'storage_reservation_wait_jobs',
+                    ) if key in feedback}
+                    detail['live_headroom'] = {key: headroom[key] for key in (
+                        'free_bytes', 'guard_bytes', 'launch_window', 'pending_launches', 'extra_compile_launches',
+                        'poll_reserved_launches', 'poll_reserved_cpu',
+                    ) if key in headroom}
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
                       occupied_cpu_cores=report.get('occupied_cpu_cores'),
-                      dp_workers_per_q3=report['dp_workers_per_q3'], feedback=report['feedback'])
+                      dp_workers_per_q3=report['dp_workers_per_q3'], feedback=feedback, **detail)
             comparable = lambda value: {key:item for key,item in value.items() if key not in ('decision_clock','monotonic')}
             if comparable(state)!=comparable(previous) and not diagnostic_atomic(state_path,state):
                 report.update(slots=0,storage_persist_error=True)
@@ -2466,15 +2479,17 @@ class Worker:
         report = payload['resource_report']
         storage_accepting = payload['accepting_new_jobs']
         self._capacity_feedback(response)
-        self.eligibility_challenges = response.get('eligibility_challenges', [])
-        if not self.inline_readiness_retry:
-            self._readiness_delivered(response)
-        elif (storage_accepting and not response.get('assignments') and self.eligibility_challenges
-              and (not short_offer or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
-            payload.update(self._poll_readiness(report, storage_accepting))
-            response = self._post('/v1/poll', payload)
-            self._capacity_feedback(response)
-            self.eligibility_challenges = response.get('eligibility_challenges', self.eligibility_challenges)
+        deferred = response.get('dispatch_deferred')
+        if not deferred:
+            self.eligibility_challenges = response.get('eligibility_challenges', [])
+            if not self.inline_readiness_retry:
+                self._readiness_delivered(response)
+            elif (storage_accepting and not response.get('assignments') and self.eligibility_challenges
+                  and (not short_offer or time.monotonic()-offered_at <= Resources.PSS_SAMPLE_MAX_AGE)):
+                payload.update(self._poll_readiness(report, storage_accepting))
+                response = self._post('/v1/poll', payload)
+                self._capacity_feedback(response)
+                self.eligibility_challenges = response.get('eligibility_challenges', self.eligibility_challenges)
         assignments = response.get('assignments', [])
         new_assignments = [a for a in assignments if
             self.work / safe_id(a['job_id']) / safe_id(a['attempt_id']) not in self.records]
@@ -2488,6 +2503,12 @@ class Worker:
                 offer=report['pbs_overlap_pilot'])
         if response.get('stop'):
             self.stop.set()
+        elif deferred:
+            # This reply closed the offer without creating a new owner.
+            # Preserve the previous readiness hints for the next offer.
+            event(self.profile, 'NATIVE_POLL_DEFERRED', reason=deferred, phase=response.get('deferred_phase'),
+                  rpc_seconds=replied_at-checked_at, replayed=len(assignments))
+            return
         elif storage_accepting and not self.inline_readiness_retry:
             prefetch_offer = report
             if ('readiness_headroom_limit' in report
