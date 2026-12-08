@@ -1224,6 +1224,60 @@ def test_common_worker_refresh_replaces_operational_entry_and_existing_members(t
         assert archive.read('pilot-specific.py')==b'keep = True\n'
 
 
+@pytest.mark.parametrize('dispatched', [False, True])
+@pytest.mark.parametrize('kind', ['hchain_scoped_q3', 'prdf_d2_common_entry'])
+def test_packaged_supervisor_uses_fixed_adapter_in_all_modes(tmp_path, dispatched, kind):
+    from zipfile import ZipFile
+
+    attempt = tmp_path/'attempt'
+    attempt.mkdir()
+    entry_name = 'scripts/run_rpe_optimizer_q3_job.py'
+    entry = tmp_path/'fixed'/entry_name
+    manifest = dict(root=str(tmp_path/'fixed'), commit='a'*40,
+                    files={entry_name: 'verified', 'scripts/rpe_hchain_q3.py': 'verified'})
+    atomic(attempt/'ADAPTER_SOURCE.json', manifest)
+    atomic(attempt/'ASSIGNMENT.json', dict(request=dict(route=dict(kind=kind))))
+    atomic(attempt/'COMMAND.json', dict(entry=str(entry), dispatched=dispatched))
+
+    launcher = tmp_path/'worker.pyz'
+    with ZipFile(launcher, 'w') as package:
+        package.write(ROOT/'scripts/run_rpe_pbs_storage_worker.py', '__main__.py')
+        package.writestr('trottertracks/_collection_q3_worker.py', """
+import json
+import os
+from pathlib import Path
+
+def read(path):
+    return json.loads(path.read_text())
+
+def _adapter_command(profile, attempt, mode, output):
+    settings = read(attempt/'COMMAND.json')
+    entry = settings['entry']
+    command = ['python', '-B', entry, '--mode', mode]
+    if settings['dispatched']:
+        from .rpe_host_profiles import fixed_q3_command
+        kind = read(attempt/'ASSIGNMENT.json')['request']['route']['kind']
+        return fixed_q3_command(command, mode, read(attempt/'ADAPTER_SOURCE.json'),
+                                transport_root=Path(os.environ['RPE_PBS_TRANSPORT_ROOT']),
+                                route_kind=kind)
+    return command
+
+def supervise(attempt):
+    print(json.dumps([_adapter_command({}, attempt, mode, attempt)
+                      for mode in ('dry-check', 'execute', 'collect')]))
+    return 0
+""")
+    process = subprocess.run([sys.executable, '-B', str(launcher), '--supervise-attempt', str(ROOT), str(attempt)],
+                             env=dict(os.environ, PBS_JOBID='synthetic.test',
+                                      RPE_PBS_TRANSPORT_ROOT=str(tmp_path/'older')),
+                             capture_output=True, text=True)
+    assert process.returncode == 0, process.stderr
+    flags = ['--scoped-roundoff'] if kind == 'hchain_scoped_q3' else []
+    assert json.loads(process.stdout) == [
+        ['python', '-B', str(ROOT/entry_name), '--fixed-adapter', manifest['commit'], str(entry),
+         *flags, '--mode', mode] for mode in ('dry-check', 'execute', 'collect')]
+
+
 def test_resource_receipt_is_optional_even_with_frozen_missing_validator(tmp_path, monkeypatch):
     import trottertracks.rpe_q3_resources as resources
     from trottertracks import rpe_pbs_offline as offline
