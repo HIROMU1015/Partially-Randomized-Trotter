@@ -1671,6 +1671,62 @@ class ControllerFailures(unittest.TestCase):
         with patch.object(ex.store, 'attempt_owner', side_effect=AssertionError('read a settled owner')):
             self.assertIsNone(view._enqueue(proposal, demand=True))
 
+    def test_native_q3_skips_the_queue_lock_for_an_unadopted_verdict(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('received-but-unadopted-verdict')
+        task = view._enqueue(proposal, demand=True)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        row = ex.store.row(task.job.name)
+        self.assertEqual((row['state'], row['adopted_epoch']), ('ACCEPTED', None))
+        self.assertEqual(row['detail']['outcome_status'], O.PASS)
+        with ex.state.cv:
+            ex.state.tasks.pop(task.job, None)
+        held = []
+        original_lock = view._rpc_queue_lock
+
+        def recording_lock(path, *args, **kwargs):
+            held.append(path)
+            return original_lock(path, *args, **kwargs)
+
+        with (patch.object(ex.store, 'attempt_owner', side_effect=AssertionError('read a settled owner')),
+              patch.object(view, '_rpc_queue_lock', side_effect=recording_lock)):
+            self.assertIsNone(view._enqueue(proposal, demand=True))
+        self.assertNotIn('q3_enqueue_recovery', held)
+        # The verdict is still adopted through the ordinary answer path.
+        self.assertEqual(view.answer(proposal)['status'], O.PASS)
+        self.assertIsNotNone(ex.store.row(task.job.name)['adopted_epoch'])
+
+    def test_native_q3_technical_outcome_still_rechecks_the_owner_under_the_lock(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('technical-outcome-stays-locked')
+        task = view._enqueue(proposal, demand=True)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        with ex.store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET detail=json_set(detail,'$.outcome_status','UNKNOWN') WHERE job_id=?",
+                       (task.job.name,))
+        with ex.state.cv:
+            ex.state.tasks.pop(task.job, None)
+        held, owners = [], []
+        original_lock, original_owner = view._rpc_queue_lock, ex.store.attempt_owner
+
+        def recording_lock(path, *args, **kwargs):
+            held.append((path, kwargs.get('phase')))
+            return original_lock(path, *args, **kwargs)
+
+        def recording_owner(*args, **kwargs):
+            owners.append(args[0])
+            return original_owner(*args, **kwargs)
+
+        with (patch.object(ex.store, 'attempt_owner', side_effect=recording_owner),
+              patch.object(view, '_rpc_queue_lock', side_effect=recording_lock)):
+            self.assertIsNone(view._enqueue(proposal, demand=True))
+        self.assertIn(('q3_enqueue_recovery', 'row_ACCEPTED'), held)
+        self.assertEqual(owners, [task.job.name])
+
     def test_local_manifest_completion_shares_inode_and_keeps_legacy_digest(self):
         from trottertracks.rpe_q3_worker import local_result_manifest
         executor=self.executor(local_result_manifest=True)
