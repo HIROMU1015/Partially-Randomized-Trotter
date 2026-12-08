@@ -10,6 +10,7 @@ from functools import lru_cache
 from types import SimpleNamespace
 
 from . import rpe_optimization_pipeline as I
+from .rpe_q3_evaluation import within_roundoff
 
 MODULE='src/trottertracks/rpe_d_price_connection.py'
 PATH='PR_CANDIDATE_PAIRED_PATH_PRICE'
@@ -158,15 +159,20 @@ def _paths(requests,paths,exact_scalar):
         if any(r.get(k) is None for k in fields):raise ValueError('Resolved path preparation metadata missing')
         if pc['preparation_hash'] is not None and r['preparation_hash']!=pc['preparation_hash']:
             raise ValueError('Resolved preparation hash differs')
-        if pc.get('expected_scalar') is not None and float(r['scalar']).hex()!=float(pc['expected_scalar']).hex():
+        if pc.get('expected_scalar') is not None and not within_roundoff(r['scalar'], pc['expected_scalar']):
             raise ValueError('Resolved scalar differs from the requested total scalar')
         prefix=pc['physical_candidate']['prefix'];rank=pc['binding']['rank']
-        if (float(exact_scalar(r['lambda_R'])).hex()!=float(exact_scalar(pc['split']['lambda_R'])).hex()
+        if (not within_roundoff(exact_scalar(r['lambda_R']), exact_scalar(pc['split']['lambda_R']))
                 or r['deterministic_fragments']!=list(range(prefix)) or r['randomized_fragments']!=list(range(prefix,rank))):
             raise ValueError('Resolved lambda or fragment split differs from request')
         expected={k:r[k] for k in fields}
-        if resolved is not None and not I.C.p.same(resolved,expected):raise ValueError('Mixed resolved preparation/tail within schedule')
-        resolved=expected
+        if resolved is None:
+            resolved = expected
+        elif (any(not I.C.p.same(resolved[k], expected[k])
+                  for k in ('preparation_hash', 'tail_hash', 'deterministic_fragments', 'randomized_fragments'))
+              or not within_roundoff(resolved['scalar'], expected['scalar'])
+              or not within_roundoff(exact_scalar(resolved['lambda_R']), exact_scalar(expected['lambda_R']))):
+            raise ValueError('Mixed resolved preparation/tail within schedule')
         by_request[key].append(path)
     return by_request
 

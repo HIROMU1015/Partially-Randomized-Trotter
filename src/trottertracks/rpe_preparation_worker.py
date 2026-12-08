@@ -1201,6 +1201,12 @@ def execute(assignment, base_profile, directory):
         env.update(RPE_DF_PRICE_AXIS_WORKERS=str(profile['task_cpu_count']),
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
                    RAYON_NUM_THREADS='1', QISKIT_NUM_PROCS='1')
+    from .rpe_preparation_queue import needs_fixed_h4_price_bootstrap
+
+    launch = command
+    if needs_fixed_h4_price_bootstrap(request, profile):
+        transport = Path(__file__).resolve().parents[2]/'scripts/run_rpe_hchain_preparation.py'
+        launch = [*command[:2], str(transport), '--fixed-price-entry', *command[2:]]
     start=time.monotonic();timing_append(directory/'JOB_STAGES.jsonl','PREPARATION_BODY_START',stage=spec['stage'])
     # Sample this attempt's aggregate process tree, including parallel wrapper
     # children. A sampled peak is observation, not a certified memory limit.
@@ -1224,7 +1230,7 @@ def execute(assignment, base_profile, directory):
             if spec['stage'] == 'compile' and profile.get('host_id') == 'local':
                 use_local_compiler_temporary_files(resources, env)
             log = resources.enter_context((directory/'PREPARATION_BODY.log').open('xb'))
-            process = subprocess.run(command, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.run(launch, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT)
         except OSError as error:
             if error.errno != errno.E2BIG:
                 raise
@@ -1240,6 +1246,8 @@ def execute(assignment, base_profile, directory):
             if sampler is not None:sampler.join()
     timing_append(directory/'JOB_STAGES.jsonl','PREPARATION_BODY_END',stage=spec['stage'],returncode=process.returncode)
     receipt=dict(command=command,source=spec['source'],runtime=fingerprint['runtime'],tools=fingerprint['tools'],returncode=process.returncode if process.returncode>=0 else None,signal=-process.returncode if process.returncode<0 else None,wall_seconds=time.monotonic()-start,automatic_retry=False)
+    if launch is not command:
+        receipt['fixed_price_bootstrap'] = launch[2]
     receipt['numerical_environment']={key:env.get(key) for key in
         ('OPENBLAS_CORETYPE','OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS','RAYON_NUM_THREADS','QISKIT_NUM_PROCS')}
     if signal_mode_record is not None and signal_mode_record.is_file():

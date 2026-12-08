@@ -582,7 +582,9 @@ def released_prior_owner(executor, job, proposal):
 def recovery_result_check(executor, holds):
     """Compare independently validated results only for previously ambiguous attempts."""
     from collections import defaultdict
+    from itertools import combinations
     from . import rpe_method_optimizer as O
+    from .rpe_q3_evaluation import same_q3_bounds
     from .rpe_q3_store import digest
 
     indexed = defaultdict(list)
@@ -630,7 +632,7 @@ def recovery_result_check(executor, holds):
             if (record.get('status') in (O.PASS, O.FAIL, 'INCONCLUSIVE') and record.get('MSE_lower') is not None
                     and record.get('MSE_upper') is not None and 0 <= record['MSE_lower'] <= record['MSE_upper']):
                 records.append((str(path), record))
-        if len({(r['status'],r['MSE_lower'],r['MSE_upper']) for _, r in records}) > 1:
+        if any(not same_q3_bounds(left, right) for (_, left), (_, right) in combinations(records, 2)):
             return [dict(job=job, **{k:r[k] for k in ('status','MSE_lower','MSE_upper')}) for job,r in records]
         return []
     return check

@@ -60,6 +60,31 @@ def test_unclaimed_speculative_cancellation_records_explicit_reason(tmp_path):
     assert store.row('fixture')['detail']['cancellation']=={'reason':'UNSTARTED_RESERVATION_RETIRED'}
     assert store.events()[-1]['detail']['cancellation']=={'reason':'UNSTARTED_RESERVATION_RETIRED'}
 
+def test_expired_offer_cannot_claim_after_opening_the_write_transaction(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from trottertracks import rpe_q3_store as queue
+
+    store = JobStore(tmp_path/'queue.sqlite3')
+    assert store.reserve('PR_DF', 'ready',
+                         dict(request_id='ready', method='PR_DF', route={'kind': 'artificial'}), 1, True)
+    now = 1.
+    real_transaction = store._transaction
+
+    @contextmanager
+    def late_transaction(*args, **kwargs):
+        nonlocal now
+        with real_transaction(*args, **kwargs) as connection:
+            now = 12.
+            yield connection
+
+    with monkeypatch.context() as clock:
+        clock.setattr(queue.time, 'monotonic', lambda: now)
+        clock.setattr(store, '_transaction', late_transaction)
+        assert store.claim('local', 1, allowed_jobs=['ready'], offer_deadline=11.) == []
+    assert store.row('ready')['state'] == 'QUEUED'
+    assert store.row('ready')['attempt_id'] is None
+    assert [r['job_id'] for r in store.claim('local', 1, allowed_jobs=['ready'])] == ['ready']
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -342,6 +367,28 @@ def test_claim_rechecks_owners_and_refreshes_the_advisory_snapshot(tmp_path):
     concurrent.update('local', 'running', running['attempt_id'], 'RUNNING', {'pid': 1})
     new, = store.claim('local', 1, allowed_jobs=['new'], expected_owners=after)
     assert {row['attempt_id'] for row in store.cached_owned_rows()} == {running['attempt_id'], new['attempt_id']}
+
+
+def test_committed_claim_populates_exact_owner_inputs_without_another_read(tmp_path, monkeypatch):
+    from trottertracks.rpe_q3_store import JobStore
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    request = {'route': {'kind': 'artificial'}, 'N_X': [1, 2]}
+    assert store.reserve('PR', 'job', request, 2, True)
+    row, = store.claim('local', 1, expected_owners=store.owned_rows())
+    owner, = store.cached_owned_rows()
+    key = store.allocation_owner_key(owner)
+    assert key == store.allocation_owner_key(row)
+
+    def unexpected_read(*args, **kwargs):
+        raise AssertionError('reloaded the newly committed owner')
+
+    row['request']['N_X'][0] = 3
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store, '_connection', unexpected_read)
+        assert store.allocation_owner_inputs([owner])[key]['request'] == request
+    assert store.complete_hashed('local', 'job', row['attempt_id'], row['request_sha256'], 'complete')
+    assert store.owned_rows() == []
+    assert key not in store._allocation_owner_inputs
 
 
 def test_claim_defers_when_a_standby_owner_starts_consuming_resources(tmp_path):

@@ -3,6 +3,7 @@ import base64
 from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -54,6 +55,24 @@ def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_i
                                   interpreter=sys.executable, provider_contract=provider_contract)
     shutil.rmtree(inputs)
     return route
+
+
+@pytest.mark.parametrize('endpoint', [-1., 1.])
+def test_scoped_q3_accepts_one_ulp_outside_the_physical_endpoint(tmp_path, endpoint):
+    raw = math.nextafter(endpoint, 2 * endpoint)
+    route = prepared(tmp_path, 'roundoff', raw_real=raw, price_independent=True)
+    request = dict(configuration_id='roundoff', method='PR_DF', route=route,
+                   N_X=[1], N_Y=[1], cost=None, expected=dict(configuration_id='roundoff'))
+    original = json.dumps(route, sort_keys=True)
+    _, rows, *_ = hchain.request_inputs(request)
+    assert rows[0]['signal']['raw'] == {'real': endpoint, 'imag': 0.}
+    assert json.dumps(route, sort_keys=True) == original
+
+    request.update(configuration_id='outside', expected=dict(configuration_id='outside'),
+                   route=prepared(tmp_path, 'outside', raw_real=math.nextafter(raw, 2 * endpoint),
+                                  price_independent=True))
+    with pytest.raises(ValueError, match='Invalid binary64 raw measurement mean'):
+        hchain.request_inputs(request)
 
 
 @pytest.mark.parametrize(('shots', 'evaluator'), [(1, 'RPE_COUNT_DP'), (128, 'RPE_FINITE_SUPPORT_MSE_V1')])
@@ -1526,6 +1545,10 @@ def test_pbs_successor_restores_adaptive_raw_result(tmp_path, cas, legacy_owner,
     assert (sealed_holds,sealed_spent)==([],{'PR_DF':2})
     assert sealed_routes['PR_DF'][0]['configurations']==route['configurations']
     assert sealed_rows[cid]['ready'] and (legacy_owner or sealed_expected==expected)
+    rounded = dict(records[0], MSE_upper=optimizer.enc(
+        optimizer.frac(records[0]['MSE_upper']) + Fraction('1e-16')))
+    assert history.recover(plan,sources,rows,routes,expected,[rounded],
+                           transfer_cache=history.predecessor_transfer_cache(tmp_path,sources)) == ([],[],{'PR_DF':2})
     # A conflicting existing record is still rejected on the sealed path.
     with pytest.raises(ValueError,match='Conflicting accepted PBS Q3 result'):
         history.recover(plan,sources,rows,routes,expected,[dict(records[0],MSE_upper=7)],
@@ -1599,10 +1622,10 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
     rules = (history._accepted_receipt, history._adopted_summary, history._same_bound_pair,
              history.raw_history, hchain.request_inputs, hchain.declared_provider_contract,
              hchain.EVALUATION.scoped_horizon, hchain.validate_request_price,
-             hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean,
+             hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean, hchain.EVALUATION.bounded_raw_mean,
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              coordinator.staged_result_digest, retention.retained_proofs, retention._proof_paths,
              retention._blob_path, retention._legacy_gzip_header, retention.RetainedProof.open, optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v8': 'a1bdd213e756e962a45af06234b4d38e4c7c621fa6b388580cf533679c1a60aa'}
+    pinned = {'hchain-pbs-history-seal-v9': 'bd2b38a99632c39ed64b72ba35bbfd060b5f8895a149b13a29a5690349c6f623'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

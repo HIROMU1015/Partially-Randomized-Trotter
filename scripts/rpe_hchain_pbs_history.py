@@ -21,7 +21,7 @@ from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
 from trottertracks.rpe_hchain_preparation_validation import compatible_fixed_plan
-from trottertracks.rpe_q3_evaluation import compatible_provider_contract
+from trottertracks.rpe_q3_evaluation import compatible_provider_contract, same_q3_bounds
 from trottertracks.rpe_q3_coordinator import verified_staged_result, _same_artifact
 from trottertracks.rpe_q3_store import digest
 
@@ -550,7 +550,7 @@ class AdoptedReceiptMemo:
 # The optional Zstandard tiers (gzipped transfers and per-member archives)
 # preserve the exact existing completion bytes, so they do not change the
 # acceptance rules or stale an existing seal.
-HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v8'
+HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v9'
 
 
 class PredecessorHistorySeal:
@@ -1086,7 +1086,7 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
                 installed[cid] = install_history_route(cid, method, route, locator, rows[cid], routes, expected)
             ident = key(record)
             if ident in known:
-                if any(optimizer.frac(known[ident][k]) != optimizer.frac(record[k]) for k in ('MSE_lower','MSE_upper')) or known[ident]['status'] != record['status']:
+                if not same_q3_bounds(known[ident], record):
                     raise ValueError('Conflicting accepted PBS Q3 result')
             else:
                 records.append(record);known[ident]=record

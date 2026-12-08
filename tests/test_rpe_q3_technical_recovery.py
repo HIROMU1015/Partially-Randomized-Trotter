@@ -707,6 +707,10 @@ def test_late_unknown_predecessor_compared_with_retry_even_after_drain(tmp_path,
     write(job/'PROCESS_RETURN.json', dict(returncode=0))
     write(job/'OUTCOME.json', dict(request_id='job', status=O.PASS, MSE_lower=0, MSE_upper=0))
     assert not check(row, answer(current)) and not check(row, answer(job))
+    write(job/'OUTCOME.json', dict(request_id='job', status=O.PASS, MSE_lower=0, MSE_upper=5e-17))
+    assert not check(row, answer(current)) and not check(row, answer(job))
+    write(job/'OUTCOME.json', dict(request_id='job', status=O.PASS, MSE_lower=0, MSE_upper=1e-15))
+    assert len(check(row, answer(current))) == 2
     write(job/'OUTCOME.json', dict(request_id='job', status=O.FAIL, MSE_lower=1, MSE_upper=1))
     assert len(check(row, answer(job))) == 2
     result = finals[0]()

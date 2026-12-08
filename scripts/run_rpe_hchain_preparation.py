@@ -1,7 +1,7 @@
 """Run a batch of planned H-chain preparation leaves via the common worker."""
 import argparse
-from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from functools import lru_cache, partial
 import multiprocessing as mp
@@ -180,7 +180,7 @@ def preparation_graph(plan, plan_sha, ordered_batches, *, source, assets, budget
     return dict(tasks=tasks)
 
 
-def replacement_adapter(distributed, row, spec, failed_commit):
+def replacement_adapter(distributed, row, spec, failed_commit, *, repair_runner=False, local_transport=False):
     """Find updated transport that preserves the fixed provider and evaluator."""
     from trottertracks.rpe_preparation_worker import select_preparation_profile
 
@@ -224,9 +224,28 @@ def replacement_adapter(distributed, row, spec, failed_commit):
         if not manifest or not manifest.get('commit') or manifest['commit'] == failed_commit:
             continue
         files = manifest['files']
+        if repair_runner and files.get(runner) == required.get(runner):
+            continue
         if required.keys() <= files.keys() and all(
                 name == runner or files[name] == sha for name, sha in required.items()):
             return dict(commit=manifest['commit'], files={name: files[name] for name in required})
+
+    # Independent PBS can keep the old adapter pinned and prepare the missing
+    # import through the current local transport, alongside the fixed entry.
+    local_script = distributed.get('worker_script')
+    if (repair_runner and local_transport and 'local' in hosts
+            and local_script and Path(local_script).resolve() == Path(__file__).resolve().with_name('run_rpe_q3_worker.py')):
+        from trottertracks.rpe_preparation_queue import needs_fixed_h4_price_bootstrap
+
+        try:
+            profile = select_preparation_profile(profiles['local'], request)
+        except ValueError:
+            return None
+        manifest = profile.get('preparation_adapter_manifest') or {}
+        files = manifest.get('files', {})
+        if (manifest.get('commit') == failed_commit and all(files.get(name) == sha for name,sha in required.items())
+                and needs_fixed_h4_price_bootstrap(dict(row['request'], preparation=spec), profile)):
+            return dict(commit=manifest['commit'], files=required)
 
 
 def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
@@ -265,7 +284,10 @@ def recover_failed_batch(executor, job_id, directory, budgets, *, skip=None):
         if (budget == 0 or not executor.state.approved or executor._user_stop_requested()
                 or any((directory / name).exists() for name in spec['outputs'])):
             return None
-        adapter = replacement_adapter(executor.distributed, row, spec, failure['adapter_commit'])
+        repair_runner = failure.get('repair_runner', False)
+        local_transport = repair_runner and getattr(executor, '_independent_local_host', lambda _: False)('local')
+        adapter = replacement_adapter(executor.distributed, row, spec, failure['adapter_commit'],
+                                      repair_runner=repair_runner, local_transport=local_transport)
         if adapter is None:
             return dict(status='PREPARATION_RETRY_WAITING_FOR_SOURCE', job_id=job_id,
                         adapter_commit=failure['adapter_commit'], reason=failure['reason'])
@@ -421,13 +443,72 @@ def publish_partial_signals(executor, job_id, directory, result):
 # The provider's fixed state (including H8 shared TailSpectrum buffers) is
 # initialized once before fork. Each child computes only its assigned leaf.
 _SIGNAL_EVALUATOR = None
+# The measured dense scale-up used up to four single-BLAS worker threads.
+MAX_OUTER_POWER_THREADS = 4
 
 
 def _signal_leaf(cell):
     return _SIGNAL_EVALUATOR(cell)
 
 
-def signal_results(provider, cells, cpus, *, evaluate=None):
+def _powered_signal_leaf(cell, threads):
+    return _SIGNAL_EVALUATOR(cell, outer_threads=threads)
+
+
+def signal_memory_headroom():
+    resources = transport_package_module('rpe_q3_resources').resource_snapshot({})
+    observed = [resources[key] for key in ('machine_mem_available_bytes', 'remaining_group_memory_bytes')
+                if resources.get(key) is not None]
+    # Share node headroom with other attempts and the ordinary signal workers.
+    return min(observed, default=0) // 2
+
+
+def mixed_signal_results(pool, cells, cpus, power, memory_headroom):
+    ordinary = deque(index for index in range(len(cells)) if index not in power)
+    powered = sorted(power, key=lambda i: power[i][2], reverse=True)
+    active, finished = {}, {}
+    next_result = 0
+    while next_result < len(cells):
+        idle = cpus - sum(width for _, width, _ in active.values())
+        extra_bytes = (memory_headroom() - sum(size for _, _, size in active.values())) if powered else 0
+        while idle and (ordinary or powered):
+            # Start an ordinary candidate alongside the dense work whenever
+            # the batch contains both. The following offers can refill either.
+            index = threads = size = None
+            if not ordinary or any(width == 1 for _, width, _ in active.values()):
+                for candidate in powered:
+                    required, scratch, _ = power[candidate]
+                    if required <= idle and scratch <= extra_bytes:
+                        index, threads, size = candidate, min(idle, MAX_OUTER_POWER_THREADS), scratch
+                        powered.remove(candidate)
+                        break
+            if index is None:
+                if ordinary:
+                    index = ordinary.popleft()
+                elif not active or all(power[i][1] > extra_bytes for i in powered):
+                    # No credible memory fit. Keep feeding the ordinary
+                    # evaluator instead of waiting for optional acceleration.
+                    index = powered.pop(0)
+                else:
+                    break
+                threads, size = 1, 0
+            if threads == 1:
+                dispatched = pool.submit(_signal_leaf, cells[index])
+            else:
+                dispatched = pool.submit(_powered_signal_leaf, cells[index], threads)
+            active[dispatched] = (index, threads, size)
+            idle -= threads
+            extra_bytes -= size
+        completed, _ = wait(active, return_when=FIRST_COMPLETED)
+        for result in completed:
+            index, _, _ = active.pop(result)
+            finished[index] = result.result()
+        while next_result in finished:
+            yield finished.pop(next_result)
+            next_result += 1
+
+
+def signal_results(provider, cells, cpus, *, evaluate=None, memory_headroom=None):
     global _SIGNAL_EVALUATOR
     signal = provider.signal if evaluate is None else evaluate
     workers = min(cpus, len(cells))
@@ -438,6 +519,15 @@ def signal_results(provider, cells, cpus, *, evaluate=None):
     _SIGNAL_EVALUATOR = signal
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
+            requirements = getattr(signal, 'outer_resources', None)
+            if requirements is not None:
+                limit = min(cpus, MAX_OUTER_POWER_THREADS)
+                power = {index: need for index, cell in enumerate(cells)
+                         if (need := requirements(cell, limit)) is not None}
+                if power:
+                    yield from mixed_signal_results(pool, cells, cpus, power,
+                                                    memory_headroom or signal_memory_headroom)
+                    return
             # Ordered results keep the original target/output association.
             yield from pool.map(_signal_leaf, cells)
     finally:
@@ -466,10 +556,10 @@ def declared_signal(provider, contract, inputs, cell, *, propagation=None):
         raise ValueError('RAW_OUTCOME_RANGE') from error
 
 
-def validate_signal_leaf(evaluate, system, cell, *, legacy=False):
+def validate_signal_leaf(evaluate, system, cell, *, legacy=False, outer_threads=1):
     """Keep a range failure local while other errors still fail the batch."""
     try:
-        value = evaluate(cell)
+        value = evaluate(cell, outer_threads=outer_threads) if outer_threads > 1 else evaluate(cell)
         transport_module('rpe_q3_evaluation').validate_prepared_signal(value, cell)
         return value
     except (ValueError, FloatingPointError) as error:
@@ -736,6 +826,12 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             if getattr(state, 'tail', None) is not None and getattr(state, 'actions', None) is None:
                 import h8_scope_backend
                 evaluate = transport_module('rpe_hchain_signal').dense_spectral_signal(provider, state, cells, h8_scope_backend)
+            elif getattr(state, 'actions', None) is not None and callable(getattr(provider, 'scalar', None)):
+                # Legacy spectral PLANs already select this Taylor law. The
+                # common transport accelerates it without altering the PLAN.
+                engine = transport_module('rpe_hchain_signal')
+                evaluate = engine.state_vector_signal(provider, state, cells,
+                    transport_module('rpe_hchain_signal_primitives'), spectral=True, manage_phase_cache=None)
             else:
                 prepare_spectra(state, iter(cells))
         fixed_evaluator = None
@@ -778,8 +874,11 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         elif fixed_evaluator is not None:
             evaluate = fixed_evaluator
         if validation is not None:
-            evaluate = partial(validate_signal_leaf, evaluate or provider.signal, plan['scope'].get('system'),
+            original = evaluate or provider.signal
+            evaluate = partial(validate_signal_leaf, original, plan['scope'].get('system'),
                                legacy=plan['preparation_validation'] == validation.LEGACY)
+            if hasattr(original, 'outer_resources'):
+                evaluate.outer_resources = original.outer_resources
         values = signal_results(provider, cells, cpus, evaluate=evaluate)
         held = []
         for (_, _, name), value in zip(selected, values, strict=True):
@@ -841,9 +940,56 @@ def write_startup_failure(output, plan_bytes, stage, field, *, numerical_startup
         print('Startup diagnostic write failed: '+str(error), file=sys.stderr, flush=True)
 
 
+def load_fixed_h4_price_dependencies(provider, stage):
+    if (stage not in ('compile', 'audit') or provider.__name__ != 'h4_scope_worker'
+            or not hasattr(provider, 'prepare_price_prefixes')):
+        return
+    # Older fixed H4 workers import CircuitPieces before registering their
+    # archived provider. Do the registration before any numerical startup.
+    import importlib
+
+    fixed_scripts = Path(provider.__file__).resolve().parent
+    backend = importlib.import_module('h2_scope_backend')
+    if Path(backend.__file__).resolve() != fixed_scripts/'h2_scope_backend.py':
+        raise ValueError('H4 fingerprint loader is outside the fixed provider view')
+    backend.use_archived_fingerprint()
+    circuits = importlib.import_module('h2_df.h2_df_circuits')
+    if Path(circuits.__file__).resolve() != fixed_scripts/'h2_df_circuits.py':
+        raise ValueError('H4 circuit dependencies are outside the fixed provider view')
+
+
+def run_fixed_price_entry():
+    """Initialize imports, then run the exact entry pinned by the worker profile."""
+    import importlib
+    import runpy
+
+    entry = Path(sys.argv[2]).resolve()
+    args = sys.argv[3:]
+    provider_path = Path(args[args.index('--provider')+1]).resolve()
+    stage = args[args.index('--stage')+1]
+    plan_bytes = Path(args[args.index('--plan')+1]).read_bytes()
+    output = Path(args[args.index('--output')+1])
+    if (entry.name != Path(__file__).name or stage not in ('compile','audit')
+            or (json.loads(plan_bytes).get('provider_contract') or {}).get('worker_module') != 'h4_scope_worker'):
+        raise ValueError('Fixed price bootstrap requires the legacy H4 price entry')
+    sys.path[:1] = [str(provider_path), str(entry.parent)]
+    try:
+        provider = importlib.import_module('h4_scope_worker')
+        if Path(provider.__file__).resolve().parent != provider_path:
+            raise ValueError('H4 preparation worker is outside the fixed provider view')
+        load_fixed_h4_price_dependencies(provider, stage)
+    except ImportError:
+        write_startup_failure(output, plan_bytes, stage, 'provider_import', numerical_startup=False)
+        raise
+    sys.argv = [str(entry), *args]
+    runpy.run_path(str(entry), run_name='__main__')
+
+
 def main():
     os.environ.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       QISKIT_PARALLEL="FALSE", RAYON_NUM_THREADS="1")
+    if sys.argv[1:2] == ['--fixed-price-entry']:
+        return run_fixed_price_entry()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", type=Path, required=True)
     parser.add_argument("--assets", type=Path, required=True)
@@ -878,6 +1024,7 @@ def main():
         h6_scope_worker = importlib.import_module((plan.get('provider_contract') or {}).get('worker_module','h6_scope_worker'))
         if Path(h6_scope_worker.__file__).resolve().parent != args.provider.resolve():
             raise ValueError("H-chain preparation worker is outside the fixed provider view")
+        load_fixed_h4_price_dependencies(h6_scope_worker, args.stage)
         if args.stage == 'signal' and 'signal_backend' in plan:
             engine = transport_module('rpe_hchain_signal')
             engine.declared_signal_backend(plan)

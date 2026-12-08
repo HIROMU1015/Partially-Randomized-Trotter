@@ -285,6 +285,100 @@ class PreparationQueue(Base.ControllerFailures):
                 (ex.run_dir/'STOP_REQUESTED.json').unlink(missing_ok=True)
                 self.close_one(ex)
 
+    def test_native_preparation_commit_leaves_assignment_open_and_fences_publication(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch
+
+        for change in ('none', 'new-proof', 'stop'):
+            with self.subTest(change=change):
+                self.run = Path(self.tmp.name)/f'commit-{change}'
+                ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+                ex.distributed['local_worker'] = dict(prefetch_before_poll=True, slots=3)
+                reports = self.pending_history_fixture(ex, 'local', count=0, missing=1)
+                job, = reports
+                entered, release = threading.Event(), threading.Event()
+                proof_current = True
+                commit = ex.store.reserve_many
+                q3 = self.enqueue(ex, f'assign-during-commit-{change}')
+
+                def paused_commit(*args, **kwargs):
+                    assert not ex.state.cv._is_owned()
+                    rows = commit(*args, **kwargs)
+                    entered.set()
+                    assert release.wait(5)
+                    return rows
+
+                with (patch.object(ex.store, 'reserve_many', side_effect=paused_commit),
+                      patch.object(ex, '_preparation_probe_targets', return_value=['local']),
+                      ThreadPoolExecutor(max_workers=1) as publisher):
+                    publication = publisher.submit(ex._refresh_pending_preparation, 'local', reports,
+                                                   poll_started=None, report_current=lambda job: proof_current)
+                    try:
+                        assert entered.wait(3)
+                        assert ex.store.row(job)['attempt_id'] is None
+                        assert not any(task.job.name == job for task in ex.state.tasks.values())
+                        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=3,
+                                     native_readiness_checked_at={}, native_prefetch_active=True)
+                        claimed, = ex.rpc('/v1/poll', offer)['assignments']
+                        assert claimed['job_id'] == q3.job.name
+                        if change == 'new-proof':
+                            proof_current = False
+                        elif change == 'stop':
+                            (ex.run_dir/'STOP_REQUESTED.json').touch()
+                    finally:
+                        release.set()
+                    publication.result(timeout=3)
+                row = ex.store.row(job)
+                assert row['attempt_id'] is None
+                if change == 'stop':
+                    assert row['state'] == 'CANCELLED'
+                elif change == 'new-proof':
+                    assert not any(task.job.name == job for task in ex.state.tasks.values())
+                    with patch.object(ex, '_preparation_probe_targets', return_value=['local']):
+                        ex._refresh_pending_preparation('local', reports, poll_started=None,
+                                                       report_current=lambda job: True)
+                    assert ex.store.preparation_reservations() == {'compile': 1}
+                if change != 'stop':
+                    assert any(task.job.name == job and task.status == 'QUEUED' for task in ex.state.tasks.values())
+                (ex.run_dir/'STOP_REQUESTED.json').unlink(missing_ok=True)
+                self.close_one(ex)
+
+    def test_native_prepared_offer_claims_from_published_rows_without_full_queue(self):
+        import os
+        from unittest.mock import patch
+        from trottertracks import rpe_local_audit_pilot as Pilot
+
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], local_result_manifest=True)
+        ex.distributed['local_worker'] = dict(host_id='local', slots=2, prefetch_before_poll=True,
+            parallel_hchain_readiness=True, **{Pilot.UNIFIED: True, Pilot.PBS_POLICY: dict(
+                job_id='fixture.pbs', allocation_dir='/fixture/pbs', memory_bytes=350*Pilot.GIB)})
+        def reserve(name):
+            request = self.request('compile', name)
+            request['preparation']['provider'] = 'HCHAIN_SCOPED'
+            return ex.submit_preparation(request, budget=2, approved=True)
+        waiting = reserve('still-checking')
+        ready = reserve('already-published')
+        ex.state.live_ready_queue_rows = None, ex.store.rows_for([ready])
+        assert ex._prepared_offer_snapshot([ready]) is not None
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True, native_preparation_prefetch_active=True,
+                     resource_report=dict(pbs_live_headroom=dict(jobs=[ready], free_bytes=200*Pilot.GIB,
+                         guard_bytes=8*Pilot.GIB, **{Pilot.LIVE_SELECTION_BUDGET: dict(
+                             cpu=2, launches=1, preflights=0, admissions=1, measured_cpu={})})))
+
+        with (patch.dict(os.environ, PBS_JOBID='fixture.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/fixture/pbs'),
+              patch.object(ex, '_schedule_live_ready_feedback'),
+              patch.object(ex, '_declared_task_cpu', return_value=1),
+              patch.object(ex, '_ready_queue_snapshot', side_effect=AssertionError('read the full queue'))):
+            reply = ex.rpc('/v1/poll', offer)
+        assert [row['job_id'] for row in reply['assignments']] == [ready]
+        assert ex.store.row(waiting)['state'] == 'QUEUED'
+        ex.state.live_ready_queue_rows = None, ex.store.rows_for([waiting])
+        assert ex._prepared_offer_snapshot([waiting]) is not None
+        self.enqueue(ex, 'q3-grid-front')
+        assert ex._prepared_offer_snapshot([waiting]) is None
+
     def test_failed_off_lock_history_publication_does_not_make_fresh_reservation(self):
         from unittest.mock import patch
         ex=self.executor();host='server1'

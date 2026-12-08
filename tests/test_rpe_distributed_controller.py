@@ -4,6 +4,7 @@ No adapter is launched: outcomes stand in for already completed artificial jobs.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 import errno
 from fractions import Fraction
@@ -313,6 +314,17 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex.store.row(task.job.name)['state'],'UNKNOWN')
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'],original['attempt_id'])
         self.assertEqual(ex.store.technical_retry_charges('PR_PAULI'),0)
+
+    def test_recovery_scheduling_skips_busy_condition_until_next_poll(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], local_result_manifest=True)
+        with (patch.object(ex, '_recover_technical_q3') as recover,
+              ThreadPoolExecutor(max_workers=1) as peer):
+            with ex.state.cv:
+                peer.submit(ex._schedule_local_technical_q3_recovery).result(timeout=2)
+                recover.assert_not_called()
+            ex._schedule_local_technical_q3_recovery()
+            ex.state.technical_q3_recovery_future.result(timeout=2)
+            recover.assert_called_once_with()
 
     def test_unknown_only_requeues_after_release_when_all_slots_are_occupied(self):
         ex=self.executor(capacity=1)
@@ -704,6 +716,76 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(assignment['job_id'], job.job.name)
         self.assertEqual(ex.store.cached_owned_rows()[0]['attempt_id'], assignment['attempt_id'])
 
+    def test_preparation_prefetch_does_not_hold_a_ready_claim(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'parallel_hchain_readiness': True, 'slots': 3}
+        job = self.enqueue(ex, 'ready-during-preparation-prefetch')
+        challenge = {'job_id': 'prep', 'request': {'route': {'kind': 'preparation'}}}
+        building, release = threading.Event(), threading.Event()
+
+        def select(*args, **kwargs):
+            building.set()
+            if not release.wait(5):
+                raise TimeoutError('Fixture did not release the preparation selector')
+            return [challenge]
+
+        common = dict(host_id='local', source_sha=self.source)
+        offer = dict(common, slots=1, capacity=3, native_prefetch_active=True,
+                     native_preparation_prefetch_active=True, native_readiness_checked_at={},
+                     resource_report={'readiness_headroom_limit': 3})
+        with (patch.object(ex, '_pending_preparation_challenges', side_effect=select) as preparation,
+              patch.object(ex, '_timing_queue'), ThreadPoolExecutor(max_workers=2) as pool):
+            background = pool.submit(ex.rpc, '/v1/prefetch', dict(common, limit=2, q3_limit=0,
+                separate_preparation=True, audit_readiness_refresh={'prep': 'fixed'}, accepting_new_jobs=True))
+            try:
+                self.assertTrue(building.wait(2))
+                response = pool.submit(ex.rpc, '/v1/poll', offer).result(timeout=2)
+                assignment, = response['assignments']
+                self.assertEqual(assignment['job_id'], job.job.name)
+                self.assertFalse(background.done())
+            finally:
+                release.set()
+            result = background.result(timeout=2)
+            self.assertIs(result['separate_preparation'], True)
+            self.assertEqual(result['eligibility_challenges'], [challenge])
+            preparation.assert_called_once_with('local', 2, fingerprints={}, inflight={},
+                                                advisory=False, refresh_due={'prep': 'fixed'})
+            response = ex.rpc('/v1/poll', dict(offer, slots=0, native_preparation_prefetch_active=False))
+            self.assertEqual(response['eligibility_challenges'], [challenge])
+
+    def test_opening_a_claim_connection_leaves_the_queue_available(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        job = self.enqueue(ex, 'slow-connection-before-claim')
+        opening, release = threading.Event(), threading.Event()
+        claim_connection = ex.store.claim_connection
+
+        @contextmanager
+        def slow_connection(timings):
+            opening.set()
+            if not release.wait(5):
+                raise TimeoutError('Fixture did not release the claim connection')
+            with claim_connection(timings) as connection:
+                yield connection
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        with (patch.object(ex.store, 'claim_connection', side_effect=slow_connection),
+              patch.object(ex, '_timing_queue'), ThreadPoolExecutor(max_workers=1) as pool):
+            pending = pool.submit(ex.rpc, '/v1/poll', offer)
+            try:
+                self.assertTrue(opening.wait(2))
+                acquired = ex.state.cv.acquire(timeout=1)
+                self.assertTrue(acquired)
+                try:
+                    self.assertIsNone(ex.store.row(job.job.name)['attempt_id'])
+                finally:
+                    ex.state.cv.release()
+            finally:
+                release.set()
+            assignment, = pending.result(timeout=2)['assignments']
+        self.assertEqual(ex.store.row(job.job.name)['attempt_id'], assignment['attempt_id'])
+
     def test_saturated_independent_q3_refreshes_next_proof_even_with_active_q3(self):
         ex=self.executor()
         ex.local_pbs_horizon={'deadline':1}
@@ -738,6 +820,93 @@ class ControllerFailures(unittest.TestCase):
         assignment, = response['assignments']
         self.assertEqual(assignment['job_id'], task.job.name)
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'], assignment['attempt_id'])
+
+    def test_native_offer_returns_before_a_stalled_snapshot_and_keeps_the_job(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'stalled-snapshot')
+        prepared = ex.submit_preparation(dict(method='PR_PAULI', route=dict(kind='preparation'),
+            preparation=dict(stage='compile', artificial=True, command=['ARTIFICIAL_ONLY'], outputs=['receipt.json'])),
+            budget=2, approved=True)
+        started, release = threading.Event(), threading.Event()
+        snapshot = ex._ready_queue_snapshot
+
+        def wait_before_snapshot(**kwargs):
+            started.set()
+            assert release.wait(5)
+            return snapshot(**kwargs)
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        with (patch('trottertracks.rpe_optimizer_concurrent._DIRECT_OFFER_SECONDS', .85),
+              patch.object(ex, '_ready_queue_snapshot', side_effect=wait_before_snapshot) as pending,
+              ThreadPoolExecutor(max_workers=1) as poller):
+            try:
+                reply = poller.submit(ex.rpc, '/v1/poll', offer)
+                assert started.wait(2)
+                response = reply.result(timeout=2)
+                assert response['dispatch_deferred'] == 'OFFER_EXPIRED'
+                assert response['deferred_phase'] == 'queue_snapshot'
+                assert response['assignments'] == []
+                assert ex.store.row(task.job.name)['attempt_id'] is None
+                retry = ex.rpc('/v1/poll', offer)
+                assert retry['dispatch_deferred'] == 'QUEUE_SNAPSHOT_PENDING'
+                assert pending.call_count == 1
+            finally:
+                release.set()
+            ex.native_dispatch_snapshot.result(timeout=3)
+            assert ex.store.row(prepared)['state'] == 'QUEUED'
+            assignment, = ex.rpc('/v1/poll', offer)['assignments']
+            assert pending.call_count == 1  # Reuse the read that outlasted the first offer.
+        assert assignment['job_id'] == task.job.name
+
+    def test_cached_native_offer_uses_current_queue_membership_through_claim(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        first = self.enqueue(ex, 'originally-in-native-snapshot')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        snapshot, _, _, _ = ex._native_offer_snapshot((), time.monotonic()+3)
+        assert [task.job.name for task in snapshot[0]] == [first.job.name]
+        load_owner_inputs = ex.store.allocation_owner_inputs
+
+        def register_during_planning(owners):
+            self.enqueue(ex, 'queued-after-native-snapshot')
+            return load_owner_inputs(owners)
+
+        with patch.object(ex.store, 'allocation_owner_inputs', side_effect=register_during_planning):
+            reply = ex.rpc('/v1/poll', offer)
+        assert reply.get('dispatch_deferred') == 'QUEUE_SNAPSHOT_CHANGED'
+        assert not reply['assignments']
+        assert ex.store.row(first.job.name)['attempt_id'] is None
+        with patch.object(ex, '_ready_queue_snapshot', wraps=ex._ready_queue_snapshot) as read:
+            assignment, = ex.rpc('/v1/poll', offer)['assignments']
+            assert read.call_count == 1
+        assert assignment['job_id'] == first.job.name
+
+    def test_native_offer_returns_its_committed_owner_after_the_deadline(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        task = self.enqueue(ex, 'committed-before-deadline')
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        publish = ex._publish_launch_marker
+        elapsed = 0
+
+        def publish_after_deadline(row):
+            nonlocal elapsed
+            elapsed = 11
+            return publish(row)
+
+        with (patch('trottertracks.rpe_optimizer_concurrent.time', wraps=time) as clock,
+              patch.object(ex, '_publish_launch_marker', side_effect=publish_after_deadline)):
+            clock.monotonic.side_effect = lambda: time.monotonic() + elapsed
+            reply = ex.rpc('/v1/poll', offer)
+
+        assert 'dispatch_deferred' not in reply
+        assignment, = reply['assignments']
+        assert assignment['job_id'] == task.job.name
+        assert assignment['attempt_id'] == ex.store.row(task.job.name)['attempt_id']
 
     def test_native_claim_deferral_delivers_existing_owner_without_assigning_again(self):
         ex = self.executor(capacity=2, independent_local_search=True, execution_hosts=['local'])
@@ -2689,6 +2858,52 @@ class ControllerFailures(unittest.TestCase):
             with patch.object(DistributedExecutor, '_fill_standby', settled):
                 self.repeated_standby_cycles(ex)
 
+    def test_native_launch_feedback_does_not_wait_for_full_queue_report(self):
+        from trottertracks import rpe_local_audit_pilot as Pilot
+
+        local = dict(host_id='local', prefetch_before_poll=True, slots=2, **{
+            Pilot.UNIFIED: True, Pilot.PBS_POLICY: dict(job_id='fixture.pbs',
+                allocation_dir='/fixture/pbs', memory_bytes=350*Pilot.GIB)})
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], work_conserving_search=True)
+        ex.distributed['local_worker'] = local
+        task = self.enqueue(ex, 'ready-during-report')
+        self.enqueue(ex, 'unchecked-during-report')
+        sha = ex.store.row(task.job.name)['request_sha256']
+        ex.hosts['local'] = dict(native_readiness=True, resource_report=dict(separate_task_resources=True))
+        ex._record_native_readiness({task.job.name: dict(request_sha256=sha,
+                           facts=dict(request_sha256=sha), checked_at=time.monotonic())})
+        entered, release = threading.Event(), threading.Event()
+
+        def diagnostic(_snapshot):
+            entered.set()
+            assert release.wait(5)
+
+        with (patch.dict(os.environ, PBS_JOBID='fixture.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/fixture/pbs'),
+              patch.object(DistributedExecutor, '_report_queue_snapshot', autospec=True, side_effect=diagnostic),
+              patch.object(DistributedExecutor, '_declared_task_cpu', return_value=1)):
+            ex._timing_queue()
+            try:
+                assert entered.wait(3)
+                ex._schedule_live_ready_feedback('local')
+                with ex.state.cv:
+                    assert ex.state.cv.wait_for(lambda: getattr(ex.state, 'live_ready_feedback', None), timeout=3)
+                feedback = ex._dispatch_capacity_feedback('local')
+                assert [item['job'] for item in feedback['live_headroom_ready']] == [task.job.name]
+                assert ex.state.queue_observation_active
+                # Revoking a proof must remove demand even if a full report
+                # from before the revocation is still available.
+                ex._record_native_readiness({task.job.name: dict(request_sha256=sha,
+                    facts=None, checked_at=time.monotonic())})
+                ex.state.next_live_ready_feedback = 0
+                ex._schedule_live_ready_feedback('local')
+                with ex.state.cv:
+                    assert ex.state.cv.wait_for(lambda: not ex.state.live_ready_feedback_active, timeout=3)
+                assert ex._dispatch_capacity_feedback('local')['live_headroom_ready'] == []
+            finally:
+                release.set()
+                with ex.state.cv:
+                    assert ex.state.cv.wait_for(lambda: not ex.state.queue_observation_active, timeout=3)
+
     def test_work_conserving_records_distinct_idle_slot_reasons(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         from trottertracks.rpe_q3_timing import read_lines
@@ -2724,6 +2939,27 @@ class ControllerFailures(unittest.TestCase):
         snapshots = read_lines(self.run/'PROGRESS.jsonl')
         reasons = {event.get('hosts', {}).get('waiting-host', {}).get('idle_reason') for event in snapshots}
         self.assertTrue({'CANDIDATE_SHORTAGE', 'PREPARATION_WAIT', 'ELIGIBLE_HOST_SHORTAGE', 'ASSIGNMENT_WAIT'} <= reasons)
+
+    def test_zero_demand_offer_records_idle_reason_when_live_cpu_is_available(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'],
+                           live_ready_refill=True, work_conserving_search=True)
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+
+        def observe(available_cpu, wait_counts=None):
+            report = dict(
+                feedback=dict(capacity_ready_jobs=0, wait_counts=wait_counts or {}),
+                pbs_live_headroom=dict(wait='NO_READY_DEMAND', observed_cpu_cores=10,
+                                       available_cpu=available_cpu))
+            with patch.object(ex, '_timing_queue'):
+                ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=0,
+                                       capacity=0, resource_report=report))
+            ex._report_queue_snapshot()
+            snapshots = [json.loads(line) for line in (self.run/'PROGRESS.jsonl').read_text().splitlines()]
+            return [row for row in snapshots if row['event'] == 'QUEUE_WAIT_STATE'][-1]['hosts']['local']
+
+        assert observe(2)['idle_reason'] == 'CANDIDATE_SHORTAGE'
+        assert observe(2, {'WORKER_READINESS_CHECK_WAIT': 1})['idle_reason'] == 'WORKER_READINESS_CHECK_WAIT'
+        assert 'idle_reason' not in observe(0)
 
     def test_retransmit_after_accept_before_publish_releases_waiter_once(self):
         executor = self.executor()

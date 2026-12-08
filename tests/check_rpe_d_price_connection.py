@@ -195,19 +195,26 @@ class DConnectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Mixed.*scalar'):
             P.bind_results(ROOT,req,[r if r['m']==0 else absent[i] for i,r in enumerate(zero)])
 
-    def test_11_resolved_scalar_requires_binary64_equality_without_tolerance(self):
+    def test_11_resolved_scalar_accepts_roundoff_and_keeps_exact_tail_identity(self):
         req,_,_=T.toy('PR',1);rows=pending(req,expected_scalar=.07)
-        good=path(rows[0]['d_request']);mapped=P.bind_results(ROOT,req,rows,paths=[good])
-        self.assertEqual(mapped['paths'],[good])
+        good=path(rows[0]['d_request'])
+        rounded=path(rows[0]['d_request'],index=1)
+        rounded['resolved_context']['scalar']=math.nextafter(.07,math.inf)
+        mapped=P.bind_results(ROOT,req,rows,paths=[good,rounded])
+        self.assertEqual(mapped['paths'],[good,rounded])
         self.assertTrue(all(p['mean']['rz_count'] is None for p in mapped['prices']))
-        for value in (.08,math.nextafter(.07,math.inf)):
+        for value in (.08,.07+1e-15):
             bad=deepcopy(good);bad['resolved_context']['scalar']=value
             with self.assertRaisesRegex(ValueError,'Resolved scalar differs'):
                 P.bind_results(ROOT,req,rows,paths=[bad])
-        rows=pending(req,expected_scalar=0.);bad=path(rows[0]['d_request'])
-        bad['resolved_context']['scalar']=-0.
-        with self.assertRaisesRegex(ValueError,'Resolved scalar differs'):
-            P.bind_results(ROOT,req,rows,paths=[bad])
+        rounded['resolved_context']['tail_hash']='WRONG_TAIL'
+        with self.assertRaisesRegex(ValueError,'Mixed resolved preparation/tail'):
+            P.bind_results(ROOT,req,rows,paths=[good,rounded])
+        rows=pending(req,expected_scalar=0.)
+        signed_zero=path(rows[0]['d_request'])
+        signed_zero['resolved_context']['scalar']=-0.
+        [resolved]=P.bind_results(ROOT,req,rows,paths=[signed_zero])['paths']
+        self.assertEqual(resolved['resolved_context']['scalar'].hex(), '-0x0.0p+0')
 
     def test_12_omitted_scalar_requests_equal_legacy_D_constructor(self):
         # Reuse the old constructor only; it has no scientific entry point.

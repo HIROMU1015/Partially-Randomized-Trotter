@@ -19,6 +19,10 @@ from threading import Lock, Thread
 import time
 import uuid
 
+# The observer refreshes unchanged states every 30 seconds. Avoid assigning
+# long gaps to the last state when the observer did not run.
+MAX_HOST_WAIT_OBSERVATION_GAP_SECONDS = 60
+
 try:
     _CLOCK = socket.gethostname() + ':' + Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 except OSError:
@@ -794,11 +798,31 @@ def summarize(run, *, timeline=None, public_summary=None):
     # They classify recorded queue intervals; unobserved time stays unknown.
     slots=[e for e in events if e.get('event')=='QUEUE_WAIT_STATE']
     slot_intervals=defaultdict(list);slot_job_intervals=defaultdict(list)
+    host_wait_intervals = defaultdict(lambda: defaultdict(list))
+    next_by_invocation = {}
+    observation_pairs = []
+    for observation in reversed(slots):
+        invocation = observation.get('invocation')
+        observation_pairs.append((observation, next_by_invocation.get(invocation)))
+        next_by_invocation[invocation] = observation
     snapshots = {}
-    for i,raw in enumerate(slots):
+    for raw, stop in reversed(observation_pairs):
         e = expand_queue_reasons(raw, snapshots)
-        stop=next((x for x in slots[i+1:] if x.get('invocation')==e.get('invocation')),None)
-        if stop and delta(e,stop,True) is not None:
+        seconds = delta(e, stop, True)
+        if seconds is not None:
+            domain = e.get('clock_id') or e.get('invocation')
+            if (0 < seconds <= MAX_HOST_WAIT_OBSERVATION_GAP_SECONDS
+                    and e.get('clock_id') == stop.get('clock_id')):
+                for host, observation in e.get('hosts', {}).items():
+                    if host not in stop.get('hosts', {}):
+                        continue
+                    reason = observation.get('idle_reason')
+                    cpu_supply = observation.get('cpu_supply') or {}
+                    if (not reason and observation.get('capacity_wait') == 'NO_READY_DEMAND'
+                            and (cpu_supply.get('available_cpu') or 0) >= 1):
+                        reason = 'NO_READY_DEMAND'
+                    if reason:
+                        host_wait_intervals[host][reason].append((domain, e['monotonic'], stop['monotonic']))
             for job,reason in e.get('reasons',{}).items():
                 if job in preparation_jobs:
                     continue
@@ -827,6 +851,10 @@ def summarize(run, *, timeline=None, public_summary=None):
         queue_wait_state_observations=len(slots),queue_wait_observed_union_by_reason={k:union_seconds(v) for k,v in slot_intervals.items()},
         idle_slot_observations=dict(Counter(observation['idle_reason'] for slot in slots
             for observation in slot.get('hosts',{}).values() if 'idle_reason' in observation)),
+        host_dispatch_wait_observed_seconds_by_reason={
+            host: {reason: union_seconds(spans) for reason, spans in waits.items()}
+            for host, waits in host_wait_intervals.items()},
+        host_dispatch_wait_scope='Seconds between observations of the same host, invocation and clock; gaps over 60 s unclassified',
         queue_wait_state_scope='Observed controller reservation/eligibility state; no attribution if snapshots absent; first host assignment is not a proof of setup completion',
         published_summary_reference=public_summary,
         scientific_H4_calls_added=0)

@@ -20,7 +20,7 @@ from trottertracks import pr_df_descriptor_extension as descriptor
 from trottertracks.rpe_h4_raw_inputs import H4_B0I_SCALAR_SOURCE, prefix_configuration
 from trottertracks.rpe_hchain_price_lowering import CONTROLLED_ZZ, controlled_zz, exploratory_plan as priced_plan
 from trottertracks.rpe_hchain_preparation_validation import bind_plan
-from trottertracks.rpe_q3_evaluation import FIXED_RAW_TAYLOR_ORDERS
+from trottertracks.rpe_q3_evaluation import FIXED_RAW_TAYLOR_ORDERS, within_roundoff
 
 WORKER_DIR = 'scripts/h2_df'
 PACKAGES = {'numpy': '1.26.4', 'qiskit': '1.3.0'}
@@ -173,10 +173,10 @@ def price(cell, index, cohort):
     if method == 'PR':
         saved = state.tails[str(prefix)]
         require_tail_lambda(saved['lambda_R'], prep.rte_preparation.symbolic_tail.lambda_r,
-                            reason='Native H4 tail differs from the fixed signal/price input')
-        tail = prep.extracted_identity_coefficient
-        if (state.ham.constant + tail).hex() != (state.ham.constant + saved['scalar']).hex():
-            raise ValueError('Native H4 total phase differs from the fixed tail scalar')
+                            reason='Native H4 tail differs from the fixed signal/price input', allow_roundoff=True)
+        tail = saved['scalar']
+        if not within_roundoff(tail, prep.extracted_identity_coefficient):
+            raise ValueError('Native H4 tail scalar differs from the fixed phase input')
         lowering = controlled_zz(circuits)
     elif method == 'B0I':
         tail = descriptor.read(ROOT, state.scalar_sources[str(prefix)])

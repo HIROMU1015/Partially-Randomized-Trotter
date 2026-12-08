@@ -6,6 +6,7 @@ expires an assignment; recovery must reconcile the same host and attempt.
 This stores execution state, not evidence of user permission.
 """
 from contextlib import closing, contextmanager, nullcontext
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -178,6 +179,10 @@ class JobStore:
                 CREATE INDEX IF NOT EXISTS host_state_queue ON jobs(host_id, state, enqueued_epoch, job_id);
                 CREATE INDEX IF NOT EXISTS host_completion ON jobs(host_id, completed_epoch);
                 CREATE INDEX IF NOT EXISTS host_adoption ON jobs(host_id, adopted_epoch);
+                CREATE INDEX IF NOT EXISTS preparation_attempt_successor ON jobs (
+                    json_extract(request,'$.preparation.supersedes_preparation.job_id'),
+                    json_extract(request,'$.preparation.supersedes_preparation.attempt_id')
+                ) WHERE method LIKE 'PREPARATION:%';
                 CREATE TABLE IF NOT EXISTS events (
                     sequence INTEGER PRIMARY KEY,
                     job_id TEXT NOT NULL,
@@ -245,30 +250,10 @@ class JobStore:
         try:
             if busy is not None:
                 db.execute('PRAGMA busy_timeout='+str(int(busy)))
-            if write:
-                if claim_timings is None:
-                    db.execute('BEGIN IMMEDIATE')
-                else:
-                    beginning = time.monotonic()
-                    claim_timings['sqlite_connection'] = beginning - opened
-                    try:
-                        db.execute('BEGIN IMMEDIATE')
-                    finally:
-                        writing = time.monotonic()
-                        claim_timings['sqlite_begin'] = writing - beginning
-            elif snapshot:
-                db.execute('BEGIN')
-            yield db
-            if write or snapshot:
-                if claim_timings is None:
-                    db.commit()
-                else:
-                    committing = time.monotonic()
-                    claim_timings['sqlite_transaction'] = committing - writing
-                    try:
-                        db.commit()
-                    finally:
-                        claim_timings['sqlite_commit'] = time.monotonic() - committing
+            if claim_timings is not None:
+                claim_timings['sqlite_connection'] = time.monotonic() - opened
+            with self._transaction(db, write=write, snapshot=snapshot, claim_timings=claim_timings):
+                yield db
             clean = not db.in_transaction
         finally:
             # Closing an unsuccessful handle rolls back its transaction.
@@ -283,6 +268,41 @@ class JobStore:
                         self._idle_db, db = db, None
             if db is not None:
                 db.close()
+
+    @contextmanager
+    def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None):
+        began = None
+        if write:
+            if claim_timings is None:
+                db.execute('BEGIN IMMEDIATE')
+            else:
+                beginning = time.monotonic()
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                finally:
+                    began = time.monotonic()
+                    claim_timings['sqlite_begin'] = began - beginning
+        elif snapshot:
+            db.execute('BEGIN')
+        yield db
+        if write or snapshot:
+            if began is None:
+                db.commit()
+                return
+            committing = time.monotonic()
+            claim_timings['sqlite_transaction'] = committing - began
+            try:
+                db.commit()
+            finally:
+                claim_timings['sqlite_commit'] = time.monotonic() - committing
+
+    @contextmanager
+    def claim_connection(self, timings):
+        """Prepare the SQLite handle before taking the dispatch condition."""
+        started = time.monotonic()
+        with self._connection() as db:
+            timings['sqlite_connection'] = time.monotonic() - started
+            yield db
 
     @staticmethod
     def _decoded(row):
@@ -481,11 +501,20 @@ class JobStore:
         self._remember_owned_rows(revision, rows)
         return [dict(row) for row in rows]
 
-    def _remember_owned_rows(self, revision, rows):
+    def _remember_owned_rows(self, revision, rows, *, claimed=()):
         # An earlier read may finish after a later claim has committed.
+        new_inputs = {}
+        for row in claimed:
+            profiles = (row['eligibility'] or {}).get('execution_profiles') or {}
+            new_inputs[self.allocation_owner_key(row)] = deepcopy(dict(
+                request=row['request'], eligibility=dict(execution_profiles=profiles)))
         with self._owned_lock:
             if self._owned_snapshot is None or revision>=self._owned_snapshot[0]:
                 self._owned_snapshot=(revision,tuple(rows))
+            current = {self.allocation_owner_key(row) for row in self._owned_snapshot[1]}
+            self._allocation_owner_inputs = {key:value for key,value in self._allocation_owner_inputs.items()
+                                             if key in current}
+            self._allocation_owner_inputs.update((key,value) for key,value in new_inputs.items() if key in current)
 
     def cached_owned_rows(self):
         """Return the last observed owners for advisory planning only."""
@@ -543,7 +572,12 @@ class JobStore:
         # attempt. Its current state, reservation detail and charge always
         # come from the fresh compact owner snapshot, never from this cache.
         with self._owned_lock:
-            self._allocation_owner_inputs = result
+            current = self._owned_snapshot
+            if current is None:
+                self._allocation_owner_inputs = result
+            else:
+                active = {self.allocation_owner_key(row) for row in current[1]}
+                self._allocation_owner_inputs.update((key,value) for key,value in result.items() if key in active)
         return result
 
     def queue_rows_delta(self, job_ids, revision, known):
@@ -1122,13 +1156,18 @@ class JobStore:
                 LIMIT 1
             """, (job_id, attempt_id)).fetchone())
 
-    def failed_preparation_imports(self):
+    def failed_preparation_imports(self, *, legacy_h4_owner=None):
         with self._connection() as db:
             return [row[0] for row in db.execute("""
                 SELECT job_id FROM jobs WHERE method LIKE 'PREPARATION:%' AND state='ACCEPTED'
                   AND json_extract(detail,'$.outcome_status')='PREPARATION_FAILED'
-                  AND json_extract(detail,'$.failure_phase')='HCHAIN_PROVIDER_IMPORT'
-            """)]
+                  AND (json_extract(detail,'$.failure_phase')='HCHAIN_PROVIDER_IMPORT'
+                    OR (? IS NOT NULL AND method IN ('PREPARATION:compile','PREPARATION:audit')
+                        AND json_extract(detail,'$.failure_phase')='PROVIDER_RETURN'
+                        AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'
+                        AND json_extract(request,'$.original_contract.binding.system')='H4'
+                        AND json_extract(request,'$.original_contract.scope_owner')=?))
+            """,(legacy_h4_owner, legacy_h4_owner))]
 
     def events(self):
         with self._connection() as db:
@@ -1230,13 +1269,18 @@ class JobStore:
         with self._connection(write=True) as db:
             return self._reserve_row(db, reservation)
 
-    def reserve_many(self, reservations):
+    def reserve_many(self, reservations, *, current=None):
         """Reserve independent requests in order, with one durable commit.
 
         Each reservation still uses the single-request identity, eligibility and
         budget checks. Return its committed row, None (hold), or input error.
         """
-        return self._write_many(reservations, self._reserve_row)
+        def reserve(db, item):
+            if current is None or current(item['job_id']):
+                return self._reserve_row(db, item)
+            return None
+
+        return self._write_many(reservations, reserve)
 
     def _reserve_row(self, db, item):
         if not self._reserve(db, **item):
@@ -1348,12 +1392,13 @@ class JobStore:
                 db.execute('BEGIN IMMEDIATE')
                 return apply(db, db.execute(query,(job_id,)).fetchone())
 
-    def set_eligibility_many(self, decisions):
+    def set_eligibility_many(self, decisions, *, current=None):
         """Refresh a bounded readiness batch in one durable transaction."""
         if not decisions:
             return {}
         with self._connection(write=True) as db:
-            return {job:self.set_eligibility(job,decision,_db=db) for job,decision in decisions.items()}
+            return {job:self.set_eligibility(job,decision,_db=db) for job,decision in decisions.items()
+                    if current is None or current(job)}
 
     def cancel(self, method, job_id, *, cancellation=None):
         with self._connection(write=True) as db:
@@ -1374,7 +1419,8 @@ class JobStore:
             return True
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *,
-              assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None):
+              assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None,
+              connection=None, offer_deadline=None):
         if not isinstance(host_id, str) or not host_id:
             raise ValueError('Nonempty host_id required')
         if type(slots) is not int or slots < 0:
@@ -1383,7 +1429,12 @@ class JobStore:
             return []
         current_owners = None
         new_owners = []
-        with self._connection(write=True, claim_timings=timings) as db:
+        transaction = (self._connection(write=True, claim_timings=timings) if connection is None
+                       else self._transaction(connection, write=True, claim_timings=timings))
+        with transaction as db:
+            if offer_deadline is not None and time.monotonic() >= offer_deadline:
+                # BEGIN may have waited behind another SQLite writer.
+                return []
             if expected_owners is not None:
                 current_owners = [dict(row) for row in db.execute(_OWNED_ROWS_SQL + ' ORDER BY rowid')]
                 if not self._owner_plan_still_fits(current_owners, expected_owners):
@@ -1403,6 +1454,8 @@ class JobStore:
                     (json.dumps(order),))}
             selected = []
             for job_id in order:
+                if offer_deadline is not None and time.monotonic() >= offer_deadline:
+                    break
                 if job_id not in queued:
                     continue
                 row = self._decoded(queued[job_id])
@@ -1432,6 +1485,8 @@ class JobStore:
                         or detail.get(AuditPilot.NORMAL_RETRY) or self._audit_pressure_requeued(db, job_id)):
                     continue
                 serialized_detail = canonical(detail)
+                if offer_deadline is not None and time.monotonic() >= offer_deadline:
+                    break  # Any earlier selections still commit with their owners.
                 db.execute("UPDATE jobs SET state='ASSIGNED',host_id=?,attempt_id=?,assigned_epoch=?,updated_epoch=?,detail=? WHERE job_id=?",
                            (host_id, attempt, now, now, serialized_detail, job_id))
                 self._event(db, job_id, 'ASSIGN', dict(host_id=host_id, attempt_id=attempt))
@@ -1449,7 +1504,7 @@ class JobStore:
             if current_owners is not None:
                 revision = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
         if current_owners is not None:
-            self._remember_owned_rows(revision, (*current_owners, *new_owners))
+            self._remember_owned_rows(revision, (*current_owners, *new_owners), claimed=selected)
         return selected
 
     def _owned(self,db, host_id, job_id, attempt_id):

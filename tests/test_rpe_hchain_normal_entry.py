@@ -220,6 +220,7 @@ def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch
 @pytest.mark.parametrize(('screened','held'),[(False,False),(True,False),(True,True)])
 def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path, monkeypatch,screened,held):
     import rpe_hchain_preparation_reuse as reuse
+    from trottertracks.rpe_q3_store import QueueConnectionBusy
     predecessor = {'session_directory':'/prior/allocations/token','pbs_job':'12.pbs','package':'part'}
     monkeypatch.setenv('RPE_HCHAIN_RESOURCE_ALLOCATION','/next/allocations/token')
     discover = Mock(return_value=[predecessor])
@@ -243,7 +244,7 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     executor = SimpleNamespace(
         _user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
         artifact_cache=ArtifactCache(run/"cas"), source_manifest={"commit":"fixture","files":{}},
-        store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda jobs: {}),
+        store=SimpleNamespace(failed_preparation_imports=lambda **_: [], rows_for=lambda jobs: {}),
         finish=lambda: None)
     provider = SimpleNamespace(
         select_cases=lambda plan, cases: dict(plan, cases=cases), price_models=lambda *args, **kwargs: ({}, []),
@@ -253,7 +254,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     worker = SimpleNamespace(h8_preparation_priority=lambda *args: lambda job: (0, 1))
     from threading import Event
     import time
-    active=Event();received=[];screen_updates=[]
+    active=Event();received=[];screen_updates=[];deferred=[]
+    executor.log = lambda **event: deferred.append(event['job']) if event['event'] == 'PREPARATION_ADOPTION_QUEUE_BUSY' else None
     if screened:
         executor.supports_nonblocking_prefetch=True
         def update(*_):
@@ -284,6 +286,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
         sorted(jobs)[:1] if not screened or not received or active.is_set() else [])
 
     def receive(ex, job, run):
+        if screened and not deferred:
+            raise QueueConnectionBusy('fixture: adoption connection was busy')
         received.append(job)
         central.write(run / job, {"status": "synthetic"})
         return {"status": "PREPARATION_COMPLETE"}
@@ -339,7 +343,9 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     assert seed.call_args.args[1]['pbs_preparation_predecessors'] == [predecessor]
     assert 'pbs_preparation_predecessors' not in spec['hchain']
     assert calls == ([(HOSTS[0],)] if screened else [(HOSTS[0],), HOSTS])
-    if screened:assert len(screen_updates)>=2
+    if screened:
+        assert len(screen_updates)>=2
+        assert deferred == received[:1]
     assert set(central.load(run/"ROUND_RESULT.json")["ready"]) == set(HOSTS)
     view = central.load(run/"SEARCH_MAP_SUMMARY.json")
     assert view["system"] == "H8" and view["methods"][0]["scope"] == {"Δ/h": "1"}
@@ -1312,7 +1318,7 @@ def test_exploratory_round_requests_only_relevant_prices_after_q3(tmp_path, monk
     executor = SimpleNamespace(_user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
         supports_nonblocking_prefetch=independent, log=lambda **_: None,
         artifact_cache=ArtifactCache(run/'cas'), source_manifest=dict(commit='fixture', files={}),
-        store=SimpleNamespace(failed_preparation_imports=lambda: [], rows_for=lambda _: {}),
+        store=SimpleNamespace(failed_preparation_imports=lambda **_: [], rows_for=lambda _: {}),
         configure_preparation_graph=register, submit_preparation=submit,
         ready_preparations=lambda jobs, **_: sorted(jobs)[:1], finish=lambda: None)
     monkeypatch.setattr(hchain, 'publish_preparation', receive)
@@ -2731,7 +2737,7 @@ def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_
     monkeypatch.setattr(hchain,'finish_block',lambda *_a,**_k:None)
     reopened=[];discarded=[]
     executor=SimpleNamespace(_user_stop_requested=lambda:False,state=SimpleNamespace(cv=Condition(),failure=None),
-        store=SimpleNamespace(row=lambda *_:None,failed_preparation_imports=lambda:[],rows_for=lambda *_:{},
+        store=SimpleNamespace(row=lambda *_:None,failed_preparation_imports=lambda **_:[],rows_for=lambda *_:{},
                               registered_q3_configurations=lambda _:set()),
         configure_preparation_graph=lambda *_a,**_k:{'fixed-leaf':'leaf'},
         discard_pending_preparation=lambda job:discarded.append(job),

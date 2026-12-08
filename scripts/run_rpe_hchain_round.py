@@ -1460,12 +1460,23 @@ def rewatch_owned_preparations(store, owner, pending, requests, seen_audits, see
     return added
 
 
-def rewatch_preparation_imports(store, owner, pending, requests, seen_audits, seen_signals):
+def rewatch_preparation_imports(store, owner, pending, requests, seen_audits, seen_signals, *, legacy_h4_run=None):
     """Retain the retry lineage of dynamic batches when an adapter changes."""
-    for job, row in store.rows_for(store.failed_preparation_imports()).items():
+    from trottertracks.rpe_preparation_queue import legacy_h4_price_import_failure
+
+    candidates = store.failed_preparation_imports(legacy_h4_owner=owner if legacy_h4_run is not None else None)
+    for job, row in store.rows_for(candidates).items():
         request = row['request']
         if request['original_contract']['scope_owner'] != owner:
             continue
+        if row['detail'].get('failure_phase') == 'PROVIDER_RETURN':
+            path = legacy_h4_run/'jobs'/row['method']/job/'OUTCOME.json'
+            try:
+                outcome = json.loads(path.read_bytes())
+                if not legacy_h4_price_import_failure(request, outcome):
+                    continue
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
         prep = request['preparation']
         command = prep['command']
         targets = json.loads(command[command.index('--targets') + 1])
@@ -1940,6 +1951,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='preparation', reused=reused,
                                       seconds=round(time.monotonic()-reuse_started, 3))), flush=True)
         from trottertracks.rpe_preparation_queue import load_preparation_graph
+        from trottertracks.rpe_q3_store import QueueConnectionBusy
         priorities_started = time.monotonic()
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
                  else task_graph(executor, graph_plan, run, worker, settings, budgets)
@@ -1990,7 +2002,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                        for cid, index in targets}
         seen_adaptive_signals = set()
         rewatch_preparation_imports(executor.store, plan['owner'], pending, requests, seen_audits,
-                                    seen_adaptive_signals)
+                                    seen_adaptive_signals,
+                                    legacy_h4_run=run if plan['binding'].get('system') == 'H4' else None)
         dynamic_ranks = {}
         if adaptive is not None:
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
@@ -2179,11 +2192,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         refresh = priority_dirty = True
                         signal_order_dirty = bool(input_waits)
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
-                    receipt = publish_preparation(executor, job, run)
+                    try:
+                        receipt = publish_preparation(executor, job, run)
+                        if receipt is not None and receipt['status'] == 'PREPARATION_FAILED':
+                            receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
+                    except QueueConnectionBusy:
+                        # Result and retry publication are idempotent. Leave
+                        # this job pending and let other traffic release SQLite.
+                        executor.log(event='PREPARATION_ADOPTION_QUEUE_BUSY', job=job)
+                        break
                     if receipt is None:
                         continue
-                    if receipt['status'] == 'PREPARATION_FAILED':
-                        receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
                     pending.remove(job)
                     if startup_timing:
                         completed_at = time.monotonic()

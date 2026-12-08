@@ -225,6 +225,35 @@ class TimingTests(unittest.TestCase):
     def test_reboot_domains_cannot_pair(self):
         self.assertIsNone(T.delta(dict(clock_id='host:boot1',monotonic=2),dict(clock_id='host:boot2',monotonic=5)))
 
+    def test_host_wait_seconds_include_empty_queues_and_skip_missing_observations(self):
+        def snapshot(t, hosts, clock='node:boot', invocation='first'):
+            return dict(event='QUEUE_WAIT_STATE', monotonic=t, clock_id=clock,
+                        invocation=invocation, hosts=hosts, reasons={})
+
+        empty = dict(idle_reason='CANDIDATE_SHORTAGE')
+        preparing = dict(idle_reason='PREPARATION_WAIT')
+        older_worker = dict(capacity_wait='NO_READY_DEMAND', cpu_supply={'available_cpu': 2})
+        busy_worker = dict(capacity_wait='NO_READY_DEMAND', cpu_supply={'available_cpu': 0})
+        rows = [
+            snapshot(0, {'local': empty, 'peer': older_worker, 'busy': busy_worker}),
+            snapshot(12, {'local': preparing, 'peer': {}, 'busy': busy_worker}),
+            snapshot(15, {'local': {}, 'peer': empty}),
+            snapshot(18, {'local': empty}),  # peer disappears
+            snapshot(90, {'local': empty}),  # observer stalled
+            snapshot(103, {'local': preparing}, clock='node:other'),  # clock changed
+            snapshot(106, {'local': empty}, clock='node:other', invocation='second'),
+            snapshot(110, {'local': {}}, clock='node:other', invocation='second'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            (run/'PROGRESS.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in rows))
+            result = T.summarize(run)
+        self.assertEqual(result['host_dispatch_wait_observed_seconds_by_reason'], {
+            'local': {'CANDIDATE_SHORTAGE': 16., 'PREPARATION_WAIT': 3.},
+            'peer': {'NO_READY_DEMAND': 12.},
+        })
+        self.assertEqual(result['queue_wait_observed_union_by_reason'], {})
+
     def test_summed_wait_is_not_elapsed_union(self):
         self.assertEqual(T.union_seconds([('c',1,4),('c',2,5)]),4)
         self.assertEqual(T.union_seconds([('c1',1,4),('c2',2,5)]),6)

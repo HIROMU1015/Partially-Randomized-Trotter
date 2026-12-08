@@ -605,7 +605,8 @@ class WorkerTests(unittest.TestCase):
         worker._native_proofs = {}
         worker._native_probes = {'ready': (ready, done), 'failed': (failed, rejected)}
         worker._native_prefetch_request = Future()
-        worker._native_prefetch_request.set_result({'eligibility_challenges': [next_item, failed]})
+        worker._native_prefetch_request.set_result(
+            {'eligibility_challenges': [next_item, failed], 'separate_preparation': True})
         checks, requests = [], []
 
         def check(fn, item, offer, cache):
@@ -626,6 +627,15 @@ class WorkerTests(unittest.TestCase):
         assert requests[0][0] == '/v1/prefetch'
         assert requests[0][1]['host_fingerprints'] == {'ready': {'request_sha256': 'ready-fixed'}}
         assert requests[0][1]['readiness_inflight'] == {'next': 'next-fixed'}
+        assert requests[0][1]['separate_preparation'] is True
+        offer = {}
+        worker._prefetch_before_poll(report, offer)
+        assert offer['native_preparation_prefetch_active'] is True
+        worker._native_prefetch_request.set_exception(OSError('fixture disconnect'))
+        offer = {'host_fingerprints': {}}
+        worker._prefetch_before_poll(report, offer)
+        assert offer['native_prefetch_active'] is False
+        assert 'native_preparation_prefetch_active' not in offer
         assert worker._poll_readiness(report, True)['readiness_errors'] == {'failed': 'fixture: check failed'}
 
     def test_native_q3_refill_tracks_turnover_and_only_counts_usable_proofs(self):
