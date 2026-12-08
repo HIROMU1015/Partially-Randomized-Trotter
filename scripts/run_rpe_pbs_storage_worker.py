@@ -207,22 +207,25 @@ def low_water_reclaim_progress(result):
 
 class GatewayStorage:
     def __init__(self, sample, *, max_age, local_clock=False, policy_fingerprint=None, local_report=None,
-                 admission_check=None):
+                 admission_without_storage=False):
         self.policy_fingerprint = policy_fingerprint or (lambda policy: {key: policy[key] for key in ('limit_bytes', 'roots')})
         self.sample = sample
         self.max_age = max_age
         self.local_clock = local_clock
         self.local_report = local_report
-        self.admission_check = admission_check
+        self.admission_without_storage = admission_without_storage
         self.in_progress = sample.with_name("STORAGE_SAMPLE_IN_PROGRESS.json")
         self.generation = None
         self.observed = None
 
-    def report(self, policy, **_):
+    def admission_report(self, policy, **_):
+        if self.admission_without_storage:
+            return None
+        return self.report(policy)
+
+    def report(self, policy):
         if policy is None:
             return None
-        if self.admission_check is not None:
-            return self.admission_check(policy)
         if self.local_clock:
             reader = self.local_report
             if reader is None:
@@ -726,13 +729,12 @@ def main():
         from trottertracks import _pbs_storage_report as sampler
         sample_report = sampler.report
     implementation = sampler or storage
-    independent_admission = (compute_sampling and pbs.get('independent_root')
-                             and pbs.get('offline_common_controller') is True)
+    independent_admission = bool(pbs.get('independent_root') and pbs.get('offline_common_controller') is True)
     observer = GatewayStorage(sample, max_age=30 if compute_sampling else 2*storage.SAMPLE_SECONDS, local_clock=compute_sampling,
                               policy_fingerprint=implementation.policy_identity if compute_sampling else None,
                               local_report=getattr(implementation,'allocation_storage_report',None),
-                              admission_check=implementation.filesystem_admission_report if independent_admission else None)
-    storage.report = observer.report
+                              admission_without_storage=independent_admission)
+    storage.report = observer.admission_report
     os.environ.update(RPE_PBS_OPERATIONAL_LAUNCHER=str(launcher),
                       RPE_PBS_TRANSPORT_ROOT=str(script.parents[1]))
     configure_allocation_worker(profile, launcher)

@@ -2695,21 +2695,6 @@ def filesystem_only_report(identity, sample, *, measurement_only, cache_only):
     return result
 
 
-def filesystem_admission_report(policy):
-    """Keep the physical-space guard independent of the cleanup scan."""
-    minimum = policy['limit_bytes']//10
-    try:
-        free = _independent_free_sample(tuple(policy['roots']), int(time.monotonic()//SAMPLE_SECONDS))
-    except OSError:
-        free = None
-    if free is None:
-        reason = 'STORAGE_USAGE_UNAVAILABLE'
-    else:
-        reason = 'FILESYSTEM_SPACE_LOW' if free < minimum else None
-    return dict(filesystem_only=True, limit_bytes=None, used_bytes=None, filesystem_free_bytes=free,
-                filesystem_min_free_bytes=minimum, accepting_new_jobs=reason is None, reason=reason)
-
-
 def recover_allocation_storage_sample(policy, sample, data, prior, lease, *, failed):
     """Keep admitting from a bounded estimate while a real scan recovers."""
     if policy.get('filesystem_only') or not prior.get('report', {}).get('admission_sample'):
@@ -2824,10 +2809,10 @@ def allocation_storage_report(policy, sample, *, max_age=30, fingerprint=None, s
     return unavailable
 
 
-def parent_compute_storage_report(policy):
-    """Observe the allocation's single capacity sampler; never run another du."""
-    if policy.get('admission_filesystem_only') is True:
-        return filesystem_admission_report(policy)
+def parent_compute_storage_report(policy, *, for_admission=True):
+    """Use the parent sample only for callers that need a storage reading."""
+    if for_admission and policy.get('admission_without_storage') is True:
+        return None
     return allocation_storage_report(policy, policy['parent_compute_sample'])
 
 
@@ -2835,10 +2820,10 @@ def report(policy, *, spools=(), pbs_runs=None, prefix_cache=None, cache_directo
            refresh=False, compact_metadata=False, proactive=False, du_timeout=10, measurement_only=False,
            cache_only=False, nonblocking=False, joint_history=False):
     """Report intake state and reclaim copies independently of the hard limit."""
-    if policy is None:
+    if policy is None or policy.get('admission_without_storage') is True and not measurement_only:
         return None
     if policy.get('parent_compute_sample'):
-        return parent_compute_storage_report(policy)
+        return parent_compute_storage_report(policy, for_admission=not measurement_only)
     limit, roots = policy['limit_bytes'], policy['roots']
     sample = Path(policy['sample_path'])
     if (type(limit) is not int or limit <= 0 or not roots

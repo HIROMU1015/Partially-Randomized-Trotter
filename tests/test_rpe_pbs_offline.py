@@ -3246,6 +3246,10 @@ def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,
     resources=dict(cpu_count=4,maximum_slots=4,memory_bytes=12*rpe_pbs.GIB)
     legacy=O.OfflineSearch(plan,profile,allocation,resources)
     problem,before=O.part_documents(plan,unit,legacy.profile,part)
+    # Check migration from the launch policy that still probed free space.
+    prior_workers=before['executor']['distributed']
+    for worker in (prior_workers['local_worker'], prior_workers['preparation_profiles']['local']):
+        worker['storage_limit']['admission_filesystem_only'] = True
     atomic(part/'ROUND.json',before);atomic(part/'PROBLEM.json',problem)
     O.select_common_controller(profile)
     commands=[]
@@ -3260,9 +3264,9 @@ def test_common_independent_pss_policy_reaches_fresh_and_resumed_round(tmp_path,
         policy=worker['slot_policy']
         assert (policy['pss_memory_accounting'],policy['dynamic_cold_q3_backfill'],
                 policy['dynamic_cold_compile_backfill'])==expected
-        assert worker['storage_limit']['admission_filesystem_only'] is True
+        assert worker['storage_limit']['admission_without_storage'] is True
+        assert 'admission_filesystem_only' not in worker['storage_limit']
         assert worker['storage_limit']['limit_bytes']==100*rpe_pbs.GIB
-    assert 'admission_filesystem_only' not in before['executor']['distributed']['local_worker']['storage_limit']
     assert search._start_part(part,unit,4)
     assert read(part/'ROUND.json')==after
     assert read(part/'PROBLEM.json')==problem and len(commands)==1

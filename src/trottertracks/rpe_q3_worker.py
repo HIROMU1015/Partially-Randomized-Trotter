@@ -2673,7 +2673,7 @@ class Worker:
             else:
                 self._native_readiness_cache = ReadinessObservationCache(self._native_readiness_cache_directory.name)
         policy = self.profile.get('storage_limit')
-        if policy and not policy.get('parent_compute_sample'):
+        if policy and not (policy.get('parent_compute_sample') or policy.get('admission_without_storage')):
             self._background_storage = Storage.BackgroundStorage(policy, spools=(str(self.work),),
                 cache_directories=Storage.prefix_caches(self.profile))
         self.inline_readiness_retry = False

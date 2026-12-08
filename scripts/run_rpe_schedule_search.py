@@ -3223,7 +3223,7 @@ class WidthDriver:
             began = time.monotonic()
             # Planning, saved evidence, and route checks above are metadata.
             # Starting the executor or a preparation producer remains fenced.
-            while not parent_compute_storage_report(policy)['accepting_new_jobs']:
+            while (storage := parent_compute_storage_report(policy)) is not None and not storage['accepting_new_jobs']:
                 if user_stopped():
                     return None
                 time.sleep(0.5)

@@ -1312,12 +1312,14 @@ def part_documents(plan, part, profile, path):
             bind_q3_storage_adapter(selected, storage_adapter)
             if fixed_h68_storage_bridge(storage_adapter):
                 distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
-        if selected.get('storage_limit') and nested.get('independent_storage_sample'):
-            selected['storage_limit']['parent_compute_sample'] = nested['independent_storage_sample']
+        if storage_policy := selected.get('storage_limit'):
             if common_root is not None:
-                selected['storage_limit']['admission_filesystem_only'] = True
-            if overlay.get('worker_script'):
-                worker_script = Path(overlay['worker_script'])
+                storage_policy.pop('admission_filesystem_only',None)
+                storage_policy['admission_without_storage'] = True
+            if sample := nested.get('independent_storage_sample'):
+                storage_policy['parent_compute_sample'] = sample
+                if overlay.get('worker_script'):
+                    worker_script = Path(overlay['worker_script'])
     distributed.update(placement)
     if independent_plan(plan) and common_controller_root(plan,profile) is not None:
         distributed.setdefault('preparation_time_priority', True)
@@ -2720,7 +2722,7 @@ class OfflineSearch:
                                 old_quota['limit_bytes'] = new_limit
                             old_quota['roots'] = deepcopy(new_quota['roots'])
                             for key in ('sealed_roots', 'parallel_usage_scan', 'filesystem_only',
-                                        'admission_filesystem_only',
+                                        'admission_filesystem_only', 'admission_without_storage',
                                         'reclaim_ended_provider_sources', *RECLAIM_WATERMARK_FIELDS):
                                 if key in new_quota:
                                     old_quota[key] = deepcopy(new_quota[key])
