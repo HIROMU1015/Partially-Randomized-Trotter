@@ -160,7 +160,7 @@
   - 公開確認の索引は、追記の途中で止まった行を読み飛ばし、次の追記の前に行を閉じる。
   - 終了時の `readiness-pack`・`publication-checks-pack` 手順は、新しい形式では対象が無い。
 - 置き換えられた試行（`superseded-proofs` 手順）
-  - 対象：workerの試行が `SUPERSEDED`（完了後に制御側が再投入した）で、同じjobの別の試行が採用済み（ACCEPTED）であり、その試行の転送ディレクトリが無いもの。証跡（`RESULT`・`HCHAIN_RESULT`・`FINITE_SUPPORT` とその `.gz`・`.zst`）のうち、リンクが1つだけのものを削除する。
+  - 対象：workerの試行が `SUPERSEDED`（完了後に制御側が再投入した）で、同じjobの別の試行が採用済み（ACCEPTED）であり、その試行の転送ディレクトリも作業領域（`workspace`。終了RUNの SOURCE 共有が読むことがある）も無いもの。証跡（`RESULT`・`HCHAIN_RESULT`・`FINITE_SUPPORT` とその `.gz`・`.zst`）のうち、リンクが1つだけのものを削除する。
   - 削除の前に、part の `distributed/SUPERSEDED_PROOFS_REMOVED.jsonl` に、試行、パス、サイズ、SHA-256、再投入の記録（`retired_attempt`）を書いて同期する。
   - 試行記録のパックより前に行う（試行の状態を読むため）。
 
