@@ -3433,6 +3433,24 @@ def test_report_writer_records_method_stop_reasons_for_its_exact_version(tmp_pat
     assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE'))
 
 
+def test_report_child_imports_from_the_transport_checkout_when_the_module_is_bundled(tmp_path, monkeypatch):
+    # A PBS launcher loads rpe_pbs_offline from its zipapp, which does not
+    # carry rpe_saved_report; the child must still import a complete package.
+    from trottertracks import rpe_pbs_offline as offline
+    from trottertracks.rpe_saved_report import saved_report_methods
+    path = tmp_path/'ROUND_RESULT.json'
+    atomic(path, dict(methods=dict(FULL_PF=dict(stop_reason='STEP_LIMIT'))))
+    monkeypatch.setattr(offline, '__file__', str(tmp_path/'pilot-worker.pyz/trottertracks/rpe_pbs_offline.py'))
+    monkeypatch.setenv('RPE_PBS_TRANSPORT_ROOT', str(Path(__file__).resolve().parents[1]))
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    revision = offline.report_revision(path.stat())
+    assert offline.report_job('bundled', revision, ['methods', str(path)]) is None
+    _finish_report_jobs(offline)
+    assert offline._REPORT_JOBS['bundled']['process'].returncode == 0
+    assert offline.report_job('bundled', revision, ['methods', str(path)]) is True
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT'))
+
+
 def test_restart_converts_saved_block_reports_to_the_offered_form(tmp_path):
     offline, search, part, expected = _compressed_report_block(tmp_path, False)
     search.parts, search.parts_dir, search.revision = [{'id': 'block'}], search.directory/'parts', 0

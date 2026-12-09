@@ -3738,8 +3738,13 @@ def report_job(key, revision, argv):
             if time.monotonic() < job['retry_at']:
                 return None
             del _REPORT_JOBS[key]
-        root = str(Path(__file__).resolve().parents[1])
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (root, os.environ.get('PYTHONPATH')))))
+        # A PBS launcher loads this module from its zipapp, which does not
+        # carry every module; the fixed transport checkout of the same
+        # release does (RPE_PBS_TRANSPORT_ROOT).
+        transport = os.environ.get('RPE_PBS_TRANSPORT_ROOT')
+        roots = (str(Path(transport)/'src') if transport else None, str(Path(__file__).resolve().parents[1]),
+                 os.environ.get('PYTHONPATH'))
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, roots)))
         process = subprocess.Popen([sys.executable, '-B', '-c', _REPORT_JOB_CODE, *argv], env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         _REPORT_JOBS[key] = dict(revision=revision, process=process)
