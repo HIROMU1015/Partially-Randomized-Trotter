@@ -2647,7 +2647,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 results.update((method, value) for method, value in observed.items()
                                if not value.get('rollover_report_deferred'))
         if (controller_rollover_for_run(run)
-                and not executor.state.failure and defer_rollover_reports(results)):
+                and not executor.state.failure and defer_rollover_reports(results, ledger_replayed=True)):
             # Preparation receipts and Q3 owners are in the original ledger.
             # Keep the last published report until the new controller can
             # summarize both that history and the still-running attempts.

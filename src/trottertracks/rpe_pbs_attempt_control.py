@@ -222,8 +222,19 @@ def controller_rollover_for_run(run):
     return part == Path(run) and controller_rollover_requested(part)
 
 
-def defer_rollover_reports(results, *, progress_saved=False):
-    """Keep normal reporting for terminal decisions and unresolved evidence."""
+def defer_rollover_reports(results, *, progress_saved=False, ledger_replayed=False):
+    """Keep normal reporting for terminal decisions and unresolved evidence.
+
+    ``ledger_replayed`` is for the independent H-chain package driver. Its
+    successor restores adopted Q3 answers, charges and owners from the
+    original queue ledger and job receipts, not from ROUND_RESULT. There an
+    open scaled scope is not a decision: its new calls are durable, and
+    INCONCLUSIVE outcomes and closure-validation candidates are derived again
+    from the same answers. Rewriting the multi-GB full report only delayed the
+    successor (2026-12-10: 18-30 min per node). Execution holds, prior Q3
+    holds, technical recovery and TECHNICAL_HOLD/UNKNOWN allocations still
+    keep the normal report.
+    """
     for result in results.values():
         reason = result.get('stop_reason')
         holds = result.get('execution_holds', ())
@@ -233,6 +244,15 @@ def defer_rollover_reports(results, *, progress_saved=False):
             continue
         if holds or result.get('prior_q3_holds'):
             return False
+        if ledger_replayed and reason == 'WORK_SLICE_YIELDED':
+            continue
+        if ledger_replayed and reason == 'UNRESOLVED_SCALED_SCOPE':
+            groups = result.get('by_configuration')
+            if (result.get('scaled_shots', {}).get('technical_recovery') or not isinstance(groups, list)
+                    or any(allocation.get('status') in ('TECHNICAL_HOLD', 'UNKNOWN')
+                           for group in groups for allocation in group.get('allocations', ()))):
+                return False
+            continue
         if (reason == 'WORK_SLICE_YIELDED' and progress_saved
                 and type(result.get('new_calls')) is int and result['new_calls'] > 0):
             continue

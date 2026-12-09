@@ -53,6 +53,30 @@ def test_rollover_report_reduction_preserves_unresolved_and_terminal_stops():
         scaled_shots=dict(scope_wait_is_replayable=True, technical_recovery=[{'status':'UNKNOWN'}]))})
 
 
+
+def test_hchain_rollover_defers_an_open_scaled_scope_replayed_from_the_ledger():
+    from trottertracks.rpe_pbs_attempt_control import defer_rollover_reports
+
+    groups = [dict(allocations=[dict(status='INCONCLUSIVE'), dict(status='PASS'), dict(status='PENDING')])]
+    # 2026-12-10 H2/H4/H6: an open scope with adopted new calls, INCONCLUSIVE
+    # outcomes and closure candidates forced a multi-GB rewrite at each switch.
+    waiting = dict(stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=718, by_configuration=groups,
+                   scaled_shots=dict(scope_wait_is_replayable=False), execution_holds=[])
+    assert not defer_rollover_reports({'FULL_PF': waiting})
+    assert defer_rollover_reports({'FULL_PF': waiting}, ledger_replayed=True)
+    assert defer_rollover_reports({'PR_DF': dict(stop_reason='WORK_SLICE_YIELDED', new_calls=5),
+                                   'FULL_PF': waiting}, ledger_replayed=True)
+    for technical in ('TECHNICAL_HOLD', 'UNKNOWN'):
+        held = dict(waiting, by_configuration=[dict(allocations=[dict(status=technical)])])
+        assert not defer_rollover_reports({'FULL_PF': held}, ledger_replayed=True)
+    for unresolved in (dict(execution_holds=[{'status': 'HELD'}]), dict(prior_q3_holds=[{'status': 'HELD'}]),
+                       dict(scaled_shots=dict(technical_recovery=[{'status': 'UNKNOWN'}])),
+                       dict(by_configuration=None)):
+        assert not defer_rollover_reports({'FULL_PF': dict(waiting, **unresolved)}, ledger_replayed=True)
+    for decision in ('SCALED_SHOT_GRID_COMPLETE', 'Q3_BUDGET_EXHAUSTED', 'UNKNOWN_RESULT', 'STALE_JOB_NEEDS_REVIEW'):
+        assert not defer_rollover_reports({'FULL_PF': waiting, 'PR_DF': dict(stop_reason=decision, new_calls=0)},
+                                          ledger_replayed=True)
+
 class ControllerFailures(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
