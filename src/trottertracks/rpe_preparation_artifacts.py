@@ -70,13 +70,21 @@ def predecessor_artifact_roots(prior_run_dirs):
                     yield part/'distributed/artifacts'
 
 
+# Verified (dev, inode, size, mtime, ctime) per CAS root, shared by the
+# caches of one process. A cache recreated for each export pass does not
+# hash unchanged immutable inputs again; any metadata change still does.
+_VERIFIED_BY_ROOT = {}
+_VERIFIED_BY_ROOT_LOCK = threading.Lock()
+
+
 class ArtifactCache:
     def __init__(self, root, *, prior_roots=()):
         prior_roots = tuple(prior_roots)
         self.root = Path(root).resolve()
         self.prior_roots = tuple(dict.fromkeys(Path(path).resolve() for path in prior_roots
                                                if Path(path).resolve() != self.root))
-        self._verified = {}
+        with _VERIFIED_BY_ROOT_LOCK:
+            self._verified = _VERIFIED_BY_ROOT.setdefault(self.root, {})
         self._verification_locks = {}
         self._verification_lock = threading.Lock()
         self._inventory_lock = threading.Lock()

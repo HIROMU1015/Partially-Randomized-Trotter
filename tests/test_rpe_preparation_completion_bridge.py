@@ -1751,3 +1751,31 @@ def test_pf_source_sharing_only_uses_independent_molecule_cache(tmp_path,monkeyp
     assert provider_source_cache(tmp_path/'other',runtime) is None
     runtime.settings['local_shared_git_inputs']=False
     assert provider_source_cache(leaf,runtime) is None
+
+
+def test_recreated_cache_reuses_verification_until_the_file_changes(tmp_path, monkeypatch):
+    import os
+    from trottertracks import rpe_preparation_artifacts as artifacts
+
+    raw = b'fixed artificial input'
+    sha = hashlib.sha256(raw).hexdigest()
+    ArtifactCache(tmp_path/'cache').put({sha: base64.b64encode(raw).decode('ascii')})
+    real_now = artifacts.time.time_ns
+    monkeypatch.setattr(artifacts.time, 'time_ns', lambda: real_now() + 10**10)
+    hashed = []
+    digest = artifacts.file_digest
+
+    def counted(path):
+        hashed.append(path)
+        return digest(path)
+
+    monkeypatch.setattr(artifacts, 'file_digest', counted)
+    assert ArtifactCache(tmp_path/'cache').missing([sha]) == []
+    # An export pass with a new cache object does not hash the same inode.
+    assert ArtifactCache(tmp_path/'cache').missing([sha]) == []
+    assert len(hashed) == 1
+    # A hard link changes ctime: the next check reads the bytes again.
+    artifacts.time.sleep(.05)  # past the filesystem timestamp granularity
+    os.link(ArtifactCache(tmp_path/'cache').path(sha), tmp_path/'linked')
+    assert ArtifactCache(tmp_path/'cache').missing([sha]) == []
+    assert len(hashed) == 2
