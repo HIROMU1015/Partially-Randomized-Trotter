@@ -577,7 +577,6 @@ class ConcurrentExecutor(O.Executor):
         # Same-RUN adopted results already checked against their files.
         self.state.scaled_replay_memo = {}
         self.state.reuse_lock = threading.Lock()
-        self.state.adopted_answer_lock = threading.Lock()
         self.state.progress_local = threading.local()
         self.state.reused_jobs = set()
         # Standby jobs whose durable row already holds a scientific verdict.
@@ -1694,11 +1693,6 @@ class ConcurrentExecutor(O.Executor):
                         old=cache.get(job)
                         if old is not None and old[0]==identity:
                             answer=dict(old[1])
-                        elif (saved := self._saved_adopted_answer(job, identity)) is not None:
-                            # The same unchanged outcome file, request, result
-                            # and route were checked by an earlier process.
-                            answer=saved
-                            cache[job]=(identity,dict(answer))
                         else:
                             answer=O.Executor.ingest(self,job,proposal,calls=0)
                             if marker!=self._outcome_marker(job):continue
@@ -1706,7 +1700,6 @@ class ConcurrentExecutor(O.Executor):
                                     answer['MSE_lower'] is not None and answer['MSE_upper'] is not None
                                     and 0<=answer['MSE_lower']<=answer['MSE_upper']):
                                 cache[job]=(identity,dict(answer))
-                                self._save_adopted_answer(job, identity, answer)
                     except (OSError,ValueError,KeyError,TypeError,ArithmeticError):
                         continue
                 else:
@@ -1783,94 +1776,6 @@ class ConcurrentExecutor(O.Executor):
             key=(cid, O.interleave(request['N_X'], request['N_Y'])), cost=request.get('cost'),
             request=dict(origin=request.get('origin')),
             validation=self._transfer_validation_key(proposal, request), answer=answer)
-
-    ADOPTED_ANSWERS_FILE = 'SCALED_ADOPTED_ANSWERS.jsonl'
-
-    def _adopted_answer_store(self):
-        """Checked same-RUN adopted answers kept across controller restarts.
-
-        A restarted controller otherwise parses every adopted outcome again
-        (2026-12-09, H6: 3740 FULL_PF results, 520-600 s, mostly cold reads
-        of 350-500 KB OUTCOME.json). An entry is used only when the outcome
-        file (device, inode, size, mtime, ctime), the queue row's request and
-        result hashes, the route/expected transfer key and the result
-        validator source all equal those of the original full check. Any
-        difference, a missing or unreadable file, falls back to that check.
-        Only the distributed PBS controller keeps this file.
-        """
-        state = self.state
-        if getattr(state, 'adopted_answer_lock', None) is None:
-            return None
-        with state.adopted_answer_lock:
-            store = getattr(state, 'adopted_answer_store', None)
-            if store is not None:
-                return store or None
-            store = {}
-            run_dir = getattr(self, 'run_dir', None)
-            if getattr(self, 'distributed', None) and run_dir is not None:
-                try:
-                    from .rpe_plan_history_cache import _validator, _validator_sources
-                    validator = hashlib.sha256(json.dumps(
-                        _validator_sources(_validator(self))).encode()).hexdigest()
-                    path = Path(run_dir)/'cache'/self.ADOPTED_ANSWERS_FILE
-                    entries = {}
-                    if path.is_file():
-                        with path.open('rb') as stream:
-                            for line in stream:
-                                try:
-                                    row = json.loads(line)
-                                    entries[row['job']] = (row['identity'], row['answer'])
-                                except (ValueError, KeyError, TypeError):
-                                    continue  # an interrupted append
-                    store = dict(path=path, validator=validator, entries=entries)
-                except Exception:
-                    store = {}
-            state.adopted_answer_store = store
-            return store or None
-
-    def _adopted_answer_identity(self, job, identity):
-        store = self._adopted_answer_store()
-        if store is None:
-            return None, None
-        key = json.dumps([str(job.relative_to(self.run_dir)) if job.is_relative_to(self.run_dir) else str(job),
-                          list(identity), store['validator']], default=str)
-        return store, hashlib.sha256(key.encode()).hexdigest()
-
-    def _saved_adopted_answer(self, job, identity):
-        store, key = self._adopted_answer_identity(job, identity)
-        if store is None:
-            return None
-        with self.state.adopted_answer_lock:
-            entry = store['entries'].get(job.name)
-        if entry is None or entry[0] != key:
-            return None
-        try:
-            answer = {name: (Fraction(*value['fraction']) if isinstance(value, dict) and set(value) == {'fraction'}
-                             else value) for name, value in entry[1].items()}
-        except (TypeError, ValueError, ZeroDivisionError):
-            return None
-        return answer
-
-    def _save_adopted_answer(self, job, identity, answer):
-        store, key = self._adopted_answer_identity(job, identity)
-        if store is None:
-            return
-        encoded = {name: ({'fraction': [value.numerator, value.denominator]} if isinstance(value, Fraction) else value)
-                   for name, value in answer.items()}
-        try:
-            line = json.dumps(dict(job=job.name, identity=key, answer=encoded), sort_keys=True) + '\n'
-        except (TypeError, ValueError):
-            return
-        with self.state.adopted_answer_lock:
-            if store['entries'].get(job.name, (None,))[0] == key:
-                return
-            try:
-                store['path'].parent.mkdir(parents=True, exist_ok=True)
-                with store['path'].open('a') as stream:
-                    stream.write(line)
-            except OSError:
-                return
-            store['entries'][job.name] = (key, encoded)
 
     def _remembered_replay(self, job, replay, proposal_for):
         memo = self.state.scaled_replay_memo.get(job)
