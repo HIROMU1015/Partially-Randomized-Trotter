@@ -1440,6 +1440,87 @@ def test_scoped_successor_assigns_history_charges_to_its_selected_seeds(tmp_path
     assert ref['matching_q3_cases'] == {'local': ['local']}
 
 
+def test_chained_h2_plan_reads_each_generation_by_its_package_plan(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    cases = [dict(id='kept', method='FULL_PF', rounds=['kept'])]
+    legacy_grid = dict(owner='old-grid', plan_sha256='g'*64)
+    migrated = dict(owner='migrated', h2_q3_predecessor=legacy_grid, cases=cases)
+    parts = {}
+    for name, sha in (('grid', legacy_grid['plan_sha256']), ('migrated', 'm'*64), ('other', 'o'*64)):
+        parts[name] = tmp_path/name
+        parts[name].mkdir()
+        write(parts[name]/'ROUND.json', dict(hchain=dict(plan=dict(sha256=sha), case_ids=['kept'])))
+    monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda ref: parts[ref['package']])
+    checked = []
+    def scoped(old, settings, plan, sha):
+        checked.append(('scoped', old['plan']['sha256'], sha))
+        return migrated
+    def grid(old, plan):
+        checked.append(('grid', old['plan']['sha256']))
+        return dict(owner='old-grid', cases=cases)
+    monkeypatch.setattr(history, 'scoped_q3_predecessor', scoped)
+    monkeypatch.setattr(history, 'migrated_h2_q3_source', grid)
+    plan = dict(owner='fixed', cases=cases, h2_q3_predecessor=legacy_grid,
+                q3_predecessor=dict(owner='migrated', plan_sha256='m'*64))
+    settings = dict(pbs_q3_predecessors=[dict(package='grid'), dict(package='migrated')])
+
+    (grid_ref, *_), (migrated_ref, *_) = history.predecessors(settings, plan, None)
+
+    assert checked == [('grid', 'g'*64), ('scoped', 'm'*64, 'm'*64)]
+    assert grid_ref['h2_q3_owner'] == 'old-grid' and 'q3_owner' not in grid_ref
+    assert migrated_ref['q3_owner'] == 'migrated'
+    assert migrated_ref['q3_route_owners'] == ['migrated', 'old-grid']
+    assert migrated_ref['matching_q3_cases'] == {'kept': ['kept']}
+    settings['pbs_q3_predecessors'] = [dict(package='other')]
+    with pytest.raises(ValueError, match='neither declared H2 PLAN'):
+        list(history.predecessors(settings, plan, None))
+
+
+def test_single_prior_plan_keeps_only_its_own_route_owner(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    cases = [dict(id='kept', method='FULL_PF', rounds=['kept'])]
+    write(tmp_path/'ROUND.json', dict(hchain=dict(plan=dict(sha256='m'*64), case_ids=['kept'])))
+    monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda _: tmp_path)
+    monkeypatch.setattr(history, 'scoped_q3_predecessor',
+                        lambda *_: dict(owner='before', cases=cases,
+                                        h2_q3_predecessor=dict(owner='old-grid', plan_sha256='g'*64)))
+    plan = dict(owner='after', cases=cases, q3_predecessor=dict(owner='before', plan_sha256='m'*64))
+    settings = dict(pbs_q3_predecessors=[dict(price_independent_plan_sha256='m'*64)])
+    (ref, *_), = history.predecessors(settings, plan, None)
+    assert ref['q3_route_owners'] == ['before']
+
+
+def test_chained_h2_successor_recovers_retained_grid_routes_of_the_migrated_run(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    routes = {'own': prepared(tmp_path, 'own', owner='migrated'),
+              'grid': prepared(tmp_path, 'grid', owner='old-grid'),
+              'foreign': prepared(tmp_path, 'foreign', owner='foreign')}
+    items, accepted = [], {}
+    for cid, route in routes.items():
+        request = dict(configuration_id=cid, method='PR_DF', route=route, N_X=[3], N_Y=[3],
+                       expected=dict(configuration_id=cid),
+                       execution_profile=dict(q3_evaluation_policy=hchain.EVALUATION.BOUNDED))
+        accepted[cid] = dict(configuration_id=cid, N_X=[3], N_Y=[3], job=str(tmp_path/cid/'old-job'))
+        items.append((cid, request, accepted[cid], None, 1))
+    monkeypatch.setattr(history, 'raw_history', lambda *args, **kw: iter(items))
+    plan = dict(binding=routes['own']['binding'], target=-1, compiler='test', owner='fixed')
+    cells = {cid: [json.loads(route['configurations'][cid]['signal_packet']['json'])['methods']['PR-DF'][0]['candidate']]
+             for cid, route in routes.items()}
+    ref = dict(q3_owner='migrated', q3_route_owners=['migrated', 'old-grid'], matching_q3_cases=cells,
+               q3_charge_seed_ids=set(cells), q3_evaluation_policy=hchain.EVALUATION.BOUNDED)
+    installed = {'PR_DF': []}
+    recovered, holds, charged = history.recover(
+        plan, [(ref, tmp_path, (), None)], {cid: {'M': 0} for cid in routes}, installed, {}, [])
+
+    assert recovered == [accepted['own'], accepted['grid']] and holds == []
+    assert charged == {'PR_DF': 3}
+    assert [route['scope_owner'] for route in installed['PR_DF']] == ['migrated', 'old-grid']
+    assert all(route['price_independent'] is True for route in installed['PR_DF'])
+
+
 @pytest.mark.parametrize('journal', ['checkpointed', 'wal', 'changed-wal'])
 def test_ended_pbs_history_keeps_charges_without_shared_sqlite_locks(tmp_path, monkeypatch, journal):
     import os

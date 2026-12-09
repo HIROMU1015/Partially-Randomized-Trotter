@@ -151,7 +151,9 @@ def prepare(prior, directory, remote_plan, remote_transport, *, search_parameter
                 for ref in q3_history)):
             raise ValueError('Use ended PBS session and package references for Q3 history')
         if not legacy_h2_grid:
-            plan.pop('h2_q3_predecessor', None)
+            # A PLAN migrated from the old H2 grid keeps that grid's
+            # declaration. Its history then remains readable in a later
+            # PLAN, alongside the history of the migrated PLAN itself.
             plan['q3_predecessor'] = dict(plan_sha256=original['plan']['sha256'], owner=legacy_owner)
         original = dict(original, pbs_q3_predecessors=q3_history)
     plan.update(terminal_shot_floor=True, refine_price_uncertainty=True, matched_pr_all_formulas=True)

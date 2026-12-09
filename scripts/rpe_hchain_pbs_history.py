@@ -382,6 +382,18 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
             continue
         old = read(part/'ROUND.json')['hchain']
         migrated = ref.get('price_independent_plan_sha256')
+        legacy_grid = plan.get('h2_q3_predecessor') or {}
+        prior_plan = plan.get('q3_predecessor') or {}
+        if legacy_grid and prior_plan:
+            # Two earlier H2 generations: the old grid and the PLAN migrated
+            # from it. The package's own fixed PLAN selects the check.
+            generation = (old.get('plan') or {}).get('sha256')
+            if generation == legacy_grid.get('plan_sha256'):
+                migrated = None
+            elif generation == prior_plan.get('plan_sha256'):
+                migrated = prior_plan['plan_sha256']
+            else:
+                raise ValueError('Previous PBS Q3 package belongs to neither declared H2 PLAN')
         migration = (scoped_q3_predecessor(old, settings, plan, migrated) if migrated
                      else migrated_h2_q3_source(old, plan))
         if migration is None and (any(old.get(k) != settings.get(k) for k in
@@ -410,7 +422,12 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
             charge_seeds = ids.intersection(selected)
             matching = {case['id']: case['rounds'] for case in seeds
                         if case['id'] in charge_seeds and case == current_cases[case['id']]}
-            ref = dict(ref, q3_owner=migration['owner'], matching_q3_cases=matching,
+            # The migrated H2 PLAN ran its retained cases on routes owned by
+            # the old grid. Its own RUN accepted those, so they stay usable.
+            owners = [migration['owner']]
+            if legacy_grid and migration.get('h2_q3_predecessor') == legacy_grid:
+                owners.append(legacy_grid['owner'])
+            ref = dict(ref, q3_owner=migration['owner'], q3_route_owners=owners, matching_q3_cases=matching,
                        q3_charge_seed_ids=charge_seeds, q3_evaluation_policy=evaluation_policy)
         elif migration is not None:
             ref = dict(ref, h2_q3_owner=migration['owner'], h2_q3_contract=migration.get('provider_contract'))
@@ -1061,6 +1078,8 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
             route = request['route']
             old_h2_owner = ref.get('h2_q3_owner')
             source_owner = ref.get('q3_owner', old_h2_owner)
+            if route['scope_owner'] in ref.get('q3_route_owners', ()):
+                source_owner = route['scope_owner']
             if source_owner is not None:
                 # Q3 depended on the saved raw means and shots. Its old
                 # registered unit prices belong to a different lowering.
