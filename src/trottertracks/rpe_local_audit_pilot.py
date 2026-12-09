@@ -403,6 +403,35 @@ def measured_light_compile_resources(jobs, demand, declared, *, pending_classes=
     return measured, cpu
 
 
+# Completed same-node samples of one Q3 class before its own peak, rather
+# than the whole node-wide pressure margin, sizes each of its launches.
+MEASURED_LAUNCH_SAMPLES = 20
+MEASURED_LAUNCH_MARGIN = 1.5
+
+
+def measured_q3_launch_bounds(jobs):
+    bounds = {}
+    for job in jobs:
+        kind = job.get('resource_class') or ''
+        if (job['state'] != 'TRANSFERRED' or job.get('terminal_success') is not True
+                or not kind.startswith('q3:') or job.get('terminal_samples', 0) < MEASURED_LAUNCH_SAMPLES):
+            continue
+        charge = max(job.get('peak_rss_bytes', 0), job.get('peak_pss_charge_bytes', 0))
+        if charge > 0:
+            bounds[kind] = max(bounds.get(kind, 0), math.ceil(MEASURED_LAUNCH_MARGIN*charge))
+    return bounds
+
+
+def measured_launch_unit(launch_guard, bounds, classes):
+    """Per-launch memory charge when every class in play has a measured bound.
+
+    One unmeasured class keeps the full launch guard for every launch, and
+    a measured bound never charges more than that guard.
+    """
+    unit = max((bounds.get(kind, launch_guard) for kind in classes), default=launch_guard)
+    return max(1, min(launch_guard, unit))
+
+
 def measured_compile_room(free, guard, launch_guard, starting, preflight, general_slots, bounds, classes):
     unseen = sum(bounds.get(job.get('resource_class'), launch_guard) for job in starting)
     # Dry-checks and ordinary starts can still turn into a full launch.
@@ -464,7 +493,11 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
     memory_window = 0
-    launch_guard = None
+    launch_guard = launch_unit = None
+    measured_launch_sizing = (profile.get('slot_policy') or {}).get('measured_q3_launch_sizing', True) is not False
+    launch_bounds = {**measured_q3_launch_bounds(jobs), **compile_bounds} if measured_launch_sizing else {}
+    launch_classes = ({job.get('resource_class') for job in starting+preflight}
+                      | {row['class'] for row in demand})
     if free is not None and free > guard:
         # The full pressure margin still decides whether to admit at all.
         # Size the launches it funds with the less reactive rate: a sub-second
@@ -473,13 +506,23 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         launch_guard = guard
         if guard > task_guard:
             launch_guard = max(needed_headroom(points, for_launch_pacing=True), task_guard)
-        memory_window = max(1, (free-launch_guard)//launch_guard)
+        if measured_launch_sizing:
+            # Every launch still in flight or offerable belongs to a class
+            # with many completed samples on this node. Charge each its
+            # measured peak with margin; the node-wide margin stays reserved.
+            launch_unit = measured_launch_unit(launch_guard, launch_bounds, launch_classes)
+        else:
+            launch_unit = launch_guard
+        memory_window = max(1, (free-launch_guard)//launch_unit)
     observed_wave = sum(1 for job in occupied if job.get('launch_observed') is True
                         and job.get('recent_live_launch') is True and 'startup_rss_growth_bytes' not in job)
+    measured_launches = launch_unit is not None and launch_unit < launch_guard
     # Grow the initial batch sublinearly with spare memory. Increase it as
     # recent starts become visible; keep all unfinished launches in the same
-    # window even when they were assigned by separate polls.
-    launch_window = min(memory_window, math.isqrt(memory_window)+observed_wave)
+    # window even when they were assigned by separate polls. Launches of
+    # measured classes need not wait for their growth to be seen again.
+    launch_window = (memory_window if measured_launches else
+                     min(memory_window, math.isqrt(memory_window)+observed_wave))
     if measured_cpu is not None and launch_trend_sampled(points):
         # A densely observed wave can refill more of the same current
         # headroom. Early starts count only after their growth was measured
@@ -711,7 +754,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                          poll_reserved_launches=reserved_launches, poll_reserved_cpu=reserved_cpu,
                                          poll_startup_pacing_reservations=pacing_reservations,
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
-                                         launch_guard_bytes=launch_guard,
+                                         launch_guard_bytes=launch_guard, launch_unit_bytes=launch_unit,
                                          offer_bounds=offer_bounds, offer_limit=offer_limit,
                                          wait=None if chosen else reason,
                                          **({LIVE_SELECTION_BUDGET: selection_budget} if chosen else {})))

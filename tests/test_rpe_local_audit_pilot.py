@@ -2,6 +2,7 @@
 from collections import deque
 from concurrent.futures import Future
 import json
+import math
 import os
 import subprocess
 import sys
@@ -910,3 +911,50 @@ def test_unified_offer_records_the_bound_that_limited_it(monkeypatch):
     tight = offer(rows, used=95)
     assert len(tight['jobs']) == 1 < tight['offer_bounds']['launch']
     assert tight['offer_limit'] == dict(stop='DEMAND_EXHAUSTED', skipped={'CPU': 29})
+
+
+def test_measured_q3_classes_size_launches_by_their_own_peak(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    kind, cold = 'q3:measured', 'q3:unmeasured'
+    history = [(i*.5, 170*Pilot.GIB) for i in range(25)]
+
+    def sample(samples=Pilot.MEASURED_LAUNCH_SAMPLES, peak=Pilot.GIB, name=kind):
+        return dict(state='TRANSFERRED', resource_class=name, terminal_success=True,
+                    terminal_samples=samples, peak_rss_bytes=peak, max_wall_seconds=200)
+
+    def offer(*, jobs=(sample(),), classes=(kind,), starting=(), policy=None, rows=60):
+        profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+            dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+        if policy is not None:
+            profile['slot_policy'] = policy
+        demand = [dict(job='q%d' % i, cpu=1, age=0, seconds=200, **{'class': classes[i % len(classes)],
+                       Pilot.PHASED_Q3: True}) for i in range(rows)]
+        report = dict(limits={}, feedback=dict(live_headroom_ready=demand), readiness_headroom_limit=96)
+        Pilot.unified_offer(profile, report, [*starting, *jobs],
+            dict(allocation_bounds_complete=True, allowed_cpu_count=96, observed_live_cpu_cores=10,
+                 machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=170*Pilot.GIB,
+                 clock=dict(monotonic=12.)),
+            deque(history), {})
+        return report['pbs_live_headroom']
+
+    measured = offer()
+    guard = measured['launch_guard_bytes']
+    assert measured['launch_unit_bytes'] == math.ceil(1.5*Pilot.GIB) < guard
+    window = (170*Pilot.GIB-guard)//measured['launch_unit_bytes']
+    # No sublinear ramp: the whole measured window can be offered at once.
+    assert measured['launch_window'] == measured['offer_bounds']['memory_window'] == window
+    assert len(measured['jobs']) == min(60, window) > math.isqrt(window)
+
+    def unmeasured(result):
+        return result['launch_unit_bytes'] == result['launch_guard_bytes'] and len(result['jobs']) < len(measured['jobs'])
+
+    assert unmeasured(offer(jobs=(sample(samples=Pilot.MEASURED_LAUNCH_SAMPLES-1),)))
+    assert unmeasured(offer(classes=(kind, cold)))  # one unmeasured class keeps the full charge
+    assert unmeasured(offer(starting=[dict(state='STARTING', attempt_id='cold', resource_class=cold)]))
+    assert unmeasured(offer(policy=dict(measured_q3_launch_sizing=False)))
+    assert unmeasured(offer(jobs=(sample(peak=200*Pilot.GIB),)))  # never above the launch guard
+    # A measured in-flight start is charged at its own bound.
+    busy = offer(starting=[dict(state='STARTING', attempt_id='warm', resource_class=kind)])
+    assert busy['launch_unit_bytes'] == measured['launch_unit_bytes']
+    assert busy['offer_bounds']['admission'] == window-1

@@ -1714,7 +1714,7 @@ class Worker:
                     detail['live_headroom'] = {key: headroom[key] for key in (
                         'free_bytes', 'guard_bytes', 'launch_window', 'pending_launches', 'extra_compile_launches',
                         'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations',
-                        'launch_guard_bytes', 'preflight_pending', 'offer_bounds', 'offer_limit',
+                        'launch_guard_bytes', 'launch_unit_bytes', 'preflight_pending', 'offer_bounds', 'offer_limit',
                     ) if key in headroom}
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
