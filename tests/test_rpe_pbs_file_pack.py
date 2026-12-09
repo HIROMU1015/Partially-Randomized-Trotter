@@ -2,6 +2,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import time
 
 import pytest
@@ -314,7 +316,14 @@ def running_worker_part(ended_pf_part, tmp_path):
         db.execute('CREATE TABLE jobs (job_id TEXT PRIMARY KEY, state TEXT, attempt_id TEXT)')
         db.executemany('INSERT INTO jobs VALUES (?, ?, ?)', rows)
     db.close()
-    return part, lock, list(packed), kept
+    # The part's controller runs on this host and names its part, like run_rpe_pbs_controller.py.
+    controller = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', '--run-dir', str(part)])
+    (part/'distributed/ENDPOINT.json').write_text(json.dumps({'pid': controller.pid, 'local_poll_ready': True}))
+    try:
+        yield part, lock, list(packed), kept
+    finally:
+        controller.kill()
+        controller.wait()
 
 
 def test_running_part_packs_only_launch_receipts_of_settled_attempts(running_worker_part, tmp_path):
@@ -382,6 +391,25 @@ def test_running_part_pack_reads_the_queue_once_and_packs_every_whole_group(runn
             for held in packs.held_attempts(json.loads(manifest.read_text()))} == {
         (_jid(n), _att(n)) for n in range(1, 7)}
     assert not any(path.exists() for path in packed)
+
+
+def test_running_part_of_another_host_is_left_to_that_host(running_worker_part, tmp_path, monkeypatch):
+    part, _, packed, _ = running_worker_part
+    original = _snapshot(packed)
+    endpoint = part/'distributed/ENDPOINT.json'
+    opened = []
+    monkeypatch.setattr(packs, '_live_queue', lambda target: opened.append(target) or {})
+    # The pid of a local process that runs something else, a pid absent here, and no endpoint.
+    for pid in (os.getpid(), 2**22+12345, None):
+        if pid is None:
+            endpoint.unlink()
+        else:
+            endpoint.write_text(json.dumps({'pid': pid}))
+        assert not packs.local_live_owner(part)
+        assert packs.live_record_attempts(part) == []
+        counts = packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=1)
+        assert counts['not_local'] == 1 and counts['packed'] == 0
+    assert opened == [] and _snapshot(packed) == original
 
 
 def test_running_part_pack_finishes_an_interrupted_publication(running_worker_part, tmp_path, monkeypatch):
