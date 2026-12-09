@@ -1531,6 +1531,18 @@ class ConcurrentExecutor(O.Executor):
                     except OSError:pass  # the queue event is already released
             self.state.cv.notify_all()
 
+    def _candidate_ready_fields(self, configuration):
+        """Signal-ready to first Q3 launch of an H-chain candidate, once."""
+        marks = getattr(self, 'hchain_candidate_ready', None)
+        mark = marks.pop(configuration, None) if marks else None
+        if mark is None:
+            return {}
+        ready, signal = mark
+        fields = dict(candidate_ready_to_launch_seconds=time.monotonic()-ready)
+        if signal is not None:
+            fields['signal_to_candidate_ready_seconds'] = signal
+        return fields
+
     def _start(self,t):
         s=self.state;v=t.view;job=t.job;start=time.time();proc=None
         t.started_monotonic = time.monotonic()
@@ -1547,7 +1559,8 @@ class ConcurrentExecutor(O.Executor):
                 if t.speculative:s.metrics['speculative_launched']+=1
             _write(job/'LAUNCH.json',dict(pid=proc.pid,started=start,kind=t.rule['kind']))
             v.log(event='LAUNCH',job=job.name,configuration=t.proposal['configuration_id'],
-                  pid=proc.pid,queue_wait_seconds=time.monotonic()-t.enqueue,active=s.active,demand=not t.speculative)
+                  pid=proc.pid,queue_wait_seconds=time.monotonic()-t.enqueue,active=s.active,demand=not t.speculative,
+                  **self._candidate_ready_fields(t.proposal['configuration_id']))
         except Exception as exc:
             t.error=repr(exc);self._stop_after_failure(exc)
             O.record_runtime_error(self.run_dir,exc,'Q3_START',job=job.name)
@@ -9766,6 +9779,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     attempt_id=row['attempt_id'],configuration=task.proposal['configuration_id'],
                     queue_wait_seconds=time.monotonic()-task.enqueue,active=s.active,demand=task.demand,
                     phase='ASSIGNED',pbs_standby=standby,
+                    **self._candidate_ready_fields(task.proposal['configuration_id']),
                     provider=(row['request'].get('preparation') or {}).get('provider'),
                     eligible_hosts=(row['eligibility'] or {}).get('eligible_host_ids'),
                     **({'dispatch_scope': claim_timings['queue_snapshot_scope']}

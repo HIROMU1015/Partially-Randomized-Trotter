@@ -223,6 +223,38 @@ def test_unlimited_signal_route_publication_starts_before_later_candidates(tmp_p
     assert all(row['ready'] for row in rows.values())
 
 
+def test_candidate_ready_marks_time_each_first_q3_launch(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    import run_rpe_hchain_round as runner
+    from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor
+
+    method = 'FULL_PF'
+    (tmp_path/'signals').mkdir()
+    (tmp_path/'signals/signal.json').touch()
+    cases = [dict(id=str(i), method=method, rounds=[dict(id='signal')]) for i in range(3)]
+    rows = {c['id']: dict(ready=False, M=0) for c in cases}
+    monkeypatch.setattr(runner, 'prepared_signals', lambda provider, run, plan, case, **kwargs: (
+        dict(configuration_id=case['id'], signal_packet='packet'), dict(configuration_ids=[case['id']])))
+    executor = SimpleNamespace()
+    marks = runner.candidate_ready_marks(executor)
+    assert runner.candidate_ready_marks(executor) is marks
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    published = {'signal': time.monotonic()-5}
+    runner.install_signal_ready(None, dict(cases=cases[:2]), tmp_path, rows, {method: []}, {}, spec, (), final=False,
+                                signal_published=published, ready_marks=marks)
+    runner.install_signal_ready(None, dict(cases=cases), tmp_path, rows, {method: []}, {}, spec, (), final=False,
+                                ready_marks=marks)
+    assert set(marks) == {'0', '1', '2'}
+    assert marks['0'][1] >= 5 and marks['2'][1] is None
+    fields = ConcurrentExecutor._candidate_ready_fields(executor, '0')
+    assert fields['candidate_ready_to_launch_seconds'] >= 0 and fields['signal_to_candidate_ready_seconds'] >= 5
+    # Only the first launch of a candidate is timed.
+    assert ConcurrentExecutor._candidate_ready_fields(executor, '0') == {}
+    assert set(ConcurrentExecutor._candidate_ready_fields(executor, '2')) == {'candidate_ready_to_launch_seconds'}
+    assert ConcurrentExecutor._candidate_ready_fields(SimpleNamespace(), '1') == {}
+
+
 @pytest.mark.parametrize('budget', ['UNLIMITED', 2])
 def test_signal_publication_clears_the_smallest_horizon_across_methods(tmp_path, monkeypatch, budget):
     import run_rpe_hchain_round as runner

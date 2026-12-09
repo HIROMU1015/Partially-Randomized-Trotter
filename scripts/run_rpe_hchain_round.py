@@ -1017,7 +1017,7 @@ class ScopedSignalReadiness:
 
 
 def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, *, final,
-                         publish=None, signal_published=None, log=None, readiness=None):
+                         publish=None, signal_published=None, log=None, readiness=None, ready_marks=None):
     began = time.monotonic()
     changed = set()
     publication_delays = []
@@ -1056,10 +1056,16 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
             expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
             routes[method].append(route)
             changed.add(method)
+            delay = None
             if signal_published:
                 latest = max((signal_published.get(cell['id'], 0.) for cell in case['rounds']), default=0.)
                 if latest:
-                    publication_delays.append(time.monotonic()-latest)
+                    delay = time.monotonic()-latest
+                    publication_delays.append(delay)
+            if ready_marks is not None:
+                # The controller reports each candidate's first Q3 launch
+                # against this mark (signal -> ready -> Q3 start).
+                ready_marks.setdefault(cid, (time.monotonic(), delay))
             if stream and cid not in price_cases:
                 published[cid] = row
                 ready_routes.setdefault(method, []).append(route)
@@ -1138,8 +1144,16 @@ def exploratory_price_candidates(results, *, adaptive):
     return eligible
 
 
+def candidate_ready_marks(executor):
+    """The executor's per-candidate signal-ready marks, created on first use."""
+    marks = getattr(executor, 'hchain_candidate_ready', None)
+    if marks is None:
+        marks = executor.hchain_candidate_ready = {}
+    return marks
+
+
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
-                  publish_signals=None, signal_published=None, log=None, signal_readiness=None):
+                  publish_signals=None, signal_published=None, log=None, signal_readiness=None, ready_marks=None):
     methods = spec["methods"]
     installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
     caps = spec["max_new_q3_per_method"]
@@ -1149,7 +1163,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     if price_cases is not None:
         changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, final=final,
                                        publish=publish_signals, signal_published=signal_published, log=log,
-                                       readiness=signal_readiness)
+                                       readiness=signal_readiness, ready_marks=ready_marks)
         installed = {cid for cid in price_cases if rows[cid]['prices'] is not None or not rows[cid]['ready']} | set(excluded)
         plan = provider.select_cases(plan, [case for case in plan['cases'] if case['id'] in price_cases])
         finite = []  # Signal admission, above, already owns finite-method ordering.
@@ -2292,7 +2306,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                              final=not pending, excluded=excluded,
                                              publish_signals=publish_early if startup_timing and live_unlimited else None,
                                              signal_published=signal_published, log=executor.log if startup_timing else None,
-                                             signal_readiness=signal_readiness)
+                                             signal_readiness=signal_readiness, ready_marks=candidate_ready_marks(executor))
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise
@@ -2605,7 +2619,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     changed = initial_ready | install_ready(provider, plan, run, rows, routes, expected, spec,
                                                             final=not pending, excluded=excluded,
                                                             signal_published=signal_published,
-                                                            log=executor.log if startup_timing else None)
+                                                            log=executor.log if startup_timing else None,
+                                                            ready_marks=candidate_ready_marks(executor))
                     initial_ready.clear()
                     if changed or not pending:
                         methods = search_methods if streaming and changed else [
