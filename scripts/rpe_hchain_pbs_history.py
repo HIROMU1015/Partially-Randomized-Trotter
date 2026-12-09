@@ -366,10 +366,23 @@ def scoped_q3_predecessor(previous, settings, plan, sha256):
     return old
 
 
+def legacy_h2_contract(settings, plan):
+    """The old H2 grid's own fixed contract, read from its declared ended package."""
+    legacy = plan['h2_q3_predecessor']
+    for ref in settings.get('pbs_q3_predecessors', ()):
+        path = ended_pbs_preparation_part(ref)/'ROUND.json'
+        if path.is_file():
+            old = read(path)['hchain']
+            if (old.get('plan') or {}).get('sha256') == legacy['plan_sha256']:
+                return migrated_h2_q3_source(old, plan).get('provider_contract')
+    raise ValueError('The old H2 grid package is not a declared predecessor')
+
+
 def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_seed_ids=None):
     """Check ownership, science and the original whole-family checkpoint."""
     active_seeds = None if selected_seed_ids is None else set(selected_seed_ids)
     seen = set()
+    legacy_contract = []
     for ref in settings.get('pbs_q3_predecessors', ()):
         part = ended_pbs_preparation_part(ref)
         if part in seen:
@@ -382,6 +395,22 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
             continue
         old = read(part/'ROUND.json')['hchain']
         migrated = ref.get('price_independent_plan_sha256')
+        legacy_grid = plan.get('h2_q3_predecessor') or {}
+        prior_plan = plan.get('q3_predecessor') or {}
+        own_generation = False
+        if legacy_grid and prior_plan:
+            # Two earlier H2 generations: the old grid and the PLAN migrated
+            # from it. The package's own fixed PLAN selects the check.
+            generation = (old.get('plan') or {}).get('sha256')
+            if generation == legacy_grid.get('plan_sha256'):
+                migrated = None
+            elif generation == prior_plan.get('plan_sha256'):
+                migrated = prior_plan['plan_sha256']
+            elif generation is not None and generation == (settings.get('plan') or {}).get('sha256'):
+                # An earlier RUN of this PLAN. It is checked as the same PLAN.
+                migrated, own_generation = None, True
+            else:
+                raise ValueError('Previous PBS Q3 package belongs to neither declared H2 PLAN')
         migration = (scoped_q3_predecessor(old, settings, plan, migrated) if migrated
                      else migrated_h2_q3_source(old, plan))
         if migration is None and (any(old.get(k) != settings.get(k) for k in
@@ -410,10 +439,29 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
             charge_seeds = ids.intersection(selected)
             matching = {case['id']: case['rounds'] for case in seeds
                         if case['id'] in charge_seeds and case == current_cases[case['id']]}
-            ref = dict(ref, q3_owner=migration['owner'], matching_q3_cases=matching,
-                       q3_charge_seed_ids=charge_seeds, q3_evaluation_policy=evaluation_policy)
+            # The migrated H2 PLAN ran its retained cases on routes owned by
+            # the old grid. Its own RUN accepted those, so they stay usable.
+            # Those routes keep the old grid's contract, as in its own package.
+            owners, contracts = [migration['owner']], {}
+            if legacy_grid and migration.get('h2_q3_predecessor') == legacy_grid:
+                owners.append(legacy_grid['owner'])
+                if not legacy_contract:
+                    legacy_contract.append(legacy_h2_contract(settings, plan))
+                contracts[legacy_grid['owner']] = legacy_contract[0]
+            ref = dict(ref, q3_owner=migration['owner'], q3_route_owners=owners, matching_q3_cases=matching,
+                       q3_charge_seed_ids=charge_seeds, q3_evaluation_policy=evaluation_policy,
+                       **({'q3_route_contracts': contracts} if contracts else {}))
         elif migration is not None:
+            if legacy_grid and not legacy_contract:
+                legacy_contract.append(migration.get('provider_contract'))
             ref = dict(ref, h2_q3_owner=migration['owner'], h2_q3_contract=migration.get('provider_contract'))
+        elif own_generation:
+            # That RUN also ran Q3 on the routes it retained from both earlier
+            # generations. They keep their owners and the old grid's contract.
+            if not legacy_contract:
+                legacy_contract.append(legacy_h2_contract(settings, plan))
+            ref = dict(ref, q3_route_owners=[prior_plan['owner'], legacy_grid['owner']],
+                       q3_route_contracts={legacy_grid['owner']: legacy_contract[0]})
         yield ref, part, seeds, adaptive
 
 
@@ -1061,6 +1109,8 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
             route = request['route']
             old_h2_owner = ref.get('h2_q3_owner')
             source_owner = ref.get('q3_owner', old_h2_owner)
+            if route['scope_owner'] in ref.get('q3_route_owners', ()):
+                source_owner = route['scope_owner']
             if source_owner is not None:
                 # Q3 depended on the saved raw means and shots. Its old
                 # registered unit prices belong to a different lowering.
@@ -1086,6 +1136,8 @@ def recover(plan, sources, rows, routes, expected, existing, *, seed_aliases=(),
             # fixed plan owner.
             owner = source_owner or (installed[cid]['scope_owner'] if cid in installed else plan['owner'])
             contract = ref.get('h2_q3_contract') if old_h2_owner is not None else plan.get('provider_contract')
+            if route['scope_owner'] in ref.get('q3_route_contracts', {}):
+                contract = ref['q3_route_contracts'][route['scope_owner']]
             if (route['binding'] != plan['binding'] or route['scope_owner'] != owner
                     or route['target_energy'] != plan['target']
                     or (contract and not compatible_provider_contract(plan['binding'], route.get('provider_contract'),

@@ -29,6 +29,7 @@ STARTUP_MAINTENANCE_GRACE_SECONDS = 120
 # A RUN lifecycle pass without remaining work waits this long; one with work
 # continues after the next regular maintenance pass.
 RUN_LIFECYCLE_IDLE_SECONDS = 1800
+LIVE_RECORDS_IDLE_SECONDS = 1800
 
 
 def scan_timeout(seconds, *, failed=False):
@@ -231,6 +232,52 @@ def run_lifecycle_maintenance(policy, molecule, active_namespace, stop, schedule
         result = dict(status='ERROR', error=f'{type(error).__name__}: {str(error)[:300]}')
     idle = result.get('status') in ('IDLE', 'BUSY', 'ERROR')
     schedule['next'] = clock()+RUN_LIFECYCLE_IDLE_SECONDS if idle else 0
+    return result
+
+
+def run_live_record_maintenance(policy, namespace, stop, schedule, state, *, clock=time.monotonic):
+    """Pack launch receipts of the running RUN's settled attempts (plan A1 of the storage lifecycle).
+
+    Uses the molecule's STORAGE_COPY_RECLAIM.lock without waiting; the
+    optimizer itself does no packing. `state` keeps per-part progress for this
+    process. Returns the pass summary, or None while disabled by
+    `live_attempt_records: false` in the storage policy or not due. Errors are
+    reported in the summary and never end regular maintenance.
+    """
+    import fcntl
+    import tempfile
+    from trottertracks import rpe_pbs_file_pack as packs
+
+    if policy.get('live_attempt_records') is False or clock() < schedule.get('next', 0):
+        return None
+    result = dict(status='CHECKED', parts={})
+    try:
+        lock = Path(policy.get('exclusion_file', policy['sample_path'])).with_name('STORAGE_COPY_RECLAIM.lock')
+        with lock.open('a+b') as owner:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                result['status'] = 'BUSY'
+            else:
+                parts = Path(namespace)/'independent-search/parts'
+                with tempfile.TemporaryDirectory(prefix='rpe-live-records-', dir='/tmp') as scratch:
+                    for part in sorted(parts.iterdir()) if parts.is_dir() else ():
+                        if stop():
+                            break
+                        if part.is_symlink() or not (part/'worker').is_dir():
+                            continue
+                        counts = packs.pack_live_attempt_records(part, scratch, state=state.setdefault(part.name, {}),
+                                                                 stop=stop)
+                        if any(counts.values()):
+                            result['parts'][part.name] = counts
+                if stop():
+                    result['status'] = 'STOPPED'
+    except Exception as error:  # Optional maintenance; the regular pass continues.
+        result = dict(status='ERROR', error=f'{type(error).__name__}: {str(error)[:300]}')
+    for key in ('packed', 'attempts', 'files', 'reclaimed_bytes', 'retained_bytes', 'failures'):
+        result[key] = sum(counts.get(key, 0) for counts in result.get('parts', {}).values())
+    # A pass that used its whole budget or found the lock busy continues at the next maintenance pass.
+    schedule['next'] = 0 if result['status'] in ('STOPPED', 'BUSY') else clock()+LIVE_RECORDS_IDLE_SECONDS
     return result
 
 
@@ -844,6 +891,7 @@ def main():
                 return stop_maintenance.is_set() or time.monotonic() >= self.deadline
 
         lifecycle_schedule = {}
+        live_records_schedule, live_records_state = {}, {}
 
         def maintain_storage():
             shutdown_progress.mark('storage-cleanup', 'waiting')
@@ -941,6 +989,17 @@ def main():
                         if lifecycle is not None:
                             storage.atomic_json(Path(maintenance_policy['sample_path']).with_name(
                                 'STORAGE_RUN_LIFECYCLE.json'), dict(epoch=time.time(), **lifecycle))
+                    if cleanup_on_completion and not stop_maintenance.is_set():
+                        # Settled attempts of this RUN, also off the optimizer's lanes.
+                        live_budget = MaintenancePass()
+                        bind_storage_stop(live_budget)
+                        shutdown_progress.mark('storage-cleanup', 'live-records')
+                        live = run_live_record_maintenance(maintenance_policy, directory.parents[1],
+                                                           live_budget.is_set, live_records_schedule,
+                                                           live_records_state)
+                        if live is not None:
+                            storage.atomic_json(Path(maintenance_policy['sample_path']).with_name(
+                                'STORAGE_LIVE_RECORDS.json'), dict(epoch=time.time(), **live))
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     if stop_maintenance.is_set():
                         break

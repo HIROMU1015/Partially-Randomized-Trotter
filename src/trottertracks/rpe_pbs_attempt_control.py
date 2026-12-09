@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from .rpe_process_tags import remains as process_tag_remains
+from .rpe_process_tags import any_remains as process_tags_remain, remains as process_tag_remains
 from .rpe_q3_timing import stamp
 
 
@@ -508,6 +508,11 @@ def group_has_live_members(group):
 def detached_child_remains(owner, *, wait=True):
     """A still-tagged descendant may have changed its process group or session."""
     return process_tag_remains(ATTEMPT_ENV+'='+attempt_tag(owner), wait=wait)
+
+
+def detached_children_remain(owners):
+    """One bounded scan for the tagged descendants of several ended attempts."""
+    return process_tags_remain(ATTEMPT_ENV+'='+attempt_tag(owner) for owner in owners)
 
 
 def exit_evidence(attempt, assignment, profile, session_ended):

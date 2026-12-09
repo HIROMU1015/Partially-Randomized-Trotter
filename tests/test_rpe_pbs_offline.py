@@ -3327,3 +3327,124 @@ def test_short_storage_sweep_timeout_can_retry_with_the_larger_budget():
     assert launcher.storage_retry_delay(timeout) == 60
     assert launcher.storage_retry_delay(dict(timeout, measurement_seconds=750.1)) == 750.1
     assert launcher.storage_retry_delay(dict(timeout, measurement_error='OSError')) == 360.1
+
+
+def _compressed_report_block(tmp_path, compressed, directory=None):
+    import shutil
+    if shutil.which('zstd') is None:
+        pytest.skip('Zstandard CLI is unavailable')
+    from trottertracks import rpe_pbs_offline as offline
+
+    search = object.__new__(OfflineSearch)
+    search.directory = directory or tmp_path/'shared'
+    search.profile = dict(pbs=dict(compressed_block_reports=True) if compressed else {})
+    part = search.directory/'parts/block'
+    part.mkdir(parents=True)
+    report = dict(schema='fixture', methods={'FULL_PF': dict(stop_reason='EXPLORATORY_GRID_COMPLETE',
+                  by_configuration=[dict(configuration_id='c%d' % n, M=n, best=1.5) for n in range(400)])},
+                  resume_records=[dict(pad='r'*200)]*50)
+    atomic(part/'ROUND_RESULT.json', report)
+    atomic(part/'SCOPE_MAP.json', dict(scope='fixture'))
+    plain = tmp_path/'plain.json'
+    atomic(plain, offline.compact_block_report(report))
+    return offline, search, part, plain.read_bytes()
+
+
+def test_compressed_block_report_replaces_the_plain_copy_and_back(tmp_path):
+    offline, search, part, expected = _compressed_report_block(tmp_path, True)
+    reports = search.directory/'reports/block'
+    observed = search._block_reports(part, {})
+    assert set(observed['reports']) == {'SCOPE_MAP.json', offline.COMPRESSED_BLOCK_REPORT}
+    assert observed['block_report_format'] == offline.COMPRESSED_BLOCK_REPORT_FORMAT
+    packed = reports/offline.COMPRESSED_BLOCK_REPORT
+    assert observed['reports'][packed.name] == packed.stat().st_size < len(expected)
+    assert packed.stat().st_mtime_ns == (part/'ROUND_RESULT.json').stat().st_mtime_ns
+    assert subprocess.run(['zstd', '-qdc', str(packed)], capture_output=True, check=True).stdout == expected
+    assert not (reports/'ROUND_RESULT.json').exists() and not list(reports.glob('*.tmp'))
+    # Nothing changes without a new source; the revision stays.
+    identity = packed.stat().st_ino, packed.stat().st_mtime_ns
+    assert search._block_reports(part, observed) == observed
+    assert (packed.stat().st_ino, packed.stat().st_mtime_ns) == identity
+    # An allocation without the option offers the ordinary copy again, and the reverse.
+    search.profile = dict(pbs={})
+    plain = search._block_reports(part, observed)
+    assert set(plain['reports']) == {'SCOPE_MAP.json', 'ROUND_RESULT.json'} and not packed.exists()
+    assert plain['block_report_format'] == offline.BLOCK_REPORT_FORMAT
+    assert plain['report_revision'] > observed['report_revision']
+    assert (reports/'ROUND_RESULT.json').read_bytes() == expected
+    search.profile = dict(pbs=dict(compressed_block_reports=True))
+    again = search._block_reports(part, plain)
+    assert set(again['reports']) == {'SCOPE_MAP.json', offline.COMPRESSED_BLOCK_REPORT}
+    assert again['report_revision'] > plain['report_revision'] and not (reports/'ROUND_RESULT.json').exists()
+
+
+def test_restart_converts_saved_block_reports_to_the_offered_form(tmp_path):
+    offline, search, part, expected = _compressed_report_block(tmp_path, False)
+    search.parts, search.parts_dir, search.revision = [{'id': 'block'}], search.directory/'parts', 0
+    observed = search._block_reports(part, {})
+    atomic(search.directory/'COVERAGE.json', dict(changes=1, parts={'block': observed}))
+    search.refresh_saved_block_reports()
+    assert read(search.directory/'COVERAGE.json')['changes'] == 1   # Already the offered form.
+    search.profile = dict(pbs=dict(compressed_block_reports=True))
+    search.refresh_saved_block_reports()
+    current = read(search.directory/'COVERAGE.json')
+    row = current['parts']['block']
+    assert current['changes'] == 2 and row['block_report_format'] == offline.COMPRESSED_BLOCK_REPORT_FORMAT
+    assert set(row['reports']) == {'SCOPE_MAP.json', offline.COMPRESSED_BLOCK_REPORT}
+    packed = search.directory/'reports/block'/offline.COMPRESSED_BLOCK_REPORT
+    assert subprocess.run(['zstd', '-qdc', str(packed)], capture_output=True, check=True).stdout == expected
+
+
+def test_controller_expands_a_compressed_block_report_received_through_the_gateway(tmp_path, monkeypatch):
+    import rpe_pbs_gateway as gateway
+    allocation = tmp_path/'allocation'
+    offline, search, part, expected = _compressed_report_block(tmp_path, True, allocation/'offline-search')
+    observed = search._block_reports(part, {})
+    assert gateway.handle(tmp_path, dict(action='managed_capabilities'))['compressed_block_reports'] is True
+    with pytest.raises(ValueError, match='Unknown independent report'):
+        gateway.read_bulk_chunk(allocation, dict(kind='offline_report', name='ROUND_RESULT.json.gz',
+                                                 part='block', offset=0))
+
+    plan = dict(schema='RPE_PBS_OFFLINE_PLAN_V2', settings={}, parts=[{'id': 'block', 'owner': 'pbs'}],
+                round={'hchain': {'fixture': True}, 'executor': {'distributed': {}}})
+    manager = object.__new__(rpe_pbs.PbsManager)
+    manager.directory, manager.settings, manager.offline_plan = tmp_path/'collector', {}, plan
+    manager.executor = SimpleNamespace(computation_source=None, run_dir=tmp_path,
+                                       state=SimpleNamespace(cv=threading.Condition()))
+    manager.log = lambda *args, **kwargs: None
+    manager._save_offline_cursor = lambda *args: None
+    manager._offline_progress = lambda *args: (dict(jobs={}, coverage=dict(parts={'block': observed})), None)
+    calls = []
+
+    def call(request):
+        calls.append(request['name'])
+        return gateway.read_bulk_chunk(allocation, dict(request, max_bytes=4096))
+
+    monkeypatch.setattr(rpe_pbs, 'Gateway', lambda settings: SimpleNamespace(call=call, close=lambda: None))
+    monkeypatch.setattr(offline, 'publish_partition_view', lambda path: None)
+    manager._collect_independent_history('token')
+    received = manager.directory/'offline-history/reports/block'
+    assert (received/'ROUND_RESULT.json').read_bytes() == expected
+    assert read(received/'ROUND_RESULT.json') == offline.compact_block_report(read(part/'ROUND_RESULT.json'))
+    assert sorted(path.name for path in received.iterdir()) == ['REVISION.json', 'ROUND_RESULT.json', 'SCOPE_MAP.json']
+    assert read(received/'REVISION.json') == dict(revision=observed['report_revision'])
+    assert offline.COMPRESSED_BLOCK_REPORT in calls
+
+
+def test_allocation_is_told_to_compress_block_reports_only_with_gateway_support(monkeypatch):
+    import shutil
+    cases = (({'compressed_block_reports': True}, {}, {'parts': []}, '/usr/bin/zstd', False, True),
+             ({}, {}, {'parts': []}, '/usr/bin/zstd', False, None),              # Old gateway.
+             ({'compressed_block_reports': True}, {'compressed_block_reports': False}, {'parts': []},
+              '/usr/bin/zstd', False, None),                                     # Disabled.
+             ({'compressed_block_reports': True}, {}, None, '/usr/bin/zstd', False, None),   # Not offline.
+             ({'compressed_block_reports': True}, {}, {'parts': []}, None, False, None),     # No zstd here.
+             ({'compressed_block_reports': True}, {}, {'parts': []}, '/usr/bin/zstd', True, None))
+    for capabilities, settings, plan, zstd, intent_only, expected in cases:
+        manager = object.__new__(rpe_pbs.PbsManager)
+        manager.offline_plan, manager.settings = plan, settings
+        manager.gateway = SimpleNamespace(call=lambda request, caps=capabilities: dict(caps))
+        monkeypatch.setattr(shutil, 'which', lambda name, found=zstd: found)
+        profile = {'pbs': {}}
+        manager._compressed_block_report_option(profile, intent_only=intent_only)
+        assert profile['pbs'].get('compressed_block_reports') is expected

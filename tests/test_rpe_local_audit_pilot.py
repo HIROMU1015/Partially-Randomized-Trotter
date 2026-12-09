@@ -423,9 +423,18 @@ def test_unified_launch_pacing_recovers_after_an_isolated_memory_drop(monkeypatc
     just_fell = offer(previous, 10, 167.5)
     assert just_fell['launch_window'] == 1
     assert just_fell['jobs'] == []
+    # A fresh drop keeps the full margin in the launch sizing as well.
+    assert just_fell['launch_guard_bytes'] == just_fell['guard_bytes']
+    assert just_fell['offer_bounds']['memory_window'] == 1
+    assert just_fell['offer_limit'] == dict(stop='LIVE_STARTUP_OBSERVATION_WAIT')
     recovered = previous + [dip] + [(i*.5, 170*Pilot.GIB) for i in range(21, 25)]
     resumed = offer(recovered, 12.5, 170)
-    assert resumed['launch_window'] == 2
+    # The recovered drop no longer reserves its 11.5 s extrapolation from the
+    # memory that funds launches; it is still charged per launch (jump term).
+    assert resumed['launch_guard_bytes'] < resumed['guard_bytes']
+    assert resumed['offer_bounds']['memory_window'] == (
+        170*Pilot.GIB-resumed['launch_guard_bytes'])//resumed['launch_guard_bytes'] == 9
+    assert resumed['launch_window'] == 3
     assert resumed['jobs'] == ['next']
     assert resumed['guard_bytes'] == just_fell['guard_bytes']
     assert offer(recovered, 15, 170)['launch_window'] == 1  # sparse readings
@@ -862,3 +871,42 @@ def test_width_worker_uses_live_policy_without_rewriting_its_profile(monkeypatch
     assert Pilot.unified_binding(profile) is None
     assert Pilot.unified_binding(dict(profile, **{Pilot.UNIFIED: True})) == dict(
         job_id='123.pbs', allocation_dir='/allocation', memory_bytes=350*Pilot.GIB)
+
+
+def test_unified_offer_records_the_bound_that_limited_it(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    history = [(i*.5, 170*Pilot.GIB) for i in range(25)]
+
+    def offer(demand, jobs=(), *, readiness=None, used=60):
+        report = dict(limits={}, feedback=dict(live_headroom_ready=demand))
+        if readiness is not None:
+            report['readiness_headroom_limit'] = readiness
+        Pilot.unified_offer(profile, report, list(jobs),
+            dict(allocation_bounds_complete=True, allowed_cpu_count=96, observed_live_cpu_cores=used,
+                 machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=170*Pilot.GIB,
+                 clock=dict(monotonic=12.)),
+            deque(history), {})
+        return report['pbs_live_headroom']
+
+    rows = [dict(job='q%d' % i, cpu=1, age=0, seconds=20, **{'class': 'q3:synthetic'}) for i in range(30)]
+    ordinary = offer(rows)
+    bounds = ordinary['offer_bounds']
+    assert len(ordinary['jobs']) == bounds['launch'] < bounds['memory_window'] == bounds['admission']
+    assert ordinary['offer_limit'] == dict(stop='DEMAND_EXHAUSTED', skipped={'LAUNCH_WINDOW': 30-bounds['launch']})
+
+    checks = [dict(row, **{Pilot.PHASED_Q3: True}) for row in rows]
+    by_checks = offer(checks, readiness=2)
+    assert len(by_checks['jobs']) == 2
+    assert by_checks['offer_limit'] == dict(stop='DEMAND_EXHAUSTED', skipped={'PREFLIGHT_BUDGET': 28})
+    by_memory = offer(checks)
+    assert len(by_memory['jobs']) == by_memory['offer_bounds']['admission']
+    assert by_memory['offer_limit'] == dict(stop='ADMISSION_BUDGET')
+    by_cpu = offer(rows, used=96)
+    assert by_cpu['jobs'] == [] and by_cpu['wait'] == 'CPU_CAPACITY_WAIT'
+    assert by_cpu['offer_limit']['stop'] == 'CPU_CAPACITY_WAIT'
+    tight = offer(rows, used=95)
+    assert len(tight['jobs']) == 1 < tight['offer_bounds']['launch']
+    assert tight['offer_limit'] == dict(stop='DEMAND_EXHAUSTED', skipped={'CPU': 29})

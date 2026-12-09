@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import time
 
 import pytest
 
@@ -210,7 +211,7 @@ def test_attempt_records_pack_keeps_shared_and_unsettled_records_and_extracts_by
 
     destination = tmp_path/'show'
     found, written = packs.extract_attempt_records(part, _att(11), destination)
-    assert found == manifest and len(written) == 4
+    assert found == [manifest] and len(written) == 4
     for path in written:
         source = part/'worker'/path.relative_to(destination)
         data_bytes, mode, mtime = original[source]
@@ -252,3 +253,178 @@ def test_attempt_records_pack_finishes_an_interrupted_retirement_without_repacki
     assert sweep.file_pack_sweep(part, lock, operation='file-pack-restore', before_batch=lambda: None,
                                  workers=1)['restored_files'] == 8
     assert _snapshot(selected) == original
+
+
+LIVE_REQUEST = {'request_id': 'live', 'completion_transport_version': 'REFERENCE_ORIGINAL_REQUEST_V1'}
+
+
+@pytest.fixture
+def running_worker_part(ended_pf_part, tmp_path):
+    """Settled and unsettled attempts of a part whose owner is still running."""
+    import sqlite3
+    part, lock, _, _ = ended_pf_part
+    (part/'distributed').mkdir()
+    old = 1_700_000_000
+    rows, attempts, packed, kept = [], {}, {}, []
+
+    def attempt(n, *, state='TRANSFERRED', queue='ACCEPTED', accepted=None, request=LIVE_REQUEST, age=old,
+                original=None):
+        job, attempt_id = _jid(n), _att(n)
+        rows.append((job, queue, accepted or attempt_id))
+        path = part/'worker'/job/attempt_id
+        path.mkdir(parents=True)
+        files = {name: json.dumps({'name': name, 'pad': 'p'*700}) for name in packs.LIVE_RECORD_NAMES}
+        files['ORIGINAL_REQUEST.json'] = (original if original is not None else
+                                          json.dumps(request, default=str, allow_nan=False)+'\n')
+        files.update({'ASSIGNMENT.json': json.dumps({'job_id': job, 'attempt_id': attempt_id, 'request': request}),
+                      'WORKER_PROFILE.json': '{"profile": true}', 'OUTCOME.json': '{"status": "OK"}'})
+        for name, text in files.items():
+            (path/name).write_text(text)
+            os.utime(path/name, ns=(old*10**9+n, old*10**9+n))
+        (path/'WORKER_STATE.json').write_text(json.dumps({'state': state}))
+        os.utime(path/'WORKER_STATE.json', (age, age))
+        attempts[n] = path
+        return path
+
+    for n in (1, 2, 3):                                        # Settled: every launch receipt is packed.
+        path = attempt(n)
+        packed.update({path/name: None for name in packs.LIVE_RECORD_NAMES})
+    path = attempt(4, request={'request_id': 'old-format'})     # The bundle held this request.
+    packed.update({path/name: None for name in packs.LIVE_RECORD_NAMES if name != 'ORIGINAL_REQUEST.json'})
+    kept.append(path/'ORIGINAL_REQUEST.json')
+    path = attempt(5, original='{"different": true}\n')         # Not the exact new-format request.
+    packed.update({path/name: None for name in packs.LIVE_RECORD_NAMES if name != 'ORIGINAL_REQUEST.json'})
+    kept.append(path/'ORIGINAL_REQUEST.json')
+    path = attempt(6)
+    (tmp_path/'started-link').hardlink_to(path/'SUPERVISOR_STARTED.json')    # Another name: kept.
+    packed.update({path/name: None for name in packs.LIVE_RECORD_NAMES if name != 'SUPERVISOR_STARTED.json'})
+    kept.append(path/'SUPERVISOR_STARTED.json')
+    unsettled = [attempt(7, state='COMPLETED_PENDING_TRANSFER'),     # Not transferred yet.
+                 attempt(8, queue='RUNNING'),                        # Not accepted.
+                 attempt(9, accepted=_att(99)),                      # Another attempt was accepted.
+                 attempt(10, age=time.time())]                       # Transferred just now.
+    (attempt(11)/'workspace').mkdir()                                # Source sharing still reads it.
+    unsettled.append(attempts[11])
+    for path in unsettled:
+        kept += [path/name for name in packs.LIVE_RECORD_NAMES]
+    for path in attempts.values():
+        kept += [path/name for name in ('ASSIGNMENT.json', 'WORKER_STATE.json', 'WORKER_PROFILE.json', 'OUTCOME.json')]
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('CREATE TABLE jobs (job_id TEXT PRIMARY KEY, state TEXT, attempt_id TEXT)')
+        db.executemany('INSERT INTO jobs VALUES (?, ?, ?)', rows)
+    db.close()
+    return part, lock, list(packed), kept
+
+
+def test_running_part_packs_only_launch_receipts_of_settled_attempts(running_worker_part, tmp_path):
+    part, lock, packed, kept = running_worker_part
+    original, before_kept = _snapshot(packed), _snapshot(kept)
+    selected = packs.live_record_attempts(part)
+    assert [job for job, _, _ in selected] == [_jid(n) for n in range(1, 7)]
+    state = {}
+    counts = packs.pack_live_attempt_records(part, tmp_path, state=state, attempts=4)
+    # One whole group of four; the remaining two wait for more settled attempts.
+    assert counts['packed'] == 1 and counts['attempts'] == 4 and counts['failures'] == 0
+    manifest, = packs.manifests(part)
+    data = json.loads(manifest.read_text())
+    assert data['label'] == packs.LIVE_RECORDS+_jid(1)+'/'+_att(1) and data['base'] == 'worker'
+    held = packs.held_attempts(data)
+    assert held == {(_jid(n), _att(n)) for n in range(1, 5)} and packs.packed_attempts(data) == set()
+    gone = [path for path in packed if path.parent.name in {_att(n) for n in range(1, 5)}]
+    assert not any(path.exists() for path in gone) and _snapshot(kept) == before_kept
+    assert all(path.exists() for path in set(packed)-set(gone))
+    # The same process skips attempts without receipts; nothing is packed twice.
+    assert packs.pack_live_attempt_records(part, tmp_path, state=state, attempts=2)['packed'] == 1
+    assert packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=1)['packed'] == 0
+    assert not any(path.exists() for path in packed) and _snapshot(kept) == before_kept
+    assert len(packs.manifests(part)) == 2
+
+    # At the RUN end the ended-part pack takes the remaining records of the same attempts.
+    totals = sweep.file_pack_sweep(part, lock, operation='attempt-records-pack', before_batch=lambda: None,
+                                   workers=1)
+    assert totals['packed'] == 1 and totals['failures'] == 0
+    assert not (part/'worker'/_jid(1)/_att(1)/'ASSIGNMENT.json').exists()
+    found, written = packs.extract_attempt_records(part, _att(1), tmp_path/'show')
+    assert len(found) == 2 and {path.name for path in written} == {
+        *packs.LIVE_RECORD_NAMES, 'ASSIGNMENT.json', 'WORKER_STATE.json', 'WORKER_PROFILE.json', 'OUTCOME.json'}
+    for path in written:
+        source = part/'worker'/path.relative_to(tmp_path/'show')
+        if source in original:
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == original[source][::2]
+    # Restoring by attempt brings back both packs; restoring everything brings back the rest.
+    totals = sweep.file_pack_sweep(part, lock, operation='file-pack-restore', before_batch=lambda: None,
+                                   workers=1, attempt=_att(1))
+    assert totals['restored_files'] > 0 and all(path.exists() for path in gone[:6])
+    sweep.file_pack_sweep(part, lock, operation='file-pack-restore', before_batch=lambda: None, workers=1)
+    assert not packs.manifests(part)
+    assert _snapshot(packed) == original and _snapshot(kept) == before_kept
+
+
+def test_running_part_pack_reads_the_queue_once_and_packs_every_whole_group(running_worker_part, tmp_path,
+                                                                            monkeypatch):
+    part, _, packed, _ = running_worker_part
+    reads, queue = [], packs._live_queue
+
+    def counted(target):
+        reads.append(target)
+        return queue(target)
+
+    monkeypatch.setattr(packs, '_live_queue', counted)
+    checks = []
+    # The stop request is seen between attempts: the group being filled is left alone.
+    counts = packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=2,
+                                             stop=lambda: checks.append(1) or len(checks) > 3)
+    assert counts['packed'] == 1 and counts['attempts'] == 2 and len(reads) == 1
+    counts = packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=2)
+    assert counts['packed'] == 2 and counts['attempts'] == 4 and len(reads) == 2
+    assert {held for manifest in packs.manifests(part)
+            for held in packs.held_attempts(json.loads(manifest.read_text()))} == {
+        (_jid(n), _att(n)) for n in range(1, 7)}
+    assert not any(path.exists() for path in packed)
+
+
+def test_running_part_pack_finishes_an_interrupted_publication(running_worker_part, tmp_path, monkeypatch):
+    part, _, packed, kept = running_worker_part
+    original, before_kept = _snapshot(packed), _snapshot(kept)
+    victim = part/'worker'/_jid(2)/_att(2)/'WORKER_LAUNCH.json'
+    unlink = Path.unlink
+
+    def interrupted(path, *args, **kwargs):
+        if path == victim:
+            raise OSError('interrupted retirement')
+        return unlink(path, *args, **kwargs)
+
+    state = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'unlink', interrupted)
+        counts = packs.pack_live_attempt_records(part, tmp_path, state=state, attempts=6)
+    assert counts['failures'] == 1 and counts['packed'] == 0 and 'interrupted retirement' in counts['error']
+    assert victim.exists() and len(packs.manifests(part)) == 1
+    # The same process does not retry that group; a new process completes it first.
+    assert packs.pack_live_attempt_records(part, tmp_path, state=state, attempts=6)['packed'] == 0
+    assert victim.exists()
+    counts = packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=6)
+    assert counts['finished'] == 1 and counts['packed'] == 0 and not victim.exists()
+    assert not any(path.exists() for path in packed) and _snapshot(kept) == before_kept
+    for manifest in packs.manifests(part):
+        packs.restore_pack(part, manifest)
+    assert _snapshot(packed) == original
+
+
+def test_running_part_pack_refuses_a_receipt_changed_while_packing(running_worker_part, tmp_path, monkeypatch):
+    part, _, packed, _ = running_worker_part
+    original = _snapshot(packed)
+    target = part/'worker'/_jid(1)/_att(1)/'PBS_ATTEMPT_OWNER.json'
+    prepare = packs.prepare_pack
+
+    def changed(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        target.write_text('{"changed": true}')
+        return prepared
+
+    monkeypatch.setattr(packs, 'prepare_pack', changed)
+    counts = packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=6)
+    assert counts['failures'] == 1 and not packs.manifests(part)
+    assert {path: value for path, value in _snapshot(packed).items() if path != target} == {
+        path: value for path, value in original.items() if path != target}

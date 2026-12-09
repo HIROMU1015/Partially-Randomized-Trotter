@@ -14,13 +14,13 @@ _SCAN = """
 import os
 import pathlib
 import sys
-target = os.fsencode(sys.argv[1])
+targets = {os.fsencode(value) for value in sys.argv[1:]}
 uid = os.getuid()
 try:
     for path in pathlib.Path('/proc').glob('[0-9]*'):
         try:
             if int(path.name) != os.getpid() and path.stat().st_uid == uid:
-                if target in (path/'environ').read_bytes().split(bytes(1)):
+                if targets.intersection((path/'environ').read_bytes().split(bytes(1))):
                     sys.exit(0)
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
@@ -32,6 +32,8 @@ sys.exit(1)
 _lock = threading.Lock()
 _scan = None
 _observed = {}
+_exit_lock = threading.Lock()
+_exit_probe = None
 
 
 def _cancel(process):
@@ -93,3 +95,34 @@ def remains(target, *, wait=True):
                 _cancel(process)
                 _scan = target, process, deadline, True
         return True
+
+
+def any_remains(targets):
+    """One bounded scan for several tags, used only to decide a worker exit.
+
+    The asynchronous observation in remains() decides one tag per call and
+    expires after SCAN_TIMEOUT. A worker that ends with many ended attempts
+    needs one decision for all of them. Ambiguity, including an earlier
+    killed but unreaped probe, keeps the attempts pending.
+    """
+    global _exit_probe
+    targets = sorted(set(targets))
+    if not targets:
+        return False
+    with _exit_lock:
+        if _exit_probe is not None:
+            if _exit_probe.poll() is None:
+                return True
+            _exit_probe = None
+        try:
+            process = subprocess.Popen([sys.executable, '-B', '-c', _SCAN, *targets],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+        except OSError:
+            return True
+        try:
+            return process.wait(timeout=SCAN_TIMEOUT) != 1
+        except subprocess.TimeoutExpired:
+            _cancel(process)
+            _exit_probe = process
+            return True

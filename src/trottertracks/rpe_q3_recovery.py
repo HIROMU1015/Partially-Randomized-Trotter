@@ -11,6 +11,10 @@ LEGACY_REASONS = frozenset(('PBS_WALLTIME_TERMINATION_WITHOUT_Q3_OUTCOME',
 PREPARATION_HORIZON_HOLD = 'PBS_PREPARATION_HORIZON_REJECTED_BEFORE_EXECUTION'
 PREPARATION_WORKDIR_HOLD = 'PBS_PREPARATION_WORKDIR_MISSING_BEFORE_EXECUTION'
 PF_CACHE_READ_ONLY_HOLD = 'PBS_PF_CACHE_READ_ONLY_BEFORE_EXECUTION'
+# An H-chain startup identity hold rejects every later preparation in its
+# dry-check. Such an attempt never started; a successor RUN regenerates it.
+PREPARATION_STARTUP_HOLD = 'PBS_HCHAIN_STARTUP_IDENTITY_HOLD_BEFORE_EXECUTION'
+DRY_CHECK_REJECTION = 'ValueError: Existing adapter dry-check failed'
 SUPERVISOR_HORIZON_REASON = 'ValueError: PBS allocation has insufficient remaining time before execution'
 
 
@@ -849,6 +853,23 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                         or prelaunch.get('reason') != SUPERVISOR_HORIZON_REASON):
                     continue
                 reason = PREPARATION_HORIZON_HOLD
+            elif detail.get('reason') == DRY_CHECK_REJECTION and not legacy_pf:
+                if same_run_interrupted_only:
+                    continue
+                prelaunch = dry_check_rejection(worker, assignment)
+                if (not prelaunch or prelaunch['kind'] != 'FAILED_DRY_CHECK_BEFORE_EXECUTION'
+                        or prelaunch != detail.get('prelaunch_rejection')
+                        or prelaunch != state['detail'].get('prelaunch_rejection')
+                        or owner.get('supervisor_pid') != (read(worker/'SUPERVISOR_STARTED.json') or {}).get('pid')):
+                    continue
+                with (worker/'WORKER_DRY-CHECK.log').open('rb') as log:
+                    log.seek(max(0, (worker/'WORKER_DRY-CHECK.log').stat().st_size-4096))
+                    tail = log.read(4096)
+                held = re.search(rb'ValueError: HCHAIN_STARTUP_IDENTITY_HOLD: ([^\n]+)\s*$', tail)
+                if (not held or Path(held[1].decode(errors='replace'))
+                        not in (part/'worker'/'HCHAIN_STARTUP_HOLDS').glob('[0-9a-f]'*64+'.json')):
+                    continue
+                reason = PREPARATION_STARTUP_HOLD
             else:
                 proof = detail.get('pbs_attempt_exit') or {}
                 reason = interrupted_signal(receipt, confirmed_operator_stop=proof.get('operator_stop') is True)
@@ -882,7 +903,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                         or retry_blocked_by_detail(detail)
                         or retry_blocked_by_detail(state['detail'])):
                     continue
-            if reason in (PREPARATION_HORIZON_HOLD, PF_CACHE_READ_ONLY_HOLD) and any(
+            if reason in (PREPARATION_HORIZON_HOLD, PF_CACHE_READ_ONLY_HOLD, PREPARATION_STARTUP_HOLD) and any(
                     (d/name).exists() for d in (job,transfer)
                     for name in ('PROCESS_RETURN.json','SCIENTIFIC_STARTING.json','PREPARATION_STARTED.json')):
                 continue
@@ -939,7 +960,7 @@ def unsettled_coverage(coverage):
                     or row.get('reason') not in ('WORKER_ABNORMAL_SIGNAL_2','WORKER_ABNORMAL_SIGNAL_9',
                                                  'WORKER_ABNORMAL_SIGNAL_15', PREPARATION_HORIZON_HOLD,
                                                  PF_CACHE_READ_ONLY_HOLD, PREPARATION_OPERATOR_STOP,
-                                                 PREPARATION_WORKDIR_HOLD)
+                                                 PREPARATION_WORKDIR_HOLD, PREPARATION_STARTUP_HOLD)
                     or (row.get('reason') == PF_CACHE_READ_ONLY_HOLD and key[0] != 'PREPARATION:signal')
                     or (row.get('reason') == PREPARATION_OPERATOR_STOP and key[0] != 'PREPARATION:compile')
                     or re.fullmatch(r'[0-9a-f]{64}',str(row.get('request_sha256'))) is None):

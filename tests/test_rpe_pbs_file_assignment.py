@@ -957,6 +957,51 @@ def test_partial_report_collection_preserves_other_packages_and_allows_later_fin
     assert assignment.read(run/'distributed/pbs/offline-history/reports'/first/'ROUND_RESULT.json')=={'fixture':'new final'}
 
 
+def test_report_collection_expands_a_compressed_compact_report(tmp_path, monkeypatch):
+    import shutil
+    if shutil.which('zstd') is None:
+        pytest.skip('Zstandard CLI is unavailable')
+    def real(args,**kwargs):
+        # The fixture forbids subprocess.run; Zstandard itself is still the real tool.
+        with subprocess.Popen(args,stdout=kwargs.get('stdout')) as process:
+            process.wait(timeout=kwargs.get('timeout'))
+        if kwargs.get('check') and process.returncode:
+            raise subprocess.CalledProcessError(process.returncode,args)
+    run, output, result=prepare(tmp_path,monkeypatch)
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(output)
+    root=packets[0][4]
+    from shutil import copyfile
+    from trottertracks import rpe_pbs_offline
+    packages={}
+    expected={}
+    for i,unit in enumerate(plan['packages']):
+        part=unit['id']; reports=root/'independent-search'/'reports'/part
+        put(reports/'ROUND_RESULT.json',{'fixture':'settled %d'%i})
+        expected[part]=(reports/'ROUND_RESULT.json').read_bytes()
+        name='ROUND_RESULT.json'
+        if i==0:
+            name=rpe_pbs_offline.COMPRESSED_BLOCK_REPORT
+            real(['zstd','-q','--rm','-o',str(reports/name),str(reports/'ROUND_RESULT.json')],check=True)
+        packages[part]=dict(counts={},unresolved=[],coverage=dict(counts={},termination={'reason':'HCHAIN_SCOPE_COMPLETE'},
+            reports={name:(reports/name).stat().st_size}))
+    inventory=dict(status='PASS',namespace=root.name,plan_sha256=hashlib.sha256(assignment.encode(plan)).hexdigest(),
+        sessions={host:{'session':token} for host,token in result['sessions'].items()},packages=packages)
+    saved=tmp_path/'inventory.json';put(saved,inventory)
+    def run_command(args,**kwargs):
+        if args[0]=='zstd':
+            return real(args,**kwargs)
+        assert args[0]=='scp'
+        copyfile(args[-2].split(':',1)[1],args[-1])
+    monkeypatch.setattr(subprocess,'run',run_command)
+    monkeypatch.setattr(rpe_pbs_offline,'publish_partition_view',lambda *args,**kwargs:None)
+    assert assignment.collect_reports(output,saved)['status']=='REPORTS_COLLECTED'
+    history=run/'distributed/pbs/offline-history/reports'
+    for part,raw in expected.items():
+        assert sorted(path.name for path in (history/part).iterdir())==['ROUND_RESULT.json']
+        assert (history/part/'ROUND_RESULT.json').read_bytes()==raw
+
+
 def test_multinode_legacy_export_never_marks_missing_receipt_complete(tmp_path):
     search=object.__new__(OfflineSearch)
     search.directory=tmp_path/'independent-search';search.directory.mkdir()
@@ -1721,6 +1766,62 @@ def test_ended_pf_signal_handoff_keeps_read_only_cache_failure(tmp_path, fault):
         assert hold['reason'] == PF_CACHE_READ_ONLY_HOLD and hold['attempt_id'] == attempt
         assert rpe_pbs.settled_package_inventory(dict(counts={method:{'UNKNOWN':1}},
             unresolved=[], technical_preparation_holds=holds), {'round':{}})
+
+
+@pytest.mark.parametrize('fault', [None, 'different-error', 'missing-hold', 'scientific-output', 'same-run'])
+def test_ended_hchain_preparation_rejected_by_startup_hold_is_a_technical_hold(tmp_path, fault):
+    from contextlib import closing
+    from trottertracks.rpe_q3_recovery import PREPARATION_STARTUP_HOLD, ended_preparation_holds
+    from trottertracks.rpe_q3_store import JobStore
+
+    session = 'original-session'
+    sessions = {'pbs': dict(session=session, session_start={'job_id':'1.pbs'},
+                            session_end=dict(reason='WORKER_EXIT', returncode=0))}
+    part = tmp_path/'independent-search/parts/package'
+    queue = part/'distributed/QUEUE.sqlite3'
+    store = JobStore(queue)
+    jid, method = 'prep-signal', 'PREPARATION:signal'
+    request = dict(request_id=jid, method='HCHAIN', route=dict(kind='artificial'),
+                   preparation=dict(provider='HCHAIN_SCOPED', stage='signal', outputs=['signal.json']))
+    assert store.reserve(method, jid, request, 1, True)
+    row, = store.claim('local', 1)
+    attempt = row['attempt_id']
+    worker = part/'worker'/jid/attempt
+    identity = dict(job_id=jid, attempt_id=attempt, request_sha256=row['request_sha256'])
+    proof = dict(identity, kind='FAILED_DRY_CHECK_BEFORE_EXECUTION', returncode=1, signal=None)
+    detail = dict(resource_released=True, automatic_retry=False, prelaunch_rejection=proof,
+                  reason='ValueError: Existing adapter dry-check failed')
+    store.update('local', jid, attempt, 'UNKNOWN', detail)
+    put(part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF'))
+    put(part/'jobs'/method/jid/'REQUEST.json', request)
+    put(worker/'ASSIGNMENT.json', dict(identity, request=request, method=method))
+    put(worker/'PBS_ATTEMPT_OWNER.json', dict(identity, token=session, pbs_job_id='1.pbs',
+        allocation_dir=str(tmp_path/'allocations'/session), supervisor_pid=1))
+    put(worker/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
+    for name in ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json'):
+        put(worker/name, dict(pid=1))
+    put(worker/'WORKER_DRY-CHECK_RETURN.json', dict(returncode=1, signal=None))
+    (worker/'WORKER_PROCESS.lock').touch()
+    hold = part/'worker/HCHAIN_STARTUP_HOLDS'/('a'*64+'.json')
+    if fault != 'missing-hold':
+        put(hold, dict(reason='HCHAIN_STARTUP_MISMATCH'))
+    error = ('ValueError: HCHAIN_STARTUP_IDENTITY_HOLD: '+str(hold) if fault != 'different-error'
+             else 'ValueError: Fixed PLAN differs from the registered input')
+    (worker/'WORKER_DRY-CHECK.log').write_text(f'  File "rpe_preparation_worker.py", line 841\n{error}\n')
+    if fault == 'scientific-output':
+        put(worker/'signal.json', dict(result='synthetic'))
+
+    with closing(sqlite3.connect(queue)) as db:
+        holds = list(ended_preparation_holds(part, db, sessions, same_run_interrupted_only=fault == 'same-run'))
+    assert store.row(jid)['state'] == 'UNKNOWN'  # original evidence preserved
+    if fault:
+        assert holds == []
+        return
+    found, = holds
+    assert found['reason'] == PREPARATION_STARTUP_HOLD and found['attempt_id'] == attempt
+    settled = dict(counts={method: {'UNKNOWN': 1}}, unresolved=[], technical_preparation_holds=holds)
+    assert rpe_pbs.settled_package_inventory(settled, {'round': {'hchain': {'system': 'H2'}}})
+    assert not rpe_pbs.settled_package_inventory(settled, {'round': {}})
 
 
 @pytest.mark.parametrize('fault', [None, 'other-node', 'supervisor-started', 'other-error'])

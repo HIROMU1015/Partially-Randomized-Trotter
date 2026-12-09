@@ -157,13 +157,17 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
 
 
 def retry_release_prelaunch(store, part, row, root, sessions, update, round_spec):
+    """update=None: a user STOP, which drains the same unlaunched Q3 attempts."""
     worker, job, transfer, owner = owned_attempt(part,row,root,sessions)
     allocation = root/'allocations'/owner['token']
     control = read(allocation/'CONTROL.json')
     if (control.get('stop') is not True or control.get('transport_release_update') != update
+            or (update is None and 'transport_release_update' in control)
             or any((part/name).exists() for name in ('SEARCH_TERMINATION.json', 'STOP', 'STOP.json'))):
         return False
     proof = release_prelaunch_proof(worker,row,allocation)
+    if proof and update is None:
+        proof = dict(proof, reason='USER_RESUME_STOP_BEFORE_Q3_LAUNCH')
     if not proof or any(potential_scientific_evidence(path,allow_attempt_stop=path==worker)
                         or any((path/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
                         for path in (worker,job,transfer)):
@@ -447,6 +451,15 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                             attempt_user_resume=False
                             attempt_sessions,attempt_inventory=marked_attempt_sessions(root,sessions,inventory,marker)
                         elif user_resume:
+                            # A user STOP also leaves phased Q3 attempts that
+                            # never launched their adapter. Retire the same
+                            # exact unlaunched proof as a release drain; it is
+                            # not charged. Signaled attempts are handled below.
+                            if (not row['method'].startswith('PREPARATION:')
+                                    and retry_release_prelaunch(store,part,row,root,sessions,None,round_spec)):
+                                restored.append(dict(package=package['id'],
+                                                     **{k:row[k] for k in attempt_control.IDENTITY}))
+                                continue
                             original_update=None
                             attempt_user_resume=True
                             attempt_sessions,attempt_inventory=sessions,inventory

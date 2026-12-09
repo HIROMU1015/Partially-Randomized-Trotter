@@ -240,18 +240,18 @@ def file_pack_sweep(part, storage_lock, *, operation, before_batch, workers, lim
     for manifest in packs.manifests(part):
         data, path, _ = packs.read_manifest(part, manifest)
         packed[(path, data.get('label'))] = manifest
-        attempts = packs.packed_attempts(data)
-        packed_records |= attempts
-        if attempt is None or any(pair[1] == attempt for pair in attempts):
+        packed_records |= packs.packed_attempts(data)
+        if attempt is None or any(pair[1] == attempt for pair in packs.held_attempts(data)):
             held.add(manifest)
     # Items are ((base, label), manifest or None, files or None).
     if operation == 'file-pack-restore':
         items = [(key, manifest, None) for key, manifest in sorted(packed.items(), key=lambda item: str(item[0]))
                  if (base is None or key[0] == part/base) and manifest in held]
     elif operation == 'attempt-records-pack':
-        # Finish interrupted publications first; their attempts are never selected again.
+        # Finish interrupted publications first (also those of the running part);
+        # attempts of an ended-part pack are never selected again.
         items = [(key, manifest, None) for key, manifest in sorted(packed.items(), key=lambda item: str(item[0]))
-                 if str(key[1]).startswith(packs.RECORDS)]
+                 if str(key[1]).startswith((packs.RECORDS, packs.LIVE_RECORDS))]
         items += [((part/'worker', label), None, files)
                   for label, files in packs.worker_record_batches(part, exclude=packed_records)]
     else:
@@ -368,8 +368,8 @@ def main():
         from trottertracks.rpe_pbs_file_pack import extract_attempt_records
         if args.to.exists() and any(args.to.iterdir()):
             parser.error('--to must be empty or absent')
-        manifest, written = extract_attempt_records(part, args.attempt, args.to)
-        emit('ATTEMPT_RECORDS', attempt=args.attempt, manifest=str(manifest),
+        found, written = extract_attempt_records(part, args.attempt, args.to)
+        emit('ATTEMPT_RECORDS', attempt=args.attempt, manifest=str(found[0]), manifests=[str(path) for path in found],
              files=[str(path.relative_to(args.to)) for path in written])
         return 0
     schemas = operation_schemas(args.operation, args.zstd_scope)
