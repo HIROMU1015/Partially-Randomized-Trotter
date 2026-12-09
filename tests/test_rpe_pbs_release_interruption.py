@@ -117,6 +117,43 @@ def test_release_drain_requeues_only_unstarted_q3_without_charge(tmp_path,monkey
         assert row['state'] == 'UNKNOWN' and row['attempt_id'] == owner['attempt_id']
 
 
+@pytest.mark.parametrize('fault', [None, 'scientific_start', 'running_event', 'attempt_stop', 'saved_result',
+                                   'release_control'])
+def test_user_stop_requeues_only_unstarted_q3_without_charge(tmp_path,monkeypatch,fault):
+    f = fixture(tmp_path,monkeypatch,budget=1,starting=fault != 'running_event')
+    path,sessions,update,root,allocation,part,store,worker,job,owner = f
+    put(allocation/'CONTROL.json',dict(stop=True,release_when_idle=True))
+    inventory = ended(f)
+    put(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='BEFORE_ADAPTER_LAUNCH',
+        reason='RUN_STOP_REQUESTED',stopped_epoch=1))
+    (worker/'PROCESS_RETURN.json').unlink()
+    if fault == 'scientific_start':
+        put(worker/'SCIENTIFIC_STARTING.json',dict(epoch=1))
+    if fault == 'attempt_stop':
+        put(worker/'PBS_ATTEMPT_STOP_REQUEST.json',owner)
+    if fault == 'saved_result':
+        put(job/'OUTCOME.json',dict(status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'))
+    if fault == 'release_control':
+        put(allocation/'CONTROL.json',dict(stop=True,transport_release_update=update))
+        with pytest.raises(ValueError,match='user-stopped'):
+            release.reconcile_stopped_attempts(path,sessions,inventory)
+        return
+
+    restored = release.reconcile_stopped_attempts(path,sessions,inventory)
+    assert bool(restored) == (fault is None)
+    row = store.row('job')
+    assert store.technical_retry_charges('PR_DF') == 0
+    if fault is None:
+        assert row['state'] == 'QUEUED' and row['attempt_id'] is None
+        retry = store.events()[-1]['detail']['retry']
+        assert retry['reason'] == 'USER_RESUME_STOP_BEFORE_Q3_LAUNCH'
+        assert retry['scientific_execution_started'] is False
+        assert release.read(worker/'PBS_ATTEMPT_INTERRUPTED.json')['action'] == 'BEFORE_ADAPTER_LAUNCH'
+        assert not release.reconcile_stopped_attempts(path,sessions,inventory)
+    else:
+        assert row['state'] == 'UNKNOWN' and row['attempt_id'] == owner['attempt_id']
+
+
 @pytest.mark.parametrize('fault',['permanent','result','science_stop','bad_exit','shell_without_marker','live_owner','no_budget','run_stop'])
 def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_path,monkeypatch,fault):
     f=fixture(tmp_path,monkeypatch,budget=1 if fault=='no_budget' else 'UNLIMITED')

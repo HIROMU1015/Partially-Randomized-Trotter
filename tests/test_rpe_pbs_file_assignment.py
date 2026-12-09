@@ -1768,6 +1768,62 @@ def test_ended_pf_signal_handoff_keeps_read_only_cache_failure(tmp_path, fault):
             unresolved=[], technical_preparation_holds=holds), {'round':{}})
 
 
+@pytest.mark.parametrize('fault', [None, 'different-error', 'missing-hold', 'scientific-output', 'same-run'])
+def test_ended_hchain_preparation_rejected_by_startup_hold_is_a_technical_hold(tmp_path, fault):
+    from contextlib import closing
+    from trottertracks.rpe_q3_recovery import PREPARATION_STARTUP_HOLD, ended_preparation_holds
+    from trottertracks.rpe_q3_store import JobStore
+
+    session = 'original-session'
+    sessions = {'pbs': dict(session=session, session_start={'job_id':'1.pbs'},
+                            session_end=dict(reason='WORKER_EXIT', returncode=0))}
+    part = tmp_path/'independent-search/parts/package'
+    queue = part/'distributed/QUEUE.sqlite3'
+    store = JobStore(queue)
+    jid, method = 'prep-signal', 'PREPARATION:signal'
+    request = dict(request_id=jid, method='HCHAIN', route=dict(kind='artificial'),
+                   preparation=dict(provider='HCHAIN_SCOPED', stage='signal', outputs=['signal.json']))
+    assert store.reserve(method, jid, request, 1, True)
+    row, = store.claim('local', 1)
+    attempt = row['attempt_id']
+    worker = part/'worker'/jid/attempt
+    identity = dict(job_id=jid, attempt_id=attempt, request_sha256=row['request_sha256'])
+    proof = dict(identity, kind='FAILED_DRY_CHECK_BEFORE_EXECUTION', returncode=1, signal=None)
+    detail = dict(resource_released=True, automatic_retry=False, prelaunch_rejection=proof,
+                  reason='ValueError: Existing adapter dry-check failed')
+    store.update('local', jid, attempt, 'UNKNOWN', detail)
+    put(part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF'))
+    put(part/'jobs'/method/jid/'REQUEST.json', request)
+    put(worker/'ASSIGNMENT.json', dict(identity, request=request, method=method))
+    put(worker/'PBS_ATTEMPT_OWNER.json', dict(identity, token=session, pbs_job_id='1.pbs',
+        allocation_dir=str(tmp_path/'allocations'/session), supervisor_pid=1))
+    put(worker/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
+    for name in ('SUPERVISOR_STARTED.json', 'SUPERVISOR_LAUNCH.json'):
+        put(worker/name, dict(pid=1))
+    put(worker/'WORKER_DRY-CHECK_RETURN.json', dict(returncode=1, signal=None))
+    (worker/'WORKER_PROCESS.lock').touch()
+    hold = part/'worker/HCHAIN_STARTUP_HOLDS'/('a'*64+'.json')
+    if fault != 'missing-hold':
+        put(hold, dict(reason='HCHAIN_STARTUP_MISMATCH'))
+    error = ('ValueError: HCHAIN_STARTUP_IDENTITY_HOLD: '+str(hold) if fault != 'different-error'
+             else 'ValueError: Fixed PLAN differs from the registered input')
+    (worker/'WORKER_DRY-CHECK.log').write_text(f'  File "rpe_preparation_worker.py", line 841\n{error}\n')
+    if fault == 'scientific-output':
+        put(worker/'signal.json', dict(result='synthetic'))
+
+    with closing(sqlite3.connect(queue)) as db:
+        holds = list(ended_preparation_holds(part, db, sessions, same_run_interrupted_only=fault == 'same-run'))
+    assert store.row(jid)['state'] == 'UNKNOWN'  # original evidence preserved
+    if fault:
+        assert holds == []
+        return
+    found, = holds
+    assert found['reason'] == PREPARATION_STARTUP_HOLD and found['attempt_id'] == attempt
+    settled = dict(counts={method: {'UNKNOWN': 1}}, unresolved=[], technical_preparation_holds=holds)
+    assert rpe_pbs.settled_package_inventory(settled, {'round': {'hchain': {'system': 'H2'}}})
+    assert not rpe_pbs.settled_package_inventory(settled, {'round': {}})
+
+
 @pytest.mark.parametrize('fault', [None, 'other-node', 'supervisor-started', 'other-error'])
 def test_ended_preparation_handoff_keeps_missing_workdir_failure(tmp_path, monkeypatch, fault):
     from contextlib import closing
