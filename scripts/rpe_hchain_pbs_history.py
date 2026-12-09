@@ -397,6 +397,7 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
         migrated = ref.get('price_independent_plan_sha256')
         legacy_grid = plan.get('h2_q3_predecessor') or {}
         prior_plan = plan.get('q3_predecessor') or {}
+        own_generation = False
         if legacy_grid and prior_plan:
             # Two earlier H2 generations: the old grid and the PLAN migrated
             # from it. The package's own fixed PLAN selects the check.
@@ -405,6 +406,9 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
                 migrated = None
             elif generation == prior_plan.get('plan_sha256'):
                 migrated = prior_plan['plan_sha256']
+            elif generation is not None and generation == (settings.get('plan') or {}).get('sha256'):
+                # An earlier RUN of this PLAN. It is checked as the same PLAN.
+                migrated, own_generation = None, True
             else:
                 raise ValueError('Previous PBS Q3 package belongs to neither declared H2 PLAN')
         migration = (scoped_q3_predecessor(old, settings, plan, migrated) if migrated
@@ -451,6 +455,13 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
             if legacy_grid and not legacy_contract:
                 legacy_contract.append(migration.get('provider_contract'))
             ref = dict(ref, h2_q3_owner=migration['owner'], h2_q3_contract=migration.get('provider_contract'))
+        elif own_generation:
+            # That RUN also ran Q3 on the routes it retained from both earlier
+            # generations. They keep their owners and the old grid's contract.
+            if not legacy_contract:
+                legacy_contract.append(legacy_h2_contract(settings, plan))
+            ref = dict(ref, q3_route_owners=[prior_plan['owner'], legacy_grid['owner']],
+                       q3_route_contracts={legacy_grid['owner']: legacy_contract[0]})
         yield ref, part, seeds, adaptive
 
 

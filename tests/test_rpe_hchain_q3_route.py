@@ -1484,6 +1484,70 @@ def test_chained_h2_plan_reads_each_generation_by_its_package_plan(tmp_path, mon
         list(history.predecessors(settings, plan, None))
 
 
+def test_chained_h2_plan_reads_its_own_earlier_run_with_retained_route_owners(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    cases = [dict(id='kept', method='FULL_PF', rounds=['kept'])]
+    legacy_grid = dict(owner='old-grid', plan_sha256='g'*64)
+    parts = {}
+    for name, sha in (('grid', legacy_grid['plan_sha256']), ('own', 'f'*64)):
+        parts[name] = tmp_path/name
+        parts[name].mkdir()
+        write(parts[name]/'ROUND.json', dict(hchain=dict(plan=dict(sha256=sha), case_ids=['kept'])))
+    monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda ref: parts[ref['package']])
+    monkeypatch.setattr(history, 'migrated_h2_q3_source',
+                        lambda old, plan: (dict(owner='old-grid', cases=cases, provider_contract={'grid': 1})
+                                           if old['plan']['sha256'] == 'g'*64 else None))
+    compared = []
+    monkeypatch.setattr(history, 'compatible_fixed_plan',
+                        lambda old, settings, current_plan: compared.append(old['plan']['sha256']) or True)
+    plan = dict(owner='fixed', cases=cases, h2_q3_predecessor=legacy_grid,
+                q3_predecessor=dict(owner='migrated', plan_sha256='m'*64))
+    # Listed first, the own RUN reads the old grid's contract from its package.
+    settings = dict(plan=dict(sha256='f'*64), pbs_q3_predecessors=[dict(package='own'), dict(package='grid')])
+
+    (own_ref, _, seeds, _), (grid_ref, *_) = history.predecessors(settings, plan, None)
+
+    assert compared == ['f'*64] and seeds == cases
+    assert 'q3_owner' not in own_ref and 'matching_q3_cases' not in own_ref
+    assert own_ref['q3_route_owners'] == ['migrated', 'old-grid']
+    assert own_ref['q3_route_contracts'] == {'old-grid': {'grid': 1}}
+    assert grid_ref['h2_q3_owner'] == 'old-grid'
+    # Without the declared PLAN, a package of another PLAN is not its own RUN.
+    settings['plan'] = dict(sha256='e'*64)
+    with pytest.raises(ValueError, match='neither declared H2 PLAN'):
+        list(history.predecessors(settings, plan, None))
+
+
+def test_own_h2_run_recovers_retained_and_own_routes_with_their_contracts(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    current = dict(system='H8', rank=28, packages={'numpy': '1', 'qiskit': '1'}, startup_source_files=['new.py'])
+    old = dict(current, startup_source_files=['old.py'])
+    routes = {'own': prepared(tmp_path, 'own', owner='fixed', provider_contract=current),
+              'migrated': prepared(tmp_path, 'migrated', owner='migrated', provider_contract=current),
+              'grid': prepared(tmp_path, 'grid', owner='old-grid', provider_contract=old)}
+    items, accepted = [], {}
+    for cid, route in routes.items():
+        request = dict(configuration_id=cid, method='PR_DF', route=route, N_X=[3], N_Y=[3],
+                       expected=dict(configuration_id=cid),
+                       execution_profile=dict(q3_evaluation_policy=hchain.EVALUATION.BOUNDED))
+        accepted[cid] = dict(configuration_id=cid, N_X=[3], N_Y=[3], job=str(tmp_path/cid/'old-job'))
+        items.append((cid, request, accepted[cid], None, 1))
+    monkeypatch.setattr(history, 'raw_history', lambda *args, **kw: iter(items))
+    plan = dict(binding=routes['own']['binding'], target=-1, compiler='test', owner='fixed',
+                provider_contract=current)
+    ref = dict(q3_route_owners=['migrated', 'old-grid'], q3_route_contracts={'old-grid': old})
+    installed = {'PR_DF': []}
+    recovered, holds, charged = history.recover(
+        plan, [(ref, tmp_path, (), None)], {cid: {'M': 0} for cid in routes}, installed, {}, [])
+
+    assert recovered == [accepted['own'], accepted['migrated'], accepted['grid']] and holds == []
+    # The same PLAN charges its own earlier attempts as usual.
+    assert charged == {'PR_DF': 3}
+    assert [route['scope_owner'] for route in installed['PR_DF']] == ['fixed', 'migrated', 'old-grid']
+
+
 def test_single_prior_plan_keeps_only_its_own_route_owner(tmp_path, monkeypatch):
     import rpe_hchain_pbs_history as history
 
