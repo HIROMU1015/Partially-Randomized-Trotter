@@ -498,6 +498,9 @@ class ConcurrentExecutor(O.Executor):
         self.state.reuse_lock = threading.Lock()
         self.state.progress_local = threading.local()
         self.state.reused_jobs = set()
+        # Standby jobs whose durable row already holds a scientific verdict.
+        # Re-offers skip them without another ledger read (see _enqueue).
+        self.state.settled_standby_jobs = set()
         self.invocation=str(os.getpid())+'-'+str(time.time_ns())
         progress = self.run_dir/'PROGRESS.jsonl'
         self.progress_metrics = ProgressMetrics()
@@ -1247,6 +1250,10 @@ class ConcurrentExecutor(O.Executor):
         """
         job = self.job_dir(proposal)  # route lookup stays outside the lock
         with self.state.cv:
+            if job in getattr(self.state, 'settled_standby_jobs', ()):
+                # A PASS/FAIL/INCONCLUSIVE row is terminal. Its result is
+                # adopted through the ordinary answer path, never by standby.
+                return True
             task = self.state.tasks.get(job)
             return task is not None and task.status != 'CANCELLED'
 
@@ -7403,6 +7410,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 # local reply.
                 with s.cv:
                     _, task = current_task()
+                    if task is None and hasattr(s, 'settled_standby_jobs'):
+                        # Later standby re-offers skip this settled row without
+                        # reading the ledger again (a resumed selector re-offers
+                        # thousands of unadopted verdicts while it catches up).
+                        s.settled_standby_jobs.add(job)
                 return task
             if (s.closed or (row and row['state'] not in ('QUEUED', 'CANCELLED'))
                     or proposal['configuration_id'] in self.execution_holds.get(self.method, {})):

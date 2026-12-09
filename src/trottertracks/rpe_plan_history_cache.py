@@ -716,6 +716,12 @@ class HistoryCache:
             db.execute('CREATE TABLE IF NOT EXISTS history_job '
                        '(directory TEXT NOT NULL, job TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, '
                        'configuration TEXT, PRIMARY KEY (directory, job)) WITHOUT ROWID')
+            # A configuration whose complete prior history had no reusable
+            # record, with the exact job markers, queue rows and validation
+            # context that decided it. A restarted selector may register it
+            # directly only while all of them are unchanged.
+            db.execute('CREATE TABLE IF NOT EXISTS history_absence '
+                       '(configuration TEXT PRIMARY KEY, context TEXT NOT NULL, jobs TEXT NOT NULL) WITHOUT ROWID')
             db.commit()
         with self._write_lock:
             self.db = sqlite3.connect(str(self.path), timeout=5)
@@ -907,6 +913,118 @@ class HistoryCache:
         self._write_optional(publish_index)
         return _DirectoryIndex.build(version, names)
 
+    # Refusals that follow only from the job files and the validation context
+    # (both part of an absence summary). Any other refusal may be transient.
+    ABSENCE_STABLE_REFUSALS = ('DIFFERENT_JOB_KEY_OR_ROUTE',)
+
+    @staticmethod
+    def _absence_ledger(executor, jobs):
+        """Queue rows that decide a deferred standby job; None if unavailable.
+
+        Only the controller's own queue is read here (never another host's)."""
+        store = getattr(executor, 'store', None)
+        if not jobs:
+            return {}
+        if store is None:
+            return None
+        own = Path(store.path).resolve()
+        if any((job.parents[2]/'distributed'/'QUEUE.sqlite3').resolve() != own for job in jobs):
+            return None
+        rows = store.attempt_owners([job.name for job in jobs])
+        return {job.name: (None if (row := rows.get(job.name)) is None else
+                           [row['state'], row['request_sha256'], row['completion_sha256'], row['adopted_epoch']])
+                for job in jobs}
+
+    def _record_absences(self, executor, ready, known, refused, absence_jobs, job_configurations,
+                         observed, deferred, blocked, contexts, cache_context):
+        found = {cid for cid, _ in known}
+        blocked = set(blocked)
+        for row in refused:
+            if row.get('reason') not in self.ABSENCE_STABLE_REFUSALS:
+                cid = job_configurations.get(Path(row['job']))
+                blocked.add(cid)
+        rows = []
+        for cid in ready:
+            if cid in found or cid in blocked:
+                continue
+            jobs = absence_jobs.get(cid, [])
+            # A missing outcome may still be resolved by the queue ledger.
+            if any(dict(observed.get(job) or ()).get('OUTCOME.json') is None for job in jobs):
+                continue
+            try:
+                if cid not in contexts:
+                    cache_context(cid)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                continue
+            rows.append((cid, contexts[cid], _json([[str(job), observed[job], job in deferred,
+                                                     deferred.get(job)] for job in jobs])))
+        stale = [cid for cid in ready if cid not in {row[0] for row in rows}]
+        def publish():
+            self.db.executemany('DELETE FROM history_absence WHERE configuration=?', ((cid,) for cid in stale))
+            self.db.executemany('INSERT OR REPLACE INTO history_absence VALUES (?, ?, ?)', rows)
+        self._write_optional(publish)
+
+    def unchanged_absences(self, executor, candidates):
+        """Configurations whose recorded absence of reusable history still holds.
+
+        Every recorded job must still be the complete indexed history of the
+        configuration, with identical markers and (for deferred standby) queue
+        rows, under the identical validation context. Anything else returns
+        to the ordinary prior-record validation."""
+        from .rpe_q3_recovery import prior_history_holds
+
+        inventory = getattr(executor, 'prior_history_inventory', None)
+        if inventory is None or prior_history_holds(getattr(executor, 'prior_q3_holds', ())):
+            return set()
+        ids = list(dict.fromkeys(c['configuration_id'] for c in candidates
+                                 if c.get('ready') and c.get('configuration_id')))
+        if not ids:
+            return set()
+        saved = {}
+        for start in range(0, len(ids), 500):
+            block = ids[start:start+500]
+            saved.update((cid, (context, jobs)) for cid, context, jobs in self._read_optional(
+                lambda block=block: self.db.execute(
+                    'SELECT configuration, context, jobs FROM history_absence '
+                    'WHERE configuration IN (SELECT value FROM json_each(?))', (json.dumps(block),)).fetchall(), ()))
+        if not saved:
+            return set()
+        seeds = inventory.index_seeds(self, executor)
+        current = defaultdict(list)
+        for base in executor.prior_run_dirs:
+            directory = Path(base)/'jobs'/executor.method
+            index = inventory.index(directory, self, stopped=getattr(executor, '_user_stop_requested', None),
+                                    seeds=seeds)
+            if index is None:
+                if _directory_version(directory) is None:
+                    continue
+                return set()
+            for cid in saved:
+                current[cid].extend(str(directory/name) for name in sorted(index.configurations.get(cid, ())))
+        validator = _validator(executor)
+        matching = {}
+        for cid, (context, jobs) in saved.items():
+            jobs = json.loads(jobs)
+            if sorted(job for job, *_ in jobs) != sorted(current.get(cid, ())):
+                continue
+            try:
+                if _json(dict(schema=SCHEMA, validator=validator, context=_context(executor, cid))) != context:
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                continue
+            matching[cid] = jobs
+        paths = [Path(job) for jobs in matching.values() for job, *_ in jobs]
+        observed = {path: signature for path, (_, signature) in zip(paths, inventory.observe_jobs(paths))} if paths else {}
+        ledger = self._absence_ledger(executor, [Path(job) for jobs in matching.values()
+                                                 for job, _, is_deferred, _ in jobs if is_deferred])
+        if ledger is None:
+            ledger = {}
+            matching = {cid: jobs for cid, jobs in matching.items() if not any(row[2] for row in jobs)}
+        return {cid for cid, jobs in matching.items()
+                if all(observed.get(Path(job)) == signature
+                       and (not is_deferred or ledger.get(Path(job).name) == row)
+                       for job, signature, is_deferred, row in jobs)}
+
     def prior_records(self, executor, candidates, *, details=True):
         from .rpe_accepted_history import can_import_q3_history
 
@@ -929,6 +1047,15 @@ class HistoryCache:
         contexts, route_contexts, comparisons = {}, {}, {}
         known, refused = {}, []
         writes = {}
+        # Absence summaries are only kept for the live indexed path.
+        track_absence = inventory is not None and not details and not held
+        absence_jobs = defaultdict(list)
+        job_configurations = {}
+        absence_observed = {}
+        # Deferred standby job -> its queue row, read before the import check
+        # so that a later adoption always shows up as a changed row.
+        absence_deferred = {}
+        absence_blocked = set()
 
         def flush():
             if writes:
@@ -1175,8 +1302,15 @@ class HistoryCache:
                     if stopped is not None and stopped():
                         stats['interrupted'] = True
                         break
+                    if _directory_version(directory) is not None:
+                        absence_blocked.update(ready)
                     continue
                 began = time.monotonic()
+                if track_absence:
+                    for cid in ready:
+                        for name in sorted(index.configurations.get(cid, ())):
+                            absence_jobs[cid].append(directory/name)
+                            job_configurations[directory/name] = cid
                 matching = {name for cid in ready for name in index.configurations.get(cid, ())}
                 if held:
                     resolved_directory = directory.resolve()
@@ -1200,6 +1334,8 @@ class HistoryCache:
                     resolved_paths.clear()
                     batch = jobs[offset:offset+16]
                     signatures = observe_batch(batch) if inventory is not None else {}
+                    if track_absence:
+                        absence_observed.update(signatures)
                     headers = read_headers(batch) if inventory is not None else {}
                     payloads = read_payload_batch(batch, headers, signatures) if inventory is not None else {}
                     export_owners = None
@@ -1311,6 +1447,11 @@ class HistoryCache:
                         continue
                     save(key, signature, '', cached)
                 cid = request.get('configuration_id')
+                if track_absence and (request.get('origin') or {}).get('defer_until_selected') is True:
+                    ledger = self._absence_ledger(executor, [job])
+                    absence_deferred[job] = None if ledger is None else ledger[job.name]
+                    if ledger is None:
+                        absence_blocked.add(cid)
                 if request_signature:
                     request_configurations[request_path] = request_signature, cid
                 candidate = ready.get(cid)
@@ -1448,6 +1589,9 @@ class HistoryCache:
                 break
             for _, future in pending.values():
                 future.cancel()
+        if track_absence and not stats['interrupted']:
+            self._record_absences(executor, ready, known, refused, absence_jobs, job_configurations,
+                                  absence_observed, absence_deferred, absence_blocked, contexts, cache_context)
         flush()
         stats.update(known_records=len(known), refused_records=len(refused), wall_seconds=time.monotonic() - started)
         stats['lookup_timing'] = timings

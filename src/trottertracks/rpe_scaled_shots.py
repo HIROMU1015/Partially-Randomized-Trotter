@@ -558,7 +558,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
-        input_registration_scope=None,
+        input_registration_scope=None, history_catchup=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None,
         kappa_priorities=None):
@@ -1228,16 +1228,32 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         speculated.update(offered_lookaheads)
         submit_standby(choice, standby + extra)
 
-    def offer_waiting_standby(ready):
+    # While a resumed selector re-reads its saved history, every small batch
+    # wakes it again. Re-offering the whole waiting standby on each wakeup
+    # made the catch-up wait on the queue ledger (2026-12-09: about 100 min on
+    # one PBS node for about two minutes of history validation). During the
+    # catch-up, keep at most about half of the selector's time for re-offers;
+    # the queue keeps the previous offer meanwhile. Blocking waits always
+    # re-offer first.
+    waiting_offer_seconds = search.get('waiting_standby_offer_seconds', 1.)
+    next_waiting_offer = 0.
+
+    def offer_waiting_standby(ready, *, catching_up=False):
+        nonlocal next_waiting_offer
+        if catching_up and history_catchup is not None and monotonic() < next_waiting_offer:
+            return
+        began = monotonic()
         if not defer_standby_adoption:
             offer_standby(None, [])
-            return
-        # Offer only already verified heads of independent series. Their
-        # completion stays unadopted until the ordinary selector requests it.
-        eligible = (row for row in ready if not row.get('recovery_job_id') and row['status'] == 'PENDING')
-        pending = [dict(row, origin=dict(row['origin'], defer_until_selected=True))
-                   for row in sorted(eligible, key=dispatch_key)]
-        offer_standby(None, pending)
+        else:
+            # Offer only already verified heads of independent series. Their
+            # completion stays unadopted until the ordinary selector requests it.
+            eligible = (row for row in ready if not row.get('recovery_job_id') and row['status'] == 'PENDING')
+            pending = [dict(row, origin=dict(row['origin'], defer_until_selected=True))
+                       for row in sorted(eligible, key=dispatch_key)]
+            offer_standby(None, pending)
+        ended = monotonic()
+        next_waiting_offer = ended + max(waiting_offer_seconds, ended - began)
 
     # Only the fixed unlimited selector can interleave the allocation table
     # with dispatch. Its per-series decisions do not depend on later groups.
@@ -1419,7 +1435,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # Unprocessed configurations can still move the scientific frontier.
             # Dispatch only independent standby work until the batch is indexed.
             if heads and (flagged_stop is None or not flagged_stop()):
-                offer_waiting_standby(heads)
+                offer_waiting_standby(heads, catching_up=True)
             continue
         active_input_waits = ()
         if incremental_small:
@@ -1449,7 +1465,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             lower = min(p for p in (front, waiting_front, pending_initial[0][0]) if p is not None)
             small_point_admission(lower, wait=False)
             if registration_batch is not None and heads and (flagged_stop is None or not flagged_stop()):
-                offer_waiting_standby(heads)
+                offer_waiting_standby(heads, catching_up=True)
             if (handoff := register_next_point()) is not None:
                 return handoff
             continue
@@ -1488,7 +1504,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if small_point_admission is not None:
                 small_point_admission(waiting_front, wait=False)
             if submit_standby is not None:
-                offer_waiting_standby(heads)
+                # Skip a recent re-offer only when the selector will not block:
+                # more registration or a history batch is already pending.
+                offer_waiting_standby(heads, catching_up=bool(pending_initial) or (
+                    history_catchup is not None and history_catchup()))
             if pending_initial:
                 if (handoff := register_next_point()) is not None:
                     return handoff

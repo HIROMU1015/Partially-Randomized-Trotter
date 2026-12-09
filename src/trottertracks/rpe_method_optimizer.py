@@ -1141,6 +1141,16 @@ class Executor:
             import sqlite3
             try:
                 with HistoryCache(cache_dir / (self.method + '.sqlite3')) as history:
+                    # A configuration whose complete prior history held no
+                    # reusable record when last read, and whose job markers,
+                    # queue rows and validation context are all unchanged,
+                    # cannot gain a record now: skip re-reading it.
+                    began = time.monotonic()
+                    unchanged = history.unchanged_absences(self, candidates)
+                    if unchanged:
+                        self.log(event='PRIOR_READY_ABSENCE_REUSED', configurations=len(unchanged),
+                                 seconds=time.monotonic() - began)
+                        candidates = [c for c in candidates if c.get('configuration_id') not in unchanged]
                     known, refused, stats = history.prior_records(self, candidates, details=False)
                 self.log(event='PRIOR_HISTORY_CACHE', hits=stats['cache_hits'],
                          scanned=stats['scanned_jobs'], validated=stats['validated_jobs'],
@@ -2217,6 +2227,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             refresh_ready = None
             input_registrations_pending = None
             input_registration_scope = None
+            history_catchup = None
             history_pool = None
             ready_history = {}
             ready_history_configurations = {}
@@ -2237,6 +2248,13 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             recheck_initial_index = check_history_index and bool(initial_batches)
             recheck_late_index = False
             late_batch_limit = 16 if check_history_index else 1 if history_io is not None else 8
+            # A resumed controller publishes the whole READY backlog at once.
+            # Small cohorts keep a new arrival from waiting behind an old one,
+            # but a large backlog then needs hundreds of selector wakeups.
+            backlog_batch_limit = 128 if check_history_index else late_batch_limit
+
+            def arrival_batch_limit(count):
+                return backlog_batch_limit if count >= 512 else late_batch_limit
             # A second late cohort can pass while the first is still reading.
             # Broaden that window only for fixed unlimited searches with
             # indexed history. Initial and late reads keep the same pool size.
@@ -2357,6 +2375,11 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
 
                 ex.ready_pending = ready_pending
 
+                def history_catchup():
+                    # A history batch is in flight or ready to stage: the
+                    # selector's next wait returns as soon as it completes.
+                    return bool(ready_history) or ready_pending()
+
                 def refresh_ready():
                     nonlocal recheck_initial_index, recheck_late_index
                     if rollover_requested is not None and rollover_requested():
@@ -2408,8 +2431,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if no_prior_jobs:
                             direct = [c for c in unchecked if c['configuration_id'] in no_prior_jobs]
                             late_batches.clear()
+                            remaining = [c for c in unchecked if c['configuration_id'] not in no_prior_jobs]
                             late_batches.extend((batch, saved_snapshot) for batch in ready_batches(
-                                (c for c in unchecked if c['configuration_id'] not in no_prior_jobs), late_batch_limit))
+                                remaining, arrival_batch_limit(len(remaining))))
                             completed.append((direct, ready_knowledge(direct, saved_snapshot),
                                               {cid: ready_versions[cid] for cid in no_prior_jobs}))
                             ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs),
@@ -2438,7 +2462,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             # flight per lane. Older cohorts cannot occupy the late lane.
                             if finish_small:
                                 arrived.sort(key=history_order)
-                            for batch in ready_batches(arrived, late_batch_limit):
+                            for batch in ready_batches(arrived, arrival_batch_limit(len(arrived))):
                                 late_batches.append((batch, saved_snapshot))
                             recheck_late_index = check_history_index and len(late_batches) > 1
                     if history_pool is not None:
@@ -2641,6 +2665,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         if executor is not None and finish_small else None,
                                         input_registrations_pending=input_registrations_pending,
                                         input_registration_scope=input_registration_scope,
+                                        history_catchup=history_catchup,
                                         on_preparation_progress=on_preparation_progress,
                                         on_preparation_input_wait=on_preparation_input_wait,
                                         kappa_priorities=(lambda: getattr(getattr(ex, 'state', None),

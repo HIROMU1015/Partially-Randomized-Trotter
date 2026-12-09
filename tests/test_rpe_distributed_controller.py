@@ -1698,6 +1698,43 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(view.answer(proposal)['status'], O.PASS)
         self.assertIsNotNone(ex.store.row(task.job.name)['adopted_epoch'])
 
+    def test_standby_reoffer_skips_an_unadopted_verdict_without_ledger_reads(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], capacity=4)
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('unadopted-standby-verdict')
+        task = view._enqueue(proposal, demand=True)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        self.assertEqual(ex.store.row(task.job.name)['adopted_epoch'], None)
+        with ex.state.cv:
+            ex.state.tasks.pop(task.job, None)
+        self.assertNotIn(task.job, ex.state.settled_standby_jobs)
+        view.prefetch_standby(None, [proposal])
+        self.assertIn(task.job, ex.state.settled_standby_jobs)
+        # A resumed selector re-offers the same unadopted verdict on every
+        # wakeup. The terminal row is not read again.
+        with patch.object(ex.store, 'row', side_effect=AssertionError('reread a settled verdict')):
+            view.prefetch_standby(None, [proposal])
+            self.assertTrue(view._standby_has_task(proposal))
+        # Adoption still uses the ordinary answer path.
+        self.assertEqual(view.answer(proposal)['status'], O.PASS)
+        self.assertIsNotNone(ex.store.row(task.job.name)['adopted_epoch'])
+
+    def test_standby_does_not_settle_a_technical_outcome(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], capacity=4)
+        view = ex.for_method('PR_PAULI')
+        proposal = self.proposal('technical-standby-outcome')
+        task = view._enqueue(proposal, demand=True)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        with ex.store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET detail=json_set(detail,'$.outcome_status','UNKNOWN') WHERE job_id=?",
+                       (task.job.name,))
+        with ex.state.cv:
+            ex.state.tasks.pop(task.job, None)
+        view.prefetch_standby(None, [proposal])
+        self.assertNotIn(task.job, ex.state.settled_standby_jobs)
+
     def test_native_q3_technical_outcome_still_rechecks_the_owner_under_the_lock(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         view = ex.for_method('PR_PAULI')
