@@ -588,7 +588,9 @@ def rollout(args):
                     and current.get('source') == update['worker_source'] for row in reports.values()):
                 status = 'INDEPENDENT_ACTIVE'
             return dict(verify_starts(status,reports),sessions=reports,timings_seconds=timings,
-                        **({'warmup': warmed} if warmed else {}))
+                        **({'warmup': warmed} if warmed else {}),
+                        **({'worker_modules_pending': request['worker_modules_pending']}
+                           if request.get('worker_modules_pending') else {}))
         if inventory_path.is_file():
             # Resume a stopped local orchestration without discarding the
             # already verified final inventory. The original start/end

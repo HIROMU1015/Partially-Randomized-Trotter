@@ -2219,6 +2219,8 @@ def test_live_release_request_preserves_running_fleet_sessions(tmp_path, monkeyp
     monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
     checks = []
     monkeypatch.setattr(assignment, 'verify_assignment_runtime', lambda *a, **kw: checks.append(kw))
+    monkeypatch.setattr(assignment, 'release_launcher_staleness',
+                        lambda target, rolling: ['trottertracks/rpe_pbs_offline.py'] if rolling else [])
     for index, (_, _, _, spec, root) in enumerate(packets):
         host, token = spec['profile']['host_id'], spec['token']
         sessions[host] = token
@@ -2252,13 +2254,43 @@ def test_live_release_request_preserves_running_fleet_sessions(tmp_path, monkeyp
         assignment.drain_and_inventory(path,sessions,update,wait_seconds=0)
     for _ in range(2):
         assert assignment.request_release_drain(path,sessions,update) == dict(
-            status='CONTROLLER_RELEASE_REQUESTED',sessions=sessions)
+            status='CONTROLLER_RELEASE_REQUESTED',sessions=sessions,
+            worker_modules_pending={host: ['trottertracks/rpe_pbs_offline.py'] for host in sessions})
         for file in controls.values():
             assert assignment.read(file) == dict(controller_release_update=update)
             assert not (file.parent/'SESSION_END.json').exists()
     assert all(check == dict(controller_rollover=True) for check in checks)
     with pytest.raises(ValueError, match='changes only the controller'):
         assignment.validate_release_update(dict(update,q3_drain_grace_seconds=5))
+
+
+def test_release_requires_a_launcher_that_bundles_its_own_worker_modules(tmp_path):
+    # 2026-12-10: a launcher's bundled rpe_pbs_offline shadowed the release
+    # checkout, so the 7a98 package lanes and the 5798 report reader never ran.
+    import zipfile
+    import build_rpe_pbs_combined_worker as build
+    root = tmp_path/'release'
+    sources = build.bundled_sources(root)
+    for path in sources.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('current '+path.name)
+    launcher = tmp_path/'pilot-worker.pyz'
+    with zipfile.ZipFile(launcher, 'w') as bundle:
+        for member, path in sources.items():
+            bundle.writestr(member, path.read_text())
+        bundle.writestr('trottertracks/_collection_pbs_worker.py', 'pinned transport')
+    target = dict(python=str(launcher), transport_root=str(root))
+    assert build.stale_bundled_modules(launcher, root) == []
+    assert assignment.release_launcher_staleness(target, rolling=False) == []
+    (root/'src/trottertracks/rpe_pbs_offline.py').write_text('newer worker')
+    (root/'scripts/run_rpe_pbs_storage_worker.py').write_text('newer storage worker')
+    stale = ['__main__.py', 'trottertracks/rpe_pbs_offline.py']
+    assert build.stale_bundled_modules(launcher, root) == stale
+    with pytest.raises(ValueError, match='Rebuild the worker launcher.*rpe_pbs_offline'):
+        assignment.release_launcher_staleness(target, rolling=False)
+    # A live controller update keeps the worker; it reports what waits.
+    assert assignment.release_launcher_staleness(target, rolling=True) == stale
+    assert assignment.release_launcher_staleness(dict(target, python='/fixed/python3'), rolling=False) == []
 
 
 def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path, monkeypatch):

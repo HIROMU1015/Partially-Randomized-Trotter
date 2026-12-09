@@ -1521,6 +1521,24 @@ def interrupted_worker_spec(before):
     return result
 
 
+def release_launcher_staleness(target, rolling):
+    """Worker modules of this release that its launcher would not run.
+
+    A PBS launcher's bundled modules shadow the transport checkout, so a
+    release that changes them without rebuilding it silently keeps the old
+    ones (2026-12-10: the 7a98 package lanes and the 5798 report reader).
+    A release update must rebuild it. A live controller update never reloads
+    the worker; it reports the changes that wait for a release update.
+    """
+    if Path(target['python']).suffix != '.pyz':
+        return []
+    from build_rpe_pbs_combined_worker import stale_bundled_modules
+    stale = stale_bundled_modules(target['python'], target['transport_root'])
+    if stale and not rolling:
+        raise ValueError('Rebuild the worker launcher for this release; it bundles older '+', '.join(stale))
+    return stale
+
+
 def request_release_drain(plan_path, sessions, update):
     """Drain only this fleet on its retained named reservations, on a compute node.
 
@@ -1564,6 +1582,7 @@ def request_release_drain(plan_path, sessions, update):
         raise ValueError('Release drain reservations overlap')
     checked = set()
     verified_controllers = {}
+    worker_pending = {}
     if rolling:
         from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
     for host,(directory,spec,physical,pool) in rows.items():
@@ -1575,6 +1594,8 @@ def request_release_drain(plan_path, sessions, update):
             else:
                 verify_assignment_runtime(target,plan,update.get('launcher'))
             checked.add(key)
+        if stale := release_launcher_staleness(target, rolling):
+            worker_pending[host] = stale
         if rolling:
             capability = pilot.read(directory/'CONTROLLER_ROLLOVER.json', {})
             if (capability.get('protocol') != CONTROLLER_ROLLOVER_PROTOCOL
@@ -1635,7 +1656,8 @@ def request_release_drain(plan_path, sessions, update):
                                dict(control,stop=True,release_when_idle=True,transport_release_update=update)))
         for control, value in writes:
             pilot.atomic(control,value)
-    return dict(status='CONTROLLER_RELEASE_REQUESTED' if rolling else 'RELEASE_DRAIN_REQUESTED', sessions=sessions)
+    return dict(status='CONTROLLER_RELEASE_REQUESTED' if rolling else 'RELEASE_DRAIN_REQUESTED', sessions=sessions,
+                **({'worker_modules_pending': worker_pending} if worker_pending else {}))
 
 
 def retire_session(root, host, directory, update):

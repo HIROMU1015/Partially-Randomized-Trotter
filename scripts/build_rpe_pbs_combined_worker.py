@@ -23,6 +23,28 @@ COMMON_MODULES = {
 }
 
 
+def bundled_sources(root=ROOT):
+    """Launcher members that a build takes from the release checkout, by their source file."""
+    root = Path(root)
+    return {**{member: root/'src/trottertracks'/name for member, name in COMMON_MODULES.items()},
+            '__main__.py': root/'scripts/run_rpe_pbs_storage_worker.py',
+            PREPARATION: root/'src/trottertracks/rpe_pbs_preparation_batch.py'}
+
+
+def stale_bundled_modules(launcher, root):
+    """Members of an existing launcher that differ from the release checkout at ``root``.
+
+    The launcher's own copies take precedence over the transport checkout,
+    so a release that changes them without rebuilding it does not run them
+    (2026-12-10: the 7a98 package lanes and the 5798 report reader).
+    """
+    from zipfile import ZipFile
+    with ZipFile(launcher) as bundle:
+        names = set(bundle.namelist())
+        return sorted(member for member, source in bundled_sources(root).items()
+                      if member in names and bundle.read(member) != Path(source).read_bytes())
+
+
 def build(base, base_sha256, output_directory, python):
     if not Path(python).is_absolute() or any(c.isspace() for c in str(python)):
         raise ValueError('Use an absolute PBS Python path without whitespace')
