@@ -561,7 +561,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         input_registration_scope=None, history_catchup=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None,
-        kappa_priorities=None, enable_arrival_adoption=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1210,9 +1210,25 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     # 2026-12-09: production searches use exploratory cost and no Q3 budget.
     arrival_adoption = (defer_standby_adoption and incremental_small and read_completed is not None
                         and enable_arrival_adoption is not None)
-    if enable_arrival_adoption is not None:
-        # The executor view outlives one selector invocation: set it either way.
-        enable_arrival_adoption(arrival_adoption)
+    # While another selector still indexes its inputs, this one keeps the
+    # shared small-point gate and leaves deferred results unadopted. Otherwise
+    # it walks its series through earlier unadopted verdicts and launches
+    # later points during that registration, and the shared controller has
+    # less time for it: on 2026-12-09 (H6) FULL_PF launched about 900 Q3 and
+    # read about 3600 results while PR_DF registration took 1611-2613 s
+    # instead of 180-270 s.
+    arrival_open = None
+
+    def refresh_arrival():
+        nonlocal arrival_open
+        active = arrival_adoption and (arrival_blocked is None or not arrival_blocked())
+        if active != arrival_open and enable_arrival_adoption is not None:
+            # The executor view outlives one selector invocation: set it either way.
+            enable_arrival_adoption(active)
+        arrival_open = active
+        return active
+
+    refresh_arrival()
 
     def offer_standby(choice, standby):
         """Keep selection order while offering independent ready work to the queue."""
@@ -1326,6 +1342,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             requested_stop = ('STEP_LIMIT' if step_limit is not None and steps >= step_limit
                               else 'USER_REQUESTED_STOP')
             break
+        refresh_arrival()
         if refresh_ready is not None:
             if not pending_ready_registrations:
                 added, values = refresh_ready()
@@ -1589,7 +1606,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not can_continue:
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
-        if (finish_small and small_point_admission is not None and not arrival_adoption
+        if (finish_small and small_point_admission is not None and not refresh_arrival()
                 and (flagged_stop is None or not flagged_stop())
                 and not small_point_admission(front, wait=True)):
             if prefetch_readiness is not None and science_approved and budget is None and step_limit is None:

@@ -11132,6 +11132,23 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                         'finish_small_scaled_points') is True)
     initial_point = (float('-inf'), min(grid['M'])) if finish_small else None
     active_points = dict.fromkeys(methods, initial_point)
+    # Selectors that have not yet indexed their inputs. Meanwhile no other
+    # selector adopts its deferred standby results on arrival
+    # (rpe_scaled_shots.run arrival_blocked). Like active_points, a method
+    # counts from the start, before its selector is submitted.
+    registering = set(methods) if finish_small else set()
+
+    def mark_registration(selector, pending):
+        with executor.state.cv:
+            if pending:
+                registering.add(selector)
+            elif selector in registering:
+                registering.discard(selector)
+                executor.state.cv.notify_all()
+
+    def registering_elsewhere(selector):
+        with executor.state.cv:
+            return any(other is not selector for other in registering)
 
     def admit_point(selector, point, *, wait):
         with executor.state.cv:
@@ -11175,6 +11192,7 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                     view.detach_standby_view()
                     with executor.state.cv:
                         active_points.pop(selector, None)
+                        registering.discard(selector)
                         executor.state.cv.notify_all()
 
             def submit(method):
@@ -11187,9 +11205,13 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                         # future's done callback. Give it its own entry.
                         active_points.pop(method, None)
                         active_points[selector] = initial_point
+                        registering.discard(method)
+                        registering.add(selector)
                     def admission(point, *, wait):
                         return admit_point(selector, point, wait=wait)
-                    options = dict(options, small_point_admission=admission)
+                    options = dict(options, small_point_admission=admission,
+                                   selector_registration=lambda pending: mark_registration(selector, pending),
+                                   inputs_registering_elsewhere=lambda: registering_elsewhere(selector))
                 future = pool.submit(O.optimize, root, problem, executor=view,
                                      methods=[method], scaled_finalizers=finalizers, **options)
                 future.add_done_callback(lambda done: finished(method, view, selector, done))

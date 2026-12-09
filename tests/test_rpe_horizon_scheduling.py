@@ -178,6 +178,39 @@ def test_independent_methods_share_the_small_point_admission_order(tmp_path, mon
     assert started == [(0, 12), (8, 8)]
 
 
+def test_arrival_adoption_waits_for_every_other_selector_input_registration(tmp_path, monkeypatch):
+    checked, registered = Event(), Event()
+    seen = {}
+    options = dict(rule=shots.RULE, scaled_shots=dict(M=[8, 12]))
+
+    def select(root, problem, *, methods, selector_registration, inputs_registering_elsewhere, **kwargs):
+        method, = methods
+        if method == 'PR_DF':
+            # A submitted selector counts as registering before it starts.
+            assert checked.wait(2)
+            selector_registration(True)
+            # Its own registration never blocks itself.
+            seen['own'] = inputs_registering_elsewhere()
+            selector_registration(False)
+            registered.set()
+        else:
+            selector_registration(False)
+            seen['before'] = inputs_registering_elsewhere()
+            checked.set()
+            assert registered.wait(2)
+            seen['after'] = inputs_registering_elsewhere()
+        return {method: dict(new_calls=0, budget={})}
+
+    monkeypatch.setattr(optimizer, 'optimize', select)
+    executor = SimpleNamespace(local_pbs_horizon=True, distributed={'finish_small_scaled_points': True},
+                               state=SimpleNamespace(cv=Condition()), finish=lambda: None,
+                               for_method=lambda _: SimpleNamespace(detach_standby_view=lambda: None),
+                               metrics=lambda: {'by_method': {}})
+    optimize_concurrent(tmp_path, dict(search=options), executor=executor,
+                        methods=['FULL_PF', 'PR_DF'], context={})
+    assert seen == {'own': False, 'before': True, 'after': False}
+
+
 def test_independent_methods_allow_only_next_same_horizon_point(tmp_path, monkeypatch):
     higher_reported, lower_active, checked = Event(), Event(), Event()
     options = dict(rule=shots.RULE, scaled_shots=dict(M=[12, 13]))
