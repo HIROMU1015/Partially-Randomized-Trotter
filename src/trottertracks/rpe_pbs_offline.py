@@ -159,8 +159,13 @@ def _read_export_manifest(manifest):
     return records
 
 
-def independent_q3_export_records(jobs):
-    """Read owner records for an explicit set of jobs in one snapshot per export."""
+def independent_q3_export_records(jobs, *, snapshots=None):
+    """Read owner records for an explicit set of jobs in one snapshot per export.
+
+    `snapshots` lets one history lookup reuse the full-manifest snapshot it
+    already read for its earlier batches. A job absent from that snapshot is
+    left to the caller's fresh individual read.
+    """
     grouped = defaultdict(dict)
     for path in jobs:
         job = Path(path)
@@ -171,7 +176,12 @@ def independent_q3_export_records(jobs):
     # reads its own snapshot, even when the stat fields match.
     for root, requested in grouped.items():
         try:
-            records = _read_export_manifest(root/'RESULTS.json')
+            if snapshots is not None and root in snapshots:
+                records = snapshots[root]
+            else:
+                records = _read_export_manifest(root/'RESULTS.json')
+                if snapshots is not None and isinstance(records, dict):
+                    snapshots[root] = records
             if records is _MISSING_EXPORT_MANIFEST:
                 index = root/'RESULTS.sqlite3'
                 if not index.is_file():

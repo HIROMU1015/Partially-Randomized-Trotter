@@ -1213,6 +1213,9 @@ class HistoryCache:
 
         export_jobs = ()
         export_owners = None
+        # One full-manifest snapshot per lookup. A job missing from it gets
+        # the fresh individual read below.
+        export_snapshots = {}
 
         def read_export_owner(job):
             nonlocal export_owners
@@ -1220,7 +1223,7 @@ class HistoryCache:
                 export_owners = {}
                 if len(export_jobs) > 1:
                     began = time.monotonic()
-                    evidence = batch_exports(export_jobs)
+                    evidence = batch_exports(export_jobs, snapshots=export_snapshots)
                     timings['export_owner_seconds'] += time.monotonic() - began
                     if evidence is not None:
                         timings['export_owner_batches'] += 1
