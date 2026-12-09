@@ -7892,12 +7892,25 @@ class DistributedExecutor(ConcurrentExecutor):
         jobs = {vector: self._allocation_job_dir(cid, vector, route) for vector in vectors}
         owners = self.store.attempt_owners(job.name for job in jobs.values())
         advisory = bool((self.distributed or {}).get('local_result_manifest'))
+        # Earlier RUN directories have ended. Their advisory answer is read
+        # once per process. Current owners are checked above, every time;
+        # they cover a current RUN directory that is also listed as prior.
+        memo = getattr(self.state, 'selection_prior_owners', None)
+        if memo is None:
+            memo = self.state.selection_prior_owners = {}
+
+        def prior_owner(vector, job):
+            key = self.method, job.name, advisory
+            if key not in memo:
+                memo[key] = self.prior_job(dict(configuration_id=cid, vector=vector),
+                                           advisory=advisory, job_name=job.name) is not None
+            return memo[key]
+
         return {
             vector for vector, job in jobs.items()
             if (job.name in owners and owners[job.name]['state'] != 'CANCELLED')
             or self._has_current_job_path(job)
-            or (self.prior_run_dirs and self.prior_job(dict(configuration_id=cid, vector=vector),
-                                                      advisory=advisory, job_name=job.name) is not None)
+            or (self.prior_run_dirs and prior_owner(vector, job))
         }
 
     def empty_current_selection_history(self):
