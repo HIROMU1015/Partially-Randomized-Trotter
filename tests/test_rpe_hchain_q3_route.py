@@ -1472,6 +1472,13 @@ def test_chained_h2_plan_reads_each_generation_by_its_package_plan(tmp_path, mon
     assert migrated_ref['q3_owner'] == 'migrated'
     assert migrated_ref['q3_route_owners'] == ['migrated', 'old-grid']
     assert migrated_ref['matching_q3_cases'] == {'kept': ['kept']}
+    assert migrated_ref['q3_route_contracts'] == {'old-grid': None}
+    # Listed first, the migrated package reads the old grid's contract from its package.
+    checked.clear()
+    settings['pbs_q3_predecessors'] = [dict(package='migrated'), dict(package='grid')]
+    (migrated_ref, *_), (grid_ref, *_) = history.predecessors(settings, plan, None)
+    assert checked == [('scoped', 'm'*64, 'm'*64), ('grid', 'g'*64), ('grid', 'g'*64)]
+    assert migrated_ref['q3_route_contracts'] == {'old-grid': None} and grid_ref['h2_q3_owner'] == 'old-grid'
     settings['pbs_q3_predecessors'] = [dict(package='other')]
     with pytest.raises(ValueError, match='neither declared H2 PLAN'):
         list(history.predecessors(settings, plan, None))
@@ -1519,6 +1526,40 @@ def test_chained_h2_successor_recovers_retained_grid_routes_of_the_migrated_run(
     assert charged == {'PR_DF': 3}
     assert [route['scope_owner'] for route in installed['PR_DF']] == ['migrated', 'old-grid']
     assert all(route['price_independent'] is True for route in installed['PR_DF'])
+
+
+@pytest.mark.parametrize('declared', [True, False])
+def test_chained_h2_grid_routes_keep_the_old_grid_contract(tmp_path, monkeypatch, declared):
+    import rpe_hchain_pbs_history as history
+
+    current = dict(system='H8', rank=28, packages={'numpy': '1', 'qiskit': '1'}, startup_source_files=['new.py'])
+    old = dict(current, startup_source_files=['old.py'])
+    routes = {'own': prepared(tmp_path, 'own', owner='migrated', provider_contract=current),
+              'grid': prepared(tmp_path, 'grid', owner='old-grid', provider_contract=old)}
+    items, accepted = [], {}
+    for cid, route in routes.items():
+        request = dict(configuration_id=cid, method='PR_DF', route=route, N_X=[3], N_Y=[3],
+                       expected=dict(configuration_id=cid),
+                       execution_profile=dict(q3_evaluation_policy=hchain.EVALUATION.BOUNDED))
+        accepted[cid] = dict(configuration_id=cid, N_X=[3], N_Y=[3], job=str(tmp_path/cid/'old-job'))
+        items.append((cid, request, accepted[cid], None, 1))
+    monkeypatch.setattr(history, 'raw_history', lambda *args, **kw: iter(items))
+    plan = dict(binding=routes['own']['binding'], target=-1, compiler='test', owner='fixed',
+                provider_contract=current)
+    cells = {cid: [json.loads(route['configurations'][cid]['signal_packet']['json'])['methods']['PR-DF'][0]['candidate']]
+             for cid, route in routes.items()}
+    ref = dict(q3_owner='migrated', q3_route_owners=['migrated', 'old-grid'], matching_q3_cases=cells,
+               q3_charge_seed_ids=set(cells), q3_evaluation_policy=hchain.EVALUATION.BOUNDED)
+    if declared:
+        ref['q3_route_contracts'] = {'old-grid': old}
+    installed = {'PR_DF': []}
+    args = (plan, [(ref, tmp_path, (), None)], {cid: {'M': 0} for cid in routes}, installed, {}, [])
+    if not declared:
+        with pytest.raises(ValueError, match='differs from fixed scope'):
+            history.recover(*args)
+        return
+    recovered, holds, _ = history.recover(*args)
+    assert recovered == [accepted['own'], accepted['grid']] and holds == []
 
 
 @pytest.mark.parametrize('journal', ['checkpointed', 'wal', 'changed-wal'])
