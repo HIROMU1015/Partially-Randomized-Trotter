@@ -817,3 +817,38 @@ def test_sealed_runs_are_verified_while_another_run_waits_for_its_reader(ended_m
     result = M.lifecycle_pass(case.molecule, case.lock, now=later)
     assert result['deferred'] == {OTHER: 'LIVE_READER'}
     assert result['verification'] == dict(status='VERIFIED', run=NAME)
+
+
+def test_worker_ended_cleanup_does_not_revisit_a_run_sealed_after_an_idle_visit(ended_molecule):
+    case = ended_molecule
+    active = case.molecule/OTHER
+    (active/'independent-search/parts').mkdir(parents=True)
+    policy = dict(limit_bytes=100*GIB, roots=[str(case.molecule)], sample_path=str(case.lock.with_name('usage.json')),
+                  cleanup_on_completion=True)
+    history_path = case.lock.with_name('STORAGE_ENDED_CLEANUP.json')
+
+    def cleanup():
+        return S.reclaim_from_measurement(policy, {}, periodic=True, pbs_runs=case.molecule, active_namespace=active)
+
+    def make_due(**fields):
+        history = json.loads(history_path.read_bytes())
+        history[str(case.run)].update(maintenance_clock={}, **fields)
+        history_path.write_text(json.dumps(history))
+
+    # The worker's first visit finds nothing; the lifecycle pass then seals the RUN.
+    assert cleanup()['ended_namespace_checked'] == str(case.run)
+    assert json.loads(history_path.read_bytes())[str(case.run)]['made_progress'] is False
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+    # A due revisit is skipped: no mutation marker write, so the seal stays current.
+    make_due()
+    result = cleanup()
+    assert 'ended_namespace_checked' not in result and result['ended_namespaces_sealed_idle'] == 1
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+    # A RUN whose last visit made progress is visited again (and is sealed again afterwards).
+    make_due(made_progress=True)
+    result = cleanup()
+    assert result['ended_namespace_checked'] == str(case.run) and 'ended_namespaces_sealed_idle' not in result
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is None
