@@ -184,9 +184,9 @@
   - H8 590bでは、新しい最終版（通常のJSONで226 MB・625 MB）が古い最終版の中身（圧縮で681 MB・541 MB、展開すると数GB）より小さく、新しい版が古い版の内容を含むとは限らない。
   - ユーザーの判断（12/9）により、古い圧縮は消さずに別名で残す（上の「古い圧縮ROUND_RESULTを別名で残す」）。中身を比べて古い圧縮を消すかは、必要になったときに判断する。
 
-### 残りの設計案（2026-12-09、未承認）
+### 残りの設計案（2026-12-09）
 
-承認された方針のうち、次の3つの設計案である。どれも、実装する前に承認を得る。
+承認された方針のうち、次の3つの設計案である。案A1と案Cは12/9に承認され、実装した（下の「案A1・案Cの実装」）。案A2と案Bは未承認で、案A1・案Cの結果を見て判断する。
 
 - 1試行のファイルを3つ程度にまとめる（試行確定時に記録をまとめる）
 - 置き場所を1か所にする
@@ -311,6 +311,59 @@
 3. 案A2と案B：workerや受付の版を変える必要がある。案Bは新しいRUNだけに効き、変更が大きい。案A1・案Cの結果を見てから判断する。
 
 「置き場所を1か所にする」は、案Bで受付後に実現する。転送中の受け渡しの名前は、受付の照合に使うので残す。
+
+### 案A1・案Cの実装（2026-12-09、共通版）
+
+ユーザーの承認（12/9「A1とCで進めて」）による。どちらも共通版に入れただけで、稼働中のセッションの版は切り替えていない。
+
+#### 案A1：稼働中のpartの起動記録のパック
+
+- 対象（`rpe_pbs_file_pack.live_record_attempts`）：稼働中のRUNのpartで、次をすべて満たす試行。
+  - partのキュー（`distributed/QUEUE.sqlite3`、読み取り専用で開く）で、jobが ACCEPTED で、その採用された試行そのもの
+  - workerの状態が TRANSFERRED で、`WORKER_STATE.json` の更新から30分以上たっている
+  - 作業領域（`workspace`）が無く、`ASSIGNMENT.json` のjob・試行が一致する
+- まとめるファイル（`LIVE_RECORD_NAMES`）：`ORIGINAL_REQUEST.json`、`SUPERVISOR_LAUNCH.json`、`SUPERVISOR_STARTED.json`、`SCIENTIFIC_STARTING.json`、`WORKER_LAUNCH.json`、`PBS_ATTEMPT_OWNER.json` のうち、リンクが1つだけの通常のファイル。
+  - `ORIGINAL_REQUEST.json` は、依頼が `REFERENCE_ORIGINAL_REQUEST_V1` の形式で中身が依頼と一致するときだけまとめる（結果の束が省いたもので、完了digestに入っていない）。それ以外は残す。
+  - ほかの5つは、結果の束から除く名前（`_TRANSFER_OMIT`）なので、完了digestに入らない。
+- 読み手の確認（共通版のコード全体と、稼働中の版 `4339868f4d`・`5569ac1a08`・`7813bef5ba`）：これらの名前を開くのは、起動中・中断・UNKNOWNの試行を扱う箇所（回収、再試行の判定、中断の証明、起動前の拒否の証明、停止したRUNの回収）と、起動時の処理だけである。採用済みで転送済みの試行では開かない。ゲートウェイの回収（harvest）が読む作業場所は各RUNの `workers/pbs-*` で、partの `worker/` ではない（12/9に計算ノードで確認）。workerの再起動が読む `ASSIGNMENT.json`・`WORKER_STATE.json`・`WORKER_PROFILE.json` などは残す。
+- パック（`pack_live_attempt_records`）：既存のファイルパックの形式（zstd tar＋各ファイルのSHA-256のマニフェスト、`<part>/storage-packs/`）で、256試行ずつまとめる。ラベルは `worker-attempts-live:<最初のjob>/<試行>`。
+  - 計算ノードの `/tmp` で書いて検査し、公開の直前に各ファイルが変わっていないことを確かめてから元を消す。変わっていれば何も消さない。
+  - 256試行に満たない残りは待つ。RUN終了時の `attempt-records-pack` が、残りの記録（`ASSIGNMENT.json` など）と一緒にまとめる。
+  - プロセスの最初の回に、途中で止まった公開を完了させる。RUN終了時の `attempt-records-pack` も、途中で止まった稼働中のパックを完了させる。
+- 行う場所：保存側の保守スレッド（`run_rpe_pbs_storage_worker.py` の `run_live_record_maintenance`）。RUN終了時の整理の後に、自分のRUNのpartに対して行う。
+  - 分子の保守ロック（`STORAGE_COPY_RECLAIM.lock`）を待たずに取る。使用中なら次の保守の回に行う。
+  - 1回の持ち時間は通常の保守と同じ600秒。使い切れば次の保守の回に続け、終われば30分あける（`LIVE_RECORDS_IDLE_SECONDS`）。
+  - 結果は保守の記録と同じ場所の `STORAGE_LIVE_RECORDS.json`。
+  - 止めるには、容量の設定（`storage_limit`）に `live_attempt_records: false` を入れる。
+- 確認と復元：
+  - 1試行の記録を見る：`sweep_rpe_pbs_ended_storage.py --operation attempt-records-show --attempt <試行> --to <空のディレクトリ>`（稼働中のパックとRUN終了時のパックの両方から取り出す）
+  - 戻す：`--operation file-pack-restore [--attempt <試行>]`（試行を指定すると、その試行を含むパックをすべて戻す）
+
+#### 案C：`reports/<part>/` の縮小版をzstdで書く
+
+- PBS側（`OfflineSearch._block_reports`）：割当の設定に `pbs.compressed_block_reports: true` があり、zstdがあるとき、縮小版を `ROUND_RESULT.json.zst`（レベル3、検査付き）で書き、通常の `ROUND_RESULT.json` の複製を消す。`block_report_format` は3（中身は形式2と同じ縮小版）。
+  - 展開すると、形式2の `ROUND_RESULT.json` と同じバイト列になる。書いた後に `zstd -t` で確かめてから置き換える。
+  - 設定が無い割当は、従来どおり通常のJSONで書き、`.zst` を消す。再起動時（`refresh_saved_block_reports`）は、既にあるpartの縮小版も、その割当で書く形に揃える。
+- ゲートウェイ：`offline_report` で `ROUND_RESULT.json.zst` を、展開せずにそのまま渡す。`managed_capabilities` に `compressed_block_reports: true` を加えた。
+- 制御側：
+  - 受け取った `.zst` を `offline-history/reports/<part>/ROUND_RESULT.json` に展開し、`.zst` は消す。中央の読み手（`publish_partition_view` など）は変えていない。
+  - 新しい割当の設定に `compressed_block_reports` を付けるのは、独立探索の計画があり、ゲートウェイが対応を示し、制御側の手元にzstdがあるときだけ（`_compressed_block_report_option`）。制御側の設定 `compressed_block_reports: false` で止められる。
+  - ファイル割当の回収（`rpe_pbs_file_assignment.py collect_reports`、scp）も、`.zst` を受け取ったら展開する。
+- 版の組合せ：
+  - 新しい制御側と新しいゲートウェイの組合せでだけ、割当に設定が付く。古い制御側やゲートウェイの組合せでは、PBS側は従来どおり通常のJSONで書く。
+  - 古いPBS側は設定を知らないので、従来どおり通常のJSONで書く。
+  - 同じRUNで古い版と新しい版の割当が混ざると、再起動のたびに形式が切り替わることがある。そのたびに改訂番号が上がり、制御側が取り直す。どちらの形でも、制御側に届く中身は同じである。
+
+#### 検証（合成データ）
+
+- 案A1：採用済み・転送済みの試行の6つだけがまとまり、まだ転送していない試行、採用されていない試行、別の試行が採用された試行、転送直後の試行、作業領域のある試行、ほかの名前とリンクしているファイル、結果の束が含みうる依頼は残ること。256試行に満たない分は待つこと。RUN終了時のパックが残りの記録をまとめ、取り出しと戻しで全ファイルのバイト列・権限・更新時刻が元に戻ること。途中で止まった公開を次のプロセスが完了させること。パックの途中でファイルが変わったら何も消さないこと。保守スレッドの予定・ロック使用中・持ち時間切れ・エラー・停止の設定。
+- 案C：圧縮した縮小版が、展開すると形式2と同じバイト列になること。通常の形との切替で、片方だけが残り、改訂番号が上がること。再起動時に揃えること。ゲートウェイが `.zst` を渡し、知らない名前を拒むこと。制御側が展開して `ROUND_RESULT.json` だけを残すこと。割当に設定が付く条件。ファイル割当の回収での展開。
+
+#### 稼働版への反映（未実施）
+
+- 案A1を稼働中のRUNに効かせるには、保存側の保守（起動用のlauncherと、転送用のコード）の版を切り替える必要がある。
+- 案Cには、PBS側・ゲートウェイ・制御側の3つとも新しい版が要る。
+- 切替はユーザー／Codexの判断による。切り替えた後、`STORAGE_LIVE_RECORDS.json` と、`reports/<part>/` の大きさで効果を確かめる。
 
 ## 3段目：封印と計測（予定）
 

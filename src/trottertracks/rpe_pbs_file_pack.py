@@ -13,7 +13,9 @@ attempt records use one labelled pack per group of settled attempts so that
 the records of one attempt ID can be found, extracted or restored.
 
 Older readers do not know packs: use them only for parts no live session
-reads, and restore before such a part is read again.
+reads, and restore before such a part is read again. The one exception is a
+running part's launch receipts of settled attempts (`pack_live_attempt_records`),
+which no reader opens once the attempt is accepted and transferred.
 """
 
 from dataclasses import dataclass
@@ -27,6 +29,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 
 SCHEMA = 'RPE_PBS_FILE_PACK_V1'
 STORE = 'storage-packs'
@@ -45,6 +48,16 @@ PF_AREAS = ('pf_auto/candidates/*', 'pf_auto/price-recovery/candidates/*',
 RECORDS = 'worker-attempts:'
 RECORD_STATES = frozenset(('TRANSFERRED', 'SUPERSEDED'))
 RECORD_REQUIRED = ('ASSIGNMENT.json', 'WORKER_STATE.json')
+# Launch receipts of a running part's settled attempts (plan A1). Once the
+# queue ACCEPTED the job from this attempt and the worker reported it
+# TRANSFERRED, only readers of unfinished, interrupted or UNKNOWN attempts
+# open these names. They are never part of a result bundle (the original
+# request only when the bundle omitted it), so completion digests do not
+# change. Everything else, including what a worker restart reads, stays.
+LIVE_RECORDS = 'worker-attempts-live:'
+LIVE_RECORD_NAMES = ('ORIGINAL_REQUEST.json', 'SUPERVISOR_LAUNCH.json', 'SUPERVISOR_STARTED.json',
+                     'SCIENTIFIC_STARTING.json', 'WORKER_LAUNCH.json', 'PBS_ATTEMPT_OWNER.json')
+LIVE_RECORD_AGE_SECONDS = 1800
 
 
 def _identity(info):
@@ -160,10 +173,156 @@ def worker_record_batches(part, *, attempts=256, exclude=()):
 
 
 def packed_attempts(data):
-    """(job_id, attempt_id) pairs held by a worker-record manifest."""
+    """(job_id, attempt_id) pairs whose records an ended-part pack holds; never selected again."""
     if not str(data.get('label', '')).startswith(RECORDS):
         return set()
     return {tuple(member['path'].split('/')[:2]) for member in data['members']}
+
+
+def held_attempts(data):
+    """(job_id, attempt_id) pairs with records in an ended-part or a running-part pack.
+
+    A running-part pack holds only launch receipts, so the ended-part pack
+    still takes the remaining records of the same attempts.
+    """
+    if not str(data.get('label', '')).startswith((RECORDS, LIVE_RECORDS)):
+        return set()
+    return {tuple(member['path'].split('/')[:2]) for member in data['members']}
+
+
+def _live_queue(part):
+    """{job_id: attempt_id} of ACCEPTED jobs, read from the running part's queue without blocking it."""
+    import sqlite3
+    from contextlib import closing
+
+    queue = part/'distributed/QUEUE.sqlite3'
+    if not queue.is_file() or queue.is_symlink():
+        return {}
+    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
+        return dict(db.execute("SELECT job_id, attempt_id FROM jobs WHERE state='ACCEPTED'").fetchall())
+
+
+def _live_record_files(attempt):
+    """Present, singly linked launch receipts of one attempt directory."""
+    files = []
+    for name in LIVE_RECORD_NAMES:
+        path = attempt/name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            files.append(path)
+    return files
+
+
+def live_record_attempts(part, *, done=None, now=None, min_age=LIVE_RECORD_AGE_SECONDS, limit=None):
+    """[(job_id, attempt_id, files)] of a running part's settled attempts with launch receipts to pack.
+
+    Selected: the queue ACCEPTED the job from exactly this attempt, the worker
+    state is TRANSFERRED and older than `min_age`, and no workspace remains.
+    `done` (a set kept by the caller) skips attempts already seen without
+    receipts; attempts found so are added to it. At most `limit` attempts.
+    """
+    from .rpe_q3_coordinator import duplicate_original_request
+
+    worker = part/'worker'
+    if not worker.is_dir() or worker.is_symlink():
+        return []
+    done = set() if done is None else done
+    now = time.time() if now is None else now
+    selected = []
+    for job, attempt_id in sorted(_live_queue(part).items()):
+        if limit is not None and len(selected) >= limit:
+            break
+        if (job, attempt_id) in done:
+            continue
+        if (not isinstance(attempt_id, str) or not re.fullmatch(r'[a-f0-9]{20}', job)
+                or not re.fullmatch(r'[a-f0-9]{32}', attempt_id)):
+            continue
+        attempt = worker/job/attempt_id
+        if attempt.is_symlink() or not attempt.is_dir() or (worker/job).is_symlink():
+            continue
+        workspace = attempt/'workspace'
+        if workspace.exists() or workspace.is_symlink():
+            continue  # Source sharing still reads this attempt.
+        files = _live_record_files(attempt)
+        if not files:
+            done.add((job, attempt_id))
+            continue
+        try:
+            marker = attempt/'WORKER_STATE.json'
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode) or now-info.st_mtime < min_age:
+                continue
+            if json.loads(marker.read_bytes()).get('state') != 'TRANSFERRED':
+                continue
+            assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not isinstance(assignment, dict) or (assignment.get('job_id'), assignment.get('attempt_id')) != (
+                job, attempt_id):
+            done.add((job, attempt_id))
+            continue
+        original = attempt/'ORIGINAL_REQUEST.json'
+        if original in files and not duplicate_original_request(attempt, assignment.get('request') or {}):
+            files.remove(original)  # The completion bundle may hold this request.
+        if files:
+            selected.append((job, attempt_id, files))
+        else:
+            done.add((job, attempt_id))
+    return selected
+
+
+def pack_live_attempt_records(part, scratch, *, state, stop=lambda: False, attempts=256, now=None):
+    """Pack launch receipts of a running part's settled attempts in whole groups; returns counts.
+
+    Use under the molecule's STORAGE_COPY_RECLAIM.lock, from the storage
+    maintenance thread. The part's owner keeps running: every group is
+    verified in `scratch` and the originals are removed only while they keep
+    their packed identity. `state` is kept by the caller across passes. A
+    group smaller than `attempts` waits; the ended-part pack takes the rest.
+    """
+    counts = dict(packed=0, attempts=0, files=0, finished=0, failures=0, reclaimed_bytes=0, retained_bytes=0)
+    if not state.get('finished'):
+        # Complete a publication that an earlier process left half done.
+        for manifest in manifests(part):
+            if stop():
+                return counts
+            data, _, _ = read_manifest(part, manifest)
+            if str(data.get('label', '')).startswith(LIVE_RECORDS):
+                reclaimed = finish_pack(part, manifest)
+                counts['finished'] += 1 if reclaimed else 0
+                counts['reclaimed_bytes'] += reclaimed
+        state['finished'] = True
+    done = state.setdefault('done', set())
+    while not stop():
+        # Attempts of a group that failed are retried by the next process.
+        group = live_record_attempts(part, done=done, now=now, limit=attempts)
+        if len(group) < attempts:
+            break
+        job, attempt_id, _ = group[0]
+        directory = Path(scratch)/f'{job}-{attempt_id}'
+        directory.mkdir()
+        try:
+            prepared = prepare_pack(part, part/'worker', [path for *_, files in group for path in files],
+                                    directory, label=LIVE_RECORDS+job+'/'+attempt_id)
+            if prepared is None:
+                break  # Not worth a pack.
+            reclaimed, retained = publish_pack(part, prepared)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            counts['failures'] += 1
+            counts['error'] = f'{type(error).__name__}: {str(error)[:200]}'
+            done.update((job, attempt_id) for job, attempt_id, _ in group)
+            continue
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        counts['packed'] += 1
+        counts['attempts'] += len(group)
+        counts['files'] += len(prepared['members'])
+        counts['reclaimed_bytes'] += reclaimed
+        counts['retained_bytes'] += retained
+    return counts
 
 
 class _Hashing:
@@ -396,18 +555,20 @@ def extract_attempt_records(part, attempt_id, destination):
     """Copy one attempt's packed worker records to destination/<job>/<attempt>/, verified.
 
     The part is only read, so this needs no locks and works while packs stay in place.
-    Returns (manifest, written paths).
+    Records may sit in a running-part pack and an ended-part pack.
+    Returns (manifests, written paths).
     """
+    found, written = [], []
     for manifest in manifests(part):
         data, _, archive = read_manifest(part, manifest)
-        jobs = [job for job, attempt in packed_attempts(data) if attempt == attempt_id]
+        jobs = [job for job, attempt in held_attempts(data) if attempt == attempt_id]
         if not jobs:
             continue
         prefix = jobs[0]+'/'+attempt_id+'/'
         members = {member['path']: member for member in data['members'] if member['path'].startswith(prefix)}
         if _digest(archive) != data['archive_sha256']:
             raise ValueError('File pack archive differs from its manifest: '+str(archive))
-        written = []
+        start = len(written)
         process = subprocess.Popen(['zstd', '-qdc', '--', str(archive)], stdout=subprocess.PIPE)
         try:
             with tarfile.open(fileobj=process.stdout, mode='r|') as tar:
@@ -417,6 +578,12 @@ def extract_attempt_records(part, attempt_id, destination):
                         continue
                     target = Path(destination)/info.name
                     target.parent.mkdir(parents=True, exist_ok=True)
+                    if target in written:
+                        # An interrupted publication can leave one record in two packs.
+                        if _digest(target) != member['sha256']:
+                            raise ValueError('Packed copies of one record differ: '+info.name)
+                        start -= 1
+                        continue
                     with target.open('xb') as output:
                         stream = _Hashing(tar.extractfile(info))
                         while chunk := stream.read(1024**2):
@@ -430,10 +597,12 @@ def extract_attempt_records(part, attempt_id, destination):
             process.stdout.close()
             if process.wait(timeout=600) != 0:
                 raise ValueError('Cannot decode file pack '+str(archive))
-        if len(written) != len(members):
+        if len(written)-start != len(members):
             raise ValueError('File pack is missing records of attempt '+attempt_id)
-        return manifest, written
-    raise FileNotFoundError('No worker-record pack holds attempt '+attempt_id)
+        found.append(manifest)
+    if not found:
+        raise FileNotFoundError('No worker-record pack holds attempt '+attempt_id)
+    return found, written
 
 
 def manifests(part):

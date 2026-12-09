@@ -2090,7 +2090,7 @@ def collect_reports(output, inventory_file):
         raise ValueError('Final inventory does not match this RUN and its packages')
     # The existing result reader preserves arbitrary-size exact Q3 integers.
     sys.path.insert(0, str(ROOT/'src'))
-    from trottertracks.rpe_pbs_offline import publish_partition_view
+    from trottertracks.rpe_pbs_offline import COMPRESSED_BLOCK_REPORT, expand_compressed_report, publish_partition_view
     from trottertracks.rpe_q3_worker import atomic
     import fcntl
     coverage = {}
@@ -2111,7 +2111,7 @@ def collect_reports(output, inventory_file):
                 observed['observed_termination'] = observed.pop('termination',None)
                 observed['import_pending'] = 'FINAL_QUEUE_OR_EXPORT_UNSETTLED'
             reports = saved.get('reports', {})
-            if not set(reports) <= {'ROUND_RESULT.json','SCOPE_MAP.json'}:
+            if not set(reports) <= {'ROUND_RESULT.json','SCOPE_MAP.json',COMPRESSED_BLOCK_REPORT}:
                 raise ValueError('Unexpected package report name')
             for name, size in reports.items():
                 target = staging/package/name
@@ -2121,6 +2121,10 @@ def collect_reports(output, inventory_file):
                                 alias+':'+str(source),str(target)],check=True)
                 if target.stat().st_size != size:
                     raise ValueError('Saved package report size differs: '+package+'/'+name)
+                if name == COMPRESSED_BLOCK_REPORT:
+                    expand_compressed_report(target, target.with_name('ROUND_RESULT.json'))
+                    target.unlink()
+                    target = target.with_name('ROUND_RESULT.json')
                 read(target)
         final = inventory['status']=='PASS' and not pending
         recovery = run/'PBS_FILE_ASSIGNMENT_RECOVERY.json'
