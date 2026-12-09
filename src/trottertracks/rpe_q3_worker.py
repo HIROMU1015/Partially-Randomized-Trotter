@@ -243,17 +243,41 @@ def resource_state(attempt, state):
     return 'EXITED' if supervisor_session_ended(attempt) else state
 
 
-def q3_resource_state(attempt, state, assignment):
+def saved_pbs_exit_proof(attempt, assignment, detail=None):
+    """The persisted attempt-exit proof that already excluded tagged descendants.
+
+    PBSAttempt.exit_evidence returns a proof only after the supervisor session
+    ended and either a completed /proc scan found no process carrying the
+    attempt tag, or the old reservation/keeper recorded its end after reaping
+    its descendants. The worker then saves it with resource_released=True.
+    """
+    if detail is None:
+        try:
+            detail = (read(attempt/'WORKER_STATE.json') or {}).get('detail') or {}
+        except (OSError, ValueError, AttributeError):
+            return False
+    proof = detail.get('pbs_attempt_exit') or {}
+    return (detail.get('resource_released') is True and proof.get('session_ended') is True
+            and all(proof.get(key) == assignment.get(key) for key in PBSAttempt.IDENTITY))
+
+
+def q3_resource_state(attempt, state, assignment, detail=None):
     """Capacity observation, not proof of scientific attempt termination.
 
     An UNKNOWN Q3 without observed live processes need not occupy a slot
     forever. Existing process accounting and preparation rules remain intact.
+    A saved attempt-exit proof is not re-scanned for tagged descendants: the
+    capacity poll's asynchronous scan decides one tag per call and expires
+    after 2 s, so on 2026-12-09 (H8-006) 62 stopped attempts with this proof
+    kept 62 of 96 slots for hours.
     """
     if state!='UNKNOWN' or Preparation.is_preparation(assignment):
         return resource_state(attempt,state)
     for pid in launch_pids(attempt, include_adapter=True):
         if pid is None or process_alive(pid, attempt):
             return 'UNKNOWN'
+    if saved_pbs_exit_proof(attempt, assignment, detail):
+        return 'EXITED'
     owner=PBSAttempt.read(attempt/PBSAttempt.OWNER)
     if owner and PBSAttempt.detached_child_remains(owner, wait=False):
         return 'UNKNOWN'
@@ -1457,7 +1481,8 @@ class Worker:
                     continue
                 if state == 'UNKNOWN':
                     state = ('EXITED' if saved.get('detail', {}).get('resource_released') is True
-                             and Preparation.is_preparation(self.records[path]) else q3_resource_state(path,state,self.records[path]))
+                             and Preparation.is_preparation(self.records[path])
+                             else q3_resource_state(path,state,self.records[path],saved.get('detail') or {}))
                 jobs.append(dict(state=state))
             _, report = Resources.decide_slots(self.profile, {}, {}, jobs)
             self.slots = report['capacity']
@@ -1516,7 +1541,7 @@ class Worker:
             peak = max(peak, q3_peak)
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
             resource = ('EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True
-                        and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment))
+                        and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment,persisted['detail']))
             kind = Resources.measured_resource_class(assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
                                                      workload=assignment.get('preparation_workload'))
             # Previously assigned attempts may predate evaluator metadata. Their
@@ -2663,6 +2688,8 @@ class Worker:
                       or any(pid is None or process_alive(pid, attempt)
                              for pid in launch_pids(attempt, include_adapter=True))):
                     return True
+                elif saved_pbs_exit_proof(attempt, assignment, state['detail']):
+                    continue
                 elif owner := PBSAttempt.read(attempt/PBSAttempt.OWNER):
                     owners.append(owner)
         # As in q3_resource_state(), but decided in one bounded scan. The
