@@ -6003,6 +6003,16 @@ class DistributedExecutor(ConcurrentExecutor):
         if host not in (self.distributed.get('preparation_profiles') or {}):
             return {}
         reports = {}
+        # A pure check of the same request, host profile and fingerprint has
+        # the same answer. Repeated publications reuse it for this process.
+        memo = getattr(self, '_preparation_check_memo', None)
+        if memo is None or len(memo) > 4*len(self.preparation_pending) + 1024:
+            memo = self._preparation_check_memo = {
+                key: value for key, value in (memo or {}).items() if key[0] in self.preparation_pending}
+        try:
+            profile_token = digest(self._configured_preparation_profile(host))
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            profile_token = None
         for job_id in sorted(fingerprints.keys() | errors.keys()):
             record = self.preparation_pending.get(job_id)
             if record is None or not self._host_supports_stage(host, record['request']):
@@ -6017,10 +6027,19 @@ class DistributedExecutor(ConcurrentExecutor):
                     task = self.state.tasks.get(self.run_dir/'jobs'/('PREPARATION:'+stage)/job_id)
                     if task is not None and task.status == 'QUEUED':
                         continue  # This exact check already published the queued task.
+                identity = (record.get('decision') or {}).get('request_sha256'), profile_token
+                saved = memo.get((job_id, host))
+                if (saved is not None and None not in identity and saved[0] == identity
+                        and saved[1] == fingerprint):
+                    reports[job_id] = (record, (fingerprint, deepcopy(saved[2]), saved[3]), None)
+                    continue
                 assignment = self._pending_preparation_assignment(record, host)
                 selected = validate_preparation_fingerprint(
                     assignment, self._configured_preparation_profile(host), fingerprint)
-                reports[job_id] = (record, (fingerprint, selected, digest(fingerprint)), None)
+                checked = (fingerprint, selected, digest(fingerprint))
+                if None not in identity:
+                    memo[job_id, host] = (identity, deepcopy(fingerprint), deepcopy(selected), checked[2])
+                reports[job_id] = (record, checked, None)
             except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
                 reports[job_id] = (record, None, str(exc))
         return reports

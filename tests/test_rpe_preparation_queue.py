@@ -843,6 +843,42 @@ class PreparationQueue(Base.ControllerFailures):
         self.assertEqual(ex.store.counts('PR_PAULI'),0)
         self.assertEqual(ex.store.row(job)['eligibility']['host_fingerprints']['server1'],digest(fingerprint))
 
+    def test_repeated_preparation_check_reuses_the_same_fingerprint_answer(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from trottertracks import rpe_preparation_worker
+        from trottertracks.rpe_preparation_worker import preparation_profile_core,select_preparation_profile
+        ex=self.executor(capacity=2)
+        request=self.request('compile','repeated-check');request['preparation'].update(
+            artificial=False,provider='ARTIFICIAL_METADATA_CONTRACT',source=ex.source_manifest,
+            runtime_requirements={'version_info_prefix':[3],'packages':{'qiskit':'ARTIFICIAL_METADATA_ONLY'},'tools':{}})
+        profile=dict(host_id='server1',root=str(ROOT),interpreter=sys.executable,route_views={},
+            preparation_stage='compile',preparation_provider='ARTIFICIAL_METADATA_CONTRACT',
+            preparation_adapter_manifest={'commit':self.source,'files':{'ARTIFICIAL_METADATA_ONLY':'0'*64}})
+        ex.distributed['preparation_profiles']={'server1':profile}
+        job=ex.submit_preparation(request,approved=True,budget=8)
+        challenge=self.poll_host(ex,'server1')['eligibility_challenges'][0]
+        selected=select_preparation_profile(profile,challenge)
+        fingerprint=dict(schema='RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1',stage='compile',provider='ARTIFICIAL_METADATA_CONTRACT',
+            request_sha256=challenge['request_sha256'],source_manifest=ex.source_manifest,input_hashes=[],working_input_hashes=[],required_views={},required_paths={},runtime_paths={},input_artifacts={},
+            profile=preparation_profile_core(selected),views={self.source:str(ROOT)},
+            runtime={'executable':sys.executable,'version':sys.version,'version_info':list(sys.version_info),'packages':{'qiskit':'ARTIFICIAL_METADATA_ONLY'}},tools={})
+        validate=rpe_preparation_worker.validate_preparation_fingerprint
+        with patch.object(rpe_preparation_worker,'validate_preparation_fingerprint',wraps=validate) as checked:
+            first=ex._check_pending_preparation_reports('server1',{job:fingerprint},{})
+            again=ex._check_pending_preparation_reports('server1',{job:deepcopy(fingerprint)},{})
+            self.assertEqual(checked.call_count,1)
+            self.assertEqual(again[job][1:],first[job][1:])
+            self.assertIsNot(again[job][1][1],first[job][1][1])
+            changed=deepcopy(fingerprint);changed['source_manifest']={'commit':'OTHER','files':{}}
+            failed=ex._check_pending_preparation_reports('server1',{job:changed},{})
+            self.assertEqual(checked.call_count,2)
+            self.assertIsNone(failed[job][1])
+            self.assertIn('source_manifest',failed[job][2])
+            ex.distributed['preparation_profiles']={'server1':dict(profile,route_views={'x':'y'})}
+            ex._check_pending_preparation_reports('server1',{job:fingerprint},{})
+            self.assertEqual(checked.call_count,3)
+
     def test_missing_stage_profile_is_reasoned_hold_without_attempt(self):
         ex=self.executor(capacity=2)
         ex.distributed['preparation_profiles']={'server1':dict(host_id='server1',root=str(ROOT),interpreter=sys.executable)}
