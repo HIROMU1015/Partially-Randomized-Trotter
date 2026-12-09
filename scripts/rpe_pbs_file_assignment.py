@@ -1553,8 +1553,7 @@ def request_release_drain(plan_path, sessions, update):
                 writes.append((directory/'CONTROL.json',dict(control,controller_release_update=update)))
                 continue
             if (directory/'SESSION_END.json').exists():
-                end = read(directory/'SESSION_END.json')
-                if end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0:
+                if not release_drain_end(read(directory/'SESSION_END.json')):
                     raise ValueError('Release drain encountered an abnormal session end: '+host)
             else:
                 writes.append((directory/'CONTROL.json',
@@ -1562,6 +1561,20 @@ def request_release_drain(plan_path, sessions, update):
         for control, value in writes:
             pilot.atomic(control,value)
     return dict(status='CONTROLLER_RELEASE_REQUESTED' if rolling else 'RELEASE_DRAIN_REQUESTED', sessions=sessions)
+
+
+def release_drain_end(end):
+    """A worker end that a same-reservation release update may follow.
+
+    A normal exit, or an exact technical worker error whose physical
+    reservation is still current (checked by the callers). On 2026-12-10 one
+    H8 session worker exited on an NFS stale handle while the other node kept
+    running; its RUN, PLAN, ledgers and reservation were intact. The final
+    inventory still has to PASS with settled ownership and results, and every
+    STOP rule is unchanged.
+    """
+    reason, code = end.get('reason'), end.get('returncode')
+    return type(code) is int and (reason, code == 0) in (('WORKER_EXIT', True), ('WORKER_ERROR', False))
 
 
 def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
@@ -1607,8 +1620,7 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
                 if control.get('stop') is not True:
                     raise ValueError('Release drain control disappeared: '+host)
                 continue
-            value = read(end)
-            if value.get('reason') != 'WORKER_EXIT' or value.get('returncode') != 0:
+            if not release_drain_end(read(end)):
                 raise ValueError('Release drain encountered an abnormal session end: '+host)
             pending.remove(host)
         if not pending:
@@ -1714,8 +1726,6 @@ def check_interrupted_inventory(inventory, plan, root, previous, *, release_upda
         elif end.get('reason') in ('WORKER_EXIT', 'WORKER_ERROR'):
             if type(end.get('returncode')) is not int or (end['reason']=='WORKER_EXIT') != (end['returncode']==0):
                 raise ValueError('Interrupted worker exit differs')
-            if release_update and end['reason'] != 'WORKER_EXIT':
-                raise ValueError('Release update requires a normally ended worker')
             interrupted |= end['reason'] == 'WORKER_ERROR'
         else:
             raise ValueError('Missing ended worker or allocation')

@@ -3396,3 +3396,66 @@ def test_release_runtime_probe_overlaps_inventory_and_both_must_pass(monkeypatch
 def test_release_cannot_change_storage_roots_or_use_invalid_watermarks(quota):
     with pytest.raises(ValueError,match='Storage update requires'):
         assignment.validate_release_update(dict(worker_source='b'*40,worker_root='/fixed',storage_limit=quota))
+
+
+@pytest.mark.parametrize('end,accepted', [
+    (dict(reason='WORKER_EXIT', returncode=0), True),
+    (dict(reason='WORKER_ERROR', returncode=1), True),
+    (dict(reason='WORKER_ERROR', returncode=0), False),
+    (dict(reason='WORKER_EXIT', returncode=1), False),
+    (dict(reason='WORKER_ERROR', returncode=True), False),
+    (dict(reason='WORKER_ERROR'), False),
+    (dict(reason='ALLOCATION_END', returncode=1), False),
+])
+def test_release_drain_end_accepts_exact_normal_or_technical_worker_exit(end, accepted):
+    assert assignment.release_drain_end(end) is accepted
+
+
+def test_release_drain_after_one_technical_worker_error_waits_for_the_other_and_inventories(tmp_path, monkeypatch):
+    sessions = {'pbs-a':'a'*32, 'pbs-b':'b'*32}
+    root = tmp_path/'run'
+    plan = root/'offline-plans'/'plan.json'
+    update = dict(worker_source='c'*40, worker_root=str(tmp_path/'new'))
+    put(root/'allocations'/sessions['pbs-b']/'SESSION_END.json', dict(reason='WORKER_ERROR', returncode=1))
+    calls = []
+    def drain(*args):
+        calls.append('drain')
+        put(root/'allocations'/sessions['pbs-a']/'CONTROL.json', dict(stop=True, transport_release_update=update))
+    def inventory(*args):
+        calls.append('inventory')
+        return dict(status='PASS')
+    def sleep(seconds):
+        calls.append('sleep')
+        put(root/'allocations'/sessions['pbs-a']/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0))
+    monkeypatch.setattr(assignment, 'request_release_drain', drain)
+    monkeypatch.setattr(assignment, 'ended_inventory', inventory)
+    monkeypatch.setattr(assignment.time, 'sleep', sleep)
+    assert assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60) == dict(status='PASS')
+    assert calls == ['drain', 'sleep', 'inventory']
+    for end in (dict(reason='WORKER_ERROR', returncode=0), dict(reason='SIGNALLED', returncode=1)):
+        put(root/'allocations'/sessions['pbs-b']/'SESSION_END.json', end)
+        with pytest.raises(ValueError, match='abnormal session end'):
+            assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60)
+
+
+def test_release_inventory_accepts_a_technical_worker_error_only_when_settled():
+    import hashlib
+    root = Path('/fixture/run')
+    plan = dict(packages=[dict(id='p')])
+    previous = {'pbs-a':'a'*32, 'pbs-b':'b'*32}
+    def inventory(status='PASS', unresolved=False, b_end=dict(reason='WORKER_ERROR', returncode=1), proof=None):
+        rows = {'pbs-a': dict(session='a'*32, session_end=dict(reason='WORKER_EXIT', returncode=0)),
+                'pbs-b': dict(session='b'*32, session_end=b_end, allocation_end=proof)}
+        return dict(namespace=root.name, plan_sha256=hashlib.sha256(assignment.encode(plan)).hexdigest(),
+                    sessions=rows, packages={'p': dict(unresolved=unresolved)}, status=status)
+    assignment.check_interrupted_inventory(inventory(), plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='settled ownership'):
+        assignment.check_interrupted_inventory(inventory('HOLD'), plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='settled ownership'):
+        assignment.check_interrupted_inventory(inventory(unresolved=True), plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='worker exit differs'):
+        assignment.check_interrupted_inventory(inventory(b_end=dict(reason='WORKER_ERROR', returncode=0)),
+                                               plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='ended physical reservation'):
+        assignment.check_interrupted_inventory(inventory(b_end={}, proof=dict(job_state='F')),
+                                               plan, root, previous, release_update=True)
