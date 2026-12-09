@@ -596,6 +596,40 @@ def test_lifecycle_pass_seals_the_compacted_run_with_every_file_digest(ended_mol
     assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
 
 
+def test_seal_list_reads_a_hard_linked_file_once_for_all_its_names(ended_molecule, tmp_path):
+    case = ended_molecule
+    payload = case.run/'extra/a.bin'
+    payload.parent.mkdir()
+    payload.write_bytes(os.urandom(300_000))
+    (case.run/'extra/deeper').mkdir()
+    os.link(payload, case.run/'extra/b.bin')
+    os.link(payload, case.run/'extra/deeper/c.bin')
+    outside = tmp_path/'outside.bin'  # A name outside the RUN: its entry stays but changes nothing.
+    outside.write_bytes(b'kept')
+    os.link(outside, case.run/'extra/kept.bin')
+    reads = []
+    original = seal_module.file_sha256
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(seal_module, 'file_sha256', lambda path, *a, **k: reads.append(Path(path)) or original(path, *a, **k))
+    try:
+        assert M.lifecycle_pass(case.molecule, case.lock)['sealed'] is True
+    finally:
+        monkey.undo()
+    record = sealed_record(case.run)
+    files = {row['p']: row for row in manifest_rows(case.run) if row['t'] == 'f'}
+    for relative, row in files.items():
+        assert row['h'] == original(case.run/relative)
+    inodes = {}
+    for relative in files:
+        info = (case.run/relative).stat()
+        inodes[info.st_ino] = info.st_size
+    hashed = [path for path in reads if case.run in path.parents]
+    assert len({path.stat().st_ino for path in hashed}) == len(hashed) == len(inodes)
+    assert record['hashed_bytes'] == sum(inodes.values())
+    assert record['linked_files'] == len(files)-len(inodes) >= 2
+    assert files['extra/b.bin']['h'] == files['extra/deeper/c.bin']['h'] == files['extra/a.bin']['h']
+
+
 def test_storage_measurement_reuses_a_current_seal_until_a_write_or_its_verification_lapses(ended_molecule,
                                                                                          monkeypatch):
     case = ended_molecule

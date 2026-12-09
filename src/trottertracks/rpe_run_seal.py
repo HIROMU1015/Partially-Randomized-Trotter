@@ -154,6 +154,8 @@ def write_partial(run, entries, state, *, stop, flush, mutation, batch=1000):
             stream.truncate(state.get('offset', 0))
     skip = state.get('entries', 0)
     lines = []
+    # Names of one hard-linked file share its digest: [digest, names still to come].
+    linked = {}
 
     def durable():
         if not lines:
@@ -174,17 +176,28 @@ def write_partial(run, entries, state, *, stop, flush, mutation, batch=1000):
             continue
         line = describe(run, relative, info)
         if line['t'] == 'f':
+            key = None
+            if info.st_nlink > 1:
+                key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             reused = previous.digest(line)
-            if reused is None:
+            if reused is not None:
+                state['reused_files'] = state.get('reused_files', 0)+1
+            elif key in linked:
+                reused = linked[key][0]
+                state['linked_files'] = state.get('linked_files', 0)+1
+            else:
                 try:
                     reused = file_sha256(Path(run)/relative, stop)
                 except Interrupted:
                     durable()
                     raise
                 state['hashed_bytes'] = state.get('hashed_bytes', 0)+line['s']
-            else:
-                state['reused_files'] = state.get('reused_files', 0)+1
             line['h'] = reused
+            if key is not None:
+                entry = linked.setdefault(key, [reused, info.st_nlink])
+                entry[1] -= 1
+                if entry[1] <= 0:  # Every name seen; a link outside the RUN keeps its entry.
+                    del linked[key]
         lines.append((json.dumps(line, separators=(',', ':'))+'\n').encode())
         if len(lines) >= batch:
             durable()
