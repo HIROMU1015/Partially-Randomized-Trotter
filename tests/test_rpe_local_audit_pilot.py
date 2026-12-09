@@ -989,3 +989,52 @@ def test_measured_light_hchain_audits_size_launches_by_their_own_peak(monkeypatc
         assert offer['launch_unit_bytes'] == offer['launch_guard_bytes']
     # Fewer samples always keep the node-wide charge.
     assert Pilot.measured_q3_launch_bounds([dict(sample, terminal_samples=Pilot.MEASURED_LAUNCH_SAMPLES-1)]) == {}
+
+
+def test_one_unmeasured_class_does_not_hold_measured_audits_to_the_full_guard(monkeypatch):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    audit = 'preparation:audit:HCHAIN_SCOPED:runtime:2:::HCHAIN_PRICE_LOAD_V1:shape'
+    cold = 'preparation:signal:HCHAIN_SCOPED:runtime:cold'
+    history = [(i*.5, 170*Pilot.GIB) for i in range(25)]
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    sample = dict(state='TRANSFERRED', resource_class=audit, terminal_success=True,
+                  terminal_samples=Pilot.MEASURED_LAUNCH_SAMPLES, peak_rss_bytes=Pilot.GIB, max_wall_seconds=12)
+
+    def offer(classes, rows=40, pending=None):
+        demand = [dict(job='p%d' % i, cpu=1, age=0, seconds=12, **{'class': classes[i % len(classes)]})
+                  for i in range(rows)]
+        report = dict(limits={}, feedback=dict(live_headroom_ready=demand), readiness_headroom_limit=96)
+        Pilot.unified_offer(profile, report, [sample],
+            dict(allocation_bounds_complete=True, allowed_cpu_count=96, observed_live_cpu_cores=10,
+                 machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=170*Pilot.GIB,
+                 clock=dict(monotonic=12.)),
+            deque(history), {}, pending_poll=pending)
+        return report['pbs_live_headroom']
+
+    alone = offer((audit,))
+    assert len(alone['jobs']) == 40
+    mixed = offer((cold,)+(audit,)*39)
+    guard, unit = mixed['launch_guard_bytes'], mixed['launch_unit_bytes']
+    assert unit == guard  # ordinary launches keep the full charge
+    chosen = mixed['jobs']
+    # The cold row still waits for the conservative ramp; the measured
+    # audits fill the room their own bound leaves under the full margin.
+    assert 'p0' in chosen and len(chosen) == 40 > mixed['offer_bounds']['launch']
+    budget = mixed[Pilot.LIVE_SELECTION_BUDGET]
+    assert tuple(budget['compile_classes']) == (audit,) and budget['compile_launches'] >= 39-mixed['offer_bounds']['launch']
+    # The controller re-selects within the same class-restricted channel.
+    reselection = Pilot.LiveSelectionBudget.from_offer(mixed)
+    assert reselection is not None and reselection.compile_classes == (audit,)
+    assert reselection.fit(cold, 1, False) is not None
+    reselection.charge(1, False, kind=cold)
+    assert reselection.fit(cold, 1, False) is None  # only one ordinary launch was funded
+    assert reselection.fit(audit, 1, False) is not None
+    # A cold-only queue is unchanged.
+    only_cold = offer((cold,))
+    assert len(only_cold['jobs']) == only_cold['offer_bounds']['launch'] < 40
+    # A pending reply carrying the channel keeps its bounds for pacing.
+    pending = dict(slots=len(chosen), resource_report=dict(pbs_live_headroom=mixed))
+    again = offer((cold,)+(audit,)*39, pending=pending)
+    assert again['poll_startup_pacing_reservations'] < len(chosen)

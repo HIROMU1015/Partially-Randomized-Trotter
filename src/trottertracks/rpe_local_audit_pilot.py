@@ -298,7 +298,7 @@ class LiveSelectionBudget:
                 or any(not is_hchain_signal_class(kind) for kind in signal_classes)
                 or not isinstance(compile_classes, (tuple, list))
                 or (compile_launches and not compile_classes)
-                or any(not is_hchain_compile_class(kind) for kind in compile_classes)):
+                or any(not is_measured_light_launch_class(kind) for kind in compile_classes)):
             return None
         return cls(cpu, launches + signal_launches + compile_launches, preflights, admissions, measured,
                    signal_launches, tuple(signal_classes), compile_launches, tuple(compile_classes),
@@ -354,6 +354,12 @@ def is_hchain_compile_class(kind):
     # and four scale bands. A runtime-only class is too broad for extra starts.
     return (isinstance(kind, str) and kind.startswith('preparation:compile:HCHAIN_SCOPED:')
             and kind.count(':') >= 13)
+
+
+def is_measured_light_launch_class(kind):
+    """Classes the class-restricted measured launch channel may carry."""
+    return is_hchain_compile_class(kind) or (isinstance(kind, str) and kind.startswith('q3:')) \
+        or is_hchain_audit_class(kind)
 
 
 def short_signal_samples(jobs, demand):
@@ -525,6 +531,24 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         else:
             launch_unit = launch_guard
         memory_window = max(1, (free-launch_guard)//launch_unit)
+        if measured_launch_sizing and pending_budget is not None:
+            # An outstanding offer may carry such a channel; keep its bounds.
+            for kind in pending_budget.compile_classes:
+                if kind in launch_bounds:
+                    compile_bounds.setdefault(kind, launch_bounds[kind])
+        if measured_launch_sizing and measured_cpu is not None and launch_unit >= launch_guard:
+            # One unmeasured class in play keeps every ordinary launch at the
+            # full guard. Ready rows of measured classes need not wait behind
+            # it: give them the class-restricted measured channel, charged at
+            # their own bound under the full pressure margin. On H2
+            # (2026-12-10) about a fifth of offers stopped at 13-16 launches
+            # with 331 GiB free and 31 measured audits ready.
+            phased = {row['class'] for row in demand if row.get(PHASED_Q3)}
+            for row in demand:
+                kind = row['class']
+                if kind in launch_bounds and kind not in compile_bounds and kind not in phased:
+                    compile_bounds[kind] = launch_bounds[kind]
+                    compile_classes.add(kind)
     observed_wave = sum(1 for job in occupied if job.get('launch_observed') is True
                         and job.get('recent_live_launch') is True and 'startup_rss_growth_bytes' not in job)
     measured_launches = launch_unit is not None and launch_unit < launch_guard
