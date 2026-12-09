@@ -1443,9 +1443,10 @@ def release_binding(root, host, binding, start):
     return dict(slot=pool.name, token=binding['token'], job_id=start['job_id'])
 
 
-def release_update_bindings(inventory, plan, root, previous, update):
+def release_update_bindings(inventory, plan, root, previous, update, *, predecessors=()):
     retired = retired_hosts(update, plan)
-    check_interrupted_inventory(inventory, plan, root, previous, release_update=True, retired=retired)
+    options = dict(predecessors=predecessors) if predecessors else {}
+    check_interrupted_inventory(inventory, plan, root, previous, release_update=True, retired=retired, **options)
     for host, row in inventory['sessions'].items():
         if host in retired:
             continue  # no successor; check_interrupted_inventory proved its end
@@ -1812,7 +1813,7 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         exact_file(record, encode(resume))
 
 
-def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False, retired=()):
+def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False, retired=(), predecessors=()):
     rows = inventory['sessions']
     retired = set(retired)
     if retired and not release_update:
@@ -1871,6 +1872,10 @@ def check_interrupted_inventory(inventory, plan, root, previous, *, release_upda
         owners = {owner for package in inventory['packages'].values()
                   for owner in package.get('unresolved_owner_sessions') or ()}
         crashed |= {owner for owner in owners - crashed if retired and crashed_session_host(root, owner) in retired}
+        # Off the compute site the session files are unreadable. A retired
+        # host's session that an earlier release already replaced was proven
+        # ended there and is named in the prior packets.
+        crashed |= (owners & set(predecessors)) - set(previous.values()) if retired else set()
         if inventory['status'] != ('HOLD' if any(p.get('unresolved') for p in inventory['packages'].values())
                                    else 'PASS'):
             raise ValueError('Release update requires settled ownership and results')
@@ -1927,7 +1932,11 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         active = {host: token for host, token in previous.items() if host not in retired}
         bindings, peers = {}, {}
         if release_update is not None:
-            bindings = release_update_bindings(inventory, plan, root, previous, release_update)
+            predecessors = {token for _, path, _, _, _ in packets
+                            for host, token in ((read(path/'ASSIGNMENT.json').get('interrupted_resume') or {})
+                                                .get('previous') or {}).items() if host in retired}
+            bindings = release_update_bindings(inventory, plan, root, previous, release_update,
+                                               predecessors=predecessors)
             peers = peer_cost_jobs(inventory, plan, root, release_update)
             actual = {host: row['slot'] for host,row in bindings.items()}
             if reservations is not None and reservations != actual:

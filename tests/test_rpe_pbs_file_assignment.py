@@ -3532,6 +3532,19 @@ def test_retired_host_requires_exact_end_and_its_crashed_attempts_wait_for_a_rem
     started = dict(session='b'*32, session_start=dict(job_id='2.pbs'), session_end=None, pilot=None)
     with pytest.raises(ValueError, match='no exact session end'):
         check(inventory(started), plan, root, previous, release_update=True, retired={'pbs-b'})
+    # Off the compute site the session files cannot be read. The prior
+    # packets name the retired host's replaced session (2026-12-10 H8).
+    remote = tmp_path/'unreadable'/root.name
+    with pytest.raises(ValueError, match='settled ownership'):
+        check(inventory(detached, [crashed]), plan, remote, previous, release_update=True, retired={'pbs-b'})
+    check(inventory(detached, [crashed]), plan, remote, previous, release_update=True, retired={'pbs-b'},
+          predecessors={crashed})
+    for owners, named in ((['b'*32], {'b'*32}), ([crashed], set())):
+        with pytest.raises(ValueError, match='settled ownership'):
+            check(inventory(detached, owners), plan, remote, previous, release_update=True, retired={'pbs-b'},
+                  predecessors=named)
+    with pytest.raises(ValueError):  # retirement is still required
+        check(inventory(detached, [crashed]), plan, remote, previous, release_update=True, predecessors={crashed})
 
 
 def test_retiring_a_never_attached_session_fences_a_late_keeper(tmp_path):
