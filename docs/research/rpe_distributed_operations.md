@@ -378,7 +378,7 @@ PF候補の準備結果を永続化した後、固定SOURCEから読めるGitツ
 
 RomuTailの独立ローカル探索でも同じ回収後整理を使用できる。local_worker.storage_limit の cleanup_on_completion を有効にし、local_controller_storage に同一ホストの run、worker、artifact_cache の絶対パスを指定する。Q3は採用済み台帳、準備は受領済み台帳と試行の一致を確認してから同一内容を共有する。既存のファイルパスと終了記録を保ち、容量上限・空き容量の判定は実測で行う。executor.distributed.local_prior_artifact_caches は旧ローカルRUNのCAS参照先を列挙する。元SHAを照合して必要なバイトだけを再利用し、科学履歴の採用は既存の個別照合に従う。
 
-終了したRUNの保存データの区分（残すもの・まとめて圧縮するもの・整理するもの）、RUNの終了状態（`RUN_END.json`、中断RUNの保留と `RUN_HOLD.json`）、保守スレッドによるRUN終了時の整理（`maintain_rpe_run_lifecycle.py`）は、[RUN保存データの管理](rpe_storage_lifecycle.md)にまとめた。PBSに打ち切られたセッションを含むRUNも、保留時間（既定24時間）の後は終了part用の整理ツールの対象になる。新しく始めるRUNの書き込み形式（H-chain証跡のzstd、partの最終ROUND_RESULTの圧縮、partごとの受領記録・公開確認の索引）も同じ文書にある。
+終了したRUNの保存データの区分（残すもの・まとめて圧縮するもの・整理するもの）、RUNの終了状態（`RUN_END.json`、中断RUNの保留と `RUN_HOLD.json`）、保守スレッドによるRUN終了時の整理（`maintain_rpe_run_lifecycle.py`）と封印（容量計測は封印済みRUNを測り直さない）は、[RUN保存データの管理](rpe_storage_lifecycle.md)にまとめた。PBSに打ち切られたセッションを含むRUNも、保留時間（既定24時間）の後は終了part用の整理ツールの対象になる。新しく始めるRUNの書き込み形式（H-chain証跡のzstd、partの最終ROUND_RESULTの圧縮、partごとの受領記録・公開確認の索引）も同じ文書にある。
 
 workerの使用量が50 GiB上限の95%に達したときは、中央側と内容を照合できる配送キャッシュも、既存の所有・保護・ロック条件が揃ったものから45 GiBを目安に整理する。
 Gitの正式packと参照先は保存対象とし、停止済みの一時packは正式packと区別する。

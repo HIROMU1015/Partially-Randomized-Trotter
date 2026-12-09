@@ -190,8 +190,31 @@ def held_attempts(data):
     return {tuple(member['path'].split('/')[:2]) for member in data['members']}
 
 
+def local_live_owner(part):
+    """True when the running part's controller is a process of this host.
+
+    The part queue is SQLite in WAL mode: another host must not open it over
+    the shared filesystem, since the WAL index does not work across hosts.
+    Parts of one RUN can be run by controllers on different nodes. The
+    controller's pid comes from the plain `distributed/ENDPOINT.json`; it is
+    this host's only if that local process names the part in its arguments.
+    """
+    try:
+        pid = json.loads((part/'distributed/ENDPOINT.json').read_bytes()).get('pid')
+        if type(pid) is not int or pid <= 0:
+            return False
+        arguments = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    except (OSError, ValueError, AttributeError):
+        return False
+    names = {os.fsencode(str(part)), os.fsencode(str(Path(part).resolve()))}
+    return any(argument == name or argument.startswith(name+b'/') for argument in arguments for name in names)
+
+
 def _live_queue(part):
-    """{job_id: attempt_id} of ACCEPTED jobs, read from the running part's queue without blocking it."""
+    """{job_id: attempt_id} of ACCEPTED jobs, read from the running part's queue without blocking it.
+
+    Only for a part whose controller runs on this host (`local_live_owner`).
+    """
     import sqlite3
     from contextlib import closing
 
@@ -265,7 +288,10 @@ def _live_record_candidates(part, done, now, min_age, accepted=None):
     worker = part/'worker'
     if not worker.is_dir() or worker.is_symlink():
         return
-    accepted = _live_queue(part) if accepted is None else accepted
+    if accepted is None:
+        if not local_live_owner(part):
+            return  # Another host runs this part: its queue is not read from here.
+        accepted = _live_queue(part)
     for job, attempt_id in sorted(accepted.items()):
         selected = _live_record_attempt(worker, job, attempt_id, done, now, min_age)
         if selected is not None:
@@ -279,6 +305,7 @@ def live_record_attempts(part, *, done=None, now=None, min_age=LIVE_RECORD_AGE_S
     state is TRANSFERRED and older than `min_age`, and no workspace remains.
     `done` (a set kept by the caller) skips attempts already seen without
     receipts; attempts found so are added to it. At most `limit` attempts.
+    Empty unless this host runs the part's controller (`local_live_owner`).
     """
     done = set() if done is None else done
     now = time.time() if now is None else now
@@ -300,8 +327,10 @@ def pack_live_attempt_records(part, scratch, *, state, stop=lambda: False, attem
     maintenance thread. The part's owner keeps running: every group is
     verified in `scratch` and the originals are removed only while they keep
     their packed identity. `state` is kept by the caller across passes. The
-    queue is read once per call. A group smaller than `attempts` waits; the
-    ended-part pack takes the rest.
+    queue is read once per call, and only when this host runs the part's
+    controller (`local_live_owner`); other parts of the RUN are left to the
+    storage maintenance of their own host. A group smaller than `attempts`
+    waits; the ended-part pack takes the rest.
     """
     counts = dict(packed=0, attempts=0, files=0, finished=0, failures=0, reclaimed_bytes=0, retained_bytes=0)
     if not state.get('finished'):
@@ -315,10 +344,13 @@ def pack_live_attempt_records(part, scratch, *, state, stop=lambda: False, attem
                 counts['finished'] += 1 if reclaimed else 0
                 counts['reclaimed_bytes'] += reclaimed
         state['finished'] = True
+    if not local_live_owner(part):
+        counts['not_local'] = 1  # Its own host's storage maintenance packs it.
+        return counts
     done = state.setdefault('done', set())
     now = time.time() if now is None else now
     group = []
-    for item in _live_record_candidates(part, done, now, min_age):
+    for item in _live_record_candidates(part, done, now, min_age, accepted=_live_queue(part)):
         if stop():
             break
         group.append(item)

@@ -213,7 +213,7 @@ def run_lifecycle_maintenance(policy, molecule, active_namespace, stop, schedule
                               clock=time.monotonic):
     """Close ended RUNs and compact their settled storage after a regular maintenance pass.
 
-    Stage 1 of the RUN storage lifecycle (scripts/maintain_rpe_run_lifecycle.py);
+    Stages 1 and 3 of the RUN storage lifecycle (scripts/maintain_rpe_run_lifecycle.py: compaction, seal);
     the optimizer itself does no compaction. `scripts` is the transport's
     scripts directory holding that module. Returns the pass summary, or None
     while disabled by `run_lifecycle: false` in the storage policy or not due.
@@ -240,7 +240,9 @@ def run_live_record_maintenance(policy, namespace, stop, schedule, state, *, clo
 
     Uses the molecule's STORAGE_COPY_RECLAIM.lock without waiting; the
     optimizer itself does no packing. `state` keeps per-part progress for this
-    process. Returns the pass summary, or None while disabled by
+    process. Only parts whose controller runs on this host are packed; a part
+    of the RUN run by another node is listed with `not_local` and left to that
+    node's maintenance. Returns the pass summary, or None while disabled by
     `live_attempt_records: false` in the storage policy or not due. Errors are
     reported in the summary and never end regular maintenance.
     """
