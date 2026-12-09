@@ -3437,6 +3437,113 @@ class ControllerFailures(unittest.TestCase):
         finally:
             gate.set()
 
+    def test_selector_input_wait_keeps_reserving_dry_checked_standby(self):
+        # H8 part on cpucluster041 (2026-12-09): the selector offered its
+        # deferred backfill once and then waited for a small point's inputs.
+        # One refill pass reserves only one dry-check window, so the rest of
+        # the offered standby stayed unreserved while CPUs were idle.
+        from concurrent.futures import ThreadPoolExecutor
+        ex = self.executor(capacity=16, q3_budget=12, controller_queue_first=True, work_conserving_search=True,
+            live_q3_readiness=True, host_eligibility=dict(schema='RPE_Q3_HOST_ELIGIBILITY_V1', jobs={}))
+        ex.live_readiness_pool.shutdown()
+        ex.live_readiness_pool = ThreadPoolExecutor(2)
+        ex.live_readiness_workers = ex.live_readiness_max_workers = 2
+        view = ex.for_method('PR_PAULI')
+        checked = []
+        def check(executor, request, job, decision, *, publish):
+            checked.append(request['configuration_id'])
+            return dict(decision, eligible_host_ids=['server1'], host_fingerprints={'server1': 'fixture'})
+        proposals = [self.proposal(f'input-wait-{i}') for i in range(12)]
+        with patch('trottertracks.rpe_live_q3_readiness.probe', side_effect=check):
+            view.prefetch_standby(None, proposals)
+            end = time.monotonic() + 3
+            while time.monotonic() < end and len(checked) < 2:
+                time.sleep(.01)
+            time.sleep(.2)
+            # The offer's own pass leaves the remaining standby unreserved.
+            self.assertLess(ex.store.counts('PR_PAULI'), len(proposals))
+            deadline = time.monotonic() + 10
+            ready = lambda: ex.store.counts('PR_PAULI') == len(proposals)
+            stopped = lambda: time.monotonic() > deadline
+            self.assertTrue(view.await_selector_inputs(ready, stopped))
+        self.assertEqual(ex.store.counts('PR_PAULI'), len(proposals))
+        self.assertEqual(len(checked), len(set(checked)))
+        with ex.state.cv:
+            note = dict(ex.state.selector_status['PR_PAULI'])
+        self.assertEqual(note['phase'], 'SELECTING')
+        self.assertEqual(note['refilled_total'], len(proposals))
+
+    def test_selector_input_wait_returns_when_stopped(self):
+        ex = self.executor(capacity=2, controller_queue_first=True, work_conserving_search=True)
+        view = ex.for_method('PR_PAULI')
+        seen = []
+        def stopped():
+            seen.append(getattr(ex.state, 'selector_status', {}).get('PR_PAULI', {}).get('phase'))
+            return len(seen) > 2
+        self.assertFalse(view.await_selector_inputs(lambda: False, stopped))
+        self.assertEqual(seen[1:], ['AWAITING_INPUTS', 'AWAITING_INPUTS'])
+        self.assertEqual(ex.state.selector_status['PR_PAULI']['phase'], 'SELECTING')
+
+    def test_controller_status_file_reports_selectors_queue_and_environment(self):
+        from collections import deque
+        from trottertracks.rpe_optimizer_concurrent import CONTROLLER_STATUS, CONTROLLER_STATUS_SCHEMA
+        ex = self.executor(capacity=2)
+        self.enqueue(ex, 'status-fixture')
+        view = ex.for_method('PR_PAULI')
+        view.note_selector_status(phase='AWAITING_INPUTS', phase_epoch=time.time() - 30,
+                                  small_point_wait=dict(blocking_M=12, blocking_grid_k=-12, reason='INPUT_WAITING'))
+        with ex.state.cv:
+            view.standby = deque([self.proposal('later')])
+            ex.state.standby_views = {'PR_PAULI': view}
+        status = Path(ex.run_dir)/CONTROLLER_STATUS
+        with patch.dict(os.environ, RPE_PBS_INDEPENDENT_PREPARATION='1', RPE_FIXTURE_TOKEN='hidden'):
+            # A worker poll schedules the queue observation, which writes the status.
+            ex.rpc('/v1/poll', dict(host_id='server1', slots=1, capacity=1, source_sha=self.source, observe_only=True))
+            with ex.state.cv:
+                self.assertTrue(ex.state.cv.wait_for(
+                    lambda: not ex.state.queue_observation_active and status.exists(), timeout=5))
+        value = json.loads(status.read_text())
+        self.assertEqual(value['schema'], CONTROLLER_STATUS_SCHEMA)
+        self.assertEqual(value['sequence'], 1)
+        self.assertEqual(value['controller']['pid'], os.getpid())
+        self.assertEqual(value['controller']['environment']['RPE_PBS_INDEPENDENT_PREPARATION'], '1')
+        self.assertNotIn('RPE_FIXTURE_TOKEN', value['controller']['environment'])
+        selector = value['selectors']['PR_PAULI']
+        self.assertEqual(selector['phase'], 'AWAITING_INPUTS')
+        self.assertGreaterEqual(selector['phase_age_seconds'], 30)
+        self.assertEqual(selector['small_point_wait']['blocking_M'], 12)
+        self.assertEqual(selector['standby_remaining'], 1)
+        self.assertEqual(selector['queued_speculative'] + selector['queued_demand'], 1)
+        self.assertEqual(value['queue']['active_jobs']['PR_PAULI'], {'QUEUED': 1})
+        self.assertIn('server1', value['queue']['hosts'])
+        self.assertIn('observed_age_seconds', value['queue'])
+        self.assertIn('server1', value['hosts'])
+        # The next observation within the interval does not rewrite the file.
+        ex.state.next_queue_timing = 0
+        ex._timing_queue()
+        with ex.state.cv:
+            self.assertTrue(ex.state.cv.wait_for(lambda: not ex.state.queue_observation_active, timeout=5))
+        self.assertEqual(json.loads(status.read_text())['sequence'], 1)
+
+    def test_controller_status_write_failure_is_logged_once_and_not_raised(self):
+        ex = self.executor(capacity=2)
+        ex.rpc('/v1/poll', dict(host_id='server1', slots=1, capacity=1, source_sha=self.source, observe_only=True))
+        logged = []
+        log = ex.log
+        ex.log = lambda **event: (logged.append(event), log(**event))
+        with patch.object(Q, 'atomic_json', side_effect=OSError('fixture full')):
+            for _ in range(2):
+                ex.state.next_controller_status = 0
+                ex.state.next_queue_timing = 0
+                ex._timing_queue()
+                with ex.state.cv:
+                    self.assertTrue(ex.state.cv.wait_for(
+                        lambda: not ex.state.queue_observation_active
+                        and getattr(ex.state, 'queue_feedback', None) is not None, timeout=5))
+        failures = [event for event in logged if event.get('event') == 'CONTROLLER_STATUS_FAILED']
+        self.assertEqual([event['reason'] for event in failures], ['OSError: fixture full'])
+        self.assertEqual(ex.state.controller_status_sequence, 2)
+
     def test_live_standby_checks_stop_markers_off_the_shared_lock(self):
         ex = self.executor(capacity=4, controller_queue_first=True, work_conserving_search=True,
             live_q3_readiness=True, host_eligibility=dict(schema='RPE_Q3_HOST_ELIGIBILITY_V1', jobs={}))

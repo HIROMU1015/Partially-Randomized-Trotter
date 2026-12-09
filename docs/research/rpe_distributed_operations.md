@@ -1431,6 +1431,24 @@ python3 -B scripts/serve_rpe_search_map.py --saved-summary /path/to/saved-view.j
 新規PBS探索は原則1計算ノードにつき1分子・1 RUNとし、最適化器・worker・準備計算・Q3・結果保存・容量計測を計算ノード内で完結する。ログインノードは必要時の短時間のqsub、qstat、qdel、小さな制御ファイル操作とファイル転送に限定する。Python gateway、常設保守、逐次回収、Git展開、容量走査はログインノードに置かない。RomuTailは必要時だけ結果を回収する。接続復旧の明示的な監視は失敗後5分以上待つ。
 PBS独立探索の明示的なSSH接続・ファイル割当CLIでは `ConnectTimeout=60` を使用する。短時間の制御コマンドを待つ側は接続時間に加えて従来のコマンド実行時間を確保する。計算・PBS予約のwalltime、再試行間隔、常設接続の方針は変更しない。
 
+### 計算ノードに入らずに状態を確かめる（`CONTROLLER_STATUS.json`、2026-12-09）
+
+- 中央制御は、`PROGRESS.jsonl` と同じpartディレクトリの `CONTROLLER_STATUS.json` を最大15秒ごとに置き換える（`RPE_CONTROLLER_STATUS_SECONDS`、0で無効）。workerのpollに伴う既存のキュー観測から書き、割当の判断には使わない。書込みに失敗しても探索は止めず、理由が変わったときだけ `CONTROLLER_STATUS_FAILED` を記録する。
+- 内容
+  - `controller`：ホスト名、pid、RUNディレクトリ、`RPE_` で始まる環境変数（名前にTOKEN・KEY等を含むものは除く）。
+  - `selectors`：方式ごとの状態（`AWAITING_INPUTS` 等）と継続時間、待っている最小格子点、未予約の待機候補数、事前確認待ちの有無、予約済みの件数、直近の補充、探索設定。
+  - `queue`：方式・状態別の実行中キュー件数、待ち理由の内訳、ホスト別の `idle_reason`、実行時間の長い準備。
+  - `hosts`：workerの受付（空きCPU、計測CPU、待ち理由）。
+- 時刻は計算ノードの時計である。各 `*_age_seconds` は書込み時点の経過時間であり、ノード間の時計差の補正は不要。
+- ログインノードでは `cat` だけを使い、要約はRomuTail等で行う。
+
+  ```bash
+  ssh prism 'cat <RUN>/independent-search/parts/*/CONTROLLER_STATUS.json' \
+      | python scripts/show_rpe_controller_status.py -
+  ```
+
+  入力待ちの間に待機候補が予約されていない場合は `WARNING` を表示する。
+
 ### ファイルによるRUN割当
 
 - H2・H4・H6・H8の新規共通PBS探索では、分子の固定入力と探索範囲を固定PLANで選ぶ。通常のPreview・Prepare・Startの `scope` には対象分子、対象方式、必要な予算・停止条件を渡す。PBS予約を明示する場合は、同じ要求の `placement.pbs_reservations` を使う。旧形式の予約指定も受け付ける。
@@ -2002,6 +2020,9 @@ worker受付枠は、成功で終わった試行の資源class別peakを `SLOT_S
 - **待機候補の再提示**
   - 選択器が同じ待機候補を毎周期出し直しても、既に予約・実行・完了したtaskのある候補は登録処理を呼ばずに飛ばす。準備の依存を確かめるための台帳の読込みもしない。
   - `Q3_STANDBY_REFILL` は、新しく予約が増えた場合だけ記録する。
+- **入力待ち中の補充（2026-12-09）**
+  - 選択器が小さい格子点の入力を待つ間（`q3_execute_during_input_wait`）も、提示済みの待機候補を事前確認の枠ごとに予約し続ける。待機中は新しい提示を行わないため、従来は最初の1枠で予約が止まっていた。H8の041担当分では、PR_DFの約3,600候補が約50分間予約されず、CPUの大半が空いていた。
+  - 予約の順序、事前確認、所有、予算、STOPの扱いは従来の補充と同じ。待ちの間に何をしているかは `CONTROLLER_STATUS.json` の `selectors` で確かめる。
 - **先行RUNの受理済み準備の再利用**：照合で外れた理由を、起動時の要約 `PREPARATION_LEAF_REUSE_SUMMARY` の `rejected` に記録する（例：`LEAF_COMPILER_DIFFERS`）。
 - **H-chainの価格準備の順番**
   - 次の条件を満たす候補にしか使われない価格を、最後に回す。

@@ -2048,6 +2048,17 @@ def scope_absolute_kappa(context, problem, *, recovery_ids=()):
     return context
 
 
+# Search settings recorded per selector in CONTROLLER_STATUS.json.
+SELECTOR_STATUS_POLICY = ('rule', 'finish_small_scaled_points', 'q3_execute_during_input_wait',
+                          'work_conserving_search', 'controller_parallel', 'ready_work_at_slice')
+
+
+def report_small_point_wait(ex, detail):
+    ex.log(event='Q3_SMALL_POINT_WAIT', **detail)
+    if hasattr(ex, 'note_selector_status'):
+        ex.note_selector_status(small_point_wait=dict(detail), small_point_wait_epoch=time.time())
+
+
 def execution_search_policy(search, executor):
     """Use the same search policy for standalone local and PBS independent runs."""
     independent_host = getattr(executor, '_independent_local_host', None)
@@ -2125,6 +2136,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                           and (budget is None or search.get('controller_parallel') is True)
                           and bool(ex.prior_run_dirs))
         finish_small = search.get('finish_small_scaled_points') is True
+        if executor is not None and hasattr(ex, 'note_selector_status'):
+            ex.note_selector_status(phase='STARTING', phase_epoch=time.time(),
+                                    search_policy={key: search.get(key) for key in SELECTOR_STATUS_POLICY})
         fixed_small_order = (finish_small and budget is None and search.get('max_steps_per_method') is None
                              and search.get('rule') == 'RPE_SCALED_SHOTS_V1'
                              and search.get('exploratory_cost') is True
@@ -2348,14 +2362,22 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     ready_history_configurations[lane] = versions.keys()
                     future.add_done_callback(wake_selector)
 
+                def await_stopped():
+                    return ((price_work_pending is not None and price_work_pending())
+                            or (not ready_history and not registrations_pending())
+                            or ex.state.closed or ex.state.failure is not None
+                            or (rollover_requested is not None and rollover_requested())
+                            or (ex.run_dir/'STOP_REQUESTED.json').exists())
+
                 def await_ready():
+                    # The executor keeps reserving the offered standby while
+                    # the selector waits (rpe_optimizer_concurrent).
+                    await_inputs = getattr(ex, 'await_selector_inputs', None)
+                    if await_inputs is not None:
+                        return await_inputs(ready_pending, await_stopped)
                     with ex.state.cv:
                         while not ready_pending():
-                            if ((price_work_pending is not None and price_work_pending())
-                                    or (not ready_history and not registrations_pending())
-                                    or ex.state.closed or ex.state.failure is not None
-                                    or (rollover_requested is not None and rollover_requested())
-                                    or (ex.run_dir/'STOP_REQUESTED.json').exists()):
+                            if await_stopped():
                                 return False
                             ex.state.cv.wait(.5)
                         return True
@@ -2661,7 +2683,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             candidates=count, seconds=time.monotonic()-selector_inputs_started))
                                         if history_io is not None or allocation_owners is not None else None,
                                         allocation_owners=allocation_owners, empty_initial_history=empty_initial_history,
-                                        on_small_point_wait=(lambda detail: ex.log(event='Q3_SMALL_POINT_WAIT', **detail))
+                                        on_small_point_wait=(lambda detail: report_small_point_wait(ex, detail))
                                         if executor is not None and finish_small else None,
                                         input_registrations_pending=input_registrations_pending,
                                         input_registration_scope=input_registration_scope,

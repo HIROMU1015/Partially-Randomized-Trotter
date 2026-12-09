@@ -24,6 +24,8 @@
 
 `check_rpe_distributed_prefix.py`：固定SOURCEを指定し、分散worker経由の既存guarded DPを人工表で検査。host別cacheのHIT・逐次exact一致・再開0を確認する。実H4を評価しない。
 
+`show_rpe_controller_status.py`：PBS独立探索の中央制御が書く `CONTROLLER_STATUS.json` を要約する。ログインノードでは `cat` だけを使い、計算ノードへの接続やキューDBの読取りは不要。[運用ルール](../docs/research/rpe_distributed_operations.md)の「計算ノードに入らずに状態を確かめる」、人工検査は `tests/test_rpe_controller_status_reader.py`。
+
 [H-chain探索マップ](../docs/research/rpe_distributed_operations.md#ブラウザで中央の保存結果を確認)：`serve_rpe_search_map.py` で中央の最新の保存結果を閲覧。
 
 [run_rpe_schedule_search.py](run_rpe_schedule_search.py)：PR複数要求幅と共通queue/DP cache、PF/B0Iの元method CLIへのdispatch。[統合HANDOFF](../docs/research/pr_width_throughput_integration_20261117/HANDOFF.md)。
