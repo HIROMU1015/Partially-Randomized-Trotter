@@ -17,6 +17,14 @@ end evidence:
   controller dry-check receipts and advisory publication markers of settled
   (ACCEPTED) jobs.
 
+Then the RUN is sealed (stage 3, trottertracks/rpe_run_seal.py): a list of
+every entry with the SHA-256 of each file, and the RUN's allocated bytes
+before the steps and after them, by the storage measurement's walk. The live
+storage measurement reuses the sealed subtotal instead of measuring the RUN
+again. A pass with nothing else to do re-verifies one sealed RUN's list (by
+metadata) once a day; a change marks the seal broken and the RUN is sealed
+again, reusing the digests of unchanged files.
+
 Each step reuses the ended-part tools: require_ended (normal end, or an
 INTERRUPTED RUN after its hold), the molecule maintenance lock and the live
 sampler locks, OWNER.lock and the historical mutation marker. Only settled
@@ -29,7 +37,8 @@ per-step cursors live in the RUN's RUN_LIFECYCLE.json, so a pass that runs out
 of time resumes where it stopped.
 
 Commands: `status` (read-only), `hold` / `release` (operator RUN_HOLD.json),
-and inside a PBS compute allocation `record`, `waive-hold` and `pass`. `record`
+and inside a PBS compute allocation `record`, `waive-hold` and `pass`
+(`--run` limits a pass to one RUN). `record`
 writes every closed RUN at once, so each needs a fresh storage subtotal; avoid
 it where admission still depends on the storage measurement.
 """
@@ -53,6 +62,7 @@ for _path in map(str, (Path(__file__).resolve().parent, Path(__file__).resolve()
         sys.path.insert(0, _path)
 
 from trottertracks import rpe_run_lifecycle as lifecycle
+from trottertracks import rpe_run_seal as seal
 
 SCHEMA = 'RPE_RUN_LIFECYCLE_V1'
 GUARD = 'STORAGE_RUN_LIFECYCLE.lock'
@@ -64,6 +74,10 @@ RUN_NAME = re.compile(r'[a-f0-9]{20}')
 FLUSH_SECONDS = 300
 RECORDS_PER_PASS = 2
 READER_RECHECK = 180
+# One walk of the RUN by the storage measurement's own counter, before the
+# steps and for the seal.
+MEASURE_SECONDS = 300
+SEAL_BREAKS_KEPT = 10
 STEP_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error,
                subprocess.SubprocessError)
 
@@ -299,10 +313,178 @@ def allowed_steps(readers):
     return ('q3-zstd',) if all(reads_schemas(allocation, schemas) for _, allocation in readers) else ()
 
 
+def measure_run(run):
+    """The RUN's allocated bytes by the storage measurement's walk, as a record."""
+    from trottertracks.rpe_worker_storage import _parallel_used_bytes
+
+    started = time.monotonic()
+    try:
+        used = _parallel_used_bytes([str(run)], timeout=MEASURE_SECONDS, excluded_paths=(), observations={})
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return dict(error=f'{type(error).__name__}: {str(error)[:200]}', epoch=time.time())
+    return dict(bytes=used, epoch=time.time(), seconds=round(time.monotonic()-started, 3))
+
+
+def mutation_identity(run):
+    from trottertracks.rpe_worker_storage import _historical_mutation_identity
+
+    return _historical_mutation_identity(run)
+
+
+def current_seal(run, generation):
+    """The RUN's seal when it belongs to `generation` and nothing was written through the marker since."""
+    record = seal.read_seal(run)
+    if (record is None or record.get('generation') != json.loads(json.dumps(generation))
+            or (seal.seal_directory(run)/seal.BROKEN).exists()):
+        return None
+    try:
+        return record if record.get('mutation') == json.loads(json.dumps(mutation_identity(run))) else None
+    except (OSError, ValueError):
+        return None
+
+
+def seal_run(context):
+    """Seal the compacted RUN (resumable); returns the pass result."""
+    from trottertracks.rpe_q3_coordinator import atomic_json
+    from trottertracks.rpe_worker_storage import _ended_namespace_generation, historical_storage_mutation
+
+    run, progress = context.run, context.progress
+    if (found := current_seal(run, context.generation)) is not None:
+        return dict(status='COMPLETE', sealed=True, bytes=found['bytes'])
+    directory = seal.seal_directory(run)
+
+    def fresh(**history):
+        """A new listing; digests of unchanged files come from the previous manifest."""
+        state = progress.get('seal') or {}
+        progress['seal'] = dict(phase='list', entries=0, offset=0, started_epoch=time.time(),
+                                restarts=state.get('restarts', 0), breaks=state.get('breaks', []), **history)
+        return progress['seal']
+
+    def mutation():
+        return historical_storage_mutation(run)
+
+    state = progress.get('seal')
+    earlier = seal.read_seal(run)
+    if state is None or (earlier is not None and earlier.get('list_started_epoch') == state.get('started_epoch')):
+        state = fresh()  # Nothing listed yet, or the listing of a seal that has since ended.
+    broken = directory/seal.BROKEN
+    if broken.exists():
+        try:
+            found = json.loads(broken.read_bytes())
+        except (OSError, ValueError):
+            found = dict(unreadable=True)
+        state = fresh()
+        state['breaks'] = [*state['breaks'], found][-SEAL_BREAKS_KEPT:]
+        with mutation():
+            broken.unlink()
+        context.flush()
+
+    def flush(_):
+        if time.monotonic()-context.flushed >= FLUSH_SECONDS:
+            context.flush()
+        context.before_batch()
+
+    try:
+        if state['phase'] == 'list':
+            if not seal.write_partial(run, seal.walk(run), state, stop=context.stop, flush=flush,
+                                      mutation=mutation):
+                raise Stopped('PASS_BUDGET')
+            state['phase'] = 'install'
+        if state['phase'] == 'install':
+            context.before_batch()
+            with tempfile.TemporaryDirectory(prefix='rpe-run-seal-', dir='/tmp') as scratch:
+                digest, size = seal.install_manifest(run, scratch, mutation=mutation)
+            state.update(phase='check', manifest=dict(name=seal.MANIFEST, sha256=digest, size=size))
+            context.flush()
+        # The check and the measurement run in one pass: a RUN written in between is checked again.
+        context.before_batch()
+        listed = mutation_identity(run)
+        differences, counts = seal.compare(run, directory/seal.MANIFEST, stop=context.stop)
+        if differences:
+            # The RUN changed while it was listed: list it again, reusing unchanged digests.
+            restart = dict(epoch=time.time(), differences=differences[:5])
+            fresh(last_restart=restart)['restarts'] += 1
+            context.flush()
+            return dict(status='STOPPED', reason='SEAL_LIST_CHANGED')
+        state['counts'] = counts
+    except seal.Interrupted as error:
+        raise Stopped('PASS_BUDGET') from error
+    except BlockingIOError as error:
+        raise Stopped('LOCK_BUSY') from error
+    if mutation_identity(run) != listed:
+        return dict(status='STOPPED', reason='RUN_CHANGED')
+    # The last write through the historical mutation marker; the seal records the marker after it.
+    context.before_batch()
+    context.flush()
+    try:
+        marker = mutation_identity(run)
+        evidence = _ended_namespace_generation(run, measurement=True)
+        measured = measure_run(run)
+        unchanged = (mutation_identity(run) == marker
+                     and _ended_namespace_generation(run, measurement=True) == evidence
+                     and lifecycle.maintainable_generation(run, now=context.now) == context.generation)
+    except BlockingIOError as error:
+        raise Stopped('LOCK_BUSY') from error
+    if 'bytes' not in measured:
+        state['measure_error'] = measured
+        context.flush()
+        return dict(status='STOPPED', reason='SEAL_MEASUREMENT', error=measured['error'])
+    if not unchanged:
+        return dict(status='STOPPED', reason='RUN_CHANGED')
+    before = (progress.get('bytes_before') or {}).get('bytes')
+    record = dict(
+        schema=seal.RUN_SEAL_SCHEMA, run=run.name, generation=context.generation,
+        measurement_generation=evidence, mutation=marker, bytes=measured['bytes'],
+        bytes_before=before, bytes_before_epoch=(progress.get('bytes_before') or {}).get('epoch'),
+        reduction_bytes=before-measured['bytes'] if type(before) is int else None,
+        measure_seconds=measured['seconds'], counts=state['counts'], manifest=state['manifest'],
+        hashed_bytes=state.get('hashed_bytes', 0), reused_files=state.get('reused_files', 0),
+        list_restarts=state.get('restarts', 0), breaks=len(state.get('breaks', [])),
+        list_started_epoch=state['started_epoch'],
+        step_errors=sum(1 for steps in progress['parts'].values() for entry in steps.values() if entry.get('error')),
+        sealed_epoch=time.time())
+    # Written without the marker: the measurement adds this record's own blocks.
+    (directory/seal.RUN_SEAL_VERIFIED).unlink(missing_ok=True)
+    atomic_json(directory/seal.RUN_SEAL_RECORD, record)
+    return dict(status='COMPLETE', sealed=True, bytes_before=before, bytes=measured['bytes'],
+                reduction_bytes=record['reduction_bytes'])
+
+
+def verify_seal(run, record, *, stop):
+    """Compare a sealed RUN with its list by metadata; record the time, or mark the seal broken."""
+    from trottertracks.rpe_q3_coordinator import atomic_json
+    from trottertracks.rpe_worker_storage import historical_storage_mutation
+
+    directory = seal.seal_directory(run)
+    try:
+        if not seal.manifest_matches(run, record):
+            differences = [dict(path=seal.MANIFEST, change='changed')]
+        else:
+            differences, counts = seal.compare(run, directory/seal.MANIFEST, stop=stop)
+    except seal.Interrupted:
+        return dict(status='VERIFY_STOPPED', run=run.name)
+    if record.get('mutation') != json.loads(json.dumps(mutation_identity(run))):
+        return dict(status='VERIFY_SKIPPED', run=run.name)  # A managed write ended this seal meanwhile.
+    now = time.time()
+    if differences:
+        with historical_storage_mutation(run):
+            atomic_json(directory/seal.BROKEN, dict(epoch=now, sealed_epoch=record['sealed_epoch'],
+                                                    differences=differences))
+        return dict(status='SEAL_BROKEN', run=run.name, differences=differences[:5])
+    atomic_json(directory/seal.RUN_SEAL_VERIFIED, dict(sealed_epoch=record['sealed_epoch'], verified_epoch=now,
+                                                       counts=counts))
+    return dict(status='VERIFIED', run=run.name)
+
+
 def maintain_run(context):
-    """Run the incomplete steps of one RUN; Stopped leaves the cursor for the next pass."""
+    """Run the incomplete steps of one RUN and seal it; Stopped leaves the cursor for the next pass."""
     run, progress = context.run, context.progress
     try:
+        if progress.get('complete'):
+            return seal_run(context)
+        if 'bytes_before' not in progress:
+            started = any(entry.get('done') for steps in progress['parts'].values() for entry in steps.values())
+            progress['bytes_before'] = dict(error='STEPS_ALREADY_STARTED') if started else measure_run(run)
         for part in lifecycle.run_parts(run):
             steps = progress['parts'].setdefault(part.name, {})
             for name in STEPS:
@@ -327,7 +509,7 @@ def maintain_run(context):
         progress['complete'] = True
         progress['completed_epoch'] = time.time()
         context.flush()
-        return dict(status='COMPLETE')
+        return seal_run(context)
     except Stopped as stopped:
         progress['last_stop'] = dict(reason=str(stopped), epoch=time.time())
         context.flush()
@@ -335,7 +517,7 @@ def maintain_run(context):
 
 
 def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, workers=2, samplers=True,
-                   now=None):
+                   now=None, only=None):
     """One bounded pass over a molecule; returns a summary. `stop()` ends it between batches.
 
     Only one pass per molecule runs at a time (STORAGE_RUN_LIFECYCLE.lock next
@@ -345,6 +527,9 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
     RUN again instead of reusing its subtotal. A pass therefore writes few
     RUNs: the RUN it maintains (recorded first), and RUN_END.json for at most
     RECORDS_PER_PASS interrupted RUNs, which start qualifying only with it.
+    A pass with no RUN to maintain re-verifies the sealed RUN verified least
+    recently, once per seal.VERIFY_SECONDS. `only` (a RUN name) limits the
+    pass to that RUN.
     """
     from compact_rpe_pbs_q3_results import hold_maintenance
     from sweep_rpe_pbs_ended_storage import live_settings
@@ -361,7 +546,7 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
         summary = dict(status='IDLE', recorded=[], deferred={})
         closed = []
         for run in molecule_runs(molecule):
-            if run == active:
+            if run == active or (only is not None and run.name != only):
                 continue
             try:
                 state = lifecycle.run_state(run)
@@ -394,31 +579,38 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
             return dict(summary, status='STOPPED', reason=type(error).__name__)
         if summary['recorded']:
             summary['status'] = 'RECORDED'
-        candidates = []
+        candidates, sealed = [], []
         for run, state in closed:
             generation = lifecycle.maintainable_generation(run, now=now)
             if generation is None:
                 summary['deferred'][run.name] = 'HELD' if state['state'] == 'INTERRUPTED' else 'UNVERIFIED'
                 continue
             progress = read_progress(run, generation)
-            if not progress.get('complete'):
+            found = current_seal(run, generation) if progress.get('complete') else None
+            if found is None:
                 ended = state['ended_epoch'] if state['ended_epoch'] is not None else 0
                 candidates.append((ended, run.name, run, progress))
-        if not candidates or stop():
+            else:
+                verified = seal.verified_epoch(run, found)
+                sealed.append((verified if isinstance(verified, (int, float)) else 0, run.name, run, found))
+        if stop():
             return summary
-        live = live_settings(molecule.parent)
+        live = live_settings(molecule.parent) if candidates else []
 
         def readers(run, rows=None):
             return [(session, allocation) for session, allocation, text in
                     (live_settings(molecule.parent) if rows is None else rows) if run.name in text]
 
         for _, _, run, progress in sorted(candidates, key=lambda row: row[:2]):
-            steps = allowed_steps(readers(run, live))
-            pending = [name for part in lifecycle.run_parts(run) for name in steps
-                       if not progress['parts'].get(part.name, {}).get(name, {}).get('done')]
-            if steps != STEPS and not pending:
-                summary['deferred'][run.name] = 'LIVE_READER'
-                continue
+            if progress.get('complete'):
+                steps = ()  # Sealing only reads the RUN and writes RUN_SEAL/, also while it is read.
+            else:
+                steps = allowed_steps(readers(run, live))
+                pending = [name for part in lifecycle.run_parts(run) for name in steps
+                           if not progress['parts'].get(part.name, {}).get(name, {}).get('done')]
+                if steps != STEPS and not pending:
+                    summary['deferred'][run.name] = 'LIVE_READER'
+                    continue
             try:
                 if run in unrecorded:
                     record([run])
@@ -433,6 +625,12 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
                               samplers=samplers, now=now, live_reader=readers, steps=steps)
             result = maintain_run(context)
             return dict(summary, run=run.name, state=generation[0][0], **result)
+        # Nothing to maintain now: re-verify the sealed RUN verified least recently, once a day.
+        due = [row for row in sorted(sealed, key=lambda row: row[:2])
+               if (time.time() if now is None else now)-row[0] >= seal.VERIFY_SECONDS]
+        if due and not stop():
+            _, _, run, found = due[0]
+            return dict(summary, verification=verify_seal(run, found, stop=stop))
         return summary
     finally:
         os.close(guard)
@@ -460,6 +658,13 @@ def status(molecule):
                        hold_waived=bool(record and record.get('hold_waived')), maintainable=generation is not None)
             if generation is not None:
                 progress = read_progress(run, generation)
+                found = current_seal(run, generation) if progress.get('complete') else None
+                if found is not None:
+                    row.update(sealed=True, bytes_before=found.get('bytes_before'), bytes=found.get('bytes'),
+                               verified_epoch=seal.verified_epoch(run, found))
+                else:
+                    row.update(sealed=False, seal_phase=(progress.get('seal') or {}).get('phase'),
+                               bytes_before=(progress.get('bytes_before') or {}).get('bytes'))
                 row.update(complete=bool(progress.get('complete')),
                            steps_done=sum(1 for steps in progress['parts'].values()
                                           for entry in steps.values() if entry.get('done')),
@@ -485,7 +690,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('status', 'record', 'pass', 'hold', 'release', 'waive-hold'))
     parser.add_argument('--molecule', type=Path, help='<root>/<molecule> holding the PBS RUN namespaces')
-    parser.add_argument('--run', type=Path, help='<root>/<molecule>/<namespace> for hold/release/waive-hold')
+    parser.add_argument('--run', type=Path, help='<root>/<molecule>/<namespace> for hold/release/waive-hold, '
+                        'or to limit a pass to that RUN')
     parser.add_argument('--storage-lock', type=Path, help='The molecule STORAGE_COPY_RECLAIM.lock')
     parser.add_argument('--reason', help='Operator reason for hold and waive-hold')
     parser.add_argument('--seconds', type=int, default=600, help='pass: time budget')
@@ -504,6 +710,9 @@ def main():
             parser.error('--reason is required')
     elif args.molecule is None or not args.molecule.is_dir():
         parser.error('--molecule must name a molecule directory')
+    elif args.run is not None and (args.command != 'pass' or args.run.parent.resolve() != args.molecule.resolve()
+                                   or not RUN_NAME.fullmatch(args.run.name)):
+        parser.error('--run with a molecule command limits a pass to a RUN of that molecule')
     if args.command in ('record', 'pass', 'waive-hold'):
         if args.storage_lock is None or args.storage_lock.name != 'STORAGE_COPY_RECLAIM.lock':
             parser.error('Use the molecule storage maintenance lock')
@@ -539,7 +748,8 @@ def main():
         return 0
     deadline = time.monotonic()+args.seconds
     result = lifecycle_pass(args.molecule, args.storage_lock, stop=lambda: time.monotonic() >= deadline,
-                            workers=args.workers, samplers=not args.no_sampler_wait)
+                            workers=args.workers, samplers=not args.no_sampler_wait,
+                            only=args.run.name if args.run is not None else None)
     print(json.dumps(result), flush=True)
     return 0
 
