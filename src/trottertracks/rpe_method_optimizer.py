@@ -2113,7 +2113,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if hold:
                         c['execution_hold']=hold;c['execution_needs'].append('SAVED_JOB_REVIEW_REQUIRED')
                     else:c.pop('execution_hold',None)
-        rollover_requested = (getattr(ex, '_controller_rollover_requested', None)
+        rollover_requested = (getattr(ex, '_report_handoff_requested', None)
                               if executor is not None and getattr(ex, '_controller_rollover_part', None) else None)
         prior_q3_holds = [item for item in getattr(executor, 'prior_q3_holds', ()) if item['method'] == name]
         base_candidates = cands

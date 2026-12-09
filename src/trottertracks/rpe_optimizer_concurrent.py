@@ -1886,6 +1886,17 @@ class ConcurrentExecutor(O.Executor):
             return local_controller_rollover_requested(part)
         return controller_rollover_requested(part)
 
+    def _report_handoff_requested(self):
+        """Report deferral only: a live switch, or a PBS release whose successor replays the ledger."""
+        if self._controller_rollover_requested():
+            return True
+        part = getattr(self, '_controller_rollover_part', None)
+        if part is None or getattr(self, '_local_controller_rollover', False):
+            return False
+        from .rpe_pbs_attempt_control import release_handoff_requested
+
+        return release_handoff_requested(part)
+
     def _wait_for_task(self, task):
         """Wake for fresh work when a slot is available, or for completed results."""
         s = self.state
@@ -11320,7 +11331,7 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                 state = executor.state
 
                 def idle_ready():
-                    if defer_rollover_report and executor._controller_rollover_requested():
+                    if defer_rollover_report and executor._report_handoff_requested():
                         return []
                     if not keep_active and not executor.has_spare_slot():
                         return []
@@ -11354,7 +11365,7 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
         if close_executor:executor.finish()
         elif not keep_active or executor.state.failure or executor._user_stop_requested():
             for method in methods:executor.for_method(method).finish()
-    if defer_rollover_report and executor._controller_rollover_requested() and not executor.state.failure:
+    if defer_rollover_report and executor._report_handoff_requested() and not executor.state.failure:
         from .rpe_pbs_attempt_control import defer_rollover_reports
 
         if defer_rollover_reports(out):

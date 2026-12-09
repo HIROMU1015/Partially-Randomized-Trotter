@@ -77,6 +77,28 @@ def test_hchain_rollover_defers_an_open_scaled_scope_replayed_from_the_ledger():
         assert not defer_rollover_reports({'FULL_PF': waiting, 'PR_DF': dict(stop_reason=decision, new_calls=0)},
                                           ledger_replayed=True)
 
+def test_release_handoff_defers_reports_without_the_live_switch_behaviour(tmp_path, monkeypatch):
+    # A same-RUN release resumes from this package's ledger like a live
+    # switch; only report deferral follows from it (2026-12-10 H2/H6 drains).
+    from trottertracks import rpe_pbs_attempt_control as control
+    part = tmp_path/'part'
+    part.mkdir()
+    executor = object.__new__(DistributedExecutor)
+    executor._controller_rollover_part = part
+    monkeypatch.setenv(control.CONTROLLER_ROLLOVER_ENV, str(part))
+    assert not executor._report_handoff_requested() and not control.report_handoff_for_run(part)
+    (part/'STOP_REQUESTED.json').write_text(json.dumps(dict(
+        reason='PBS_BLOCK_HANDOFF', requested_epoch=1., clock_id='c', release_update=dict(source='b'*40))))
+    assert executor._report_handoff_requested() and not executor._controller_rollover_requested()
+    assert control.report_handoff_for_run(part) and not control.controller_rollover_for_run(part)
+    assert not control.report_handoff_for_run(tmp_path/'other')
+    executor._local_controller_rollover = True
+    assert not executor._report_handoff_requested()
+    executor._local_controller_rollover = False
+    (part/'STOP_REQUESTED.json').write_text(json.dumps(dict(reason='PBS_BLOCK_HANDOFF', requested_epoch=1., clock_id='c')))
+    assert not executor._report_handoff_requested() and not control.report_handoff_for_run(part)
+
+
 class ControllerFailures(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

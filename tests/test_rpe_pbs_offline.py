@@ -2595,6 +2595,49 @@ def test_rollover_cannot_replace_concurrent_operator_stop(tmp_path, monkeypatch)
     assert read(marker) == stop
 
 
+def test_release_drain_marks_its_handoff_for_the_controller(tmp_path):
+    # 2026-12-10: at a release drain the H2/H6 controllers spent 40+ min
+    # rewriting multi-GB reports that the same-RUN successor does not read.
+    from trottertracks.rpe_pbs_attempt_control import release_handoff_requested, report_handoff_requested
+    search = object.__new__(OfflineSearch)
+    search.part, search.independent = tmp_path, True
+    marker = tmp_path/'STOP_REQUESTED.json'
+    search.request_stop(release_update=dict(worker_source='b'*40, worker_root='/fixed/new'))
+    assert read(marker)['release_update'] == dict(source='b'*40)
+    assert release_handoff_requested(tmp_path) and report_handoff_requested(tmp_path)
+    marker.unlink()
+    search.request_stop()
+    assert 'release_update' not in read(marker)
+    assert not release_handoff_requested(tmp_path) and not report_handoff_requested(tmp_path)
+    marker.unlink()
+    search.request_stop(controller_rollover={'protocol': 1})
+    assert not release_handoff_requested(tmp_path) and report_handoff_requested(tmp_path)
+    atomic(marker, dict(reason='USER_REQUESTED_STOP', release_update=dict(source='b'*40)))
+    assert not release_handoff_requested(tmp_path)
+    shared = object.__new__(OfflineSearch)
+    shared.part, shared.independent = tmp_path/'shared', False
+    shared.part.mkdir()
+    shared.request_stop(release_update=dict(worker_source='b'*40))
+    assert 'release_update' not in read(shared.part/'STOP_REQUESTED.json')
+
+
+def test_input_wait_hold_does_not_read_a_large_report_on_the_worker_thread(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_offline as offline
+    search = object.__new__(OfflineSearch)
+    search.input_holds = {}
+    part = tmp_path/'part'
+    part.mkdir()
+    atomic(part/'ROUND_RESULT.json', dict(methods=dict(FULL_PF=dict(stop_reason='WAITING_FOR_INPUTS'))))
+    monkeypatch.setattr(offline, 'saved_round_methods', lambda path: None)
+    monkeypatch.setattr(offline, 'read', lambda path: pytest.fail('full report read on the worker thread'))
+    search._hold_input_wait(part)
+    assert not (part/'BLOCK_STATUS.json').exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(OfflineSearch, '_input_revision', lambda self, part: 7)
+    search._hold_input_wait(part)
+    assert read(part/'BLOCK_STATUS.json')['status'] == 'WAITING_FOR_INPUTS' and search.input_holds == {'part': 7}
+
+
 def test_independent_fixed_validation_view_is_added_without_plan_change(tmp_path):
     from trottertracks.rpe_pbs_offline import fixed_validation_repositories, input_environment
 
@@ -2796,7 +2839,7 @@ def test_fast_release_defers_repeated_export_but_keeps_final_export(tmp_path,mon
         code=None
         def poll(self):return self.code
     child=s.process=Child()
-    s.request_stop=lambda:None
+    s.request_stop=lambda **kw:None
     s._fast_release_interruptions=lambda now,update:True
     s._interrupt_idle_release_child=lambda now,**kw:None
     s.export=lambda path:calls.append(('export',path)) or 0

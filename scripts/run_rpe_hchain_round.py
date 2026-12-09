@@ -30,7 +30,7 @@ from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_preparation_round import ReadySnapshotSource as HChainReadySource
-from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports
+from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports, report_handoff_for_run
 from trottertracks.rpe_search_view import publish_search_view
 
 
@@ -2673,12 +2673,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 # when another method has a decision that must be published.
                 results.update((method, value) for method, value in observed.items()
                                if not value.get('rollover_report_deferred'))
-        if (controller_rollover_for_run(run)
+        if (report_handoff_for_run(run)
                 and not executor.state.failure and defer_rollover_reports(results, ledger_replayed=True)):
             # Preparation receipts and Q3 owners are in the original ledger.
             # Keep the last published report until the new controller can
             # summarize both that history and the still-running attempts.
-            executor.log(event='PBS_ROLLOVER_FINAL_REPORT_DEFERRED')
+            # A same-RUN release update resumes from the same ledger; its
+            # multi-GB rewrite kept H2/H6 drains open 40+ min (2026-12-10).
+            executor.log(event='PBS_ROLLOVER_FINAL_REPORT_DEFERRED' if controller_rollover_for_run(run)
+                         else 'PBS_RELEASE_FINAL_REPORT_DEFERRED')
             return
         for method, result in results.items():
             if result["stop_reason"] not in HCHAIN_LIMIT_STOPS | {"UNKNOWN_RESULT"} and any(

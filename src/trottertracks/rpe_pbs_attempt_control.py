@@ -222,6 +222,31 @@ def controller_rollover_for_run(run):
     return part == Path(run) and controller_rollover_requested(part)
 
 
+def release_handoff_requested(part):
+    """The gateway stops this package for a same-RUN release update.
+
+    The successor session resumes the package from the same queue ledger,
+    as after a live controller switch, but the running attempts finish
+    first. Only report deferral follows from it: attempt ownership and
+    launches keep the ordinary STOP behaviour.
+    """
+    if part is None:
+        return False
+    marker = read(part/'STOP_REQUESTED.json')
+    return (isinstance(marker, dict) and marker.get('reason') == 'PBS_BLOCK_HANDOFF'
+            and isinstance(marker.get('release_update'), dict))
+
+
+def report_handoff_requested(part):
+    """A handoff whose successor replays this package's ledger (live switch or release)."""
+    return controller_rollover_requested(part) or release_handoff_requested(part)
+
+
+def report_handoff_for_run(run):
+    part = controller_rollover_part()
+    return part == Path(run) and report_handoff_requested(part)
+
+
 def defer_rollover_reports(results, *, progress_saved=False, ledger_replayed=False):
     """Keep normal reporting for terminal decisions and unresolved evidence.
 

@@ -1819,7 +1819,7 @@ class OfflineSearch:
         atomic(self.controller_rollover_path, record)
         self.controller_rollover_record = record
 
-    def request_stop(self, *, controller_rollover=None):
+    def request_stop(self, *, controller_rollover=None, release_update=None):
         if self.part is not None and not (self.part/'STOP_REQUESTED.json').exists():
             from .rpe_q3_timing import stamp
             clock=stamp()
@@ -1827,6 +1827,11 @@ class OfflineSearch:
                           requested_epoch=clock['epoch'], clock_id=clock['clock_id'])
             if controller_rollover is not None:
                 marker['controller_rollover'] = controller_rollover
+            if self.independent and isinstance(release_update, dict) and release_update.get('worker_source'):
+                # The same RUN continues from this package's ledger after a
+                # same-reservation release; its controller need not rewrite
+                # the full report before it exits (release_handoff_requested).
+                marker['release_update'] = dict(source=release_update['worker_source'])
             try:
                 atomic(self.part/'STOP_REQUESTED.json', marker, publish_once=True)
             except FileExistsError:
@@ -2386,7 +2391,10 @@ class OfflineSearch:
         state = part/'KAPPA_STATE.json'
         reasons = set()
         if result.is_file():
-            reasons.update(r.get('stop_reason') for r in read(result).get('methods', {}).values())
+            methods = saved_round_methods(part)
+            if methods is None:
+                return  # a large report is still being summarized off this thread
+            reasons.update(r.get('stop_reason') for r in methods.values())
         if state.is_file():
             reasons.add((read(state).get('stop') or {}).get('reason'))
         if not reasons.intersection({'WAITING_FOR_INPUTS', 'SCOPE_HELD_INPUTS'}):
@@ -2408,7 +2416,7 @@ class OfflineSearch:
             self.claim, self.part = None, None
         if self.process is not None:
             if stop or (not self.independent and not disconnected):
-                self.request_stop()
+                self.request_stop(release_update=release_update if stop else None)
             code = self.process.poll()
             if code is None:
                 fast=False
