@@ -63,6 +63,18 @@ PRELAUNCH_RECOVERY_SECONDS = 5.
 PRELAUNCH_RECOVERY_MAX_SECONDS = 60.
 
 
+def strict_q3_point_order(executor):
+    """The independent fixed-grid search ranks all ready Q3 in strict_q3_order.
+
+    Free CPUs then go to the smallest waiting point of any method, never to a
+    later point because its own method or horizon is further behind.
+    """
+    distributed = getattr(executor, 'distributed', None) or {}
+    independent = getattr(executor, '_independent_local_host', None)
+    return (distributed.get('finish_small_scaled_points') is True
+            and independent is not None and bool(independent('local')))
+
+
 def q3_dispatch_lane(proposal, method):
     horizon = q3_horizon_lane(proposal)
     return (method, horizon) if horizon is not None else None
@@ -1321,6 +1333,16 @@ class ConcurrentExecutor(O.Executor):
         remaining=self._standby_capacity()+self._standby_headroom()-s.active-queued_count(s,'q3')
         if not competing or remaining>len(competing):
             return True
+        if strict_q3_point_order(self) and getattr(self, 'standby', None):
+            # The last shared positions go to the smallest next point of any
+            # method, not to the method with the fewest reservations.
+            from .rpe_q3_timing import strict_q3_order
+            mine = strict_q3_order(self.standby[0])
+            others = [strict_q3_order(s.standby_views[method].standby[0]) for method in competing]
+            if any(other < mine for other in others):
+                return False
+            if any(other > mine for other in others):
+                return True
         mine=queued_count(s,'speculative',self.method)
         return all(mine<=queued_count(s,'speculative',method) for method in competing)
 
@@ -1565,6 +1587,17 @@ class ConcurrentExecutor(O.Executor):
     def scaled_completion_pending(self):
         return bool(self.state.scaled_completions[self.method])
 
+    def enable_arrival_adoption(self, enabled=True):
+        """Adopt this selector's later-point standby results as they arrive.
+
+        Only the fixed unlimited exploratory selector enables this
+        (rpe_scaled_shots.run). There a series' decisions depend only on its
+        own results, so the order of adoption does not change any outcome.
+        The selector advances the series at once instead of leaving it, and
+        the CPU, idle until the result's point is selected.
+        """
+        self.adopt_deferred_on_arrival = bool(enabled)
+
     def refresh_scaled_completions(self, configuration_ids):
         """Reoffer early results only when their candidate becomes visible."""
         with self.state.cv:
@@ -1628,7 +1661,8 @@ class ConcurrentExecutor(O.Executor):
                     if between_cycles:
                         continue
                     raise
-            if replay is None and (request.get('origin') or {}).get('defer_until_selected') is True:
+            if (replay is None and (request.get('origin') or {}).get('defer_until_selected') is True
+                    and not getattr(self, 'adopt_deferred_on_arrival', False)):
                 continue  # The ordinary answer path adopts it when selected.
             cid = request['configuration_id']
             key = cid, O.interleave(request['N_X'], request['N_Y'])
@@ -3242,6 +3276,26 @@ class DistributedExecutor(ConcurrentExecutor):
             for lane in lanes.values():
                 for (index, _, _), (_, _, task) in zip(lane, sorted(lane, key=lambda entry:entry[1])):
                     queue[index] = task
+        if strict_q3_point_order(self):
+            from .rpe_q3_timing import prioritize_kappa_q3, strict_q3_order
+            from .rpe_scaled_shots import RULE
+
+            # One order across methods, configurations and horizons: point k,
+            # then M, then count-table size. Preparation and other lanes keep
+            # their positions; the demand flag no longer moves a Q3 ahead of
+            # a smaller point of another method (2026-12-09, H8: about 39% of
+            # one part's launches passed a waiting smaller PR_DF point).
+            positions = [index for index, task in enumerate(queue)
+                         if task.proposal.get('origin', {}).get('kind') == RULE]
+            ordered = sorted((queue[index] for index in positions), key=lambda task: strict_q3_order(task.proposal))
+            for index, task in zip(positions, ordered):
+                queue[index] = task
+            if kappa_candidates:
+                # Adaptive κ keeps its rank only among PR_DF work at the same k and M.
+                prioritize_kappa_q3(queue, kappa_candidates, lambda task: task.proposal,
+                    lane=lambda task: strict_q3_order(task.proposal)[:3] if task.view.method == 'PR_DF'
+                    and task.proposal.get('origin', {}).get('kind') == RULE else None)
+            return queue
         if self._independent_local_host('local'):
             from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level,
                                         reorder_measured_q3, short_q3_order)
@@ -4332,7 +4386,10 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _upper_grid_backfill(self, host, queue, rows, owned_proposals=()):
         """Prefer the front and next stride in each balanced method/horizon before surplus work."""
-        if not self._independent_local_host(host):
+        if not self._independent_local_host(host) or strict_q3_point_order(self):
+            # The strict order already places every later point behind every
+            # smaller one, across methods. A per-method front would pass over
+            # a smaller point whose method has other work running.
             return set(), set()
         from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates
         from .rpe_scaled_shots import PROGRESSIVE_K_STRIDE
@@ -7736,6 +7793,11 @@ class DistributedExecutor(ConcurrentExecutor):
                         # reading the ledger again (a resumed selector re-offers
                         # thousands of unadopted verdicts while it catches up).
                         s.settled_standby_jobs.add(job)
+                        if getattr(self, 'adopt_deferred_on_arrival', False):
+                            # An earlier process left this verdict unadopted.
+                            # Read it through the ordinary completion path once.
+                            self._note_scaled_completion(self.method, job, proposal.get('origin') or {})
+                            s.cv.notify_all()
                 return task
             if (s.closed or (row and row['state'] not in ('QUEUED', 'CANCELLED'))
                     or proposal['configuration_id'] in self.execution_holds.get(self.method, {})):

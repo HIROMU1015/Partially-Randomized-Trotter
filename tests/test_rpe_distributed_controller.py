@@ -469,6 +469,39 @@ class ControllerFailures(unittest.TestCase):
         self.assertTrue(ex.artifact_cache.path(sha).samefile(old.path(sha)))
         self.assertEqual(ex.store.counts('PR_PAULI'), 0)
 
+    def test_strict_q3_order_ranks_all_methods_by_point_then_M_then_size(self):
+        ex = object.__new__(DistributedExecutor)
+        ex.distributed = dict(finish_small_scaled_points=True, independent_local_search=True,
+                              execution_hosts=['local'], controller_queue_first=True)
+        ex.state = SimpleNamespace(owner_clock={}, cv=threading.Condition())
+        ex.pbs_manager = None
+        ex.pbs_held_methods = set()
+        tasks = []
+
+        def task(name, method, k, M, vector, demand):
+            origin = dict(kind=S.RULE, M=M, balance_horizon_q3=True,
+                          aliases=[dict(kind='GRID', k=k, divisor=4)])
+            item = SimpleNamespace(job=SimpleNamespace(name=name), status='QUEUED', demand=demand,
+                                   rule={'kind': 'hchain_scoped_q3'}, view=SimpleNamespace(method=method),
+                                   owner=(method, name), enqueue=len(tasks),
+                                   proposal=dict(configuration_id=name, vector=vector, cost=Fraction(1), origin=origin))
+            tasks.append(item)
+
+        # A selected (demand) head of one method and per-method fronts used to
+        # pass a smaller waiting point of another method (H8, 2026-12-09).
+        task('tpf-k-5', 'TRUNCATED_PF', -5, 11, (1, 1), True)
+        task('df-k-6-M12', 'PR_DF', -6, 12, (1, 1), False)
+        task('fpf-k-6-large', 'FULL_PF', -6, 11, (40, 40), True)
+        task('df-k-6', 'PR_DF', -6, 11, (1, 1), False)
+        queue = ex._ready_queue(tasks=tasks, include_preparation=False)
+        self.assertEqual([t.job.name for t in queue], ['df-k-6', 'fpf-k-6-large', 'df-k-6-M12', 'tpf-k-5'])
+        rows = {t.job.name: dict(state='QUEUED', method=t.view.method, eligibility=None, request={}) for t in tasks}
+        # Running smaller PR_DF work no longer moves its waiting Q3 behind
+        # another method's front.
+        running = [dict(tasks[3].proposal, method='PR_DF',
+                        origin=dict(tasks[3].proposal['origin'], aliases=[dict(kind='GRID', k=-7, divisor=4)]))]
+        self.assertEqual(ex._upper_grid_backfill('local', queue, rows, running), (set(), set()))
+
     def test_independent_capacity_counts_fresh_and_saved_compatible_classes(self):
         ex=object.__new__(DistributedExecutor)
         ex.distributed={'local_worker':{'host_id':'local','slot_policy':{'separate_task_resources':True}}}
@@ -4318,6 +4351,73 @@ class ControllerFailures(unittest.TestCase):
         self.assertIn(answer['status'], (O.PASS, O.FAIL, 'INCONCLUSIVE'))
         self.assertIsNotNone(resumed.store.row(task.job.name)['adopted_epoch'])
         self.assertEqual(resumed.store.counts('PR_PAULI'), 1)
+
+    def test_arrival_adoption_reads_a_deferred_standby_result(self):
+        executor = self.executor()
+        view = executor.for_method('PR_PAULI')
+        proposal = dict(self.proposal('arrival-standby'), origin=dict(kind=S.RULE, M=1))
+        standby = dict(proposal, origin=dict(proposal['origin'], defer_until_selected=True))
+        task = view._enqueue(standby)
+        assignment, = self.poll(executor)['assignments']
+        executor.rpc('/v1/complete', self.completion(assignment))
+        self.close_one(executor)
+
+        resumed = self.executor()
+        view = resumed.for_method('PR_PAULI')
+        view.enable_arrival_adoption()
+        view.recover_scaled_completions()
+        key = proposal['configuration_id'], proposal['vector']
+        (got, answer), = view.read_scaled_completions(lambda wanted: proposal if wanted == key else None)
+        self.assertEqual(got, key)
+        self.assertIn(answer['status'], (O.PASS, O.FAIL, 'INCONCLUSIVE'))
+        self.assertIsNotNone(resumed.store.row(task.job.name)['adopted_epoch'])
+        self.assertEqual(resumed.store.counts('PR_PAULI'), 1)
+
+    def test_arrival_adoption_reads_a_settled_unadopted_standby_once(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], capacity=4)
+        view = ex.for_method('PR_PAULI')
+        proposal = dict(self.proposal('settled-arrival'), origin=dict(kind=S.RULE, M=1))
+        standby = dict(proposal, origin=dict(proposal['origin'], defer_until_selected=True))
+        task = view._enqueue(standby)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        with ex.state.cv:
+            # As after a restart: the verdict is settled, unread and unadopted.
+            ex.state.tasks.pop(task.job, None)
+            ex.state.scaled_completions['PR_PAULI'].clear()
+        self.assertIsNone(ex.store.row(task.job.name)['adopted_epoch'])
+        view.enable_arrival_adoption()
+        view.prefetch_standby(None, [standby])
+        self.assertIn(task.job, ex.state.settled_standby_jobs)
+        self.assertTrue(view.scaled_completion_pending())
+        key = proposal['configuration_id'], proposal['vector']
+        self.assertEqual([k for k, _ in view.read_scaled_completions(lambda wanted: proposal)], [key])
+        self.assertIsNotNone(ex.store.row(task.job.name)['adopted_epoch'])
+        # A later re-offer skips the settled row and offers nothing again.
+        view.prefetch_standby(None, [standby])
+        self.assertFalse(view.scaled_completion_pending())
+
+    def test_strict_standby_turn_goes_to_the_smallest_next_point(self):
+        from collections import deque
+        ex = self.executor(capacity=4, finish_small_scaled_points=True, independent_local_search=True,
+                           execution_hosts=['local'])
+        a = ex.for_method('PR_PAULI'); b = ex.for_method('PR_DF')
+
+        def head(k):
+            return dict(configuration_id=f'k{k}', vector=(1, 1), cost=Fraction(2),
+                        origin=dict(kind=S.RULE, M=1, aliases=[dict(kind='GRID', k=k, divisor=4)]))
+
+        a.standby = deque([head(-5)]); b.standby = deque([head(-6)])
+        ex.state.standby_views = {'PR_PAULI': a, 'PR_DF': b}
+        # PR_PAULI has fewer reservations; the fairness rule would give it the turn.
+        ex.state.tasks['standby'] = SimpleNamespace(status='QUEUED', demand=False, rule={'kind': 'artificial'}, view=b)
+        try:
+            self.assertTrue(a._standby_method_turn())
+            ex.state.active = a._standby_capacity()+a._standby_headroom()-2
+            self.assertFalse(a._standby_method_turn())
+            self.assertTrue(b._standby_method_turn())
+        finally:
+            ex.state.tasks.clear(); ex.state.standby_views.clear(); ex.state.active = 0
 
     def test_width_boundary_adopts_arrival_and_replays_same_attempt_after_restart(self):
         executor = self.executor()

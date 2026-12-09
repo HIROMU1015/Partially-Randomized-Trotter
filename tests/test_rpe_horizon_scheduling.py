@@ -30,7 +30,9 @@ def test_independent_queue_horizon_order_preserves_preparation_and_backfill(with
     assert [t.job.name for t in queue] == (
         ["short", "signal", "far", "long"] if balance and not finish_small else ["long", "signal", "short", "far"])
     ledger = {t.job.name: dict(state="QUEUED", method="FULL_PF", eligibility=None, request=t.proposal) for t in tasks}
-    waiting = {"far"} if balance else {"short", "far"}
+    # The fixed-grid search (finish_small) ranks all methods in one strict
+    # order and no longer holds a later point behind a per-method front.
+    waiting = set() if finish_small else {"far"} if balance else {"short", "far"}
     assert DistributedExecutor._upper_grid_backfill(dst, "local", queue, ledger) == (waiting, waiting)
 
 
@@ -222,5 +224,9 @@ def test_independent_backfill_prefers_next_allowed_grid_point(finish_small, pref
                                _fits_host_walltime=lambda *_: True)
     upper, deferred = DistributedExecutor._upper_grid_backfill(
         executor, 'local', pending, rows, [candidate('running', -5).proposal])
+    if finish_small:
+        # The strict cross-method order replaces the per-method bands.
+        assert (upper, deferred) == (set(), set())
+        return
     assert upper == {'next', 'later'}
     assert upper - deferred == {preferred}

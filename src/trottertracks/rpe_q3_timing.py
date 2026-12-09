@@ -73,6 +73,20 @@ def progressive_q3_order(proposal):
     return (level is None, level, *short_q3_order(proposal))
 
 
+def strict_q3_order(proposal):
+    """One order for every method: shot-multiplier point, then M, then table size.
+
+    The independent fixed-grid search fills free CPUs in this order across
+    methods and configurations. It only orders ready work; it decides no
+    result, price or pruning.
+    """
+    level = q3_grid_level(proposal)
+    M = (proposal.get('origin') or {}).get('M')
+    cost = proposal.get('cost')
+    return (level is None, level if level is not None else 0, M if type(M) is int else math.inf,
+            q3_workload_bucket(tuple(proposal.get('vector') or ())), cost is None, cost if cost is not None else 0)
+
+
 def q3_horizon_lane(proposal):
     origin = proposal.get('origin') or {}
     horizon = origin.get('M')

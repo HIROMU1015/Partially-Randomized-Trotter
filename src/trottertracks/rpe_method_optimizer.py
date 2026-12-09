@@ -2371,12 +2371,17 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
 
                 def await_ready():
                     # The executor keeps reserving the offered standby while
-                    # the selector waits (rpe_optimizer_concurrent).
+                    # the selector waits (rpe_optimizer_concurrent). A selector
+                    # that adopts standby results on arrival also wakes for a
+                    # new result, so the series can offer its next point.
+                    ready = ready_pending
+                    if getattr(ex, 'adopt_deferred_on_arrival', False):
+                        ready = lambda: ready_pending() or ex.scaled_completion_pending()
                     await_inputs = getattr(ex, 'await_selector_inputs', None)
                     if await_inputs is not None:
-                        return await_inputs(ready_pending, await_stopped)
+                        return await_inputs(ready, await_stopped)
                     with ex.state.cv:
-                        while not ready_pending():
+                        while not ready():
                             if await_stopped():
                                 return False
                             ex.state.cv.wait(.5)
@@ -2672,6 +2677,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                         ready_wave_queued=getattr(ex, 'has_queued_q3', None) if executor is not None else None,
                                         external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
                                         read_completed=read_completed, refresh_completions=refresh_completions,
+                                        enable_arrival_adoption=(getattr(ex, 'enable_arrival_adoption', None)
+                                                                 if read_completed is not None else None),
                                         on_boundary_result=log_boundary_result if width_boundary_adoption else None,
                                         after_drain=after_drain if scaled_finalizers is not None else None,
                                         proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,

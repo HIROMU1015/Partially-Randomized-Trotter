@@ -561,7 +561,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         input_registration_scope=None, history_catchup=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None,
-        kappa_priorities=None):
+        kappa_priorities=None, enable_arrival_adoption=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1200,6 +1200,19 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     # A resumed selector can receive thousands of ready configurations at once.
     # Give the existing standby scheduler a chance to refill between metadata batches.
     registration_batch = 64 if defer_standby_adoption and incremental_small else None
+    # In the fixed unlimited exploratory search, a series' next point and its
+    # own pruning depend only on that series' results (no method-cost cutoff,
+    # adaptive bound or incumbent leverage). Its later-point standby results
+    # are then adopted as they arrive, and no selector waits on another
+    # method's smaller point before choosing its own. Each series moves on
+    # as soon as its result is known; the queue keeps the smaller points
+    # first (rpe_optimizer_concurrent strict_q3_order). User decision,
+    # 2026-12-09: production searches use exploratory cost and no Q3 budget.
+    arrival_adoption = (defer_standby_adoption and incremental_small and read_completed is not None
+                        and enable_arrival_adoption is not None)
+    if enable_arrival_adoption is not None:
+        # The executor view outlives one selector invocation: set it either way.
+        enable_arrival_adoption(arrival_adoption)
 
     def offer_standby(choice, standby):
         """Keep selection order while offering independent ready work to the queue."""
@@ -1576,7 +1589,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not can_continue:
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
-        if (finish_small and small_point_admission is not None and (flagged_stop is None or not flagged_stop())
+        if (finish_small and small_point_admission is not None and not arrival_adoption
+                and (flagged_stop is None or not flagged_stop())
                 and not small_point_admission(front, wait=True)):
             if prefetch_readiness is not None and science_approved and budget is None and step_limit is None:
                 now = monotonic()
