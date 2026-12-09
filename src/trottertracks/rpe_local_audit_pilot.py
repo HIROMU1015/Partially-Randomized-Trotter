@@ -409,15 +409,26 @@ MEASURED_LAUNCH_SAMPLES = 20
 MEASURED_LAUNCH_MARGIN = 1.5
 
 
+def is_hchain_audit_class(kind):
+    return isinstance(kind, str) and kind.startswith('preparation:audit:HCHAIN_SCOPED:')
+
+
 def measured_q3_launch_bounds(jobs):
     bounds = {}
     for job in jobs:
         kind = job.get('resource_class') or ''
+        q3 = kind.startswith('q3:')
+        # H-chain audits are short local checks measured like Q3. On H2
+        # (2026-12-10) about 80% of ready work was such audits with about
+        # 1 GB peaks over 350+ samples, yet each kept every launch at the
+        # 27 GB node guard and only about 4 launches were offered at a time.
         if (job['state'] != 'TRANSFERRED' or job.get('terminal_success') is not True
-                or not kind.startswith('q3:') or job.get('terminal_samples', 0) < MEASURED_LAUNCH_SAMPLES):
+                or not (q3 or is_hchain_audit_class(kind))
+                or job.get('terminal_samples', 0) < MEASURED_LAUNCH_SAMPLES):
             continue
         charge = max(job.get('peak_rss_bytes', 0), job.get('peak_pss_charge_bytes', 0))
-        if charge > 0:
+        # An audit keeps the light-class qualification used for compiles.
+        if charge > 0 and (q3 or 3 * charge <= 2 * PBS_MEMORY_FLOOR):
             bounds[kind] = max(bounds.get(kind, 0), math.ceil(MEASURED_LAUNCH_MARGIN*charge))
     return bounds
 

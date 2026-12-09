@@ -958,3 +958,34 @@ def test_measured_q3_classes_size_launches_by_their_own_peak(monkeypatch):
     busy = offer(starting=[dict(state='STARTING', attempt_id='warm', resource_class=kind)])
     assert busy['launch_unit_bytes'] == measured['launch_unit_bytes']
     assert busy['offer_bounds']['admission'] == window-1
+
+
+@pytest.mark.parametrize('kind, peak, measured', [
+    ('preparation:audit:HCHAIN_SCOPED:runtime:2:::HCHAIN_PRICE_LOAD_V1:shape', Pilot.GIB, True),
+    ('preparation:audit:HCHAIN_SCOPED:runtime:2:::HCHAIN_PRICE_LOAD_V1:shape', 6*Pilot.GIB, False),
+    ('preparation:audit:OTHER:runtime', Pilot.GIB, False),
+    ('preparation:signal:HCHAIN_SCOPED:runtime', Pilot.GIB, False),
+])
+def test_measured_light_hchain_audits_size_launches_by_their_own_peak(monkeypatch, kind, peak, measured):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    history = [(i*.5, 170*Pilot.GIB) for i in range(25)]
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    sample = dict(state='TRANSFERRED', resource_class=kind, terminal_success=True,
+                  terminal_samples=Pilot.MEASURED_LAUNCH_SAMPLES, peak_rss_bytes=peak, max_wall_seconds=12)
+    demand = [dict(job='p%d' % i, cpu=1, age=0, seconds=12, **{'class': kind}) for i in range(60)]
+    report = dict(limits={}, feedback=dict(live_headroom_ready=demand), readiness_headroom_limit=96)
+    Pilot.unified_offer(profile, report, [sample],
+        dict(allocation_bounds_complete=True, allowed_cpu_count=96, observed_live_cpu_cores=10,
+             machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=170*Pilot.GIB,
+             clock=dict(monotonic=12.)),
+        deque(history), {})
+    offer = report['pbs_live_headroom']
+    if measured:
+        assert offer['launch_unit_bytes'] == math.ceil(1.5*peak) < offer['launch_guard_bytes']
+        assert offer['launch_window'] == offer['offer_bounds']['memory_window']
+    else:
+        assert offer['launch_unit_bytes'] == offer['launch_guard_bytes']
+    # Fewer samples always keep the node-wide charge.
+    assert Pilot.measured_q3_launch_bounds([dict(sample, terminal_samples=Pilot.MEASURED_LAUNCH_SAMPLES-1)]) == {}
