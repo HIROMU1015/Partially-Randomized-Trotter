@@ -981,6 +981,8 @@ class WorkerTests(unittest.TestCase):
             log, = [call.kwargs for call in emit.call_args_list if call.args[1] == 'SLOT_CAPACITY_DECISION']
             self.assertEqual(log['feedback']['ready_jobs_now'], 32)
             self.assertEqual(log['live_headroom']['launch_window'], offer['pbs_live_headroom']['launch_window'])
+            for key in ('launch_guard_bytes', 'offer_bounds', 'offer_limit'):
+                self.assertEqual(log['live_headroom'][key], offer['pbs_live_headroom'][key])
             self.assertNotIn('declared_task_class_resources', log['feedback'])
             self.assertIn('declared_task_class_resources', offer['feedback'])
 

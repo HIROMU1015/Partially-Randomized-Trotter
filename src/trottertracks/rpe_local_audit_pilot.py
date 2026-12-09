@@ -319,6 +319,17 @@ class LiveSelectionBudget:
         cpu = 1 if phased else self.measured_cpu.get(kind, declared_cpu)
         return cpu if type(cpu) in (int, float) and 0 < cpu <= self.cpu else None
 
+    def shortfall(self, kind, declared_cpu, phased):
+        """Name the budget that made fit() reject this row."""
+        launches = self.launches - self.signal_launches - self.compile_launches
+        if phased:
+            if not self.preflights + min(self.preflight_replacements, launches):
+                return 'PREFLIGHT_BUDGET'
+        elif not launches + (self.signal_launches if kind in self.signal_classes else
+                             self.compile_launches if kind in self.compile_classes else 0):
+            return 'LAUNCH_WINDOW'
+        return 'CPU'
+
     def charge(self, cpu, phased, *, kind=None):
         self.cpu -= cpu
         self.admissions -= 1
@@ -453,13 +464,16 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
     memory_window = 0
+    launch_guard = None
     if free is not None and free > guard:
-        # Reserve the full pressure margin up front. Use the less reactive
-        # rate only to size launches funded by the remaining memory.
+        # The full pressure margin still decides whether to admit at all.
+        # Size the launches it funds with the less reactive rate: a sub-second
+        # drop that recovers would otherwise hold the window down for the
+        # whole 65 s history. The jump itself stays in both margins.
         launch_guard = guard
         if guard > task_guard:
             launch_guard = max(needed_headroom(points, for_launch_pacing=True), task_guard)
-        memory_window = max(1, (free-guard)//launch_guard)
+        memory_window = max(1, (free-launch_guard)//launch_guard)
     observed_wave = sum(1 for job in occupied if job.get('launch_observed') is True
                         and job.get('recent_live_launch') is True and 'startup_rss_growth_bytes' not in job)
     # Grow the initial batch sublinearly with spare memory. Increase it as
@@ -607,6 +621,12 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             reason = 'CPU_CAPACITY_WAIT'
         elif not any(retry_fits(row.get('retry'), free, count, guard) for row in demand):
             reason = 'LIVE_RETRY_HEADROOM_WAIT'
+    # Which bound shaped this offer. Free slots that stay unoffered while
+    # Q3 work waits can then be attributed without re-deriving the budgets.
+    offer_bounds = dict(memory_window=memory_window, launch=budget, signal=signal_budget,
+                        compile=compile_budget, preflight=preflight_budget, admission=admission_budget,
+                        remaining_slots=remaining_slots)
+    offer_limit = dict(stop=reason)
     if reason == 'LIVE_HEADROOM_READY':
         measured_cpu_by_class = {kind: Resources._class_cpu_charge(sample, cpus)
                                  for kind, sample in peaks.items() if sample}
@@ -633,12 +653,21 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                if row.get(PHASED_Q3) and retry_fits(row.get('retry'), free, count, guard))
             preferred.remove(first_check)
             preferred.insert(0, first_check)
+        stop, skipped = 'DEMAND_EXHAUSTED', Counter()
         for row in preferred:
-            if len(chosen) >= remaining_slots or not selection.admissions:
+            if len(chosen) >= remaining_slots:
+                stop = 'EXECUTOR_SLOT_LIMIT'
+                break
+            if not selection.admissions:
+                stop = 'ADMISSION_BUDGET'
                 break
             phased = row.get(PHASED_Q3)
             cpu = selection.fit(row['class'], row['cpu'], phased)
-            if cpu is None or not retry_fits(row.get('retry'), free, count, guard):
+            if cpu is None:
+                skipped[selection.shortfall(row['class'], row['cpu'], phased)] += 1
+                continue
+            if not retry_fits(row.get('retry'), free, count, guard):
+                skipped['RETRY_HEADROOM'] += 1
                 continue
             quota[row['class']] += 1
             chosen.append(row['job'])
@@ -667,6 +696,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             reason = ('LIVE_STARTUP_OBSERVATION_WAIT'
                       if not budget and not signal_budget and not compile_budget and not preflight_budget
                       else 'CPU_CAPACITY_WAIT')
+        offer_limit = dict(stop=stop, **({'skipped': dict(skipped)} if skipped else {}))
     report.update(capacity=count+len(chosen), occupied=count, slots=len(chosen),
                   admitted_task_classes=list(quota), admitted_task_class_slots=dict(quota),
                   stage='PBS_LIVE_HEADROOM', reasons=[reason],
@@ -681,6 +711,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                          poll_reserved_launches=reserved_launches, poll_reserved_cpu=reserved_cpu,
                                          poll_startup_pacing_reservations=pacing_reservations,
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
+                                         launch_guard_bytes=launch_guard,
+                                         offer_bounds=offer_bounds, offer_limit=offer_limit,
                                          wait=None if chosen else reason,
                                          **({LIVE_SELECTION_BUDGET: selection_budget} if chosen else {})))
     report['memory_estimate_scope'] = 'OBSERVED_PBS_HEADROOM'
