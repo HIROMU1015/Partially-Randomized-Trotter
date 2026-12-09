@@ -514,6 +514,8 @@ class ConcurrentExecutor(O.Executor):
         self.state.scaled_boundary_history = defaultdict(dict)
         self.state.scaled_boundary_ready = defaultdict(set)
         self.state.scaled_adopted_answers = {}
+        # Same-RUN adopted results already checked against their files.
+        self.state.scaled_replay_memo = {}
         self.state.reuse_lock = threading.Lock()
         self.state.progress_local = threading.local()
         self.state.reused_jobs = set()
@@ -1483,6 +1485,12 @@ class ConcurrentExecutor(O.Executor):
                          seconds=time.monotonic()-began)
                 break
             replay=history.get(job)
+            if replay is not None and (hit := self._remembered_replay(job, replay, proposal_for)) is not None:
+                key, answer = hit
+                restored += 1
+                yield key, answer
+                self._after_replay_yield(job, answer, history)
+                continue
             raw=(job/'OUTCOME.json').is_file()
             if not raw and replay is None:
                 continue
@@ -1544,6 +1552,7 @@ class ConcurrentExecutor(O.Executor):
                     answer=self.accepted_summary(job,proposal,request=request)
                 if answer is None or answer['status']!=replay['outcome_status']:continue
                 answer=dict(answer,calls=0,allocation_rule='RPE_SCALED_SHOTS_V1',same_run_adopted_history=True)
+                remembered = dict(answer)
                 if replay.get('scaled_cycle_boundary'):
                     answer['scaled_cycle_boundary_attempt'] = replay['attempt_id']
             else:
@@ -1581,20 +1590,67 @@ class ConcurrentExecutor(O.Executor):
                 adopted+=1
             else:
                 restored+=1
+                self._remember_replay(job, replay, proposal, request, remembered)
             yield key, answer
-            if answer.get('scaled_cycle_boundary_attempt'):
-                with self.state.cv:
-                    # The selector has seen this handoff. Later slices can use
-                    # their usual same-RUN history instead of replaying it anew.
-                    if self.state.scaled_boundary_history[self.method].pop(job, None) is not None:
-                        if history is self.state.scaled_boundary_history[self.method]:
-                            self.state.scaled_adopted_answers.pop(job, None)
+            self._after_replay_yield(job, answer, history)
         if restored or adopted:
             # seconds includes the selector's own work between yielded results.
             self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored,adopted=adopted,
                      offered=len(jobs),seconds=round(time.monotonic()-began,3),
                      **({'cycle_boundary': True} if between_cycles else {}))
 
+
+    @staticmethod
+    def _replay_identity(replay):
+        return tuple(replay.get(name) for name in
+                     ('request_sha256', 'completion_sha256', 'attempt_id', 'outcome_status'))
+
+    def _remember_replay(self, job, replay, proposal, request, answer):
+        """Keep a fully checked adopted result for later selector boundaries.
+
+        An adopted same-RUN result does not change: its queue row keeps the
+        request and result hashes. Later boundaries reuse this check while
+        the row identity, the route and the proposal match.
+        """
+        cid = proposal['configuration_id']
+        route = self.route(cid)
+        self.state.scaled_replay_memo[job] = dict(
+            identity=self._replay_identity(replay), route=route,
+            expected=self.expected_for(cid, route), policy=getattr(self, 'q3_evaluation_policy', None),
+            key=(cid, O.interleave(request['N_X'], request['N_Y'])), cost=request.get('cost'),
+            request=dict(origin=request.get('origin')),
+            validation=self._transfer_validation_key(proposal, request), answer=answer)
+
+    def _remembered_replay(self, job, replay, proposal_for):
+        memo = self.state.scaled_replay_memo.get(job)
+        if memo is None or memo['identity'] != self._replay_identity(replay):
+            return None
+        key = memo['key']
+        cid = key[0]
+        proposal = proposal_for(key)
+        if proposal is None or self.job_dir(proposal) != job:
+            return None  # the full check records an unmatched result
+        route = self.route(cid)
+        if (route is not memo['route'] or self.expected_for(cid, route) != memo['expected']
+                or getattr(self, 'q3_evaluation_policy', None) != memo['policy']
+                or (not getattr(self, 'exploratory_cost', False)
+                    and (memo['cost'] is None or O.frac(memo['cost']) != proposal['cost']))
+                or self._transfer_validation_key(proposal, memo['request']) != memo['validation']):
+            return None
+        answer = dict(memo['answer'])
+        if replay.get('scaled_cycle_boundary'):
+            answer['scaled_cycle_boundary_attempt'] = replay['attempt_id']
+        return key, answer
+
+    def _after_replay_yield(self, job, answer, history):
+        if answer.get('scaled_cycle_boundary_attempt'):
+            with self.state.cv:
+                # The selector has seen this handoff. Later slices can use
+                # their usual same-RUN history instead of replaying it anew.
+                if self.state.scaled_boundary_history[self.method].pop(job, None) is not None:
+                    if history is self.state.scaled_boundary_history[self.method]:
+                        self.state.scaled_adopted_answers.pop(job, None)
+                        self.state.scaled_replay_memo.pop(job, None)
 
     def _monitor(self):
         s=self.state

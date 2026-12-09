@@ -3749,6 +3749,26 @@ class ControllerFailures(unittest.TestCase):
         with patch.object(O.Executor,'ingest',side_effect=AssertionError('unchanged raw result reread')):
             again,=view.read_scaled_completions(lambda key:proposal)
         self.assertEqual(again,result)
+        # Later waves of this process reuse the check bound to the queue row
+        # identity and the current route. They read no job files.
+        view.recover_scaled_completions()
+        with patch.object(O,'load_json',side_effect=AssertionError('adopted request reread')), \
+                patch.object(view,'same_route',side_effect=AssertionError('adopted route rechecked')):
+            third,=view.read_scaled_completions(lambda key:proposal)
+        self.assertEqual(third,result)
+        # A proposal that differs from the checked one takes the full check.
+        view.recover_scaled_completions()
+        self.assertEqual(list(view.read_scaled_completions(
+            lambda key:dict(proposal,cost=proposal['cost']+1))),[])
+        # A changed queue identity takes the full check again.
+        view.state.scaled_replay_memo[task.job]['identity']=('changed',)
+        view.recover_scaled_completions()
+        with patch.object(O,'load_json',wraps=O.load_json) as load:
+            fourth,=view.read_scaled_completions(lambda key:proposal)
+        self.assertTrue(load.called)
+        self.assertEqual(fourth,result)
+        # A new controller process checks the job files again.
+        view.state.scaled_replay_memo.clear()
         request_path=task.job/'REQUEST.json';original=request_path.read_bytes()
         document=json.loads(original);document['cost']={'numerator':9,'denominator':1}
         request_path.write_text(json.dumps(document))
@@ -3756,6 +3776,7 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(list(view.read_scaled_completions(lambda key:proposal)),[])
         request_path.write_bytes(original)
         # Missing raw evidence follows the existing adopted-summary gate.
+        view.state.scaled_replay_memo.clear()
         (task.job/'OUTCOME.json').unlink()
         view.recover_scaled_completions()
         restored,=view.read_scaled_completions(lambda key:proposal)
