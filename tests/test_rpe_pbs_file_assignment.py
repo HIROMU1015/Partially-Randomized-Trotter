@@ -3438,7 +3438,7 @@ def test_release_drain_after_one_technical_worker_error_waits_for_the_other_and_
             assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60)
 
 
-def test_release_inventory_accepts_a_technical_worker_error_only_when_settled():
+def test_release_inventory_accepts_a_technical_worker_error_and_only_its_open_attempts():
     import hashlib
     root = Path('/fixture/run')
     plan = dict(packages=[dict(id='p')])
@@ -3449,10 +3449,21 @@ def test_release_inventory_accepts_a_technical_worker_error_only_when_settled():
         return dict(namespace=root.name, plan_sha256=hashlib.sha256(assignment.encode(plan)).hexdigest(),
                     sessions=rows, packages={'p': dict(unresolved=unresolved)}, status=status)
     assignment.check_interrupted_inventory(inventory(), plan, root, previous, release_update=True)
+    open_row = [dict(job_id='j', attempt_id='a', method='PR_DF', state='RUNNING')]
+    def held(owners, **kwargs):
+        value = inventory('HOLD', unresolved=open_row, **kwargs)
+        if owners is not None:
+            value['packages']['p']['unresolved_owner_sessions'] = owners
+        return value
+    # Completed but uncollected attempts of the crashed session wait for its
+    # same-reservation successor, as in interrupted resume.
+    assignment.check_interrupted_inventory(held(['b'*32]), plan, root, previous, release_update=True)
+    for owners in (None, ['a'*32], [None], [], ['b'*32, 'b'*32]):
+        with pytest.raises(ValueError, match='settled ownership'):
+            assignment.check_interrupted_inventory(held(owners), plan, root, previous, release_update=True)
     with pytest.raises(ValueError, match='settled ownership'):
-        assignment.check_interrupted_inventory(inventory('HOLD'), plan, root, previous, release_update=True)
-    with pytest.raises(ValueError, match='settled ownership'):
-        assignment.check_interrupted_inventory(inventory(unresolved=True), plan, root, previous, release_update=True)
+        assignment.check_interrupted_inventory(held(['b'*32], b_end=dict(reason='WORKER_EXIT', returncode=0)),
+                                               plan, root, previous, release_update=True)
     with pytest.raises(ValueError, match='worker exit differs'):
         assignment.check_interrupted_inventory(inventory(b_end=dict(reason='WORKER_ERROR', returncode=0)),
                                                plan, root, previous, release_update=True)

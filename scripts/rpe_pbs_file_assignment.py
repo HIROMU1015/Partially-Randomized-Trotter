@@ -1215,6 +1215,15 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                                 keys = {(r['job_id'],r['attempt_id'],r['request_sha256']) for r in preparations}
                                 record['unresolved'] = [r for r in record['unresolved']
                                     if (r['job_id'],r['attempt_id'],r['request_sha256']) not in keys]
+                        if record['unresolved'] and not ownership_only:
+                            # Attribute each open attempt to its exact session;
+                            # only a crashed session's own attempts may wait for
+                            # its same-reservation successor (release_update).
+                            record['unresolved_owner_sessions'] = [
+                                (pilot.read(part/'worker'/r['job_id']/r['attempt_id']/'PBS_ATTEMPT_OWNER.json', {}) or {}
+                                 ).get('token') if all(isinstance(r.get(k), str) and re.fullmatch(r'[A-Za-z0-9_-]+', r[k])
+                                                        for k in ('job_id', 'attempt_id')) else None
+                                for r in record['unresolved']]
                         has_events = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
                         charged_retries = has_events and db.execute(
                             "SELECT 1 FROM events WHERE event='Q3_TECHNICAL_REQUEUED' "
@@ -1730,9 +1739,22 @@ def check_interrupted_inventory(inventory, plan, root, previous, *, release_upda
         else:
             raise ValueError('Missing ended worker or allocation')
     if release_update:
-        if (inventory['status'] != 'PASS'
-                or any(row.get('unresolved') for row in inventory['packages'].values())):
+        # A release normally follows settled ownership and results. The one
+        # exception mirrors interrupted resume: open attempts owned only by a
+        # session that ended with an exact technical WORKER_ERROR wait for
+        # that host's same-reservation successor (2026-12-10 H8: six
+        # completed, uncollected Q3 of a worker lost to an NFS stale handle).
+        crashed = {row.get('session') for row in rows.values()
+                   if (row.get('session_end') or {}).get('reason') == 'WORKER_ERROR'}
+        if inventory['status'] != ('HOLD' if any(p.get('unresolved') for p in inventory['packages'].values())
+                                   else 'PASS'):
             raise ValueError('Release update requires settled ownership and results')
+        for package in inventory['packages'].values():
+            unresolved = package.get('unresolved') or []
+            owners = package.get('unresolved_owner_sessions')
+            if unresolved and (not isinstance(owners, list) or len(owners) != len(unresolved)
+                               or any(owner not in crashed for owner in owners)):
+                raise ValueError('Release update requires settled ownership and results')
     elif not interrupted:
         raise ValueError('Use ordinary handoff for a normally ended RUN')
 
