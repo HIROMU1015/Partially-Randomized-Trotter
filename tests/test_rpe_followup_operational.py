@@ -231,6 +231,98 @@ def test_common_outer_power_cpu_budget_follows_preparation_assignment(tmp_path, 
     assert light['host_execution_profile']['task_cpu_count'] == 2
 
 
+def _pinned_fixed_signal_fixture(tmp_path):
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+
+    _, _, base = h8_profiles()
+    profile = base['preparation_profiles'][0]['profile']
+    root = Path(__file__).resolve().parents[1]
+    common = base['common_signal_adapter'] = P.common_signal_adapter(root, 'b'*40)
+    validation = 'src/trottertracks/rpe_hchain_preparation_validation.py'
+    files = common['preparation_adapter_manifest']['files']
+    files[validation] = 'v'*64
+    files['src/trottertracks/rpe_q3_evaluation.py'] = 'e'*64
+    # The historical adapter pinned an older runner and range check, and the
+    # same preparation validation as the common runner.
+    pinned = {'scripts/run_rpe_hchain_preparation.py':'r'*64, validation:'v'*64,
+              'src/trottertracks/rpe_q3_evaluation.py':'o'*64}
+    old = dict(preparation_adapter_root='/old', preparation_adapter_manifest={'commit':'a'*40, 'files':pinned})
+    profile.update(task_cpu_count=2, **old)
+    cache = ArtifactCache(tmp_path/'cas')
+    path = tmp_path/'PLAN.json'
+    path.write_text(json.dumps(dict(cases=[dict(rounds=[dict(id='long', q=4096, R_outer=1259)])])))
+    command = ['@PYTHON@', '-B', '@TRANSPORT@/scripts/run_rpe_hchain_preparation.py',
+               '--provider', '@SOURCE@/scripts/h6_fixed_run', '--stage', 'signal',
+               '--targets', json.dumps([['long', 0]]), '--spectral-signals']
+    prep = dict(provider='HCHAIN_SCOPED', stage='signal', source={'commit':P._H8_PARALLEL_PRICE_SOURCE},
+                inputs={'PLAN.json':cache.put_file(path)}, command=command, required_adapter_files=pinned)
+    return base, old, cache, dict(request_id='fixture', preparation=prep)
+
+
+def test_pinned_fixed_h68_signal_uses_common_runner_with_outer_power_cpus(tmp_path):
+    from trottertracks.rpe_preparation_worker import check_required_adapter
+
+    base, old, cache, request = _pinned_fixed_signal_fixture(tmp_path)
+    common = base['common_signal_adapter']
+    selected = select_preparation_profile(base, {'request':request}, artifact_cache=cache)
+    assert selected['preparation_adapter_manifest'] == common['preparation_adapter_manifest']
+    assert selected['task_cpu_count'] == 4
+    spec = request['preparation']
+    check_required_adapter(spec, selected['preparation_adapter_manifest'], base)
+    with pytest.raises(ValueError, match='requested common capability'):
+        check_required_adapter(spec, dict(common['preparation_adapter_manifest'], commit='c'*40), base)
+    check_required_adapter(spec, old['preparation_adapter_manifest'], base)
+
+    # An attempt already claimed on the historical adapter keeps it.
+    previous = preparation_profile_core(select_preparation_profile(
+        dict(base, common_signal_adapter=None), {'request':request}))
+    assert previous['preparation_adapter_manifest'] == old['preparation_adapter_manifest']
+    claimed = dict(request=request, attempt_id='owned', host_execution_profile=previous,
+                   host_execution_profile_sha256=digest(previous))
+    assert preparation_profile_core(select_preparation_profile(base, claimed, artifact_cache=cache)) == previous
+
+    # A queued retry with a proof for the historical profile gets a fresh proof.
+    executor = object.__new__(O.DistributedExecutor)
+    executor.artifact_cache = cache
+    executor._independent_local_host = lambda host: host == 'local'
+    executor._configured_preparation_profile = lambda host: base
+    executor._task_release = lambda req, host: None
+    saved = dict(execution_profiles={'local':previous}, eligible_host_ids=['local'])
+    assert executor._preparation_runtime_readiness_update(request, saved)['eligible_host_ids'] == []
+    assignment = executor._pending_preparation_assignment({'request':request}, 'local')
+    bound = assignment['host_execution_profile']
+    assert bound['preparation_adapter_manifest'] == common['preparation_adapter_manifest']
+    assert bound['task_cpu_count'] == 4
+    fresh = dict(assignment, attempt_id='fresh')
+    assert preparation_profile_core(select_preparation_profile(base, fresh)) == bound
+
+
+@pytest.mark.parametrize('change', ['validation', 'provider', 'commit', 'not_spectral', 'missing_file'])
+def test_pinned_signal_keeps_its_adapter_outside_the_fixed_h68_rule(tmp_path, change):
+    from trottertracks.rpe_preparation_worker import check_required_adapter
+
+    base, old, cache, request = _pinned_fixed_signal_fixture(tmp_path)
+    spec = request['preparation']
+    files = base['common_signal_adapter']['preparation_adapter_manifest']['files']
+    if change == 'validation':
+        files['src/trottertracks/rpe_hchain_preparation_validation.py'] = 'w'*64
+    elif change == 'provider':
+        spec['command'][4] = '@SOURCE@/scripts/h2_df'
+    elif change == 'commit':
+        spec['required_adapter_commit'] = 'a'*40
+    elif change == 'not_spectral':
+        spec['command'].remove('--spectral-signals')
+    else:
+        spec['required_adapter_files']['src/trottertracks/rpe_h4_raw_inputs.py'] = 'h'*64
+        old['preparation_adapter_manifest']['files']['src/trottertracks/rpe_h4_raw_inputs.py'] = 'h'*64
+    selected = select_preparation_profile(base, {'request':request}, artifact_cache=cache)
+    assert selected['preparation_adapter_manifest'] == old['preparation_adapter_manifest']
+    # Exactly the profile selected before the common runner existed.
+    assert selected == select_preparation_profile(dict(base, common_signal_adapter=None), {'request':request})
+    with pytest.raises(ValueError, match='requested common capability'):
+        check_required_adapter(spec, base['common_signal_adapter']['preparation_adapter_manifest'], base)
+
+
 def test_claimed_spectral_signal_can_be_redelivered_after_two_release_changes():
     _, _, fixed = h8_profiles()
     fixed['preparation_profiles'][0]['profile'].update(task_cpu_count=2,
