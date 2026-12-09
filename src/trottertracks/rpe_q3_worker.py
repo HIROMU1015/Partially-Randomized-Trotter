@@ -732,9 +732,10 @@ def supervise(attempt):
 
         if phased:
             wait_for_q3_execute(attempt, owner, check_horizon)
-        # Only revalidate here if launch can wait after verification, or the
-        # route still relies on the legacy supervisor's two checks.
-        if phased or not independent or not (preparation or resolved['route']['kind'] == 'hchain_scoped_q3'):
+        # Only a legacy supervisor route relies on two checks. A phased Q3
+        # was validated and dry-checked by this attempt; after its permit
+        # only the STOP and the remaining-time checks below are repeated.
+        if not phased and (not independent or not (preparation or resolved['route']['kind'] == 'hchain_scoped_q3')):
             validate_assignment(profile, assignment, **options)
         if phased:
             check_horizon()

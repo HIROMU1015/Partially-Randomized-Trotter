@@ -245,7 +245,7 @@ class WorkerTests(unittest.TestCase):
                             self.assertEqual(stopped['reason'], 'RUN_STOP_REQUESTED')
                             self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
 
-    def test_pbs_q3_observes_stop_after_final_validation(self):
+    def test_pbs_q3_observes_stop_after_permit_without_second_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             attempt = Path(directory)
             profile, assignment = fixture(directory)
@@ -260,17 +260,20 @@ class WorkerTests(unittest.TestCase):
                 W.exclusive(output/'DRY_CHECK.json', dict(status='DRY_CHECK_PASS'))
                 return 0
 
-            def final_validation():
+            wait = W.wait_for_q3_execute
+
+            def permitted_then_stopped(*args):
+                wait(*args)
                 W.exclusive(attempt/'CONTROL.json', dict(stop=True))
-                return {}
 
             W.exclusive(attempt/W.AuditPilot.Q3_PERMIT, owner)
             with (patch.object(W.PBSAttempt, 'register'),
                   patch.object(W.PBSAttempt, 'local_supervisor', return_value=owner),
-                  patch.object(W, 'validate_assignment', side_effect=lambda *a, **kw:
-                               final_validation() if (attempt/W.AuditPilot.Q3_READY).exists() else {}),
+                  patch.object(W, 'wait_for_q3_execute', side_effect=permitted_then_stopped),
+                  patch.object(W, 'validate_assignment', return_value={}) as validated,
                   patch.object(W, '_run_adapter', side_effect=adapter)):
                 self.assertEqual(W.supervise(attempt), 2)
+            self.assertEqual(validated.call_count, 1)
             self.assertFalse((attempt/'SCIENTIFIC_STARTING.json').exists())
             self.assertEqual(W.read(attempt/W.PBSAttempt.INTERRUPTED)['reason'], 'RUN_STOP_REQUESTED')
             self.assertFalse(W.read(attempt/'WORKER_STATE.json')['detail']['automatic_retry'])
