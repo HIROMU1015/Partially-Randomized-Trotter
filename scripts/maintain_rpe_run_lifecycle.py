@@ -439,7 +439,7 @@ def seal_run(context):
         reduction_bytes=before-measured['bytes'] if type(before) is int else None,
         measure_seconds=measured['seconds'], counts=state['counts'], manifest=state['manifest'],
         hashed_bytes=state.get('hashed_bytes', 0), reused_files=state.get('reused_files', 0),
-        linked_files=state.get('linked_files', 0),
+        linked_files=state.get('linked_files', 0), unreadable_files=state.get('unreadable_files', 0),
         list_restarts=state.get('restarts', 0), breaks=len(state.get('breaks', [])),
         list_started_epoch=state['started_epoch'],
         step_errors=sum(1 for steps in progress['parts'].values() for entry in steps.values() if entry.get('error')),

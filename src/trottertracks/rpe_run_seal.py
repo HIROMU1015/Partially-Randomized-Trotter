@@ -8,7 +8,8 @@ allocated bytes by the walk the storage measurement uses. Everything lives in
 * `MANIFEST.jsonl.gz`: one JSON line per entry, in walk order (sorted names,
   depth first): `p` relative path, `t` type (`f` file, `d` directory, `l`
   symlink, `o` other); files add `s` size, `m` mtime_ns, `i` inode and `h`
-  SHA-256; symlinks add `l` target.
+  SHA-256 (null with `e` "EACCES" for a non-empty file that cannot be read);
+  symlinks add `l` target.
 * `PARTIAL.jsonl`: the manifest while it is being written (resumable).
 * `SEAL.json` (`RPE_RUN_SEAL_V1`): end evidence, historical mutation marker,
   allocated bytes before the lifecycle and after it, counts, manifest digest.
@@ -99,7 +100,10 @@ def describe(run, relative, info):
 
 def same_entry(saved, current):
     """True when a manifest line still describes the entry (digest aside)."""
-    return {key: value for key, value in saved.items() if key != 'h'} == current
+    return {key: value for key, value in saved.items() if key not in ('h', 'e')} == current
+
+
+EMPTY_SHA256 = hashlib.sha256().hexdigest()
 
 
 def file_sha256(path, stop=lambda: False):
@@ -185,15 +189,22 @@ def write_partial(run, entries, state, *, stop, flush, mutation, batch=1000):
             elif key in linked:
                 reused = linked[key][0]
                 state['linked_files'] = state.get('linked_files', 0)+1
+            elif line['s'] == 0:
+                reused = EMPTY_SHA256  # Nothing to read, even when the file cannot be opened.
             else:
                 try:
                     reused = file_sha256(Path(run)/relative, stop)
                 except Interrupted:
                     durable()
                     raise
-                state['hashed_bytes'] = state.get('hashed_bytes', 0)+line['s']
+                except PermissionError:
+                    # Listed without a digest; the seal counts it and the metadata check still covers it.
+                    line['e'] = 'EACCES'
+                    state['unreadable_files'] = state.get('unreadable_files', 0)+1
+                else:
+                    state['hashed_bytes'] = state.get('hashed_bytes', 0)+line['s']
             line['h'] = reused
-            if key is not None:
+            if key is not None and reused is not None:
                 entry = linked.setdefault(key, [reused, info.st_nlink])
                 entry[1] -= 1
                 if entry[1] <= 0:  # Every name seen; a link outside the RUN keeps its entry.

@@ -624,10 +624,37 @@ def test_seal_list_reads_a_hard_linked_file_once_for_all_its_names(ended_molecul
         info = (case.run/relative).stat()
         inodes[info.st_ino] = info.st_size
     hashed = [path for path in reads if case.run in path.parents]
-    assert len({path.stat().st_ino for path in hashed}) == len(hashed) == len(inodes)
+    # Each non-empty file is read once; empty files need no read.
+    assert len({path.stat().st_ino for path in hashed}) == len(hashed) == sum(1 for size in inodes.values() if size)
     assert record['hashed_bytes'] == sum(inodes.values())
     assert record['linked_files'] == len(files)-len(inodes) >= 2
     assert files['extra/b.bin']['h'] == files['extra/deeper/c.bin']['h'] == files['extra/a.bin']['h']
+
+
+def test_seal_lists_an_unreadable_file_without_its_digest_and_an_empty_one_without_reading(ended_molecule):
+    case = ended_molecule
+    if os.geteuid() == 0:
+        pytest.skip('root reads mode-000 files')
+    locked = case.run/'extra/locked.bin'
+    locked.parent.mkdir()
+    locked.write_bytes(b'not readable')
+    empty = case.run/'extra/empty.tmp'
+    empty.touch()
+    os.chmod(locked, 0)
+    os.chmod(empty, 0)
+    try:
+        assert M.lifecycle_pass(case.molecule, case.lock)['sealed'] is True
+        record = sealed_record(case.run)
+        files = {row['p']: row for row in manifest_rows(case.run) if row['t'] == 'f'}
+        assert files['extra/locked.bin']['h'] is None and files['extra/locked.bin']['e'] == 'EACCES'
+        assert files['extra/empty.tmp']['h'] == seal_module.EMPTY_SHA256 and 'e' not in files['extra/empty.tmp']
+        assert record['unreadable_files'] == 1
+        # The metadata check accepts the listed entry; the sealed RUN stays sealed.
+        assert seal_module.compare(case.run, case.run/'RUN_SEAL'/seal_module.MANIFEST)[0] == []
+        assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+    finally:
+        os.chmod(locked, 0o600)
+        os.chmod(empty, 0o600)
 
 
 def test_storage_measurement_reuses_a_current_seal_until_a_write_or_its_verification_lapses(ended_molecule,
