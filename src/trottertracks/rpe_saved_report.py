@@ -39,6 +39,59 @@ def open_saved_report(path):
         return gzip.open(archive_path(path), 'rb')
 
 
+def report_revision(stat):
+    """One saved report version: inode, size and modification time."""
+    return f'{stat.st_ino}-{stat.st_size}-{stat.st_mtime_ns}'
+
+
+def methods_sidecar_path(path):
+    """`ROUND_RESULT.methods.json` beside the ordinary report name."""
+    path = Path(path)
+    return path.with_name(path.name.removesuffix('.gz').removesuffix('.json') + '.methods.json')
+
+
+def write_methods_sidecar(path, methods, *, stat=None):
+    """Record each method's stop reason for this exact saved report version.
+
+    A large H-chain report takes minutes and many GB to parse. Workers need
+    only the per-method stop reasons when they claim or restart a package.
+    """
+    path = Path(path)
+    if stat is None:
+        stat = saved_report_path(path).stat()
+    value = dict(revision=report_revision(stat),
+                 methods={str(name): dict(stop_reason=(entry or {}).get('stop_reason'))
+                          for name, entry in methods.items()})
+    target = methods_sidecar_path(path)
+    with tempfile.NamedTemporaryFile('w', dir=target.parent, prefix='.methods-', delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(value, output, separators=(',', ':'))
+            output.write('\n')
+            output.flush()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def saved_report_methods(path):
+    """Per-method stop reasons of the current saved report, or None if not recorded for it."""
+    path = Path(path)
+    try:
+        stat = saved_report_path(path).stat()
+        value = json.loads(methods_sidecar_path(path).read_bytes())
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(value, dict) or value.get('revision') != report_revision(stat)
+            or not isinstance(value.get('methods'), dict)):
+        return None
+    return value['methods']
+
+
 _STALE_RETRIES = 5
 
 

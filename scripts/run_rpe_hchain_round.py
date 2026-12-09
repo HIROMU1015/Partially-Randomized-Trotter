@@ -2044,6 +2044,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             write_report_archive(result_path, saved_document)
         else:
             write(result_path, saved_document, compact=True, only_changed=True)
+        try:
+            # Workers read only these stop reasons on claim and rollover; a
+            # large report would otherwise be parsed in full each time.
+            from trottertracks.rpe_saved_report import write_methods_sidecar
+            write_methods_sidecar(result_path, saved_document['methods'])
+        except OSError:
+            pass  # A worker falls back to reading the report itself.
         if partition is None:
             publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
     try:

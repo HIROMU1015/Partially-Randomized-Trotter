@@ -20,7 +20,8 @@ import time
 
 from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
-from .rpe_saved_report import report_sha256, saved_report_path
+from .rpe_saved_report import (report_revision, report_sha256, saved_report_methods, saved_report_path,
+                                write_methods_sidecar)
 
 
 BLOCK_REPORT_FORMAT = 2
@@ -2063,7 +2064,10 @@ class OfflineSearch:
             self.recheck_at = 0.
             return
         part = next(item for item in self.parts if item['id'] == self.part.name)
-        if not self._start_part(self.part, part, batch, rollover_marker=marker):
+        started = self._start_part(self.part, part, batch, rollover_marker=marker)
+        if started is None:
+            self.recheck_at = time.monotonic()+5  # the predecessor's report is still being read
+        elif not started:
             self._record_controller_rollover('HOLD', update=update, reason='SUCCESSOR_CONTROLLER_HELD')
 
     def _settled_release_child(self):
@@ -2346,8 +2350,9 @@ class OfflineSearch:
         revision = self._input_revision(part, child_exit=True)
         reasons = []
         if saved_report_path(part/'ROUND_RESULT.json').is_file():
-            reasons = sorted({row['stop_reason'] for row in read(part/'ROUND_RESULT.json').get('methods',{}).values()
-                              if row.get('stop_reason')})
+            methods = saved_round_methods(part)
+            reasons = (['ROUND_RESULT_SUMMARY_PENDING'] if methods is None else
+                       sorted({row['stop_reason'] for row in methods.values() if row.get('stop_reason')}))
         diagnostic = ''
         if code and (part/'OFFLINE.log').is_file():
             with (part/'OFFLINE.log').open('rb') as log:
@@ -2685,7 +2690,15 @@ class OfflineSearch:
         entry = self._entry()
         held_methods = []
         if self.plan['round'].get('hchain') and saved_report_path(path/'ROUND_RESULT.json').is_file():
-            outcomes = read(path/'ROUND_RESULT.json').get('methods', {})
+            outcomes = saved_round_methods(path)
+            if outcomes is None:
+                # A child process is reading a large report. Keep the
+                # heartbeat and the other lanes moving; start it next pass.
+                if rollover_marker is None and self.claim is not None:
+                    self.claim.close()
+                    self.claim = None
+                    self.retry_after[part['id']] = time.monotonic()+5
+                return None
             reasons = {r['stop_reason'] for r in outcomes.values() if r.get('stop_reason')}
             marker = path/'STOP_REQUESTED.json'
             handoff = marker.is_file() and read(marker).get('reason') == 'PBS_BLOCK_HANDOFF'
@@ -3405,7 +3418,17 @@ class OfflineSearch:
             if target.is_file() and target.stat().st_mtime_ns==source_mtime and current_format:
                 continue
             temporary = target.with_suffix('.tmp')
-            if name == 'ROUND_RESULT.json':
+            if name == 'ROUND_RESULT.json' and source.stat().st_size > INLINE_REPORT_BYTES:
+                # Compact a large report in a child; offer it on a later pass.
+                def compacted():
+                    return temporary.is_file() and temporary.stat().st_mtime_ns == source_mtime
+                job = ['compact', str(part/name), str(temporary), '1' if compressed else '0', str(source_mtime)]
+                revision = report_revision(source.stat())
+                if not compacted() and not (report_job(str(source), revision, job) and compacted()):
+                    if not compacted():
+                        report_job(str(source), revision, job)  # a methods-only child may have finished
+                    continue
+            elif name == 'ROUND_RESULT.json':
                 if compressed:
                     temporary.unlink(missing_ok=True)
                     write_compressed_report(temporary,compact_block_report(read(source)))
@@ -3678,6 +3701,88 @@ def compact_block_report(report):
         projected['partition_report_status']='COMPACT_VIEW_EXACT_Q3_RECEIPTS_EXPORTED_SEPARATELY'
         result['methods'][method]=projected
     return result
+
+
+# A saved H-chain report above this size is parsed in a child process. The
+# H8 package report reached 6.4 GB on 2026-12-10: one json.loads held the
+# worker's GIL for minutes at every claim and controller rollover, so the
+# allocation heartbeat went stale and a rollover took up to 40 minutes.
+INLINE_REPORT_BYTES = 64 * 1024**2
+_REPORT_JOBS = {}
+_REPORT_JOBS_LOCK = threading.Lock()
+_REPORT_JOB_RETRY_SECONDS = 60
+_REPORT_JOB_CODE = ('import sys\n'
+                    'from trottertracks.rpe_pbs_offline import run_report_job\n'
+                    'raise SystemExit(run_report_job(sys.argv[1:]))')
+
+
+def report_job(key, revision, argv):
+    """True once a child finished for this report version, None while it runs."""
+    import sys
+
+    with _REPORT_JOBS_LOCK:
+        job = _REPORT_JOBS.get(key)
+        if job is not None and job['revision'] != revision:
+            if job['process'].poll() is None:
+                job['process'].kill()
+                job['process'].wait()
+            job = _REPORT_JOBS.pop(key) and None
+        if job is not None:
+            code = job['process'].poll()
+            if code is None:
+                return None
+            if code == 0:
+                del _REPORT_JOBS[key]
+                return True
+            job.setdefault('retry_at', time.monotonic()+_REPORT_JOB_RETRY_SECONDS)
+            if time.monotonic() < job['retry_at']:
+                return None
+            del _REPORT_JOBS[key]
+        root = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (root, os.environ.get('PYTHONPATH')))))
+        process = subprocess.Popen([sys.executable, '-B', '-c', _REPORT_JOB_CODE, *argv], env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        _REPORT_JOBS[key] = dict(revision=revision, process=process)
+        return None
+
+
+def run_report_job(argv):
+    """Child: record a saved report's method stop reasons, optionally its compact block view."""
+    kind, report = argv[0], Path(argv[1])
+    saved = saved_report_path(report)
+    before = saved.stat()
+    value = read(report)
+    if report_revision(saved.stat()) != report_revision(before):
+        return 3
+    write_methods_sidecar(report, value.get('methods', {}), stat=before)
+    if kind == 'compact':
+        temporary, compressed, mtime = Path(argv[2]), argv[3] == '1', int(argv[4])
+        if before.st_mtime_ns != mtime:
+            return 3
+        compact = compact_block_report(value)
+        del value
+        temporary.unlink(missing_ok=True)
+        if compressed:
+            write_compressed_report(temporary, compact)
+        else:
+            atomic(temporary, compact)
+        os.utime(temporary, ns=(mtime, mtime))
+    return 0
+
+
+def saved_round_methods(part):
+    """A part report's {method: {stop_reason}}; None while a large one is summarized in a child."""
+    report = Path(part)/'ROUND_RESULT.json'
+    methods = saved_report_methods(report)
+    if methods is not None:
+        return methods
+    saved = saved_report_path(report)
+    stat = saved.stat()
+    if stat.st_size <= INLINE_REPORT_BYTES:
+        return read(report).get('methods', {})
+    if report_job(str(saved), report_revision(stat), ['methods', str(report)]):
+        return saved_report_methods(report)
+    return None
 
 
 def matches_block(part, method, coordinates):

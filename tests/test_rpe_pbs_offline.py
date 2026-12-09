@@ -3378,6 +3378,61 @@ def test_compressed_block_report_replaces_the_plain_copy_and_back(tmp_path):
     assert again['report_revision'] > plain['report_revision'] and not (reports/'ROUND_RESULT.json').exists()
 
 
+def _finish_report_jobs(offline, timeout=60):
+    import time as clock
+    deadline = clock.monotonic()+timeout
+    while any(job['process'].poll() is None for job in list(offline._REPORT_JOBS.values())):
+        assert clock.monotonic() < deadline
+        clock.sleep(.05)
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_large_block_reports_are_read_in_a_child_off_the_worker_thread(tmp_path, monkeypatch, compressed):
+    from trottertracks.rpe_saved_report import methods_sidecar_path, saved_report_methods
+    offline, search, part, expected = _compressed_report_block(tmp_path, compressed)
+    monkeypatch.setattr(offline, 'INLINE_REPORT_BYTES', 0)
+    reports = search.directory/'reports/block'
+    target = reports/(offline.COMPRESSED_BLOCK_REPORT if compressed else 'ROUND_RESULT.json')
+    loads = []
+    monkeypatch.setattr(offline, 'read', lambda path: loads.append(path) or read(path))
+    first = search._block_reports(part, {})
+    assert set(first['reports']) == {'SCOPE_MAP.json'} and not target.exists()  # offered on a later pass
+    assert offline.saved_round_methods(part) is None  # the same child also records the stop reasons
+    _finish_report_jobs(offline)
+    observed = search._block_reports(part, first)
+    assert target.is_file() and target.stat().st_mtime_ns == (part/'ROUND_RESULT.json').stat().st_mtime_ns
+    content = (subprocess.run(['zstd', '-qdc', str(target)], capture_output=True, check=True).stdout
+               if compressed else target.read_bytes())
+    assert content == expected and observed['report_revision'] > first['report_revision']
+    assert not list(reports.glob('*.tmp')) and not loads  # the worker itself never parsed the report
+    stops = dict(FULL_PF=dict(stop_reason='EXPLORATORY_GRID_COMPLETE'))
+    assert offline.saved_round_methods(part) == saved_report_methods(part/'ROUND_RESULT.json') == stops
+    # A new report version invalidates the recorded stop reasons.
+    atomic(part/'ROUND_RESULT.json', dict(methods=dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT'))))
+    assert saved_report_methods(part/'ROUND_RESULT.json') is None
+    assert offline.saved_round_methods(part) is None
+    _finish_report_jobs(offline)
+    assert offline.saved_round_methods(part) == dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT'))
+    assert methods_sidecar_path(part/'ROUND_RESULT.json').name == 'ROUND_RESULT.methods.json' and not loads
+    # Small reports are still read in place.
+    monkeypatch.setattr(offline, 'INLINE_REPORT_BYTES', 1 << 30)
+    methods_sidecar_path(part/'ROUND_RESULT.json').unlink()
+    assert offline.saved_round_methods(part) == dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT')) and loads
+
+
+def test_report_writer_records_method_stop_reasons_for_its_exact_version(tmp_path):
+    from trottertracks.rpe_saved_report import write_methods_sidecar, saved_report_methods, write_report_archive
+    path = tmp_path/'ROUND_RESULT.json'
+    atomic(path, dict(methods=dict(FULL_PF=dict(stop_reason='STEP_LIMIT', trace=[1]*10), PR_DF={})))
+    write_methods_sidecar(path, read(path)['methods'])
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT'), PR_DF=dict(stop_reason=None))
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith('.methods-')] == []
+    write_report_archive(path, dict(methods=dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE'))))
+    assert saved_report_methods(path) is None  # the archive is a different saved version
+    write_methods_sidecar(path, dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE')))
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE'))
+
+
 def test_restart_converts_saved_block_reports_to_the_offered_form(tmp_path):
     offline, search, part, expected = _compressed_report_block(tmp_path, False)
     search.parts, search.parts_dir, search.revision = [{'id': 'block'}], search.directory/'parts', 0
