@@ -1570,10 +1570,51 @@ def poller_allocation_ended(allocation, job):
                 and proof.get('job_state') in ('F', 'X') and proof.get('job_name') == 'RPE'+physical[:12])
 
 
+# OWNER.lock files held by any package lane of this worker process. On NFS,
+# flock is emulated with per-process POSIX locks: a second lane of the same
+# process would "acquire" a sibling lane's package, and closing any handle of
+# that file releases the sibling's lock. Never open a sibling lane's lock.
+_PROCESS_CLAIMS = set()
+
+
+def lane_claimed(path):
+    return str(Path(path)/'OWNER.lock') in _PROCESS_CLAIMS
+
+
+def lane_resources(resources, lanes):
+    """One package lane's static share of the acquired node."""
+    if type(lanes) is not int or lanes < 1:
+        raise ValueError('PBS offline_concurrent_packages must be a positive integer')
+    if lanes == 1:
+        return resources
+    share = deepcopy(resources)
+    share['cpu_count'] = max(1, resources['cpu_count']//lanes)
+    share['memory_bytes'] = resources['memory_bytes']//lanes
+    share['maximum_slots'] = max(1, resources['maximum_slots']//lanes)
+    return share
+
+
+def lane_rollover_name(lane):
+    return 'CONTROLLER_ROLLOVER.json' if not lane else 'CONTROLLER_ROLLOVER.lane%d.json' % lane
+
+
 class OfflineSearch:
     """Run bounded slices of the normal optimizer inside the acquired node."""
 
-    def __init__(self, plan, profile, directory, resources, *, popen=subprocess.Popen):
+    @property
+    def claim(self):
+        return self.__dict__.get('_claim')
+
+    @claim.setter
+    def claim(self, value):
+        old = self.__dict__.get('_claim')
+        if old is not None and old is not value:
+            _PROCESS_CLAIMS.discard(getattr(old, 'name', None))
+        if value is not None and isinstance(getattr(value, 'name', None), str):
+            _PROCESS_CLAIMS.add(value.name)
+        self.__dict__['_claim'] = value
+
+    def __init__(self, plan, profile, directory, resources, *, popen=subprocess.Popen, lane=0):
         from .rpe_pbs_worker import task_cpu_footprint
 
         self.plan, self.profile = plan, deepcopy(profile)
@@ -1653,13 +1694,17 @@ class OfflineSearch:
         self.next_export_at = 0.
         self.storage_ready = self.independent or not bool(profile.get('storage_limit'))
         self.controller_rollover_path = None
+        # Several lanes of one worker share the allocation; each lane has its
+        # own live controller rollover record.
+        self.lane = lane
+        self.allocation_path = Path(directory)
         if self.independent:
             pointer = Path(directory)/'offline-search'
             pointer.mkdir(parents=True, exist_ok=True)
             atomic(pointer/'INDEPENDENT.json', dict(root=str(self.directory)))
             if (profile['pbs'].get('offline_common_controller') is True
                     and not uses_fixed_h2_shot_grid(plan)):
-                self.controller_rollover_path = Path(directory)/'CONTROLLER_ROLLOVER.json'
+                self.controller_rollover_path = Path(directory)/lane_rollover_name(lane)
                 self._record_controller_rollover('READY')
         self.revision = 0
         if self.independent:
@@ -1786,11 +1831,14 @@ class OfflineSearch:
             except FileExistsError:
                 pass  # Preserve a STOP published by another caller during this write.
 
+    def _allocation(self):
+        return getattr(self, 'allocation_path', None) or self.controller_rollover_path.parent
+
     def _rollover_scope(self, update):
         from .rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
 
         return dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL,
-                    allocation=str(self.controller_rollover_path.parent), source=update['worker_source'])
+                    allocation=str(self._allocation()), source=update['worker_source'])
 
     def _recover_orphaned_poller(self):
         """Ask an ended reservation's poller to release this package cooperatively."""
@@ -1812,7 +1860,7 @@ class OfflineSearch:
             job, clock = owner.get('pbs_job_id'), owner.get('clock_id')
             if not isinstance(job, str) or not job or not clock or job == os.environ.get('PBS_JOBID'):
                 return
-            allocations = self.controller_rollover_path.parent.parent
+            allocations = self._allocation().parent
             token = owner.get('allocation')
             if token is not None and (not isinstance(token, str) or Path(token).name != token
                                       or token in ('', '.', '..')):
@@ -1850,7 +1898,7 @@ class OfflineSearch:
 
         part = self.part
         distributed = part/'distributed'
-        allocation = self.controller_rollover_path.parent.resolve()
+        allocation = self._allocation().resolve()
         try:
             if (allocation/'SESSION_END.json').exists():
                 return False
@@ -2438,6 +2486,8 @@ class OfflineSearch:
                         self.export(path)
                         self.record_coverage(path)
                 continue
+            if self.independent and lane_claimed(path):
+                continue  # a sibling lane of this process owns it
             self.cursor = (index+1) % len(parts)
             path.mkdir(parents=True, exist_ok=True)
             if self.independent:
@@ -2519,6 +2569,7 @@ class OfflineSearch:
             for block in self.parts:
                 if block['id']==self.part.name or time.monotonic()<getattr(self,'retry_after',{}).get(block['id'],0):continue
                 path=self.parts_dir/block['id']
+                if lane_claimed(path):continue
                 if (path/'SEARCH_TERMINATION.json').exists() or self._input_wait_unchanged(path):continue
                 path.mkdir(parents=True,exist_ok=True)
                 try:
@@ -3502,11 +3553,27 @@ def width_startup_storage_sample(search, storage):
 
 
 def advance_independent(worker, control):
-    """The node-local search is primary, not a fallback for a broken SSH."""
-    search = worker.offline_search
+    """The node-local search is primary, not a fallback for a broken SSH.
+
+    A worker may run several package lanes at once on one acquired node
+    (``offline_concurrent_packages``); each lane owns one package at a time.
+    """
+    lanes = getattr(worker, 'offline_searches', None) or (worker.offline_search,)
+    results = [_advance_lane(worker, search, control) for search in lanes]
+    busy = any(lane_busy for lane_busy, _ in results)
+    worker.offline_active = busy
+    marker = worker.directory/'INDEPENDENT_ACTIVE'
+    if busy:
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
+    return any(result for _, result in results)
+
+
+def _advance_lane(worker, search, control):
+    """Advance one package lane; return (busy, keep_independent_primary)."""
     if hasattr(worker, 'deadline'):
         search.allocation_deadline = worker.deadline
-    marker = worker.directory/'INDEPENDENT_ACTIVE'
     active = False
     coverage = search.directory/'COVERAGE.json'
     if getattr(search,'_refresh_saved_reports',False) and time.monotonic()>=getattr(search,'_report_refresh_after',0):
@@ -3520,9 +3587,7 @@ def advance_independent(worker, control):
         saved = read(coverage).get('parts', {})
         if (all_parts_finished(search.plan, saved)
                 and all(saved[p['id']].get('export_owner_reconciled') for p in pbs_units(search.plan))):
-            worker.offline_active = False
-            marker.unlink(missing_ok=True)
-            return False
+            return False, False
     if search.process is None:
         # No independent process overlaps previously assigned central work.
         for attempt, assignment in tuple(worker.records.items()):
@@ -3578,17 +3643,12 @@ def advance_independent(worker, control):
         search.recheck_at = time.monotonic()+30
         event(worker.profile, 'PBS_INDEPENDENT_BLOCK_PENDING', reason=str(error))
         busy = search.process is not None
-    worker.offline_active = busy
-    if busy:
-        marker.touch()
-    else:
-        marker.unlink(missing_ok=True)
     if search.process is not None:
-        return True
+        return busy, True
     # Until the first usable storage reading, keep the independent backlog
     # primary. If no block is currently claimable, normal pull is assistance.
-    return busy or (not stopping and not active and search.pending()
-                    and not storage.get('accepting_new_jobs', True))
+    return busy, busy or (not stopping and not active and search.pending()
+                          and not storage.get('accepting_new_jobs', True))
 
 
 def compact_block_report(report):

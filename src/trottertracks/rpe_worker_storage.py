@@ -3541,6 +3541,8 @@ def _compact_ended_controller_packs(namespace, scratch_root, excluded):
                         or stop_path.is_symlink()
                         or json.loads(stop_path.read_bytes()).get('reason')!='PBS_BLOCK_HANDOFF'):
                     return 0
+                if _process_owns_part(part):
+                    return 0
                 lock=owners.enter_context((part/'OWNER.lock').open('r+b'))
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             def still_ended():
@@ -3551,6 +3553,15 @@ def _compact_ended_controller_packs(namespace, scratch_root, excluded):
             return _compact_unkept_controller_packs(directory,scratch_root,local_root,before_publish=still_ended)
     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
         return 0
+
+
+def _process_owns_part(part):
+    """This process holds the package (NFS flock is per process; see rpe_pbs_offline)."""
+    try:
+        from .rpe_pbs_offline import lane_claimed
+    except ImportError:
+        return False
+    return lane_claimed(part)
 
 
 def _ended_provider_protected_paths(part, queue, workspaces):
@@ -3655,7 +3666,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
             continue
         try:
             lock = part/'OWNER.lock'
-            if not stat.S_ISREG(lock.lstat().st_mode):
+            if not stat.S_ISREG(lock.lstat().st_mode) or _process_owns_part(part):
                 continue
             with lock.open('r+b') as owner:
                 fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)

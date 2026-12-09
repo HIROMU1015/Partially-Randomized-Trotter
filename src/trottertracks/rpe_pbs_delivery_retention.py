@@ -429,6 +429,15 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
     owner = part/'OWNER.lock'
     if owner.is_symlink() or not owner.is_file():
         raise ValueError('Missing original ownership lock')
+    if not active:
+        try:
+            from .rpe_pbs_offline import lane_claimed
+        except ImportError:
+            lane_claimed = lambda path: False
+        if lane_claimed(part):
+            # NFS flock is per process: never reopen a package this
+            # worker process owns, since closing it would release it.
+            raise ValueError('Package is owned by this worker process')
     with (nullcontext() if active else owner.open('r+b')) as lock, ExitStack() as mutations:
         if not active:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

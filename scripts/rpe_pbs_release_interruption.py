@@ -43,8 +43,10 @@ def context(plan_path, sessions, update):
     plan_path = Path(plan_path).resolve()
     plan = read(plan_path)
     root = plan_path.parent.parent
+    from rpe_pbs_file_assignment import check_session_hosts, retired_hosts
     if (plan_path != root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
-            or set(sessions) != set(plan_hosts(plan)) or len(set(sessions.values())) != len(sessions)
+            or not check_session_hosts(plan, sessions, retired_hosts(update, plan))
+            or len(set(sessions.values())) != len(sessions)
             or (root/'independent-search/STOP_REQUESTED.json').exists()):
         raise ValueError('Release interruption requires the same fixed RUN and no permanent STOP')
     for token in sessions.values():
@@ -386,10 +388,15 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
             or set(inventory['packages'])!={p['id'] for p in plan['packages']}):
         raise ValueError('Release interruption still has a live session')
     ended_sessions = {}
+    from rpe_pbs_file_assignment import retired_hosts
+    retired = retired_hosts(update, plan) if update is not None else set()
     for host, row in inventory['sessions'].items():
         token = sessions[host]
         directory = root/'allocations'/token
         end = optional(directory/'SESSION_END.json')
+        if (host in retired and row.get('session')==token and end==row.get('session_end')
+                and row.get('detached_before_start') and (end or {}).get('reason')=='DETACHED_BEFORE_START'):
+            continue  # a retired host's successor that never attached
         if row.get('session')==token and end==row.get('session_end'):
             if end and (release_drain_end(end) if update is not None
                         else end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0):

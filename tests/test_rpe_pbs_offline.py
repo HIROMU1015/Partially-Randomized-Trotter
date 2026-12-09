@@ -3448,3 +3448,38 @@ def test_allocation_is_told_to_compress_block_reports_only_with_gateway_support(
         profile = {'pbs': {}}
         manager._compressed_block_report_option(profile, intent_only=intent_only)
         assert profile['pbs'].get('compressed_block_reports') is expected
+
+
+def test_package_lanes_of_one_process_never_share_a_package_lock(tmp_path, monkeypatch):
+    """On NFS one process's flock calls never conflict: lanes exclude in-process."""
+    import trottertracks.rpe_pbs_offline as offline
+    plan=independent_fixture(tmp_path/'run')
+    remote=tmp_path/'remote'
+    allocation=remote/'allocations'/'pbs1'; allocation.mkdir(parents=True)
+    profile={'host_id':'pbs1','dp_workers':2,'pbs':{'library_threads':1,'independent_root':str(remote/'independent-search')}}
+    resources={'cpu_count':8,'maximum_slots':8,'memory_bytes':12*rpe_pbs.GIB}
+    share=offline.lane_resources(resources,2)
+    assert (share['cpu_count'],share['maximum_slots'],share['memory_bytes'])==(4,4,6*rpe_pbs.GIB)
+    assert offline.lane_resources(resources,1) is resources
+    with pytest.raises(ValueError):offline.lane_resources(resources,0)
+    monkeypatch.setattr(offline.fcntl,'flock',lambda *args:None)  # per-process POSIX emulation
+    class Child:
+        value=None
+        def poll(self): return self.value
+    lanes=[]
+    for lane in range(2):
+        search=OfflineSearch(plan,profile,allocation,share,popen=lambda command,**kwargs:Child(),lane=lane)
+        search.validated_entry=ROOT/'scripts/run_rpe_schedule_search.py'
+        lanes.append(search)
+    first,second=lanes
+    assert first.advance(disconnected=False,runnable=True,batch=4)
+    assert second.advance(disconnected=False,runnable=True,batch=4)
+    assert first.part!=second.part
+    assert offline.lane_claimed(first.part) and offline.lane_claimed(second.part)
+    assert first._allocation()==second._allocation()==allocation
+    assert {s.controller_rollover_path for s in lanes} <= {None} or (
+        [s.controller_rollover_path.name for s in lanes]==['CONTROLLER_ROLLOVER.json','CONTROLLER_ROLLOVER.lane1.json'])
+    released=first.part
+    first.claim.close();first.claim=None
+    assert not offline.lane_claimed(released) and offline.lane_claimed(second.part)
+    second.claim.close();second.claim=None

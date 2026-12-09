@@ -61,6 +61,41 @@ def plan_hosts(plan):
     return [worker['host_id'] for worker in workers]
 
 
+def retired_hosts(update, plan=None):
+    """Fixed PLAN hosts that a release update leaves without a successor.
+
+    A lost physical reservation (2026-12-10 H8: node 041 after an NFS stale
+    handle) is not replaced. Its last session must have ended exactly, or
+    never attached; the remaining hosts can claim every package of the PLAN.
+    """
+    retired = set((update or {}).get('retired_hosts', ()))
+    if plan is not None and retired:
+        hosts = set(plan_hosts(plan))
+        if not retired < hosts:
+            raise ValueError('Retired hosts must be a proper subset of the fixed PLAN hosts')
+    return retired
+
+
+def check_session_hosts(plan, sessions, retired=()):
+    hosts = set(plan_hosts(plan))
+    return set(sessions) <= hosts and hosts - set(sessions) <= set(retired) and bool(set(sessions) - set(retired))
+
+
+def crashed_session_host(root, token):
+    """The logical host of an exactly crashed (WORKER_ERROR) session, else None."""
+    if not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{32}', token):
+        return None
+    directory = root/'allocations'/token
+    try:
+        end, start, spec = (read(directory/name) for name in ('SESSION_END.json', 'SESSION_START.json', 'SPEC.json'))
+    except (OSError, ValueError):
+        return None
+    if (end.get('reason') != 'WORKER_ERROR' or type(end.get('returncode')) is not int or end['returncode'] == 0
+            or not start.get('job_id') or spec.get('token') != token):
+        return None
+    return (spec.get('profile') or {}).get('host_id')
+
+
 def validate(root, spec, plan):
     if not root.is_absolute() or not re.fullmatch(r'[0-9a-f]{20}', root.name):
         raise ValueError('Expected ordinary PBS RUN namespace')
@@ -150,9 +185,9 @@ def remote_parents(remote_packet, hosts):
     return parents
 
 
-def validate_fleet(plan, sessions):
+def validate_fleet(plan, sessions, retired=()):
     """One shared scope, different physical reservations and session tokens."""
-    if set(sessions) != set(plan_hosts(plan)):
+    if not check_session_hosts(plan, sessions, retired):
         raise ValueError('Assignment hosts differ from the fixed PLAN')
     if len({spec['token'] for spec in sessions.values()}) != len(sessions):
         raise ValueError('Duplicate PBS session token')
@@ -635,7 +670,7 @@ def selected_packets(output):
     multi = 'sessions' in delivery
     if multi:
         tokens = delivery['sessions']
-        if tokens != marker.get('sessions') or len(tokens) < 2 or any(
+        if tokens != marker.get('sessions') or not tokens or any(
                 not re.fullmatch(r'[A-Za-z0-9_-]+', host) for host in tokens):
             raise ValueError('Selected multi-node session identities differ')
         paths = [(host, output/host, token) for host, token in tokens.items()]
@@ -663,7 +698,12 @@ def selected_packets(output):
     if multi:
         if len(roots) != 1:
             raise ValueError('All PBS sessions must share the same RUN namespace and filesystem')
-        validate_fleet(common, {host: spec for host, _, _, spec, _ in packets})
+        updates = [(read(path/'ASSIGNMENT.json').get('interrupted_resume') or {}).get('release_update')
+                   for _, path, _, _, _ in packets]
+        retired = set().union(*(retired_hosts(update, common) for update in updates))
+        if len(tokens) < 2 and not retired:
+            raise ValueError('Selected multi-node session identities differ')
+        validate_fleet(common, {host: spec for host, _, _, spec, _ in packets}, retired)
     return run, multi, packets
 
 
@@ -1038,7 +1078,8 @@ def charge_snapshot_identity(part):
     return result
 
 
-def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_release_charges=False, ownership_only=False):
+def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_release_charges=False, ownership_only=False,
+                    retired=()):
     """Explicit compute-node-only final inventory; never marks results imported.
 
     The parent RUN has no central queue. Inspect every durable package after
@@ -1054,7 +1095,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
     plan = read(plan_path)
     sha = hashlib.sha256(encode(plan)).hexdigest()
     root = plan_path.parent.parent
-    if (plan_path != root/'offline-plans'/(sha+'.json') or set(sessions) != set(plan_hosts(plan))
+    if (plan_path != root/'offline-plans'/(sha+'.json') or not check_session_hosts(plan, sessions, retired)
             or len(set(sessions.values())) != len(sessions)):
         raise ValueError('Final inventory must identify the fixed PLAN and every selected host')
     records, specs = {}, {}
@@ -1140,14 +1181,17 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
     # we still reacquire every OWNER lock and inspect actual queue ownership,
     # holds and peer hints. Only immutable charge-history reads may be reused.
     # The resumed scientific child independently validates its history.
-    controls = [row.get('control', {}) for row in records.values()]
+    # A retired host's never-attached successor has no session to drain.
+    drained = {host: row for host, row in records.items()
+               if not (host in retired and row.get('detached_before_start'))}
+    controls = [row.get('control', {}) for row in drained.values()]
     update = controls[0].get('transport_release_update') if controls else None
     normal_release = (not ownership_only and update is not None and not retry_stopped_preparation
                       and not (root/'independent-search/STOP_REQUESTED.json').exists()
                       and all((row.get('session_end') or {}).get('reason') == 'WORKER_EXIT'
                               and control.get('stop') is True
                               and control.get('transport_release_update') == update
-                              for row,control in zip(records.values(),controls)))
+                              for row,control in zip(drained.values(),controls)))
     cache_path = root/'recovery'/hashlib.sha256(encode(sessions)).hexdigest()/'ENDED_CHARGES.json'
     cache = {}
     charge_snapshots = {}
@@ -1337,7 +1381,8 @@ def validate_release_update(update):
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
-                              'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter'}
+                              'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
+                              'concurrent_packages', 'retired_hosts'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1346,6 +1391,14 @@ def validate_release_update(update):
             or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
         raise ValueError('A live controller update changes only the controller and its local poller')
     runtime_inputs(update)
+    if 'concurrent_packages' in update and (type(update['concurrent_packages']) is not int
+                                            or update['concurrent_packages'] < 1):
+        raise ValueError('Concurrent packages must be a positive integer')
+    if 'retired_hosts' in update:
+        retired = update['retired_hosts']
+        if (not isinstance(retired, list) or not retired or retired != sorted(set(retired))
+                or any(not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', host) for host in retired)):
+            raise ValueError('Retired hosts must be a sorted list of distinct logical hosts')
     if 'q3_storage_adapter' in update:
         adapter = update['q3_storage_adapter']
         validate_q3_storage_adapter(adapter)
@@ -1391,13 +1444,16 @@ def release_binding(root, host, binding, start):
 
 
 def release_update_bindings(inventory, plan, root, previous, update):
-    check_interrupted_inventory(inventory, plan, root, previous, release_update=True)
-    for row in inventory['sessions'].values():
+    retired = retired_hosts(update, plan)
+    check_interrupted_inventory(inventory, plan, root, previous, release_update=True, retired=retired)
+    for host, row in inventory['sessions'].items():
+        if host in retired:
+            continue  # no successor; check_interrupted_inventory proved its end
         control = row.get('control')
         if not isinstance(control,dict) or (control.get('stop') is True and control.get('transport_release_update') != update):
             raise ValueError('Release update inventory encounters a permanent session STOP')
     return {host: release_binding(root, host, row['pilot'], row['session_start'])
-            for host, row in inventory['sessions'].items()}
+            for host, row in inventory['sessions'].items() if host not in retired}
 
 
 def updated_worker_spec(before, token, update, *, peers=None, plan=None):
@@ -1425,6 +1481,9 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
 
     if 'controller_supply' in update:
         pbs['offline_controller_supply'] = deepcopy(update['controller_supply'])
+    if 'concurrent_packages' in update:
+        # Execution-only: how many fixed packages one node runs at once.
+        pbs['offline_concurrent_packages'] = update['concurrent_packages']
     if 'share_peer_costs' in update and peers is not None:
         pbs['offline_peer_cost_jobs'] = deepcopy(peers)
     result.update(token=token, transport_root=update['worker_root'])
@@ -1474,15 +1533,21 @@ def request_release_drain(plan_path, sessions, update):
     plan_path = Path(plan_path).resolve()
     plan = read(plan_path)
     root = plan_path.parent.parent
+    retired = retired_hosts(update, plan)
     if (plan_path != root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
-            or set(sessions) != set(plan_hosts(plan))
+            or not check_session_hosts(plan, sessions, retired)
             or len(set(sessions.values())) != len(sessions)):
         raise ValueError('Release drain must identify the fixed PLAN and every selected host')
+    if rolling and retired:
+        raise ValueError('A live controller update cannot retire a host')
     rows = {}
     for host, token in sessions.items():
         if not re.fullmatch(r'[0-9a-f]{32}', token):
             raise ValueError('Invalid release drain session')
         directory = root/'allocations'/token
+        if host in retired:
+            retire_session(root, host, directory, update)
+            continue
         spec, start, binding = (read(directory/name) for name in ('SPEC.json','SESSION_START.json','PILOT.json'))
         validate(root,spec,plan)
         if spec['token'] != token or spec['profile']['host_id'] != host:
@@ -1572,6 +1637,39 @@ def request_release_drain(plan_path, sessions, update):
     return dict(status='CONTROLLER_RELEASE_REQUESTED' if rolling else 'RELEASE_DRAIN_REQUESTED', sessions=sessions)
 
 
+def retire_session(root, host, directory, update):
+    """Fence a retired host's session: it has ended, or it never attaches.
+
+    A never-attached successor (its reservation was lost after publication)
+    is stopped under the same pool lock as attachment, so a late keeper sees
+    the STOP and records DETACHED_BEFORE_START instead of running.
+    """
+    import rpe_pbs_pilot as pilot
+    if (directory/'SESSION_END.json').is_file():
+        return
+    with pilot.managed_pool_locks(pilot.managed_pool(root, host)):
+        if (directory/'SESSION_END.json').is_file():
+            return
+        if any((directory/name).exists() for name in ('PILOT.json', 'SESSION_START.json')):
+            raise ValueError('Retire only an ended or never-attached session: '+host)
+        control = pilot.read(directory/'CONTROL.json', {})
+        if control.get('stop') is True and control.get('transport_release_update') not in (None, update):
+            raise ValueError('Retired session has another STOP: '+host)
+        directory.mkdir(parents=True, exist_ok=True)
+        pilot.atomic(directory/'CONTROL.json', dict(control, transport_release_update=update))
+        pilot.stop_session(directory)
+
+
+def matches_retired_allocation_end(row, host, token):
+    binding = row.get('pilot') or {}
+    proof = row.get('allocation_end') or {}
+    physical = binding.get('token')
+    return bool(binding.get('managed_host') == host and physical and proof.get('token') == token
+                and proof.get('physical_token') == physical and proof.get('job_state') in ('F','X')
+                and proof.get('job_id') and proof['job_id'] == (row.get('session_start') or {}).get('job_id')
+                and proof.get('job_name') == 'RPE'+physical[:12])
+
+
 def release_drain_end(end):
     """A worker end that a same-reservation release update may follow.
 
@@ -1614,7 +1712,8 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
         # The helper serializes exact per-package request publication.
         from rpe_pbs_release_interruption import request_interruptions
         next_interrupt = started+min(graces)
-    pending = set(sessions)
+    retired = retired_hosts(update)
+    pending = set(sessions) - retired
     while True:
         if (root/'independent-search/STOP_REQUESTED.json').exists():
             raise ValueError('Release drain encountered a RUN STOP')
@@ -1633,11 +1732,12 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
                 raise ValueError('Release drain encountered an abnormal session end: '+host)
             pending.remove(host)
         if not pending:
-            inventory=ended_inventory(plan_path,sessions)
+            options=dict(retired=retired) if retired else {}
+            inventory=ended_inventory(plan_path,sessions,**options)
             if reconciliation_needed(inventory):
                 restored=reconcile_interruptions(plan_path,sessions,update,inventory)
                 if restored:
-                    inventory=ended_inventory(plan_path,sessions)
+                    inventory=ended_inventory(plan_path,sessions,**options)
             return inventory
         now=time.monotonic()
         remaining=deadline-now
@@ -1662,7 +1762,9 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
     import fcntl
     previous, selected = resume['previous'], resume['selected']
     hosts = set(plan_hosts(plan))
-    if (set(previous) != hosts or set(selected) != hosts or len(set(selected.values())) != len(hosts)
+    retired = retired_hosts(resume.get('release_update'), plan)
+    if (not check_session_hosts(plan, previous, retired) or set(selected) != hosts - retired
+            or len(set(selected.values())) != len(selected) or set(selected) - set(previous)
             or set(previous.values()) & set(selected.values()) or selected[spec['profile']['host_id']] != spec['token']):
         raise ValueError('Interrupted recovery session set differs')
     fixed = spec['profile']['pbs']['offline_plan']
@@ -1682,7 +1784,8 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         check_stop()
         record = marker/'SESSIONS.json'
         if not record.is_file():
-            inventory = (ended_inventory(fixed['path'], previous, reuse_release_charges=True)
+            options = dict(retired=retired) if retired else {}
+            inventory = (ended_inventory(fixed['path'], previous, reuse_release_charges=True, **options)
                          if update is not None else ended_inventory(fixed['path'], previous))
             if update is None:
                 check_interrupted_inventory(inventory, plan, root, previous)
@@ -1709,18 +1812,34 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         exact_file(record, encode(resume))
 
 
-def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False):
+def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False, retired=()):
     rows = inventory['sessions']
+    retired = set(retired)
+    if retired and not release_update:
+        raise ValueError('Only a release update can retire a host')
     if (inventory.get('ownership_only') or inventory.get('namespace') != root.name or inventory.get('plan_sha256') != hashlib.sha256(encode(plan)).hexdigest()
             or set(rows) != set(previous) or set(inventory['packages']) != {p['id'] for p in plan['packages']}
             or inventory.get('status') not in ('PASS','HOLD')):
         raise ValueError('Interrupted inventory differs from the selected RUN')
     interrupted = False
+    if retired and not check_session_hosts(plan, previous, retired):
+        raise ValueError('Interrupted inventory differs from the selected RUN')
     for host, token in previous.items():
         row = rows[host]
         if row.get('session') != token:
             raise ValueError('Interrupted inventory names another session')
         end, proof = row.get('session_end') or {}, row.get('allocation_end') or {}
+        if host in retired:
+            # No successor will use this reservation. Require its exact end:
+            # a never-attached STOP, a paired worker exit, or the scheduler.
+            if row.get('detached_before_start') and end.get('reason') == 'DETACHED_BEFORE_START':
+                continue
+            if proof and not end and matches_retired_allocation_end(row, host, token):
+                continue
+            if (end.get('reason') in ('WORKER_EXIT', 'WORKER_ERROR') and type(end.get('returncode')) is int
+                    and (end['reason']=='WORKER_EXIT') == (end['returncode']==0)):
+                continue
+            raise ValueError('Retired host has no exact session end: '+host)
         if proof:
             if release_update:
                 raise ValueError('Release update cannot replace an ended physical reservation')
@@ -1746,6 +1865,12 @@ def check_interrupted_inventory(inventory, plan, root, previous, *, release_upda
         # completed, uncollected Q3 of a worker lost to an NFS stale handle).
         crashed = {row.get('session') for row in rows.values()
                    if (row.get('session_end') or {}).get('reason') == 'WORKER_ERROR'}
+        # A retired host's crashed session has no same-reservation successor.
+        # Any remaining host's controller of the package recovers it from the
+        # crashed session's exact end, as in interrupted resume.
+        owners = {owner for package in inventory['packages'].values()
+                  for owner in package.get('unresolved_owner_sessions') or ()}
+        crashed |= {owner for owner in owners - crashed if retired and crashed_session_host(root, owner) in retired}
         if inventory['status'] != ('HOLD' if any(p.get('unresolved') for p in inventory['packages'].values())
                                    else 'PASS'):
             raise ValueError('Release update requires settled ownership and results')
@@ -1796,6 +1921,10 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         plan = read(run/'PBS_PARTITION_PLAN.json')
         previous = {s['profile']['host_id']:s['token'] for _,_,_,s,_ in packets}
         root = packets[0][4]
+        retired = retired_hosts(release_update, plan)
+        if retired and not multi:
+            raise ValueError('Only a multi-node RUN can retire a host')
+        active = {host: token for host, token in previous.items() if host not in retired}
         bindings, peers = {}, {}
         if release_update is not None:
             bindings = release_update_bindings(inventory, plan, root, previous, release_update)
@@ -1805,19 +1934,21 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
                 raise ValueError('Release update must retain the same named reservations')
             reservations = actual
             for _,_,_,before,_ in packets:
+                if before['profile']['host_id'] in retired:
+                    continue
                 released_worker_spec(before,before['token'],bindings[before['profile']['host_id']],release_update,
                                      plan=plan)
-        if set(reservations) != set(previous) or len(set(reservations.values())) != len(previous) or not all(
+        if set(reservations) != set(active) or len(set(reservations.values())) != len(active) or not all(
                 re.fullmatch(r'[A-Za-z0-9_.-]+',slot) and slot not in ('.','..') for slot in reservations.values()):
             raise ValueError('Select a distinct managed reservation for each previous host')
         if release_update is None:
             check_interrupted_inventory(inventory, plan, root, previous)
-        parents = remote_parents(remote_packet, previous)
+        parents = remote_parents(remote_packet, active)
         old = run/'invocations'/current['invocation_id']
         exact_file(old/'INTERRUPTED_INVENTORY.json', encode(inventory))
         # Retrying an interrupted preparation selects the same invocation and packets.
         invocation = uuid.uuid5(uuid.NAMESPACE_URL, str(run)+':'+current['invocation_id']+':resume').hex
-        selected = {h: uuid.uuid5(uuid.UUID(invocation), h).hex for h in previous}
+        selected = {h: uuid.uuid5(uuid.UUID(invocation), h).hex for h in active}
         recovery = dict(previous=previous, selected=selected)
         if release_update is not None:
             recovery.update(release_update=release_update, release_bindings=bindings, peer_cost_jobs=peers)
@@ -1834,6 +1965,10 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         python = read(run/'distributed/pbs/SETTINGS.json')['gateway_python']
         for _, path, delivery, before, _ in packets:
             host = before['profile']['host_id']
+            if host in retired:
+                # Its exact end was checked above; no successor intent.
+                state['allocations'].pop(previous[host], None)
+                continue
             spec = interrupted_worker_spec(before)
             spec.pop('managed_handoff', None)
             spec['managed_reservation'] = dict(slot=reservations[host], minimum_remaining_seconds=

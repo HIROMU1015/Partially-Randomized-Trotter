@@ -303,8 +303,21 @@ class AllocationWorker(Worker):
                 raise ValueError('PBS continuation plan digest differs')
             plan = json.loads(raw)
             if independent_plan(plan):
-                self.offline_search = OfflineSearch(plan, self.profile, self.directory, self.pbs_resources)
-                self.offline_search.allocation_deadline = deadline
+                from .rpe_pbs_offline import lane_resources, pbs_units
+                # A node may run several fixed packages concurrently, each
+                # with a static share of the allocation (one-node H8 after
+                # the loss of its second reservation, 2026-12-10).
+                lanes = profile['pbs'].get('offline_concurrent_packages', 1)
+                if type(lanes) is not int or lanes < 1:
+                    self.close()
+                    raise ValueError('PBS offline_concurrent_packages must be a positive integer')
+                lanes = min(lanes, max(1, len(pbs_units(plan))))
+                share = lane_resources(self.pbs_resources, lanes)
+                self.offline_searches = [OfflineSearch(plan, self.profile, self.directory, share, lane=lane)
+                                         for lane in range(lanes)]
+                for search in self.offline_searches:
+                    search.allocation_deadline = deadline
+                self.offline_search = self.offline_searches[0]
         self._open_readiness()
 
     def _open_readiness(self):
@@ -662,12 +675,18 @@ class AllocationWorker(Worker):
         if getattr(self, 'offline_search', None) is not None:
             value['offline_revision'] = self.offline_search.shared_revision()
             if self.offline_search.independent:
-                value['independent_active'] = bool(self.offline_search.process is not None)
-                waiting=getattr(self.offline_search,'waiting_estimate',None)
-                part=getattr(self.offline_search,'part',None)
-                if (value['independent_active'] and part is not None and waiting
-                        and waiting.get('part')==part.name):
-                    value['independent_waiting']=waiting
+                lanes = getattr(self, 'offline_searches', None) or (self.offline_search,)
+                value['independent_active'] = any(search.process is not None for search in lanes)
+                for search in lanes:
+                    waiting=getattr(search,'waiting_estimate',None)
+                    part=getattr(search,'part',None)
+                    if (search.process is not None and part is not None and waiting
+                            and waiting.get('part')==part.name):
+                        value['independent_waiting']=waiting
+                        break
+                if len(lanes) > 1:
+                    value['independent_lanes'] = [None if search.part is None else search.part.name
+                                                  for search in lanes]
         atomic(self.directory / 'STATE.json', value)
 
     def _post(self, endpoint, payload):
@@ -746,8 +765,9 @@ class AllocationWorker(Worker):
             self.draining = True
             if (stop := getattr(self, 'readiness_stop', None)) is not None:
                 stop.set()
-            if getattr(self, 'offline_search', None) is not None:
-                self.offline_search.request_stop()
+            for search in (getattr(self, 'offline_searches', None)
+                           or ([self.offline_search] if getattr(self, 'offline_search', None) is not None else [])):
+                search.request_stop()
             self._close_collection()
             self._close_readiness()
             self.heartbeat(state='EXITED', force=True)
