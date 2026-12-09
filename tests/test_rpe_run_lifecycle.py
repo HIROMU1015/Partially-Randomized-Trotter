@@ -218,7 +218,7 @@ def test_settled_record_groups_keep_unsettled_and_linked_records(tmp_path):
 def ended_molecule(tmp_path, storage_lock):
     if shutil.which('zstd') is None:
         pytest.skip('Zstandard CLI is unavailable')
-    root = tmp_path/'runs'
+    root = tmp_path/'molecules'  # the PBS layout: historical mutation markers and measurement apply
     run, part = ended_run(root)
     row, stage, job, source, completion = accepted_proof(part)
     settled = ['d'*20, 'e'*20, 'f'*20, 'g'*20]
@@ -544,3 +544,311 @@ def test_superseded_proofs_select_only_untransferred_replaced_attempts(tmp_path)
     (part/'worker'/jid/('f'*32)/'WORKER_STATE.json').write_text(json.dumps(dict(state='TRANSFERRED')))
     with pytest.raises(ValueError, match='no longer SUPERSEDED'):
         L.remove_superseded_proofs(part, selected)
+
+
+# --------------------------------------------------------------------------
+# Stage 3: seal of a compacted RUN, and its reuse by the storage measurement.
+# --------------------------------------------------------------------------
+
+from trottertracks import rpe_run_seal as seal_module
+
+GIB = 1024**3
+
+
+def manifest_rows(run):
+    return list(seal_module.read_manifest(run/seal_module.RUN_SEAL_DIRECTORY/seal_module.MANIFEST))
+
+
+def sealed_record(run):
+    return json.loads((run/'RUN_SEAL/SEAL.json').read_bytes())
+
+
+def measurement_key(molecule, run):
+    return S._ended_storage_generation(molecule)[str(run)]
+
+
+def test_lifecycle_pass_seals_the_compacted_run_with_every_file_digest(ended_molecule):
+    case = ended_molecule
+    result = M.lifecycle_pass(case.molecule, case.lock)
+    assert result['status'] == 'COMPLETE' and result['sealed'] is True
+    record = sealed_record(case.run)
+    assert record['schema'] == S.RUN_SEAL_SCHEMA and record['run'] == NAME
+    assert type(record['bytes_before']) is int and record['reduction_bytes'] == record['bytes_before']-record['bytes']
+    assert record['bytes'] == S._parallel_used_bytes([str(case.run)], timeout=30, excluded_paths=(),
+                                                     observations={})-(case.run/'RUN_SEAL/SEAL.json').stat().st_blocks*512
+    rows = manifest_rows(case.run)
+    files = {row['p']: row for row in rows if row['t'] == 'f'}
+    # Every file below the RUN except the lifecycle's own records, each with its digest.
+    expected = {path.relative_to(case.run).as_posix() for path in case.run.rglob('*')
+                if path.is_file() and not path.is_symlink()
+                and path.relative_to(case.run).parts[0] not in ('RUN_SEAL', 'RUN_LIFECYCLE.json',
+                                                                 'STORAGE_HISTORY_MUTATION.lock')}
+    assert set(files) == expected and record['counts']['files'] == len(expected)
+    for relative, row in files.items():
+        assert row['h'] == seal_module.file_sha256(case.run/relative) and row['s'] == (case.run/relative).stat().st_size
+    assert [row['p'] for row in rows] == sorted((row['p'] for row in rows), key=lambda p: tuple(p.split('/')))
+    assert record['manifest']['sha256'] == seal_module.file_sha256(case.run/'RUN_SEAL'/seal_module.MANIFEST)
+    assert not (case.run/'RUN_SEAL'/seal_module.PARTIAL).exists()
+
+    row, = M.status(case.molecule)
+    assert row['sealed'] and row['bytes'] == record['bytes'] and row['bytes_before'] == record['bytes_before']
+    # Sealed and verified: nothing left to do.
+    assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+
+
+def test_seal_list_reads_a_hard_linked_file_once_for_all_its_names(ended_molecule, tmp_path):
+    case = ended_molecule
+    payload = case.run/'extra/a.bin'
+    payload.parent.mkdir()
+    payload.write_bytes(os.urandom(300_000))
+    (case.run/'extra/deeper').mkdir()
+    os.link(payload, case.run/'extra/b.bin')
+    os.link(payload, case.run/'extra/deeper/c.bin')
+    outside = tmp_path/'outside.bin'  # A name outside the RUN: its entry stays but changes nothing.
+    outside.write_bytes(b'kept')
+    os.link(outside, case.run/'extra/kept.bin')
+    reads = []
+    original = seal_module.file_sha256
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(seal_module, 'file_sha256', lambda path, *a, **k: reads.append(Path(path)) or original(path, *a, **k))
+    try:
+        assert M.lifecycle_pass(case.molecule, case.lock)['sealed'] is True
+    finally:
+        monkey.undo()
+    record = sealed_record(case.run)
+    files = {row['p']: row for row in manifest_rows(case.run) if row['t'] == 'f'}
+    for relative, row in files.items():
+        assert row['h'] == original(case.run/relative)
+    inodes = {}
+    for relative in files:
+        info = (case.run/relative).stat()
+        inodes[info.st_ino] = info.st_size
+    hashed = [path for path in reads if case.run in path.parents]
+    # Each non-empty file is read once; empty files need no read.
+    assert len({path.stat().st_ino for path in hashed}) == len(hashed) == sum(1 for size in inodes.values() if size)
+    assert record['hashed_bytes'] == sum(inodes.values())
+    assert record['linked_files'] == len(files)-len(inodes) >= 2
+    assert files['extra/b.bin']['h'] == files['extra/deeper/c.bin']['h'] == files['extra/a.bin']['h']
+
+
+def test_seal_lists_an_unreadable_file_without_its_digest_and_an_empty_one_without_reading(ended_molecule):
+    case = ended_molecule
+    if os.geteuid() == 0:
+        pytest.skip('root reads mode-000 files')
+    locked = case.run/'extra/locked.bin'
+    locked.parent.mkdir()
+    locked.write_bytes(b'not readable')
+    empty = case.run/'extra/empty.tmp'
+    empty.touch()
+    os.chmod(locked, 0)
+    os.chmod(empty, 0)
+    try:
+        assert M.lifecycle_pass(case.molecule, case.lock)['sealed'] is True
+        record = sealed_record(case.run)
+        files = {row['p']: row for row in manifest_rows(case.run) if row['t'] == 'f'}
+        assert files['extra/locked.bin']['h'] is None and files['extra/locked.bin']['e'] == 'EACCES'
+        assert files['extra/empty.tmp']['h'] == seal_module.EMPTY_SHA256 and 'e' not in files['extra/empty.tmp']
+        assert record['unreadable_files'] == 1
+        # The metadata check accepts the listed entry; the sealed RUN stays sealed.
+        assert seal_module.compare(case.run, case.run/'RUN_SEAL'/seal_module.MANIFEST)[0] == []
+        assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+    finally:
+        os.chmod(locked, 0o600)
+        os.chmod(empty, 0o600)
+
+
+def test_storage_measurement_reuses_a_current_seal_until_a_write_or_its_verification_lapses(ended_molecule,
+                                                                                         monkeypatch):
+    case = ended_molecule
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    record = sealed_record(case.run)
+    own = (case.run/'RUN_SEAL/SEAL.json').stat().st_blocks*512
+    key = measurement_key(case.molecule, case.run)
+    assert S.sealed_run_bytes(case.run, key) == record['bytes']+own
+    # Not trusted with other end evidence, an old verification, or a stamp of another seal.
+    assert S.sealed_run_bytes(case.run, [*key[:2], [['other']], key[3]]) is None
+    assert S.sealed_run_bytes(case.run, key, now=record['sealed_epoch']+S.RUN_SEAL_TRUST_SECONDS+1) is None
+    (case.run/'RUN_SEAL/VERIFIED.json').write_text(json.dumps(dict(sealed_epoch=1.0, verified_epoch=time.time())))
+    assert S.sealed_run_bytes(case.run, key) is None
+    (case.run/'RUN_SEAL/VERIFIED.json').unlink()
+
+    # The measurement walks only the live trees; the sealed RUN is never due.
+    sample = case.root/'usage.json'
+    policy = dict(limit_bytes=100*GIB, roots=[str(case.molecule)], sample_path=str(sample),
+                  cleanup_on_completion=True)
+    identity = S.policy_identity(policy)
+    report = dict(used_bytes=8192, accepting_new_jobs=True, measurement_seconds=1, historical_renewal_seconds=1)
+    sample.write_text(json.dumps(dict(policy=identity, sampled_epoch=time.time(), report=report)))
+    scans = []
+    actual = S._parallel_used_bytes
+
+    def scan(roots, **kw):
+        scans.append(tuple(roots))
+        return actual(roots, **kw)
+    monkeypatch.setattr(S, '_parallel_used_bytes', scan)
+    seen = {}
+    used, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    assert seen[str(case.run)] == dict(bytes=record['bytes']+own, reused=True, sealed=True)
+    assert scans == [(str(case.molecule),)]  # the molecule walk excluding the sealed RUN
+    assert used >= record['bytes']
+    sample.with_suffix('.ended-runs').mkdir(exist_ok=True)
+    assert S.renew_ended_storage_subtotals(policy, sample, timeout=10) is not None
+    assert scans == [(str(case.molecule),)]
+
+    # A managed write ends the reuse: the RUN is measured again and sealed again.
+    with S.historical_storage_mutation(case.run):
+        (case.run/'NOTE.txt').write_text('operator note')
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is None
+    seen = {}
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    assert 'sealed' not in seen[str(case.run)] and (str(case.run),) in scans
+    again = M.lifecycle_pass(case.molecule, case.lock)
+    assert again['status'] == 'COMPLETE' and again['sealed']
+    resealed = sealed_record(case.run)
+    assert resealed['counts']['files'] == record['counts']['files']+1
+    assert resealed['reused_files'] == record['counts']['files'] and resealed['hashed_bytes'] == len('operator note')
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+
+def test_daily_verification_records_the_time_or_breaks_the_seal_on_an_unmanaged_change(ended_molecule):
+    case = ended_molecule
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    record = sealed_record(case.run)
+    later = time.time()+seal_module.VERIFY_SECONDS+1
+    verified = M.lifecycle_pass(case.molecule, case.lock, now=later)
+    assert verified['verification'] == dict(status='VERIFIED', run=NAME)
+    stamp = json.loads((case.run/'RUN_SEAL/VERIFIED.json').read_bytes())
+    assert stamp['sealed_epoch'] == record['sealed_epoch'] and stamp['counts'] == record['counts']
+    key = measurement_key(case.molecule, case.run)
+    blocks = sum((case.run/'RUN_SEAL'/name).stat().st_blocks*512 for name in ('SEAL.json', 'VERIFIED.json'))
+    assert S.sealed_run_bytes(case.run, key) == record['bytes']+blocks
+    assert M.lifecycle_pass(case.molecule, case.lock, now=later)['status'] == 'IDLE'  # verified just now
+
+    # A write outside the managed paths is found by the next verification.
+    target = case.part/'distributed/SUPERSEDED_PROOFS_REMOVED.jsonl'
+    with target.open('ab') as stream:
+        stream.write(b'{"unmanaged": true}\n')
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+    broken = M.lifecycle_pass(case.molecule, case.lock, now=later+seal_module.VERIFY_SECONDS+1)
+    assert broken['verification']['status'] == 'SEAL_BROKEN'
+    assert broken['verification']['differences'] == [dict(path=target.relative_to(case.run).as_posix(),
+                                                          change='changed')]
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is None
+    assert M.status(case.molecule)[0]['sealed'] is False
+    resealed = M.lifecycle_pass(case.molecule, case.lock)
+    assert resealed['status'] == 'COMPLETE' and resealed['sealed']
+    assert sealed_record(case.run)['breaks'] == 1 and not (case.run/'RUN_SEAL'/seal_module.BROKEN).exists()
+    progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
+    assert progress['seal']['breaks'][0]['differences'][0]['change'] == 'changed'
+
+
+def test_seal_list_resumes_after_its_budget_and_restarts_when_the_run_changes(ended_molecule, monkeypatch):
+    case = ended_molecule
+    flushes = []
+    monkeypatch.setattr(seal_module, 'write_partial', lambda *a, write=seal_module.write_partial, **k:
+                        write(*a, **dict(k, batch=3)))
+    original_flush = M.Context.flush
+
+    def counted(self):
+        flushes.append(1)
+        return original_flush(self)
+    monkeypatch.setattr(M.Context, 'flush', counted)
+    monkeypatch.setattr(M, 'FLUSH_SECONDS', 0)
+    calls = []
+
+    def stop():
+        progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes()) if (case.run/L.LIFECYCLE_RECORD).exists() else {}
+        calls.append(1)
+        return (progress.get('seal') or {}).get('entries', 0) >= 3
+    first = M.lifecycle_pass(case.molecule, case.lock, stop=stop)
+    assert first['status'] == 'STOPPED' and first['reason'] == 'PASS_BUDGET'
+    progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
+    assert progress['complete'] and progress['seal']['phase'] == 'list' and progress['seal']['entries'] >= 3
+    partial = case.run/'RUN_SEAL'/seal_module.PARTIAL
+    assert partial.stat().st_size == progress['seal']['offset']
+    with partial.open('ab') as stream:  # an append after the last recorded state is cut back
+        stream.write(b'{"p":"torn"')
+    second = M.lifecycle_pass(case.molecule, case.lock)
+    assert second['status'] == 'COMPLETE' and second['sealed']
+    rows = manifest_rows(case.run)
+    assert len({row['p'] for row in rows}) == len(rows) == sum(sealed_record(case.run)['counts'].values())-sealed_record(case.run)['counts']['file_bytes']
+
+    # A RUN changed between its listing and the check is listed again.
+    monkeypatch.undo()
+    with S.historical_storage_mutation(case.run):
+        (case.run/'NOTE.txt').write_text('changed')
+    original_compare = seal_module.compare
+    changed = []
+
+    def compare_after_change(run, manifest, **kw):
+        if not changed:
+            changed.append(1)
+            (case.run/'LATE.txt').write_text('late')  # unmanaged, after the listing
+        return original_compare(run, manifest, **kw)
+    monkeypatch.setattr(seal_module, 'compare', compare_after_change)
+    restarted = M.lifecycle_pass(case.molecule, case.lock)
+    assert restarted == dict(restarted, status='STOPPED', reason='SEAL_LIST_CHANGED')
+    final = M.lifecycle_pass(case.molecule, case.lock)
+    assert final['status'] == 'COMPLETE' and final['sealed']
+    assert sealed_record(case.run)['list_restarts'] == 1
+    assert {'NOTE.txt', 'LATE.txt'} <= {row['p'] for row in manifest_rows(case.run)}
+
+
+def test_lifecycle_pass_can_be_limited_to_one_run(tmp_path, storage_lock):
+    root = tmp_path/'molecules'
+    first, _ = ended_run(root, NAME)
+    second, _ = ended_run(root, OTHER, epoch=5.0)
+    molecule = root/'H4'
+    result = M.lifecycle_pass(molecule, storage_lock, only=OTHER)
+    assert result['run'] == OTHER and result['status'] == 'COMPLETE' and result['recorded'] == [
+        dict(run=OTHER, state='ENDED')]
+    assert not (first/L.LIFECYCLE_RECORD).exists() and not (first/'RUN_SEAL').exists()
+    assert (second/'RUN_SEAL/SEAL.json').exists()
+    assert M.lifecycle_pass(molecule, storage_lock, only=OTHER)['status'] == 'IDLE'
+
+
+def test_sealed_runs_are_verified_while_another_run_waits_for_its_reader(ended_molecule):
+    case = ended_molecule
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    waiting, _ = ended_run(case.root, OTHER, epoch=5.0)
+    directory = session(case.root/'H6'/('3'*20), 'r'*8)
+    (directory/'SPEC.json').write_text(json.dumps(dict(predecessor=str(waiting))))
+    later = time.time()+seal_module.VERIFY_SECONDS+1
+    result = M.lifecycle_pass(case.molecule, case.lock, now=later)
+    assert result['deferred'] == {OTHER: 'LIVE_READER'}
+    assert result['verification'] == dict(status='VERIFIED', run=NAME)
+
+
+def test_worker_ended_cleanup_does_not_revisit_a_run_sealed_after_an_idle_visit(ended_molecule):
+    case = ended_molecule
+    active = case.molecule/OTHER
+    (active/'independent-search/parts').mkdir(parents=True)
+    policy = dict(limit_bytes=100*GIB, roots=[str(case.molecule)], sample_path=str(case.lock.with_name('usage.json')),
+                  cleanup_on_completion=True)
+    history_path = case.lock.with_name('STORAGE_ENDED_CLEANUP.json')
+
+    def cleanup():
+        return S.reclaim_from_measurement(policy, {}, periodic=True, pbs_runs=case.molecule, active_namespace=active)
+
+    def make_due(**fields):
+        history = json.loads(history_path.read_bytes())
+        history[str(case.run)].update(maintenance_clock={}, **fields)
+        history_path.write_text(json.dumps(history))
+
+    # The worker's first visit finds nothing; the lifecycle pass then seals the RUN.
+    assert cleanup()['ended_namespace_checked'] == str(case.run)
+    assert json.loads(history_path.read_bytes())[str(case.run)]['made_progress'] is False
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+    # A due revisit is skipped: no mutation marker write, so the seal stays current.
+    make_due()
+    result = cleanup()
+    assert 'ended_namespace_checked' not in result and result['ended_namespaces_sealed_idle'] == 1
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+    # A RUN whose last visit made progress is visited again (and is sealed again afterwards).
+    make_due(made_progress=True)
+    result = cleanup()
+    assert result['ended_namespace_checked'] == str(case.run) and 'ended_namespaces_sealed_idle' not in result
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is None

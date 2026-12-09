@@ -1152,9 +1152,89 @@ def _ended_storage_generation(molecule):
     return result
 
 
+# Stage 3 of the RUN storage lifecycle (docs/research/rpe_storage_lifecycle.md):
+# scripts/maintain_rpe_run_lifecycle.py seals a compacted ended RUN in
+# <run>/RUN_SEAL/ with a list of every file and the RUN's subtotal by the same
+# walk as the ended-RUN cache. A current seal replaces the periodic renewal.
+RUN_SEAL_DIRECTORY = 'RUN_SEAL'
+RUN_SEAL_RECORD = 'SEAL.json'
+RUN_SEAL_VERIFIED = 'VERIFIED.json'
+RUN_SEAL_SCHEMA = 'RPE_RUN_SEAL_V1'
+# The maintenance re-verifies a seal's file list daily; a seal it has not
+# verified for this long falls back to the ordinary renewals.
+RUN_SEAL_TRUST_SECONDS = 7*86400
+# Node clocks differ by minutes; a verification time this far ahead is accepted.
+RUN_SEAL_CLOCK_SKEW_SECONDS = 3600
+
+
+def _json_value(value):
+    return json.loads(json.dumps(value))
+
+
+def sealed_run_bytes(run, key, *, now=None):
+    """Allocated bytes of an ended RUN from its current seal, or None to measure the RUN.
+
+    `key` is the RUN's _ended_storage_generation entry. The seal holds while
+    the RUN's end evidence and historical mutation marker are the ones it
+    recorded (managed writers change the marker) and the maintenance has
+    verified the file list within RUN_SEAL_TRUST_SECONDS (against unmanaged
+    writes). The seal and verification records, written after the subtotal,
+    are added to it.
+    """
+    directory = Path(run)/RUN_SEAL_DIRECTORY
+    try:
+        info = (directory/RUN_SEAL_RECORD).lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        seal = json.loads((directory/RUN_SEAL_RECORD).read_bytes())
+        if not isinstance(seal, dict):
+            return None
+        extra = info.st_blocks*512
+        verified = seal.get('sealed_epoch')
+        try:
+            stamp_info = (directory/RUN_SEAL_VERIFIED).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(stamp_info.st_mode):
+                return None
+            later = json.loads((directory/RUN_SEAL_VERIFIED).read_bytes())
+            if not isinstance(later, dict) or later.get('sealed_epoch') != seal.get('sealed_epoch'):
+                return None
+            verified = later.get('verified_epoch')
+            extra += stamp_info.st_blocks*512
+    except (OSError, ValueError):
+        return None
+    now = time.time() if now is None else now
+    size = seal.get('bytes')
+    if (seal.get('schema') != RUN_SEAL_SCHEMA or type(size) is not int or size < 0
+            or type(verified) not in (int, float)
+            or not -RUN_SEAL_CLOCK_SKEW_SECONDS <= now-verified <= RUN_SEAL_TRUST_SECONDS
+            or seal.get('measurement_generation') != _json_value(key[2])
+            or seal.get('mutation') != _json_value(key[3])):
+        return None
+    return size+extra
+
+
+def _sealed_since_idle_visit(run):
+    """Whether the ended RUN has a current seal (its end evidence and marker unchanged since sealing)."""
+    try:
+        key = [None, None, _ended_namespace_generation(run, measurement=True), _historical_mutation_identity(run)]
+    except (OSError, ValueError):
+        return False
+    return key[2] is not None and sealed_run_bytes(run, key) is not None
+
+
 def _read_ended_storage_subtotals(cache, identity, binding):
-    return {run: _read_historical_run(cache/(Path(run).name+'.json'), identity, key)
-            for run, key in binding.items()}
+    records = {}
+    for run, key in binding.items():
+        sealed = sealed_run_bytes(run, key)
+        if sealed is not None:
+            # Age 0 and no free-space reference: a sealed RUN is never due.
+            records[run] = dict(bytes=sealed, free_bytes=0, renewal_seconds=0, sealed=True), 0
+        else:
+            records[run] = _read_historical_run(cache/(Path(run).name+'.json'), identity, key)
+    return records
 
 
 def _refresh_ended_storage_subtotals(molecule, cache, identity, binding, runs, timeout):
@@ -1302,7 +1382,8 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         if used >= min(boundary, next_boundary):
             return None
         observations.update(current)
-        observations.update({run: dict(bytes=saved['bytes'], reused=run not in renew)
+        observations.update({run: dict(bytes=saved['bytes'], reused=run not in renew,
+                                       **({'sealed': True} if saved.get('sealed') else {}))
                              for run, (saved, age) in records.items()})
         observations[str(molecule)].update(
             historical_subtotal_epoch=time.time()-oldest_age,
@@ -3805,6 +3886,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 atomic_json(history_marker,history)
 
         selected_ended = None
+        sealed_idle = 0
         ended_cleanup_needs_joint_sample = False
         active_reconcile_checked = False
         if scoped:
@@ -3890,6 +3972,12 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     previous = history.get(name,{})
                     if not isinstance(previous,dict) or previous.get('generation')!=generation:
                         previous = dict(generation=generation,epoch=0,complete=False)
+                    if previous.get('made_progress') is False and _sealed_since_idle_visit(run):
+                        # The last visit of this generation found nothing and
+                        # the RUN was sealed after it. Another visit would only
+                        # write the mutation marker and so break the seal.
+                        sealed_idle += 1
+                        continue
                     previous_clock=previous.get('maintenance_clock') or {}
                     comparable=(isinstance(previous_clock,dict) and previous_clock.get('clock_id')==clock['clock_id']
                                 and type(previous_clock.get('monotonic')) in (int,float)
@@ -3989,6 +4077,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             if not target_bytes or storage_stopping():
                 result = dict(reconciled or dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0),
                               active_reconcile_checked=active_reconcile_checked,**extra)
+                if sealed_idle:
+                    result['ended_namespaces_sealed_idle'] = sealed_idle
                 if periodic_history and selected_ended is not None and not storage_stopping():
                     result['ended_namespace_checked'] = str(selected_ended)
                     shared = share_independent_q3_copies(
@@ -4061,6 +4151,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             result['active_reconcile_checked'] = active_reconcile_checked
             if periodic_history and selected_ended is not None:
                 result['ended_namespace_checked'] = str(selected_ended)
+        if sealed_idle:
+            result['ended_namespaces_sealed_idle'] = sealed_idle
         if ended_cleanup_needs_joint_sample:
             result['ended_cleanup_needs_joint_sample'] = True
         if storage_stopping():
