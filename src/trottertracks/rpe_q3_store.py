@@ -13,12 +13,92 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 import zlib
 from .rpe_q3_timing import stamp
 from . import rpe_local_audit_pilot as AuditPilot
+
+
+class QueueStoreProfile:
+    """Per-caller time and file bytes read by queue transactions.
+
+    A live H4 controller read its multi-GB QUEUE.sqlite3 at 100+ MB/s, mostly
+    overflow pages of old rows, and that I/O delayed every claim and adoption.
+    Each ``_connection`` adds its elapsed time and its thread's ``rchar``
+    delta (Linux ``/proc/thread-self/io``) to the first caller outside this
+    module. The controller monitor drains a bounded summary periodically.
+    """
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._sites = {}
+        self._labels = {}
+        self._started = time.monotonic()
+
+    @staticmethod
+    def thread_rchar():
+        try:
+            fd = os.open('/proc/thread-self/io', os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            data = os.read(fd, 512)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        for line in data.split(b'\n'):
+            if line.startswith(b'rchar:'):
+                return int(line[6:])
+        return None
+
+    def site(self, frame):
+        inner = None
+        while frame is not None and (frame.f_code.co_filename == __file__
+                                     or frame.f_code.co_name in ('__enter__', '__exit__', 'helper')):
+            if frame.f_code.co_filename == __file__ and frame.f_code.co_name not in (
+                    '_connection', '__enter__', '__exit__'):
+                inner = frame.f_code.co_name
+            frame = frame.f_back
+        key = (inner, None if frame is None else frame.f_code, None if frame is None else frame.f_lineno)
+        label = self._labels.get(key)
+        if label is None:
+            outer = '?' if frame is None else '%s:%s:%d' % (
+                os.path.basename(frame.f_code.co_filename), frame.f_code.co_name, frame.f_lineno)
+            label = self._labels[key] = outer if inner is None else inner+'<-'+outer
+        return label
+
+    def record(self, site, seconds, read_bytes, write):
+        with self._guard:
+            stats = self._sites.get(site)
+            if stats is None:
+                stats = self._sites[site] = [0, 0., 0., 0, write]
+            stats[0] += 1
+            stats[1] += seconds
+            stats[2] = max(stats[2], seconds)
+            stats[3] += read_bytes or 0
+
+    def drain(self, *, limit=15):
+        now = time.monotonic()
+        with self._guard:
+            sites, self._sites = self._sites, {}
+            started, self._started = self._started, now
+        if not sites:
+            return None
+        rows = sorted(sites.items(), key=lambda item: -(item[1][3] + item[1][1]*1e6))
+        return dict(window_seconds=round(now-started, 3),
+                    transactions=sum(v[0] for v in sites.values()),
+                    seconds=round(sum(v[1] for v in sites.values()), 3),
+                    read_bytes=sum(v[3] for v in sites.values()),
+                    sites=[dict(site=site, transactions=v[0], seconds=round(v[1], 3), max_seconds=round(v[2], 3),
+                                read_bytes=v[3], write=v[4]) for site, v in rows[:limit]],
+                    other_sites=len(rows[limit:]))
+
+
+QUEUE_STORE_PROFILE = None if os.environ.get('RPE_QUEUE_STORE_PROFILE') == '0' else QueueStoreProfile()
 
 
 def canonical(value):
@@ -334,6 +414,23 @@ class JobStore:
 
     @contextmanager
     def _connection(self, *, write=False, snapshot=False, claim_timings=None):
+        profile = QUEUE_STORE_PROFILE
+        if profile is None:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings) as db:
+                yield db
+            return
+        site = profile.site(sys._getframe(1))
+        began, before = time.monotonic(), profile.thread_rchar()
+        try:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings) as db:
+                yield db
+        finally:
+            after = profile.thread_rchar()
+            profile.record(site, time.monotonic()-began,
+                           after-before if before is not None and after is not None else 0, write)
+
+    @contextmanager
+    def _profiled_connection(self, *, write=False, snapshot=False, claim_timings=None):
         # An active PBS controller keeps idle connections for reuse. Concurrent
         # and nested transactions always use separate handles and SQLite locking.
         if claim_timings is not None:

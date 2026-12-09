@@ -1001,3 +1001,25 @@ def test_an_unbounded_write_outwaits_one_connection_timeout_but_a_bounded_one_do
     holder.rollback()
     holder.close()
     assert store.row('late') is None
+
+
+def test_queue_store_profile_charges_time_and_reads_to_the_outer_caller(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore, QueueStoreProfile
+    import trottertracks.rpe_q3_store as S
+    profile = QueueStoreProfile()
+    previous, S.QUEUE_STORE_PROFILE = S.QUEUE_STORE_PROFILE, profile
+    try:
+        store = JobStore(tmp_path/'QUEUE.sqlite3')
+        assert store.row('missing') is None
+        with store._connection() as db:
+            db.execute('SELECT 1').fetchall()
+        summary = profile.drain()
+    finally:
+        S.QUEUE_STORE_PROFILE = previous
+    assert summary['transactions'] >= 2 and summary['seconds'] >= 0
+    sites = [site['site'] for site in summary['sites']]
+    assert any(site.startswith('row<-test_rpe_q3_store.py:') for site in sites), sites
+    assert any(site.startswith('test_rpe_q3_store.py:test_queue_store_profile') for site in sites), sites
+    assert profile.drain() is None
+    if QueueStoreProfile.thread_rchar() is not None:
+        assert summary['read_bytes'] >= 0

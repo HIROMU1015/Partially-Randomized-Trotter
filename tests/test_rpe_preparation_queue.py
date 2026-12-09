@@ -1207,3 +1207,35 @@ def test_shared_graph_round_trip_preserves_each_task_request(tmp_path):
     assert load_preparation_graph(path)==graph
     sha=next(iter(packed['shared']));packed['shared'][sha]={};path.write_text(json.dumps(packed))
     with pytest.raises(ValueError,match='hash differs'):load_preparation_graph(path)
+
+
+def test_signal_input_index_reads_each_saved_request_once(monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+    import trottertracks.rpe_optimizer_concurrent as C
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE jobs(job_id TEXT PRIMARY KEY, method TEXT, request TEXT)')
+    reads = []
+
+    class Store:
+        @contextmanager
+        def _connection(self):
+            reads.append(db.total_changes)
+            yield db
+
+    def add(job, method, digest):
+        db.execute('INSERT INTO jobs VALUES(?,?,?)', (job, method, json.dumps({'digest': digest})))
+
+    parsed = []
+    monkeypatch.setattr(C, 'max_width_signal_key',
+                        lambda request: parsed.append(request['digest']) or (None if request['digest'] is None
+                                                                             else ('p', request['digest'])))
+    store = Store()
+    add('a', 'PREPARATION:signal', 'd1'); add('b', 'PREPARATION:compile', 'd1'); add('c', 'PREPARATION:signal', None)
+    assert C._signal_jobs_with_input(store, 'd1') == ['a']
+    add('d', 'PREPARATION:signal', 'd1'); add('e', 'PREPARATION:signal', 'd2')
+    assert C._signal_jobs_with_input(store, 'd1') == ['a', 'd']
+    assert C._signal_jobs_with_input(store, 'd2') == ['e']
+    # Only signal rows are parsed, and each saved request only once.
+    assert parsed == ['d1', None, 'd1', 'd2']
+    assert C._signal_jobs_with_input(Store(), 'd1') == ['a', 'd']  # a fresh store rebuilds its own index

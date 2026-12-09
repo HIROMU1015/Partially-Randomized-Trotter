@@ -1847,6 +1847,13 @@ class ConcurrentExecutor(O.Executor):
                 self.log(event='SHARED_LOCK_PROFILE', **summary)
             except (OSError, TypeError, ValueError):
                 pass  # Diagnostics never stop the owned-process monitor.
+        from .rpe_q3_store import QUEUE_STORE_PROFILE
+        store = None if QUEUE_STORE_PROFILE is None else QUEUE_STORE_PROFILE.drain()
+        if store is not None:
+            try:
+                self.log(event='QUEUE_STORE_PROFILE', **store)
+            except (OSError, TypeError, ValueError):
+                pass
 
     def has_spare_slot(self, *, allow_queued_speculation=False):
         with self.state.cv:
@@ -1893,12 +1900,20 @@ class ConcurrentExecutor(O.Executor):
                 return None
 
             next_advisory = 0.0
+            next_rollover = 0.0
             while True:
+                if task.event.is_set():
+                    return True
+                if time.monotonic() >= next_rollover:
+                    # The request is a shared-filesystem read; keep it out
+                    # of the controller's shared lock and poll it at the
+                    # same cadence as the plain wait above.
+                    if self._controller_rollover_requested():
+                        return False
+                    next_rollover = time.monotonic()+.25
                 with s.cv:
                     if task.event.is_set():
                         return True
-                    if self._controller_rollover_requested():
-                        return False
                     remaining=next_advisory-time.monotonic()
                     if remaining>0:
                         s.cv.wait(remaining)
@@ -2102,16 +2117,44 @@ def max_width_signal_key(request):
             json.dumps(request.get('original_contract'), sort_keys=True))
 
 
+_SIGNAL_INPUT_INDEX_LOCK = threading.Lock()
+
+
+def _signal_jobs_with_input(store, input_digest):
+    """Signal preparation jobs whose saved request names this input digest.
+
+    A saved request is never rewritten. Parse each signal row once, in rowid
+    order, instead of a substring scan over every saved request: on live
+    queues that scan read the large request records and their overflow pages
+    under the controller's shared lock for every preparation submission.
+    """
+    with _SIGNAL_INPUT_INDEX_LOCK:
+        index = store.__dict__.get('_max_width_signal_inputs')
+        if index is None:
+            index = store.__dict__['_max_width_signal_inputs'] = {'rowid': 0, 'jobs': {}}
+        with store._connection() as db:
+            rows = db.execute("SELECT rowid, job_id, request FROM jobs WHERE method='PREPARATION:signal' "
+                              "AND rowid>? ORDER BY rowid", (index['rowid'],)).fetchall()
+        for rowid, job, saved in rows:
+            index['rowid'] = max(index['rowid'], rowid)
+            try:
+                found = max_width_signal_key(json.loads(saved))
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                found = None
+            if found is not None:
+                index['jobs'].setdefault(found[1], []).append(job)
+        return list(index['jobs'].get(input_digest, ()))
+
+
 def max_width_signal_owner(store, request):
     """Reuse an owned numerical input; an explicit successor may exclude only its old attempt."""
     key = max_width_signal_key(request)
     if key is None:
         return None
     superseded = (request['preparation'].get('supersedes_preparation') or {}).get('job_id')
-    with store._connection() as db:
-        ids = [row[0] for row in db.execute("SELECT job_id FROM jobs WHERE method='PREPARATION:signal' "
-            "AND request LIKE ? AND NOT (state='CANCELLED' AND attempt_id IS NULL)", ('%'+key[1]+'%',))]
+    ids = _signal_jobs_with_input(store, key[1])
     owners = [row for job in ids if job != superseded and (row := store.row(job)) is not None
+              and not (row['state'] == 'CANCELLED' and row.get('attempt_id') is None)
               and max_width_signal_key(row['request']) == key]
     if not owners:
         return None
@@ -7149,7 +7192,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 and not self._user_stop_requested() and self.store.attempt_owner(job_id) is None
                 and self._reuse_partition_preparation(request,method,task_contract)):
             return job_id
-        with self.state.cv:
+        # Write this reservation's progress records after the shared lock
+        # is released: each record may read a launch marker and appends to
+        # the shared-filesystem progress log.
+        with self._defer_progress(), self.state.cv:
             if _readiness_current is not None and not _readiness_current():
                 return job_id
             if self._user_stop_requested():
@@ -10191,7 +10237,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     try:self._learn_q3_memory(row,transfer)
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                         self.log(event='Q3_MEMORY_OBSERVATION_FAILED',host_id=host,reason=str(error))
-                with self.state.cv:
+                with self._defer_progress(), self.state.cv:
                     self._finish_received_task(job, row, receipt)
                 return dict(ok=True, duplicate=True)
 
@@ -10240,7 +10286,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     if success and rejection is None and task is not None:
                         validation_key = owner._transfer_validation_key(proposal, row['request'])
             verified = time.monotonic()
-            with self.state.cv:
+            with self._defer_progress(), self.state.cv:
                 lock_acquired = time.monotonic()
                 task = self.state.tasks.get(job)
                 if rejection is not None:
@@ -10310,7 +10356,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 try:self._learn_q3_memory(accepted,transfer)
                 except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                     self.log(event='Q3_MEMORY_OBSERVATION_FAILED',host_id=host,reason=str(error))
-            with self.state.cv:
+            # The EXIT record is written once the shared lock is released.
+            with self._defer_progress(), self.state.cv:
                 if marker is not None and task is not None and task is self.state.tasks.get(job):
                     task.validated_transfer = (marker, validation_key, validation)
                 if observation is not None:
