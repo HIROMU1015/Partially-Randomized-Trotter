@@ -361,6 +361,29 @@ def test_running_part_packs_only_launch_receipts_of_settled_attempts(running_wor
     assert _snapshot(packed) == original and _snapshot(kept) == before_kept
 
 
+def test_running_part_pack_reads_the_queue_once_and_packs_every_whole_group(running_worker_part, tmp_path,
+                                                                            monkeypatch):
+    part, _, packed, _ = running_worker_part
+    reads, queue = [], packs._live_queue
+
+    def counted(target):
+        reads.append(target)
+        return queue(target)
+
+    monkeypatch.setattr(packs, '_live_queue', counted)
+    checks = []
+    # The stop request is seen between attempts: the group being filled is left alone.
+    counts = packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=2,
+                                             stop=lambda: checks.append(1) or len(checks) > 3)
+    assert counts['packed'] == 1 and counts['attempts'] == 2 and len(reads) == 1
+    counts = packs.pack_live_attempt_records(part, tmp_path, state={}, attempts=2)
+    assert counts['packed'] == 2 and counts['attempts'] == 4 and len(reads) == 2
+    assert {held for manifest in packs.manifests(part)
+            for held in packs.held_attempts(json.loads(manifest.read_text()))} == {
+        (_jid(n), _att(n)) for n in range(1, 7)}
+    assert not any(path.exists() for path in packed)
+
+
 def test_running_part_pack_finishes_an_interrupted_publication(running_worker_part, tmp_path, monkeypatch):
     part, _, packed, kept = running_worker_part
     original, before_kept = _snapshot(packed), _snapshot(kept)

@@ -216,6 +216,62 @@ def _live_record_files(attempt):
     return files
 
 
+def _live_record_attempt(worker, job, attempt_id, done, now, min_age):
+    """(job_id, attempt_id, files) of one accepted attempt, or None; see `live_record_attempts`."""
+    from .rpe_q3_coordinator import duplicate_original_request
+
+    if (job, attempt_id) in done:
+        return None
+    if (not isinstance(attempt_id, str) or not re.fullmatch(r'[a-f0-9]{20}', job)
+            or not re.fullmatch(r'[a-f0-9]{32}', attempt_id)):
+        return None
+    attempt = worker/job/attempt_id
+    try:
+        if not stat.S_ISDIR(attempt.lstat().st_mode) or not stat.S_ISDIR((worker/job).lstat().st_mode):
+            return None
+    except OSError:
+        return None
+    workspace = attempt/'workspace'
+    if workspace.exists() or workspace.is_symlink():
+        return None  # Source sharing still reads this attempt.
+    files = _live_record_files(attempt)
+    if not files:
+        done.add((job, attempt_id))
+        return None
+    try:
+        marker = attempt/'WORKER_STATE.json'
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or now-info.st_mtime < min_age:
+            return None
+        if json.loads(marker.read_bytes()).get('state') != 'TRANSFERRED':
+            return None
+        assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(assignment, dict) or (assignment.get('job_id'), assignment.get('attempt_id')) != (
+            job, attempt_id):
+        done.add((job, attempt_id))
+        return None
+    original = attempt/'ORIGINAL_REQUEST.json'
+    if original in files and not duplicate_original_request(attempt, assignment.get('request') or {}):
+        files.remove(original)  # The completion bundle may hold this request.
+    if not files:
+        done.add((job, attempt_id))
+        return None
+    return job, attempt_id, files
+
+
+def _live_record_candidates(part, done, now, min_age, accepted=None):
+    worker = part/'worker'
+    if not worker.is_dir() or worker.is_symlink():
+        return
+    accepted = _live_queue(part) if accepted is None else accepted
+    for job, attempt_id in sorted(accepted.items()):
+        selected = _live_record_attempt(worker, job, attempt_id, done, now, min_age)
+        if selected is not None:
+            yield selected
+
+
 def live_record_attempts(part, *, done=None, now=None, min_age=LIVE_RECORD_AGE_SECONDS, limit=None):
     """[(job_id, attempt_id, files)] of a running part's settled attempts with launch receipts to pack.
 
@@ -224,64 +280,28 @@ def live_record_attempts(part, *, done=None, now=None, min_age=LIVE_RECORD_AGE_S
     `done` (a set kept by the caller) skips attempts already seen without
     receipts; attempts found so are added to it. At most `limit` attempts.
     """
-    from .rpe_q3_coordinator import duplicate_original_request
-
-    worker = part/'worker'
-    if not worker.is_dir() or worker.is_symlink():
-        return []
     done = set() if done is None else done
     now = time.time() if now is None else now
     selected = []
-    for job, attempt_id in sorted(_live_queue(part).items()):
+    if limit is not None and limit <= 0:
+        return selected
+    for item in _live_record_candidates(part, done, now, min_age):
+        selected.append(item)
         if limit is not None and len(selected) >= limit:
             break
-        if (job, attempt_id) in done:
-            continue
-        if (not isinstance(attempt_id, str) or not re.fullmatch(r'[a-f0-9]{20}', job)
-                or not re.fullmatch(r'[a-f0-9]{32}', attempt_id)):
-            continue
-        attempt = worker/job/attempt_id
-        if attempt.is_symlink() or not attempt.is_dir() or (worker/job).is_symlink():
-            continue
-        workspace = attempt/'workspace'
-        if workspace.exists() or workspace.is_symlink():
-            continue  # Source sharing still reads this attempt.
-        files = _live_record_files(attempt)
-        if not files:
-            done.add((job, attempt_id))
-            continue
-        try:
-            marker = attempt/'WORKER_STATE.json'
-            info = marker.lstat()
-            if not stat.S_ISREG(info.st_mode) or now-info.st_mtime < min_age:
-                continue
-            if json.loads(marker.read_bytes()).get('state') != 'TRANSFERRED':
-                continue
-            assignment = json.loads((attempt/'ASSIGNMENT.json').read_bytes())
-        except (OSError, ValueError, AttributeError):
-            continue
-        if not isinstance(assignment, dict) or (assignment.get('job_id'), assignment.get('attempt_id')) != (
-                job, attempt_id):
-            done.add((job, attempt_id))
-            continue
-        original = attempt/'ORIGINAL_REQUEST.json'
-        if original in files and not duplicate_original_request(attempt, assignment.get('request') or {}):
-            files.remove(original)  # The completion bundle may hold this request.
-        if files:
-            selected.append((job, attempt_id, files))
-        else:
-            done.add((job, attempt_id))
     return selected
 
 
-def pack_live_attempt_records(part, scratch, *, state, stop=lambda: False, attempts=256, now=None):
+def pack_live_attempt_records(part, scratch, *, state, stop=lambda: False, attempts=256, now=None,
+                              min_age=LIVE_RECORD_AGE_SECONDS):
     """Pack launch receipts of a running part's settled attempts in whole groups; returns counts.
 
     Use under the molecule's STORAGE_COPY_RECLAIM.lock, from the storage
     maintenance thread. The part's owner keeps running: every group is
     verified in `scratch` and the originals are removed only while they keep
-    their packed identity. `state` is kept by the caller across passes. A
-    group smaller than `attempts` waits; the ended-part pack takes the rest.
+    their packed identity. `state` is kept by the caller across passes. The
+    queue is read once per call. A group smaller than `attempts` waits; the
+    ended-part pack takes the rest.
     """
     counts = dict(packed=0, attempts=0, files=0, finished=0, failures=0, reclaimed_bytes=0, retained_bytes=0)
     if not state.get('finished'):
@@ -296,29 +316,34 @@ def pack_live_attempt_records(part, scratch, *, state, stop=lambda: False, attem
                 counts['reclaimed_bytes'] += reclaimed
         state['finished'] = True
     done = state.setdefault('done', set())
-    while not stop():
-        # Attempts of a group that failed are retried by the next process.
-        group = live_record_attempts(part, done=done, now=now, limit=attempts)
-        if len(group) < attempts:
+    now = time.time() if now is None else now
+    group = []
+    for item in _live_record_candidates(part, done, now, min_age):
+        if stop():
             break
-        job, attempt_id, _ = group[0]
+        group.append(item)
+        if len(group) < attempts:
+            continue
+        selected, group = group, []
+        job, attempt_id, _ = selected[0]
         directory = Path(scratch)/f'{job}-{attempt_id}'
         directory.mkdir()
         try:
-            prepared = prepare_pack(part, part/'worker', [path for *_, files in group for path in files],
+            prepared = prepare_pack(part, part/'worker', [path for *_, files in selected for path in files],
                                     directory, label=LIVE_RECORDS+job+'/'+attempt_id)
             if prepared is None:
                 break  # Not worth a pack.
             reclaimed, retained = publish_pack(part, prepared)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
+            # This process leaves the group alone; the next one tries it again.
             counts['failures'] += 1
             counts['error'] = f'{type(error).__name__}: {str(error)[:200]}'
-            done.update((job, attempt_id) for job, attempt_id, _ in group)
+            done.update((job, attempt_id) for job, attempt_id, _ in selected)
             continue
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         counts['packed'] += 1
-        counts['attempts'] += len(group)
+        counts['attempts'] += len(selected)
         counts['files'] += len(prepared['members'])
         counts['reclaimed_bytes'] += reclaimed
         counts['retained_bytes'] += retained
