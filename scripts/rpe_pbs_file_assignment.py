@@ -1813,6 +1813,18 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         exact_file(record, encode(resume))
 
 
+def crashed_retired_sessions(run, retired):
+    """Retired hosts' sessions that this RUN's earlier inventories recorded as crashed."""
+    tokens = set()
+    for path in sorted((Path(run)/'invocations').glob('*/INTERRUPTED_INVENTORY.json')):
+        for host, row in (read(path).get('sessions') or {}).items():
+            end = row.get('session_end') or {}
+            if (host in retired and end.get('reason') == 'WORKER_ERROR' and type(end.get('returncode')) is int
+                    and end['returncode'] != 0 and re.fullmatch(r'[0-9a-f]{32}', row.get('session') or '')):
+                tokens.add(row['session'])
+    return tokens
+
+
 def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False, retired=(), predecessors=()):
     rows = inventory['sessions']
     retired = set(retired)
@@ -1935,6 +1947,10 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
             predecessors = {token for _, path, _, _, _ in packets
                             for host, token in ((read(path/'ASSIGNMENT.json').get('interrupted_resume') or {})
                                                 .get('previous') or {}).items() if host in retired}
+            # A packet names only the sessions it replaced. A crashed session
+            # replaced two releases ago (2026-12-10 H8: 041's 9de4745e, then
+            # its never-attached successor) is in this RUN's earlier inventory.
+            predecessors |= crashed_retired_sessions(run, retired) if retired else set()
             bindings = release_update_bindings(inventory, plan, root, previous, release_update,
                                                predecessors=predecessors)
             peers = peer_cost_jobs(inventory, plan, root, release_update)

@@ -3547,6 +3547,21 @@ def test_retired_host_requires_exact_end_and_its_crashed_attempts_wait_for_a_rem
         check(inventory(detached, [crashed]), plan, remote, previous, release_update=True, predecessors={crashed})
 
 
+def test_crashed_sessions_of_retired_hosts_come_from_earlier_inventories_of_the_run(tmp_path):
+    # 2026-12-10 H8: 041's crashed session was replaced by a never-attached
+    # one; the next release's prior packets name only the latter.
+    rows = {'a': dict(session='a'*32, session_end=dict(reason='WORKER_ERROR', returncode=1)),
+            'b': dict(session='b'*32, session_end=dict(reason='WORKER_ERROR', returncode=1)),
+            'c': dict(session='c'*32, session_end=dict(reason='WORKER_EXIT', returncode=0))}
+    later = {'b': dict(session='d'*32, session_end=dict(reason='DETACHED_BEFORE_START', returncode=None)),
+             'c': dict(session='e'*32, session_end=dict(reason='WORKER_ERROR', returncode=0))}
+    for name, sessions in (('one', rows), ('two', later)):
+        (tmp_path/'invocations'/name).mkdir(parents=True)
+        (tmp_path/'invocations'/name/'INTERRUPTED_INVENTORY.json').write_text(json.dumps(dict(sessions=sessions)))
+    assert assignment.crashed_retired_sessions(tmp_path, {'b', 'c'}) == {'b'*32}
+    assert assignment.crashed_retired_sessions(tmp_path, set()) == set()
+
+
 def test_retiring_a_never_attached_session_fences_a_late_keeper(tmp_path):
     root = tmp_path/'run'
     update = dict(worker_source='c'*40, worker_root='/fixed/new', retired_hosts=['pbs-b'])
