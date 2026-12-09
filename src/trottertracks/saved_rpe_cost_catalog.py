@@ -27,8 +27,38 @@ LABELS = {'FEASIBLE': '適合', 'INFEASIBLE': 'モデル不適合', 'Q3_WAITING'
           'PRICE_WAITING': 'Q3適合・価格待ち', 'PENDING': '判定保留', 'MISMATCH': '条件・対応不一致'}
 
 
+def _coprime_fraction():
+    """Build a Fraction from integers already in lowest terms, without a gcd."""
+    if hasattr(Fraction, '_from_coprime_ints'):  # Python >= 3.12
+        return Fraction._from_coprime_ints
+    try:
+        Fraction(1, 2, _normalize=False)
+    except TypeError:
+        return Fraction
+    return lambda numerator, denominator: Fraction(numerator, denominator, _normalize=False)
+
+
+_COPRIME_FRACTION = _coprime_fraction()
+
+
+def exact_ratio(numerator, denominator):
+    """Fraction(numerator, denominator), skipping math.gcd for a power-of-two denominator.
+
+    Saved Q3 bounds are dyadic: about 207,000-bit numerators over 2**k. On the
+    PBS nodes (Python 3.11.0rc1, 2026-12-09) Fraction's gcd took about 0.22 s
+    per bound, 0.44 s per outcome, and dominated a restarted controller's
+    replay of its adopted results. Removing the common power of two gives the
+    same lowest-terms value in linear time.
+    """
+    if (type(numerator) is int and type(denominator) is int and numerator
+            and denominator > 0 and not denominator & (denominator - 1)):
+        shift = min((numerator & -numerator).bit_length(), denominator.bit_length()) - 1
+        return _COPRIME_FRACTION(numerator >> shift, denominator >> shift)
+    return Fraction(numerator, denominator)
+
+
 def frac(v):
-    return Fraction(int(v['numerator']), int(v['denominator'])) if isinstance(v, dict) else Fraction(str(v))
+    return exact_ratio(int(v['numerator']), int(v['denominator'])) if isinstance(v, dict) else Fraction(str(v))
 
 
 def enc(v):
