@@ -445,6 +445,99 @@ def test_observed_live_q3_still_occupies_slot_despite_stale_release_flag(tmp_pat
     assert W.Worker.pending(SimpleNamespace(records={directory:row},_terminal_resources={}))
 
 
+@pytest.mark.parametrize('remaining', [False, True])
+def test_ending_worker_checks_all_ended_q3_descendants_in_one_scan(tmp_path, monkeypatch, remaining):
+    from types import SimpleNamespace
+    from trottertracks import rpe_pbs_attempt_control as control
+    from trottertracks import rpe_q3_worker as W
+
+    records = {}
+    for index in range(40):
+        attempt = tmp_path/'worker'/f'job-{index}'/'attempt'
+        write(attempt/'PBS_ATTEMPT_OWNER.json', dict(token='token', attempt_id=f'attempt-{index}'))
+        write(attempt/'WORKER_STATE.json', dict(state='UNKNOWN', detail=dict(resource_released=True)))
+        write(attempt/'SUPERVISOR_STARTED.json', dict(pid=1000+index))
+        records[attempt] = dict(method='PR_DF', job_id=f'job-{index}', attempt_id='attempt')
+    monkeypatch.setattr(W, 'process_alive', lambda pid, path: False)
+    monkeypatch.setattr(control, 'detached_child_remains',
+                        lambda *_a, **_k: pytest.fail('the exit decision used the per-tag observation'))
+    scans = []
+    monkeypatch.setattr(control, 'process_tags_remain',
+                        lambda targets: scans.append(sorted(targets)) or remaining)
+    worker = SimpleNamespace(records=records, _terminal_resources={})
+
+    assert W.Worker.pending(worker) is remaining
+    scan, = scans
+    assert scan == sorted(f'{control.ATTEMPT_ENV}=token:attempt-{index}' for index in range(40))
+    # A recorded supervisor that is still alive is pending without a scan.
+    monkeypatch.setattr(W, 'process_alive', lambda pid, path: pid == 1039)
+    assert W.Worker.pending(worker) and len(scans) == 1
+
+
+def test_exit_tag_scan_is_bounded_and_never_overlaps_an_unreaped_probe(monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    from trottertracks import rpe_process_tags as tags
+
+    launched = []
+
+    class Probe:
+        def __init__(self, args):
+            self.args, self.status, self.code = args, None, None
+
+        def poll(self):
+            return self.status
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout):
+            if self.code is None:
+                raise subprocess.TimeoutExpired('proc-tag-inspection', timeout)
+            return self.code
+
+    def start(args, **options):
+        launched.append(Probe(args))
+        return launched[-1]
+
+    monkeypatch.setattr(tags, '_exit_probe', None)
+    monkeypatch.setattr(tags, 'subprocess', SimpleNamespace(Popen=start, DEVNULL=subprocess.DEVNULL,
+                                                          TimeoutExpired=subprocess.TimeoutExpired))
+    assert tags.any_remains([]) is False and not launched
+    assert tags.any_remains(['TAG=b', 'TAG=a', 'TAG=b'])  # timed out: ambiguous
+    assert launched[0].args[-2:] == ['TAG=a', 'TAG=b']
+    assert tags.any_remains(['TAG=a']) and len(launched) == 1  # killed probe not yet reaped
+    launched[0].status = -9
+    launched_code = []
+    def finished(args, **options):
+        probe = Probe(args)
+        probe.code = launched_code.pop()
+        launched.append(probe)
+        return probe
+    tags.subprocess.Popen = finished
+    launched_code.append(1)
+    assert tags.any_remains(['TAG=a']) is False
+    launched_code.append(0)
+    assert tags.any_remains(['TAG=a']) is True
+
+
+def test_tag_scan_program_matches_any_of_several_tags(tmp_path):
+    import os
+    import subprocess
+    from trottertracks import rpe_process_tags as tags
+
+    tag = 'RPE_TEST_SCAN_TAG='+os.urandom(6).hex()
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                             env=dict(os.environ, RPE_TEST_SCAN_TAG=tag.split('=', 1)[1]))
+    try:
+        found = subprocess.run([sys.executable, '-B', '-c', tags._SCAN, 'RPE_TEST_SCAN_TAG=absent', tag])
+        missing = subprocess.run([sys.executable, '-B', '-c', tags._SCAN, 'RPE_TEST_SCAN_TAG=absent'])
+    finally:
+        child.kill()
+        child.wait()
+    assert found.returncode == 0 and missing.returncode == 1
+
+
 def test_retry_plan_skips_cooldown_and_rechecks_owner_before_commit(tmp_path, monkeypatch):
     from trottertracks import rpe_q3_recovery as recovery
     store, row, job = assignment(tmp_path)

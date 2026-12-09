@@ -2645,6 +2645,7 @@ class Worker:
         return self._poll_assignments(acquire)
 
     def pending(self):
+        owners = []
         for attempt in self.records:
             if attempt in self._terminal_resources:
                 continue
@@ -2657,9 +2658,14 @@ class Worker:
                     if PBSAttempt.unreleased_unknown(attempt,state):return True
                 elif (state['detail'].get('collection_retry_pending')
                       or PBSAttempt.unreleased_unknown(attempt,state)
-                      or q3_resource_state(attempt,'UNKNOWN',assignment)!='EXITED'):
+                      or any(pid is None or process_alive(pid, attempt)
+                             for pid in launch_pids(attempt, include_adapter=True))):
                     return True
-        return False
+                elif owner := PBSAttempt.read(attempt/PBSAttempt.OWNER):
+                    owners.append(owner)
+        # As in q3_resource_state(), but decided in one bounded scan. The
+        # per-tag capacity observation expires before a long list completes.
+        return bool(owners) and PBSAttempt.detached_children_remain(owners)
 
     def _open_native_lanes(self):
         # Keep at least one other receipt/launch moving during a bulk transfer.
