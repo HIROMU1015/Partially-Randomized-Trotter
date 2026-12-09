@@ -1,5 +1,6 @@
 """Lossless storage for closed PBS round reports."""
 
+import errno
 import gzip
 import hashlib
 import json
@@ -38,9 +39,21 @@ def open_saved_report(path):
         return gzip.open(archive_path(path), 'rb')
 
 
+_STALE_RETRIES = 5
+
+
 def read_saved_report(path, **options):
-    with open_saved_report(path) as source:
-        return json.loads(source.read(), **options)
+    # Another NFS client may atomically replace a shared report between the
+    # open and the read. The old handle then fails with ESTALE; reopening the
+    # same path reads the complete replacement. Other errors are unchanged.
+    for attempt in range(_STALE_RETRIES + 1):
+        try:
+            with open_saved_report(path) as source:
+                return json.loads(source.read(), **options)
+        except OSError as error:
+            if error.errno != errno.ESTALE or attempt == _STALE_RETRIES:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def report_sha256(path):

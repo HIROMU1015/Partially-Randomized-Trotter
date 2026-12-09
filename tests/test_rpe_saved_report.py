@@ -118,3 +118,40 @@ def test_final_report_archive_matches_the_ordinary_compact_report(tmp_path):
     assert compact_report(report) is None
     assert restore_report(report)
     assert json.loads(report.read_bytes()) == changed
+
+
+@pytest.mark.parametrize('failures, recovers', [(2, True), (99, False)])
+def test_a_report_replaced_on_another_nfs_client_is_reopened(tmp_path, monkeypatch, failures, recovers):
+    import errno
+    import io
+
+    from trottertracks import rpe_saved_report
+
+    report = tmp_path / 'RESULTS.json'
+    write(report, dict(changes=7))
+    real = rpe_saved_report.open_saved_report
+    calls = []
+
+    class Stale(io.BytesIO):
+        def read(self, *args):
+            raise OSError(errno.ESTALE, 'Stale file handle')
+
+    def flaky(path):
+        calls.append(path)
+        return Stale() if len(calls) <= failures else real(path)
+
+    monkeypatch.setattr(rpe_saved_report, 'open_saved_report', flaky)
+    monkeypatch.setattr(rpe_saved_report.time, 'sleep', lambda seconds: None)
+    if recovers:
+        assert read_saved_report(report) == dict(changes=7)
+        assert rpe_q3_worker.read(report) == dict(changes=7)
+    else:
+        with pytest.raises(OSError) as raised:
+            read_saved_report(report)
+        assert raised.value.errno == errno.ESTALE
+        assert len(calls) == rpe_saved_report._STALE_RETRIES + 1
+
+
+def test_other_read_errors_are_not_retried(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        read_saved_report(tmp_path / 'missing.json')
