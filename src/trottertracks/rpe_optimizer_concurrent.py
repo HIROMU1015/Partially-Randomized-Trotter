@@ -139,6 +139,8 @@ def readiness_retry_seconds(decision):
 _CHECK_PENDING = object()
 _PROBE_HOST_PENDING = object()
 _REUSE_HISTORY_LOCK = threading.Lock()
+# Fallback for executors restored without __init__ (one optimizer per process).
+_OBSERVATION_SCHEDULE_LOCK = threading.Lock()
 _NATIVE_POLL_QUEUE_WAIT_SECONDS = .1
 _DIRECT_OFFER_SECONDS = 10.
 _REUSE_HISTORY = {}
@@ -2327,6 +2329,9 @@ class DistributedExecutor(ConcurrentExecutor):
         self.native_claim_pending = frozenset()
         self.preparation_observations_path = run/'distributed'/'PREPARATION_RESOURCE_OBSERVATIONS.json'
         self.preparation_observation_lock = threading.Lock()
+        # Hands advisory samples to the single writer without the optimizer
+        # condition; independent polls waited about 1-1.6 s for it per poll.
+        self.preparation_observation_schedule_lock = threading.Lock()
         self.preparation_observations = {item['attempt_id']:item for item in
             self.distributed.get('preparation_resource_observations', ()) if item.get('attempt_id')}
         if self.preparation_observations_path.is_file():
@@ -4700,7 +4705,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self._learn_preparation_resources(host,report)
             return
         s=self.state
-        with s.cv:
+        lock=getattr(self,'preparation_observation_schedule_lock',None) or _OBSERVATION_SCHEDULE_LOCK
+        with lock:
             if s.closed or s.failure:
                 return
             s.preparation_observation_pending=(host, samples)
@@ -4713,7 +4719,7 @@ class DistributedExecutor(ConcurrentExecutor):
             s.preparation_observation_writer_active=True
             def persist():
                 while True:
-                    with s.cv:
+                    with lock:
                         pending=s.preparation_observation_pending
                         if pending is None:
                             s.preparation_observation_writer_active=False
@@ -4728,7 +4734,12 @@ class DistributedExecutor(ConcurrentExecutor):
                         # The worker replays any sample without a durable ACK.
                         self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED',
                                  host_id=observed_host,reason=str(error))
-            s.preparation_observation_future=pool.submit(persist)
+            try:
+                s.preparation_observation_future=pool.submit(persist)
+            except RuntimeError:
+                # Shutdown won the race with this advisory sample. The worker
+                # replays it until a durable ACK, as after any other failure.
+                s.preparation_observation_writer_active=False
 
     def _finish_preparation_publication(self):
         with self.native_readiness_lock:

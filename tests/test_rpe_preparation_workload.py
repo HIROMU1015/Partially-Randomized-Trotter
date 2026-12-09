@@ -422,3 +422,25 @@ def test_observation_journal_fsyncs_directory_only_on_creation(tmp_path, monkeyp
         calls.clear()
         R.save_observation_delta(path,data,data)
         assert calls==expected
+
+
+def test_independent_observation_handoff_does_not_wait_for_the_optimizer_condition(tmp_path):
+    import threading
+    ex=object.__new__(DistributedExecutor)
+    ex.state=SimpleNamespace(cv=threading.Condition(), closed=False, failure=None)
+    ex.distributed={'independent_local_search':True,'execution_hosts':['local']}
+    ex.pbs_manager=None
+    ex.preparation_observation_schedule_lock=threading.Lock()
+    learned=threading.Event()
+    ex._learn_preparation_resources=lambda host, report: learned.set()
+    ex.log=lambda **kw: None
+    sample=dict(job_id='job',attempt_id='attempt',request_sha256='fixed',peak_rss_bytes=100)
+    done=threading.Event()
+    with ex.state.cv:  # e.g. a long live-ready snapshot holds the condition
+        worker=threading.Thread(target=lambda: (
+            ex._schedule_preparation_observations('local',dict(preparation_observations=[sample])),done.set()))
+        worker.start()
+        assert done.wait(5)
+    assert learned.wait(5)
+    ex._finish_preparation_observations()
+    worker.join(5)
