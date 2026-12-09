@@ -177,6 +177,52 @@ def test_independent_selector_refills_before_a_large_registration_finishes(late_
     assert adopted[0] == ('earlier', len(wave) - 1)
 
 
+@pytest.mark.parametrize('throttled', [False, True])
+def test_resumed_registration_bounds_slow_waiting_standby_reoffers(monkeypatch, throttled):
+    method = 'FULL_PF'
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True, q3_execute_during_input_wait=True,
+                  scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    base = dict(method=method, ready=True, key={}, needs=[], M=0, prices=[F(1)] * 2)
+    wave = [dict(base, configuration_id=f'candidate-{i}', name=f'candidate-{i}', terminal_shot_minimum=11)
+            for i in range(1000)]
+    wave.append(dict(base, configuration_id='earlier', name='earlier', terminal_shot_minimum=6))
+    pending = [wave]
+    registered, offered, adopted = [], [], []
+    clock = [0.]
+    monkeypatch.setattr(S, 'monotonic', lambda: clock[0])
+
+    def owners(configuration_id, vectors):
+        registered.append(configuration_id)
+        return set()
+
+    def standby(choice, proposals):
+        if choice is None and proposals:
+            # A re-offer that reads the queue ledger takes ten seconds.
+            clock[0] += 10
+            offered.append(len(registered))
+
+    def answer(proposal):
+        adopted.append((proposal['configuration_id'], len(registered)))
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=1, source='ARTIFICIAL')
+
+    def refresh():
+        return (pending.pop() if pending else []), {}
+
+    S.run(method, [], {}, SimpleNamespace(answer=answer), search, TAU, None,
+          small_point_admission=lambda point, *, wait: True, allocation_owners=owners,
+          refresh_ready=refresh, submit_standby=standby,
+          history_catchup=(lambda: True) if throttled else None)
+
+    during = [count for count in offered if count < len(wave) - 1]
+    if throttled:
+        # Registration proceeds without waiting for a re-offer per batch,
+        # but the first batch is still offered to the queue.
+        assert len(during) == 1
+    else:
+        assert len(during) >= 10
+    assert adopted[0] == ('earlier', len(wave) - 1)
+
+
 @pytest.mark.parametrize('common_controller',[False,True])
 def test_width_report_child_resumes_without_waiting_for_report_generation(tmp_path, monkeypatch, common_controller):
     if common_controller:
@@ -1067,11 +1113,11 @@ class ScaleTests(unittest.TestCase):
     def test_first_series_runs_while_other_initial_history_is_being_checked(self):
         self._check_active_series_during_history(initial=True)
 
-    def test_independent_late_history_batches_grow_after_fast_reads(self):
+    def _late_history_batches(self, configurations):
         from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
 
         method = 'FULL_PF'
-        problem, context, routes = fixture([method], configurations=100)
+        problem, context, routes = fixture([method], configurations=configurations)
         problem['rpe'] = {'M': 0}
         problem['search'].update(rule=S.RULE, work_conserving_search=True, controller_parallel=True,
                                  finish_small_scaled_points=True, exploratory_cost=True, max_steps_per_method=None,
@@ -1111,12 +1157,21 @@ class ScaleTests(unittest.TestCase):
                   patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'})):
                 result = optimize(ROOT, problem, context=context, executor=executor, methods=[method],
                                   max_new={method: 'UNLIMITED'}, ready_source=ready_source)
-            self.assertEqual(result[method]['evaluated_count'], 100)
-            self.assertEqual(sum(batches), 100)
-            self.assertEqual(max(batches), 16)
+            self.assertEqual(result[method]['evaluated_count'], configurations)
+            self.assertEqual(sum(batches), configurations)
             self.assertTrue(any(r.get('event') == 'PRIOR_HISTORY_IO_WINDOW' and r.get('lane') == 'late'
                                 and r['new'] > 2 for r in events))
             self.assertEqual(len(list(run.glob('jobs/*/*/LAUNCH.json'))), 0)
+        return batches
+
+    def test_independent_late_history_batches_grow_after_fast_reads(self):
+        self.assertEqual(max(self._late_history_batches(100)), 16)
+
+    def test_resumed_late_history_backlog_uses_larger_batches(self):
+        # A resumed controller publishes its whole READY backlog at once.
+        batches = self._late_history_batches(600)
+        self.assertEqual(max(batches), 128)
+        self.assertLess(len(batches), 600 // 16)
 
     def test_late_candidate_history_runs_before_waiting_initial_batches(self):
         from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize

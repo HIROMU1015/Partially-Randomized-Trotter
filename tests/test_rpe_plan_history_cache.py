@@ -642,6 +642,123 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertEqual(stats['unrelated_request_hits'], 0)
         self.assertEqual(refused[0]['reason'], 'DIFFERENT_JOB_KEY_OR_ROUTE')
 
+    def late_history_without_record(self):
+        """One saved job of configuration 'late' on a different job key."""
+        job = self.evidence(4)
+        path = job/'REQUEST.json'
+        request = json.loads(path.read_bytes())
+        request['configuration_id'] = 'late'
+        path.write_text(json.dumps(request))
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        return job, [dict(self.candidates[0], configuration_id='late')]
+
+    def test_unchanged_history_absence_is_reused_until_any_marker_changes(self):
+        job, late = self.late_history_without_record()
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+        known, refused, _ = self.cache.prior_records(self.executor, late, details=False)
+        self.assertFalse(known)
+        self.assertEqual([r['reason'] for r in refused], ['DIFFERENT_JOB_KEY_OR_ROUTE'])
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), {'late'})
+        # The reusable record set is unchanged on reopen (a restarted selector).
+        self.cache.close()
+        self.cache = HistoryCache(self.cachefile)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), {'late'})
+        self.write_outcome(job, 4, O.FAIL)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+
+    def test_history_absence_needs_the_same_job_set_and_validation_context(self):
+        job, late = self.late_history_without_record()
+        self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), {'late'})
+        self.executor.expected = dict(self.executor.expected, late=dict(total_configuration_id='other',
+                                                                         binding_id='binding'))
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+        del self.executor.expected['late']
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), {'late'})
+        added = self.evidence(5)
+        request = json.loads((added/'REQUEST.json').read_bytes())
+        request['configuration_id'] = 'late'
+        (added/'REQUEST.json').write_text(json.dumps(request))
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+
+    def test_history_absence_is_not_recorded_for_found_unfinished_or_transient_history(self):
+        job, late = self.late_history_without_record()
+        self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), {'late'})
+        # Without any job the configuration is an absence; a reusable record
+        # replaces it.
+        self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, self.candidates), {'cfg'})
+        self.evidence(5)
+        known, _, _ = self.cache.prior_records(self.executor, self.candidates + late, details=False)
+        self.assertIn(('cfg', (5, 5)), known)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, self.candidates + late), {'late'})
+        unfinished = self.evidence(7, outcome=False)
+        request = json.loads((unfinished/'REQUEST.json').read_bytes())
+        request['configuration_id'] = 'late'
+        (unfinished/'REQUEST.json').write_text(json.dumps(request))
+        self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+        # An unparseable request is not a stable refusal either.
+        (unfinished/'REQUEST.json').unlink()
+        self.write_outcome(unfinished, 7, O.PASS)
+        self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+
+    def test_deferred_standby_absence_requires_and_rechecks_the_own_queue_row(self):
+        job, late = self.late_history_without_record()
+        path = job/'REQUEST.json'
+        request = json.loads(path.read_bytes())
+        request['origin'] = dict(request.get('origin') or {}, defer_until_selected=True)
+        path.write_text(json.dumps(request))
+        # Without a controller queue the decisive row cannot be recorded.
+        self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+        rows = {job.name: dict(state='ACCEPTED', request_sha256='r', completion_sha256='c', adopted_epoch=None)}
+
+        class Store:
+            path = job.parents[2]/'distributed'/'QUEUE.sqlite3'
+
+            def attempt_owners(self, ids):
+                return {i: dict(rows[i]) for i in ids if i in rows}
+
+        self.executor.store = Store()
+        self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), {'late'})
+        rows[job.name]['adopted_epoch'] = 3
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+        # An adoption racing with the import check still invalidates the
+        # absence: the recorded row precedes the check.
+        rows[job.name]['adopted_epoch'] = None
+        def adopt_during_check(job, request):
+            rows[job.name]['adopted_epoch'] = 4
+            return False
+
+        with patch('trottertracks.rpe_accepted_history.can_import_q3_history', side_effect=adopt_during_check):
+            self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+        # Another host's queue is never read for an absence.
+        rows[job.name]['adopted_epoch'] = None
+        Store.path = self.root/'elsewhere/distributed/QUEUE.sqlite3'
+        self.cache.prior_records(self.executor, late, details=False)
+        self.assertEqual(self.cache.unchanged_absences(self.executor, late), set())
+
+    def test_executor_lookup_skips_unchanged_absences_and_logs_them(self):
+        job, late = self.late_history_without_record()
+        self.executor.optimizer_history_directory = self.root/'optimizer-history'
+        events = []
+        self.executor.log = lambda **event: events.append(event)
+        self.assertEqual(self.executor.prior_records(late), ({}, [
+            dict(job=str(job), reason='DIFFERENT_JOB_KEY_OR_ROUTE')]))
+        self.assertFalse([e for e in events if e['event'] == 'PRIOR_READY_ABSENCE_REUSED'])
+        events.clear()
+        self.assertEqual(self.executor.prior_records(late), ({}, []))
+        reused = [e for e in events if e['event'] == 'PRIOR_READY_ABSENCE_REUSED']
+        self.assertEqual([e['configurations'] for e in reused], [1])
+        cache = [e for e in events if e['event'] == 'PRIOR_HISTORY_CACHE']
+        self.assertEqual(cache[0]['scanned'], 0)
+
     def test_only_new_changed_and_identity_invalidated_evidence_is_revalidated(self):
         job = self.evidence(4)
         self.cache.prior_records(self.executor, self.candidates)

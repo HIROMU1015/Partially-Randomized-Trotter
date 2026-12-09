@@ -29,6 +29,45 @@ from .rpe_q3_timing import append as timing_append
 
 STAGES = ('signal', 'compile', 'audit')
 HCHAIN_OUTER_POWER_CPU_BUDGET = 4  # Width used in the fixed-input throughput comparison.
+FIXED_H68_SIGNAL_COMMAND = ('@TRANSPORT@/scripts/run_rpe_hchain_preparation.py',
+                            '--provider', '@SOURCE@/scripts/h6_fixed_run')
+# Transport files a pinned fixed H6/H8 spectral signal may take from the common
+# runner. The signal stage calls the evaluator only to check the raw range, and
+# the live transport already applies its roundoff policy to pinned runners.
+PINNED_SIGNAL_TRANSPORT_FILES = frozenset(('scripts/run_rpe_hchain_preparation.py',
+                                           'src/trottertracks/rpe_q3_evaluation.py'))
+
+
+def pinned_fixed_signal_transport(spec, adapter):
+    """Whether a pinned fixed H6/H8 spectral signal may run on this common adapter.
+
+    The fixed provider, its SOURCE and inputs are unchanged. Every pinned file
+    other than the runner and its range check must match the adapter exactly.
+    """
+    required = spec.get('required_adapter_files') or {}
+    command = spec.get('command') or ()
+    files = ((adapter or {}).get('preparation_adapter_manifest') or {}).get('files') or {}
+    return (bool(required) and not spec.get('required_adapter_commit')
+            and spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
+            and '--spectral-signals' in command and tuple(command[2:5]) == FIXED_H68_SIGNAL_COMMAND
+            and required.keys() <= files.keys()
+            and all(files[name] == sha for name, sha in required.items()
+                    if name not in PINNED_SIGNAL_TRANSPORT_FILES))
+
+
+def check_required_adapter(spec, adapter, base_profile):
+    """Require the pinned capability, or the configured common signal runner."""
+    required = spec.get('required_adapter_files') or {}
+    if not required:
+        return
+    common_runner = any(
+        option and option.get('preparation_adapter_manifest') == adapter
+        and pinned_fixed_signal_transport(spec, option)
+        for option in (base_profile.get('common_signal_adapter'),
+                       *base_profile.get('previous_common_signal_adapters', ())))
+    if not common_runner and any((adapter or {}).get('files', {}).get(name) != sha
+                                 for name, sha in required.items()):
+        raise ValueError('Selected preparation adapter does not provide the requested common capability')
 
 
 def rewrite_bound_argument(argument, bindings):
@@ -148,16 +187,21 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
     adapter = None
     scoped_signal = spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
     legacy_spectral = scoped_signal and '--spectral-signals' in spec.get('command', ())
-    if (common_signal and legacy_spectral and not spec.get('required_adapter_files')
-            and not spec.get('required_adapter_commit')):
+    def usable(option):
+        return (not spec.get('required_adapter_files')
+                or pinned_fixed_signal_transport(spec, option))
+
+    if common_signal and legacy_spectral and not spec.get('required_adapter_commit'):
         if bound is None:
-            adapter = common_signal
+            adapter = common_signal if usable(common_signal) else None
         elif isinstance(bound, dict):
             adapter = next((option for option in (common_signal, *alternatives)
-                            if all(bound.get(key) == value for key, value in option.items())), None)
+                            if usable(option) and all(bound.get(key) == value for key, value in option.items())),
+                           None)
     if adapter is not None:
         # Legacy spectral requests retain their exact scientific provider and
-        # input hashes. Only unpinned transport may select the common runner.
+        # input hashes. Unpinned transport may select the common runner, and
+        # so may a pinned fixed H6/H8 signal whose other pinned files match.
         selected.update(deepcopy(adapter))
     power_width = 0
     if scoped_signal and common_signal and (adapter is not None or (
@@ -806,10 +850,7 @@ def current_preparation_fingerprint(assignment, base_profile, *, check_workspace
     adapter = profile.get('preparation_adapter_manifest')
     if spec.get('artificial') is not True and not adapter:
         raise ValueError('Fixed preparation adapter manifest missing for this stage')
-    required_adapter = spec.get('required_adapter_files') or {}
-    if required_adapter and any((adapter or {}).get('files', {}).get(name) != sha
-                                for name, sha in required_adapter.items()):
-        raise ValueError('Selected preparation adapter does not provide the requested common capability')
+    check_required_adapter(spec, adapter, base_profile)
     if adapter:
         adapter_root=Path(profile.get('preparation_adapter_root') or Path(__file__).resolve().parents[2]).resolve()
         if _head(adapter_root)!=adapter['commit']:raise ValueError('Preparation adapter SOURCE HEAD differs')
