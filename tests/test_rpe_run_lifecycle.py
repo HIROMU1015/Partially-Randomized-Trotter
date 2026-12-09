@@ -459,6 +459,53 @@ def test_storage_worker_runs_the_lifecycle_after_maintenance(tmp_path, monkeypat
     assert schedule['next'] == 1900+W.RUN_LIFECYCLE_IDLE_SECONDS
 
 
+def test_storage_worker_packs_settled_launch_receipts_of_the_running_run(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_file_pack as packs
+
+    storage = tmp_path/'storage'
+    storage.mkdir()
+    policy = dict(sample_path=str(tmp_path/'SAMPLE.json'), exclusion_file=str(storage/'EXCLUDED.json'))
+    namespace = tmp_path/'run'
+    for name in ('b', 'a', 'c'):
+        (namespace/'independent-search/parts'/name/'worker').mkdir(parents=True)
+    (namespace/'independent-search/parts/c/worker').rmdir()   # Not a worker part.
+    seen, results = [], {'a': dict(packed=1, attempts=256), 'b': dict(packed=0)}
+
+    def pack(part, scratch, *, state, stop):
+        seen.append((part.name, Path(scratch).is_dir(), stop()))
+        state['seen'] = state.get('seen', 0)+1
+        result = results[part.name]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(packs, 'pack_live_attempt_records', pack)
+    clock = iter([0, 0, 5, 5, 1900, 3800, 3800]).__next__
+    schedule, state = {}, {}
+    assert W.run_live_record_maintenance(dict(policy, live_attempt_records=False), namespace, lambda: False,
+                                         schedule, state) is None
+    result = W.run_live_record_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert result['status'] == 'CHECKED' and result['parts'] == {'a': dict(packed=1, attempts=256)}
+    assert result['packed'] == 1 and result['attempts'] == 256 and result['reclaimed_bytes'] == 0
+    assert [name for name, *_ in seen] == ['a', 'b'] and all(scratch for _, scratch, _ in seen)
+    assert state == {'a': {'seen': 1}, 'b': {'seen': 1}}
+    assert schedule == dict(next=W.LIVE_RECORDS_IDLE_SECONDS)
+    assert W.run_live_record_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock) is None
+    schedule.clear()
+    # Another maintenance owner holds the molecule lock: change nothing, try at the next maintenance pass.
+    with (storage/'STORAGE_COPY_RECLAIM.lock').open('a+b') as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        busy = W.run_live_record_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert busy['status'] == 'BUSY' and len(seen) == 2 and schedule == dict(next=0)
+    # A pass that used its budget also continues at the next maintenance pass.
+    stopped = W.run_live_record_maintenance(policy, namespace, lambda: True, schedule, state, clock=clock)
+    assert stopped['status'] == 'STOPPED' and schedule == dict(next=0) and len(seen) == 2
+    results['a'] = RuntimeError('broken')
+    error = W.run_live_record_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert error['status'] == 'ERROR' and error['error'] == 'RuntimeError: broken'
+    assert schedule['next'] == 3800+W.LIVE_RECORDS_IDLE_SECONDS
+
+
 def test_lifecycle_pass_writes_few_ended_runs_per_pass(tmp_path, storage_lock):
     started = time.time()
     names = ['3'*20, '4'*20, '5'*20]

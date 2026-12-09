@@ -15,6 +15,7 @@ from pathlib import Path
 import queue
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -2296,7 +2297,7 @@ class PbsManager:
             path.unlink()
 
     def _collect_independent_history(self, token):
-        from .rpe_pbs_offline import pbs_units, unit_members
+        from .rpe_pbs_offline import COMPRESSED_BLOCK_REPORT, expand_compressed_report, pbs_units, unit_members
         from .rpe_q3_worker import safe_id
         from .rpe_preparation_queue import normalize_preparation_request
         gateway = Gateway(self.settings)
@@ -2447,10 +2448,14 @@ class PbsManager:
                 if mark.is_file() and read(mark).get('revision') == revision:
                     continue
                 for name,size in entry.get('reports',{}).items():
-                    if name not in ('SCOPE_MAP.json','ROUND_RESULT.json'):
+                    if name not in ('SCOPE_MAP.json','ROUND_RESULT.json',COMPRESSED_BLOCK_REPORT):
                         raise ValueError('Unknown independent report')
                     self._receive_independent_file(gateway,token,'offline_report',name,root/name,
                                                   size=size,part=part)
+                    if name == COMPRESSED_BLOCK_REPORT:
+                        # Readers keep using the ordinary name.
+                        expand_compressed_report(root/name,root/'ROUND_RESULT.json')
+                        (root/name).unlink()
                 atomic(mark,dict(revision=revision))
             reports = history/'coverage'
             reports.mkdir(parents=True,exist_ok=True)
@@ -3213,6 +3218,17 @@ class PbsManager:
             return outstanding, pending + unreserved, len(ready) + len(unreserved), len(matched)
         return estimate()
 
+    def _compressed_block_report_option(self, profile, *, intent_only):
+        """Let an independent search save compact block reports compressed (plan C).
+
+        This controller expands them after transfer; the gateway must pass them on.
+        """
+        if (not intent_only and getattr(self, 'offline_plan', None)
+                and self.settings.get('compressed_block_reports') is not False and shutil.which('zstd') is not None):
+            capabilities = self.gateway.call(dict(action='managed_capabilities'))
+            if capabilities.get('compressed_block_reports') is True:
+                profile.setdefault('pbs', {})['compressed_block_reports'] = True
+
     def _submit(self, host, worker, demand, requests=(), *, intent_only=False):
         if intent_only and (not demand.get('independent_blocks') or not self.offline_plan
                             or host not in self.managed_reservations and host not in self.managed_handoffs):
@@ -3233,6 +3249,7 @@ class PbsManager:
             capabilities=self.gateway.call(dict(action='managed_capabilities'))
             if capabilities.get('response_consumption_receipts') is True:
                 profile.setdefault('pbs',{})['response_consumption_receipts']=True
+        self._compressed_block_report_option(profile, intent_only=intent_only)
         resources = deepcopy(self.settings['resources'])
         sizing = self.settings.get('allocation_sizing')
         if demand.get('independent_blocks'):

@@ -957,6 +957,51 @@ def test_partial_report_collection_preserves_other_packages_and_allows_later_fin
     assert assignment.read(run/'distributed/pbs/offline-history/reports'/first/'ROUND_RESULT.json')=={'fixture':'new final'}
 
 
+def test_report_collection_expands_a_compressed_compact_report(tmp_path, monkeypatch):
+    import shutil
+    if shutil.which('zstd') is None:
+        pytest.skip('Zstandard CLI is unavailable')
+    def real(args,**kwargs):
+        # The fixture forbids subprocess.run; Zstandard itself is still the real tool.
+        with subprocess.Popen(args,stdout=kwargs.get('stdout')) as process:
+            process.wait(timeout=kwargs.get('timeout'))
+        if kwargs.get('check') and process.returncode:
+            raise subprocess.CalledProcessError(process.returncode,args)
+    run, output, result=prepare(tmp_path,monkeypatch)
+    plan=assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _,_,packets=assignment.selected_packets(output)
+    root=packets[0][4]
+    from shutil import copyfile
+    from trottertracks import rpe_pbs_offline
+    packages={}
+    expected={}
+    for i,unit in enumerate(plan['packages']):
+        part=unit['id']; reports=root/'independent-search'/'reports'/part
+        put(reports/'ROUND_RESULT.json',{'fixture':'settled %d'%i})
+        expected[part]=(reports/'ROUND_RESULT.json').read_bytes()
+        name='ROUND_RESULT.json'
+        if i==0:
+            name=rpe_pbs_offline.COMPRESSED_BLOCK_REPORT
+            real(['zstd','-q','--rm','-o',str(reports/name),str(reports/'ROUND_RESULT.json')],check=True)
+        packages[part]=dict(counts={},unresolved=[],coverage=dict(counts={},termination={'reason':'HCHAIN_SCOPE_COMPLETE'},
+            reports={name:(reports/name).stat().st_size}))
+    inventory=dict(status='PASS',namespace=root.name,plan_sha256=hashlib.sha256(assignment.encode(plan)).hexdigest(),
+        sessions={host:{'session':token} for host,token in result['sessions'].items()},packages=packages)
+    saved=tmp_path/'inventory.json';put(saved,inventory)
+    def run_command(args,**kwargs):
+        if args[0]=='zstd':
+            return real(args,**kwargs)
+        assert args[0]=='scp'
+        copyfile(args[-2].split(':',1)[1],args[-1])
+    monkeypatch.setattr(subprocess,'run',run_command)
+    monkeypatch.setattr(rpe_pbs_offline,'publish_partition_view',lambda *args,**kwargs:None)
+    assert assignment.collect_reports(output,saved)['status']=='REPORTS_COLLECTED'
+    history=run/'distributed/pbs/offline-history/reports'
+    for part,raw in expected.items():
+        assert sorted(path.name for path in (history/part).iterdir())==['ROUND_RESULT.json']
+        assert (history/part/'ROUND_RESULT.json').read_bytes()==raw
+
+
 def test_multinode_legacy_export_never_marks_missing_receipt_complete(tmp_path):
     search=object.__new__(OfflineSearch)
     search.directory=tmp_path/'independent-search';search.directory.mkdir()

@@ -604,7 +604,8 @@ def read_bulk_chunk(directory, request):
         work = offline_root(directory)
         part = safe_id(request['part'])
         if kind == 'offline_report':
-            if name not in ('SCOPE_MAP.json','ROUND_RESULT.json'):
+            # The compressed report is passed on as is; the controller expands it.
+            if name not in ('SCOPE_MAP.json','ROUND_RESULT.json','ROUND_RESULT.json.zst'):
                 raise ValueError('Unknown independent report')
             path = work/'reports'/part/name
         else:
@@ -900,7 +901,7 @@ def handle(root, value, finished=None, scheduler=None):
         return dict(managed_keeper=True, mode='run-per-host', worker_session_replacement=True,
                     managed_run_handoff=True, managed_afterany_successor=True, named_reservations=True,
                     response_consumption_receipts=True, partition_handoff_protocol=1,
-                    partition_contact_protocols=[1,2], unstarted_fence=True)
+                    partition_contact_protocols=[1,2], unstarted_fence=True, compressed_block_reports=True)
     if action in ('reserve_nodes', 'reserved_nodes_status', 'release_reserved_node'):
         from rpe_pbs_pilot import reserved_nodes_action
         return reserved_nodes_action(root, value)

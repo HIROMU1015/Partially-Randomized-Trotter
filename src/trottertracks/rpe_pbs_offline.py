@@ -24,7 +24,52 @@ from .rpe_saved_report import report_sha256, saved_report_path
 
 
 BLOCK_REPORT_FORMAT = 2
+# The same compact report, saved as Zstandard for the central controller to
+# expand after transfer. Only allocations whose controller and gateway both
+# support it are told so (`pbs.compressed_block_reports` in their profile).
+COMPRESSED_BLOCK_REPORT = 'ROUND_RESULT.json.zst'
+COMPRESSED_BLOCK_REPORT_FORMAT = 3
+BLOCK_REPORT_ZSTD_LEVEL = 3
 PARTITION_REPORT_FORMAT = 2
+
+
+def compressed_block_reports(profile):
+    return ((profile.get('pbs') or {}).get('compressed_block_reports') is True
+            and shutil.which('zstd') is not None)
+
+
+def write_compressed_report(path, value):
+    """Write the bytes `atomic` would write, Zstandard-compressed and checked, to a new file."""
+    import io
+
+    path = Path(path)
+    with path.open('xb') as output:
+        process = subprocess.Popen(['zstd', '-q', f'-{BLOCK_REPORT_ZSTD_LEVEL}', '--check', '-c'],
+                                   stdin=subprocess.PIPE, stdout=output)
+        try:
+            with io.TextIOWrapper(process.stdin, encoding='utf-8') as stream:
+                json.dump(value, stream, default=str, allow_nan=False)
+                stream.write('\n')
+        finally:
+            if process.wait(timeout=3600) != 0:
+                raise ValueError('Cannot compress PBS block report '+str(path))
+        output.flush()
+        os.fsync(output.fileno())
+    subprocess.run(['zstd', '-qt', '--', str(path)], check=True, timeout=3600)
+
+
+def expand_compressed_report(source, target):
+    """Expand a received compressed block report to `target`, replacing it atomically."""
+    target = Path(target)
+    temporary = target.with_name('.'+target.name+'.expand')
+    try:
+        with temporary.open('wb') as output:
+            subprocess.run(['zstd', '-qdc', '--', str(source)], stdout=output, check=True, timeout=3600)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def delta_export_enabled(plan):
@@ -3284,20 +3329,27 @@ class OfflineSearch:
         """Refresh derived reports under EXPORT.lock, without examining the work ledger."""
         reports = self.directory/'reports'/part.name
         reports.mkdir(parents=True, exist_ok=True)
+        compressed = compressed_block_reports(getattr(self, 'profile', None) or {})
+        expected = COMPRESSED_BLOCK_REPORT_FORMAT if compressed else BLOCK_REPORT_FORMAT
+        report = COMPRESSED_BLOCK_REPORT if compressed else 'ROUND_RESULT.json'
         observed = {}
         changed = False
         names = ('SCOPE_MAP.json','ROUND_RESULT.json')
         for name in names:
-            source, target = saved_report_path(part/name), reports/name
+            source, target = saved_report_path(part/name), reports/(report if name == 'ROUND_RESULT.json' else name)
             if not source.is_file():
                 continue
             source_mtime = source.stat().st_mtime_ns
-            current_format = name != 'ROUND_RESULT.json' or previous.get('block_report_format')==BLOCK_REPORT_FORMAT
+            current_format = name != 'ROUND_RESULT.json' or previous.get('block_report_format')==expected
             if target.is_file() and target.stat().st_mtime_ns==source_mtime and current_format:
                 continue
             temporary = target.with_suffix('.tmp')
             if name == 'ROUND_RESULT.json':
-                atomic(temporary,compact_block_report(read(source)))
+                if compressed:
+                    temporary.unlink(missing_ok=True)
+                    write_compressed_report(temporary,compact_block_report(read(source)))
+                else:
+                    atomic(temporary,compact_block_report(read(source)))
                 os.utime(temporary,ns=(source_mtime,source_mtime))
             else:
                 try:
@@ -3307,16 +3359,24 @@ class OfflineSearch:
                     shutil.copy2(source,temporary)
             temporary.replace(target)
             changed = True
-        stats = {name:(reports/name).stat() for name in names if (reports/name).is_file()}
+        # Offer one form of the compact report: drop the other once this one exists.
+        other = reports/('ROUND_RESULT.json' if compressed else COMPRESSED_BLOCK_REPORT)
+        if (reports/report).is_file() and other.is_file():
+            other.unlink()
+            changed = True
+        offered = ('SCOPE_MAP.json','ROUND_RESULT.json',COMPRESSED_BLOCK_REPORT)
+        stats = {name:(reports/name).stat() for name in offered if (reports/name).is_file()}
         observed['reports'] = {name:info.st_size for name,info in stats.items()}
         # A format upgrade can change the transferred report at the same source mtime.
         observed['report_revision'] = max(max((info.st_mtime_ns for info in stats.values()),default=0),
                                           previous.get('report_revision',0)+int(changed))
-        if 'ROUND_RESULT.json' in stats:
+        if report in stats:
             if saved_report_path(part/'ROUND_RESULT.json').is_file():
-                observed['block_report_format'] = BLOCK_REPORT_FORMAT
+                observed['block_report_format'] = expected
             elif 'block_report_format' in previous:
                 observed['block_report_format'] = previous['block_report_format']
+        elif stats.keys() & {'ROUND_RESULT.json',COMPRESSED_BLOCK_REPORT} and 'block_report_format' in previous:
+            observed['block_report_format'] = previous['block_report_format']
         return observed
 
     def refresh_saved_block_reports(self):
@@ -3332,11 +3392,12 @@ class OfflineSearch:
                 return
             status = read(coverage)
             changed = False
+            expected = COMPRESSED_BLOCK_REPORT_FORMAT if compressed_block_reports(getattr(self, 'profile', None) or {}) else BLOCK_REPORT_FORMAT
             for unit in self.parts:
                 key = unit['id']
                 previous = status['parts'].get(key)
                 part = self.parts_dir/key
-                if (previous is None or previous.get('block_report_format')==BLOCK_REPORT_FORMAT
+                if (previous is None or previous.get('block_report_format')==expected
                         or not saved_report_path(part/'ROUND_RESULT.json').is_file()):
                     continue
                 status['parts'][key] = dict(previous,**self._block_reports(part,previous))
