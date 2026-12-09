@@ -3115,7 +3115,7 @@ def _reclaim_ended_history_cache(part, methods, excluded):
                 continue
             with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not tables or not tables <= {'evidence','history_directory','history_job'} or 'evidence' not in tables:
+            if not tables or not tables <= {'evidence','history_directory','history_job','history_absence'} or 'evidence' not in tables:
                 continue
             path.unlink()
             if info.st_nlink == 1:
