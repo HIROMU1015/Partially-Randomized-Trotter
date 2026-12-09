@@ -213,7 +213,7 @@ def run_lifecycle_maintenance(policy, molecule, active_namespace, stop, schedule
                               clock=time.monotonic):
     """Close ended RUNs and compact their settled storage after a regular maintenance pass.
 
-    Stage 1 of the RUN storage lifecycle (scripts/maintain_rpe_run_lifecycle.py);
+    Stages 1 and 3 of the RUN storage lifecycle (scripts/maintain_rpe_run_lifecycle.py: compaction, seal);
     the optimizer itself does no compaction. `scripts` is the transport's
     scripts directory holding that module. Returns the pass summary, or None
     while disabled by `run_lifecycle: false` in the storage policy or not due.
