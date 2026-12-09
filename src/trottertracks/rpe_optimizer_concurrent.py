@@ -2344,13 +2344,20 @@ class DistributedExecutor(ConcurrentExecutor):
             publication_started = time.monotonic()
             # Restore accepted results before exposing the endpoint. An
             # unchanged publication only needs its directory stamps checked.
-            for row in accepted_rows:self._publish_transfer(row,startup=True)
+            # An adopted Q3 result was read from its published job directory;
+            # the queue row is trusted and its links are not walked again.
+            trusted = 0
+            for row in accepted_rows:
+                if row.get('adopted_epoch') is not None and not row['method'].startswith('PREPARATION:'):
+                    trusted += 1
+                    continue
+                self._publish_transfer(row,startup=True)
             if self.local_cpu_history is not None:
                 self._restore_local_q3_cpu(accepted_rows)
                 if self.q3_priority_timings is not None:
                     self.q3_priority_timings.refresh(background=True)
             if self.local_pbs_horizon:
-                self.log(event='PBS_RESUME_ACCEPTED_RESTORED', accepted=len(accepted_rows),
+                self.log(event='PBS_RESUME_ACCEPTED_RESTORED', accepted=len(accepted_rows), adopted_trusted=trusted,
                          seconds=time.monotonic()-publication_started)
             if self.q3_memory_learner is not None and self.q3_memory_learner.policy:
                 from .rpe_q3_memory import observation

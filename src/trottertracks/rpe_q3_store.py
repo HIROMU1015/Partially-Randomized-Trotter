@@ -913,7 +913,7 @@ class JobStore:
             active=[self._decoded(row) for row in db.execute(
                 f"SELECT * FROM {self._read_jobs} WHERE state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER') ORDER BY enqueued_epoch,job_id")]
             accepted=[dict(row) for row in db.execute(
-                """SELECT job_id,method,attempt_id,state,host_id,completion_sha256
+                """SELECT job_id,method,attempt_id,state,host_id,completion_sha256,adopted_epoch
                    FROM jobs WHERE state='ACCEPTED' ORDER BY enqueued_epoch,job_id""")]
             return active,accepted
 

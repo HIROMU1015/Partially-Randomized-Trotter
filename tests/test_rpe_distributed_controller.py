@@ -3784,6 +3784,29 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(restored[1]['calls'],0)
         self.assertEqual(resumed.store.row(task.job.name)['adopted_epoch'],adoption)
 
+    def test_resume_trusts_adopted_q3_publication_without_walking_it(self):
+        first=self.executor()
+        proposal=self.proposal('adopted-publication')
+        task=self.enqueue(first,'adopted-publication')
+        first.rpc('/v1/complete',self.completion(self.poll(first)['assignments'][0]))
+        unadopted=self.enqueue(first,'accepted-unadopted')
+        first.rpc('/v1/complete',self.completion(self.poll(first)['assignments'][0]))
+        first.for_method('PR_PAULI').answer(proposal)
+        self.assertIsNotNone(first.store.row(task.job.name)['adopted_epoch'])
+        self.assertIsNone(first.store.row(unadopted.job.name)['adopted_epoch'])
+        self.close_one(first)
+        published=[]
+        original=DistributedExecutor._publish_transfer
+        def observed(executor,row,**kwargs):
+            published.append(row['job_id'])
+            return original(executor,row,**kwargs)
+        with patch.object(DistributedExecutor,'_publish_transfer',observed):
+            resumed=self.executor()
+        self.assertEqual(published,[unadopted.job.name])
+        again=resumed.for_method('PR_PAULI').answer(proposal)
+        self.assertEqual(again['status'],O.PASS)
+        self.assertEqual(again['calls'],0)
+
     def test_resume_adopted_summary_without_original_transfer(self):
         import shutil
         first=self.executor(); task=self.enqueue(first,'summary-only')

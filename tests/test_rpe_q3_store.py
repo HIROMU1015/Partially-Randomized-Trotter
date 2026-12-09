@@ -328,7 +328,7 @@ def test_resume_rows_omit_accepted_request_and_eligibility(tmp_path):
     active,accepted=store.resume_rows()
     assert len(active)==1 and active[0]['request']==req
     assert accepted==[{'job_id':'done','method':'METHOD','attempt_id':row['attempt_id'],'state':'ACCEPTED',
-                       'host_id':'host','completion_sha256':'complete'}]
+                       'host_id':'host','completion_sha256':'complete','adopted_epoch':None}]
     assert store.row('done')['request']==req
 
 
