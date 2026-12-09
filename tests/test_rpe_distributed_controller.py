@@ -4397,7 +4397,7 @@ class ControllerFailures(unittest.TestCase):
         view.prefetch_standby(None, [standby])
         self.assertFalse(view.scaled_completion_pending())
 
-    def test_strict_standby_turn_goes_to_the_smallest_next_point(self):
+    def test_strict_standby_turn_breaks_equal_backlogs_by_the_smallest_next_point(self):
         from collections import deque
         ex = self.executor(capacity=4, finish_small_scaled_points=True, independent_local_search=True,
                            execution_hosts=['local'])
@@ -4407,15 +4407,25 @@ class ControllerFailures(unittest.TestCase):
             return dict(configuration_id=f'k{k}', vector=(1, 1), cost=Fraction(2),
                         origin=dict(kind=S.RULE, M=1, aliases=[dict(kind='GRID', k=k, divisor=4)]))
 
+        def queued(name, view):
+            ex.state.tasks[name] = SimpleNamespace(status='QUEUED', demand=False,
+                                                   rule={'kind': 'artificial'}, view=view)
+
         a.standby = deque([head(-5)]); b.standby = deque([head(-6)])
         ex.state.standby_views = {'PR_PAULI': a, 'PR_DF': b}
-        # PR_PAULI has fewer reservations; the fairness rule would give it the turn.
-        ex.state.tasks['standby'] = SimpleNamespace(status='QUEUED', demand=False, rule={'kind': 'artificial'}, view=b)
+        queued('a1', a); queued('b1', b)
         try:
             self.assertTrue(a._standby_method_turn())
-            ex.state.active = a._standby_capacity()+a._standby_headroom()-2
+            ex.state.active = a._standby_capacity()+a._standby_headroom()-3
+            # Equal backlogs: the smaller next point (PR_DF) takes the last positions.
             self.assertFalse(a._standby_method_turn())
             self.assertTrue(b._standby_method_turn())
+            # A larger backlog of waiting work yields the position even with the
+            # smaller point (2026-12-09: FULL_PF filled the window, CPUs idled).
+            queued('b2', b)
+            ex.state.active -= 1
+            self.assertTrue(a._standby_method_turn())
+            self.assertFalse(b._standby_method_turn())
         finally:
             ex.state.tasks.clear(); ex.state.standby_views.clear(); ex.state.active = 0
 

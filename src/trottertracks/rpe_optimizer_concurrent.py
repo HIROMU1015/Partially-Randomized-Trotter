@@ -1333,17 +1333,19 @@ class ConcurrentExecutor(O.Executor):
         remaining=self._standby_capacity()+self._standby_headroom()-s.active-queued_count(s,'q3')
         if not competing or remaining>len(competing):
             return True
-        if strict_q3_point_order(self) and getattr(self, 'standby', None):
-            # The last shared positions go to the smallest next point of any
-            # method, not to the method with the fewest reservations.
-            from .rpe_q3_timing import strict_q3_order
-            mine = strict_q3_order(self.standby[0])
-            others = [strict_q3_order(s.standby_views[method].standby[0]) for method in competing]
-            if any(other < mine for other in others):
-                return False
-            if any(other > mine for other in others):
-                return True
         mine=queued_count(s,'speculative',self.method)
+        if strict_q3_point_order(self) and getattr(self, 'standby', None):
+            # The fewest waiting reservations still decides first; among
+            # methods with equal backlogs the smallest next point goes first.
+            # A point-only turn let one method's slow-to-start work (FULL_PF
+            # behind phased launch and startup observation) take every freed
+            # position while ready PR_DF/TRUNCATED_PF standby stayed outside
+            # the queue: on 2026-12-09 node CPU fell from 92% to 46% (H6)
+            # and from 61% to 28% (H8). The ready queue keeps the strict order.
+            from .rpe_q3_timing import strict_q3_order
+            key = (mine, strict_q3_order(self.standby[0]))
+            return all(key <= (queued_count(s,'speculative',method),
+                               strict_q3_order(s.standby_views[method].standby[0])) for method in competing)
         return all(mine<=queued_count(s,'speculative',method) for method in competing)
 
     def _standby_can_fill(self):
