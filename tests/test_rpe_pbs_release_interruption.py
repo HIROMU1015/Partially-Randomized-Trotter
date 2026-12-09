@@ -447,6 +447,42 @@ def test_ended_technical_preparation_retries_in_same_run(tmp_path,monkeypatch,st
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
 
 
+
+@pytest.mark.parametrize('end,accepted',[(dict(reason='WORKER_ERROR',returncode=1),True),
+    (dict(reason='WORKER_ERROR',returncode=0),False),(dict(reason='SIGNALLED',returncode=1),False)])
+def test_release_reconciles_beside_a_peer_session_ended_by_worker_error(tmp_path,monkeypatch,end,accepted):
+    """2026-12-10 H8: one session worker exited on an NFS stale handle.
+
+    The drained session's release-stopped Q3 is requeued as before. The
+    crashed peer received no drain STOP and has only its exact end proof.
+    """
+    f=fixture(tmp_path,monkeypatch)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    assert len(release.request_interruptions(path,sessions,update))==1
+    inventory=ended(f)
+    plan=release.read(path)
+    plan['round']['executor']['distributed']['pbs']['workers'].append(dict(host_id='peer'))
+    path.unlink()
+    path=root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
+    put(path,plan)
+    peer='c'*32
+    put(root/'allocations'/peer/'CONTROL.json',dict(controller_release_update=dict(update,keep_running_attempts=True)))
+    put(root/'allocations'/peer/'SESSION_START.json',dict(job_id='2.fixture'))
+    put(root/'allocations'/peer/'SESSION_END.json',end)
+    sessions=dict(sessions,peer=peer)
+    inventory=dict(inventory,plan_sha256=path.stem,sessions=dict(inventory['sessions'],peer=dict(
+        session=peer,session_start=dict(job_id='2.fixture'),session_end=end)))
+    if not accepted:
+        with pytest.raises(ValueError,match='explicit current version drain'):
+            release.reconcile_interruptions(path,sessions,update,inventory)
+        assert store.row('job')['state']=='UNKNOWN'
+        return
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    assert len(restored)==1 and store.row('job')['state']=='QUEUED'
+    put(root/'allocations'/peer/'CONTROL.json',dict(stop=True))
+    with pytest.raises(ValueError,match='explicit current version drain'):
+        release.reconcile_interruptions(path,sessions,update,inventory)
+
 def timed(f,*,before,waited,kind='q3:A',slot=None):
     """Same-node drain and attempt evidence, in epoch seconds of this clock."""
     from trottertracks.rpe_q3_timing import stamp

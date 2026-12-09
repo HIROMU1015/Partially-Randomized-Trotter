@@ -20,7 +20,7 @@ if '__file__' in globals():
 
 from rpe_pbs_file_assignment import (read, encode, exact_file, on_compute_node,
     plan_hosts, request_release_drain, ended_inventory, drain_and_inventory,
-    validate_release_update)
+    validate_release_update, release_drain_end)
 from rpe_pbs_gateway import matches_scheduler_end, scheduler_attempt_exit
 from trottertracks import rpe_pbs_attempt_control as attempt_control
 from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interrupted_signal,
@@ -55,7 +55,9 @@ def context(plan_path, sessions, update):
         if control.get('stop') is True and control.get('transport_release_update')==update:
             continue
         end=optional(directory/'SESSION_END.json') or {}
-        if not control.get('stop') and end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0:
+        # An already ended session needs no drain request; a release may
+        # follow its exact technical WORKER_ERROR (see release_drain_end).
+        if not control.get('stop') and release_drain_end(end):
             continue
         raise ValueError('Not an explicit current version drain')
     return root, plan
@@ -389,7 +391,8 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
         directory = root/'allocations'/token
         end = optional(directory/'SESSION_END.json')
         if row.get('session')==token and end==row.get('session_end'):
-            if end and end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0:
+            if end and (release_drain_end(end) if update is not None
+                        else end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0):
                 continue
             if user_resume and end is None:
                 proof = optional(directory/'ALLOCATION_END.json')
