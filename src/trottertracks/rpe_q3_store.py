@@ -76,11 +76,32 @@ class QueueConnectionBusy(sqlite3.OperationalError):
 
 
 _CONNECTION_TIMEOUT_SECONDS = 30
+# A durable write without a caller's own bound waits for the lock. On the
+# shared-filesystem queue, a writer can lose SQLite's busy handler to other
+# writers for longer than one connection timeout (live H2 stopped its whole
+# controller on one such BEGIN). A failed BEGIN IMMEDIATE holds no lock and
+# changes nothing, so retry it within this total wait.
+_WRITE_BEGIN_SECONDS = 600
 # Idle handles a PBS controller keeps after concurrent use. Opening a handle
 # loads the schema on the shared filesystem, which takes seconds on busy PBS
 # nodes; live H2 profiles showed over 10 controller threads in the queue at
 # once. The cap only bounds idle file handles, not concurrent transactions.
 _IDLE_CONNECTIONS = 16
+
+
+def _begin_immediate(db, *, patient):
+    deadline = time.monotonic() + _WRITE_BEGIN_SECONDS if patient else None
+    while True:
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            return
+        except sqlite3.OperationalError as error:
+            code = getattr(error, 'sqlite_errorcode', 0) or 0
+            if (deadline is None or db.in_transaction
+                    or code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    or time.monotonic() >= deadline):
+                raise
+        time.sleep(.05)
 
 
 def _open_queue_connection(path, *, reuse, busy):
@@ -334,7 +355,8 @@ class JobStore:
                 db.execute('PRAGMA busy_timeout='+str(int(busy)))
             if claim_timings is not None:
                 claim_timings['sqlite_connection'] = time.monotonic() - opened
-            with self._transaction(db, write=write, snapshot=snapshot, claim_timings=claim_timings):
+            with self._transaction(db, write=write, snapshot=snapshot, claim_timings=claim_timings,
+                                   patient=busy is None and claim_timings is None):
                 yield db
             clean = not db.in_transaction
         finally:
@@ -358,11 +380,11 @@ class JobStore:
                 self._journal.end(handle)
 
     @contextmanager
-    def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None):
+    def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None, patient=False):
         began = None
         if write:
             if claim_timings is None:
-                db.execute('BEGIN IMMEDIATE')
+                _begin_immediate(db, patient=patient)
             else:
                 beginning = time.monotonic()
                 try:

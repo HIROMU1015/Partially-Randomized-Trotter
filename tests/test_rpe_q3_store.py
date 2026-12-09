@@ -969,3 +969,35 @@ def test_change_journal_refuses_to_vouch_after_an_untracked_transaction(tmp_path
         db.close()
     assert not store.unchanged_since('job', store.change_revision())
     assert not store.unchanged_since('job', revision)
+
+
+def test_an_unbounded_write_outwaits_one_connection_timeout_but_a_bounded_one_does_not(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+    import time as clock
+    import pytest
+    import trottertracks.rpe_q3_store as store_module
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    _artificial(store, 'kept')
+    monkeypatch.setattr(store_module, '_CONNECTION_TIMEOUT_SECONDS', .05)
+    holder = sqlite3.connect(tmp_path/'QUEUE.sqlite3', isolation_level=None, check_same_thread=False)
+    holder.execute('BEGIN IMMEDIATE')
+    with pytest.raises(sqlite3.OperationalError, match='locked'):
+        with store.bounded_busy_timeout(50):
+            store.cancel('M', 'kept')
+    release = threading.Timer(.4, holder.rollback)
+    began = clock.monotonic()
+    release.start()
+    try:
+        assert store.cancel('M', 'kept')  # several connection timeouts later
+    finally:
+        release.join()
+    assert clock.monotonic() - began >= .35
+    assert store.row('kept')['state'] == 'CANCELLED'
+    holder.execute('BEGIN IMMEDIATE')
+    monkeypatch.setattr(store_module, '_WRITE_BEGIN_SECONDS', .2)
+    with pytest.raises(sqlite3.OperationalError, match='locked'):
+        _artificial(store, 'late')
+    holder.rollback()
+    holder.close()
+    assert store.row('late') is None
