@@ -1268,3 +1268,18 @@ def test_saved_attempt_exit_proof_releases_the_slot_without_another_scan(tmp_pat
     write(directory/'WORKER_LAUNCH.json', dict(pid=123))
     monkeypatch.setattr(worker, 'process_alive', lambda pid, path: pid == 123)
     assert worker.q3_resource_state(directory, 'UNKNOWN', row, detail) == 'UNKNOWN'
+
+
+def test_full_technical_q3_scan_keeps_to_about_a_tenth_of_the_time(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor as ConcurrentExecutor
+    clock = [1000.]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    owner = SimpleNamespace(state=SimpleNamespace())
+    ConcurrentExecutor._technical_q3_scan_done(owner, 999.9)  # a fast scan keeps the 5 s cadence
+    assert owner.state.technical_q3_scan_after == 1005.
+    ConcurrentExecutor._technical_q3_scan_done(owner, 994.)  # a 6 s scan waits 54 s
+    assert owner.state.technical_q3_scan_after == 1054.
+    ConcurrentExecutor._technical_q3_scan_done(owner, 0.)  # never more than 5 minutes
+    assert owner.state.technical_q3_scan_after == 1300.

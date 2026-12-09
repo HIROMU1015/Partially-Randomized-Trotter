@@ -2191,6 +2191,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_ready_install = float("-inf")
             refresh = True
             last_owned_watch = float('-inf')
+            owned_watch_interval = 2.
             last_live_signal_watch = float('-inf')
             live_signals_seen = {}
             matched_work_dirty = True
@@ -2317,10 +2318,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if rewatch_preparations(executor.store, withheld, pending):
                     signal_order_dirty |= bool(input_waits or published_kappa[1])
                 now = time.monotonic()
-                if now-last_owned_watch >= 2:
+                if now-last_owned_watch >= owned_watch_interval:
                     last_owned_watch = now
-                    if rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
-                                                  seen_audits, seen_adaptive_signals, withheld):
+                    rewatched = rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
+                                                           seen_audits, seen_adaptive_signals, withheld)
+                    # The scan reads every preparation record of a large
+                    # shared-filesystem queue; spend at most ~10% of the time.
+                    owned_watch_interval = min(60., max(2., 9*(time.monotonic()-now)))
+                    if rewatched:
                         refresh = priority_dirty = True
                         signal_order_dirty |= bool(input_waits or published_kappa[1])
                 if (startup_timing and live_unlimited and exploratory and distributed.get('local_worker')

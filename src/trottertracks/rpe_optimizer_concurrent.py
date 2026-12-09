@@ -6955,13 +6955,28 @@ class DistributedExecutor(ConcurrentExecutor):
         finally:
             s.cv.release()
 
+    def _technical_q3_scan_done(self, began):
+        """Keep the full technical-candidate scan to about a tenth of the time.
+
+        On a large shared-filesystem queue one scan reads every accepted Q3
+        record (hundreds of MB, several seconds); repeating it every 5 s kept
+        a controller reading its queue continuously (2026-12-10 H2/H4).
+        """
+        elapsed = time.monotonic()-began
+        s = self.state
+        s.technical_q3_scan_after = max(getattr(s, 'technical_q3_scan_after', 0),
+                                        time.monotonic()+min(300., max(5., 9*elapsed)))
+
     def _run_local_technical_q3_recovery(self):
+        began = time.monotonic()
         try:
             self._recover_technical_q3()
         except Exception as error:
             # A scan-level failure is retryable on a later ordinary poll;
             # it neither grants a new owner nor blocks unrelated dispatch.
             self.log(event='Q3_TECHNICAL_RECOVERY_SCAN_FAILED', reason=str(error))
+        finally:
+            self._technical_q3_scan_done(began)
 
     def _local_prelaunch_challenges(self, host, slots):
         # Read only the last completed discovery. Do not wait for a ledger
@@ -8583,7 +8598,11 @@ class DistributedExecutor(ConcurrentExecutor):
                    for h,v in self.hosts.items()})
         if self.distributed.get('live_ready_refill'):
             ready = self._ready_queue(readiness=dependencies_ready)
-            reserved = self.store.preparation_reservations()
+            # This diagnostic needs the charged counts only for a finite
+            # budget; the count reads every preparation record of the queue.
+            reserved = (self.store.preparation_reservations()
+                        if any(record.get('budget') not in (None, 'UNLIMITED')
+                               for record in self.preparation_pending.values()) else {})
             budget_blocked = {}
             checking = False
             pending_states = self.store.preparation_states(self.preparation_pending)
@@ -9365,7 +9384,11 @@ class DistributedExecutor(ConcurrentExecutor):
                     if scan:
                         s.technical_q3_scan_after = time.monotonic()+5
                 if scan:
-                    self._recover_technical_q3()
+                    began = time.monotonic()
+                    try:
+                        self._recover_technical_q3()
+                    finally:
+                        self._technical_q3_scan_done(began)
         mark("technical_q3_recovery")
         if not stopping and expired():
             return defer_offer('technical_q3_recovery', reason='OFFER_EXPIRED')
