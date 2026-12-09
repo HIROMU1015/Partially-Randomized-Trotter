@@ -3924,6 +3924,55 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(restored[1]['calls'],0)
         self.assertEqual(resumed.store.row(task.job.name)['adopted_epoch'],adoption)
 
+    def test_later_controller_reuses_a_checked_adopted_answer_of_an_unchanged_outcome(self):
+        first=self.executor()
+        proposal=dict(self.proposal('early'),origin=dict(kind=S.RULE,M=1))
+        view=first.for_method('PR_PAULI')
+        task=view._enqueue(proposal,demand=True)
+        assignment,=self.poll(first)['assignments']
+        first.rpc('/v1/complete',self.completion(assignment))
+        view.answer(proposal)
+        self.close_one(first)
+
+        def restore(executor):
+            view=executor.for_method('PR_PAULI');view.q3_time_priority=True
+            view.recover_scaled_completions()
+            self.assertEqual(list(view.read_scaled_completions(lambda key:None)),[])
+            view.refresh_scaled_completions({'early'})
+            return list(view.read_scaled_completions(lambda key:proposal))
+
+        # The first restart checks the outcome file and keeps the result.
+        second=self.executor()
+        with patch.object(O.Executor,'ingest',wraps=O.Executor.ingest) as ingest:
+            checked,=restore(second)
+        self.assertTrue(ingest.called)
+        saved=second.run_dir/'cache'/second.ADOPTED_ANSWERS_FILE
+        self.assertTrue(saved.is_file())
+        self.close_one(second)
+        # A later controller uses it while the outcome file is unchanged.
+        third=self.executor()
+        with patch.object(O.Executor,'ingest',side_effect=AssertionError('unchanged outcome parsed again')):
+            reused,=restore(third)
+        self.assertEqual(reused,checked)
+        self.assertIsInstance(reused[1]['MSE_upper'],Fraction)
+        self.close_one(third)
+        # A rewritten outcome file (new mtime/ctime) takes the full check.
+        outcome=task.job/'OUTCOME.json'
+        stamp=outcome.stat().st_mtime_ns+10**9
+        os.utime(outcome,ns=(stamp,stamp))
+        fourth=self.executor()
+        with patch.object(O.Executor,'ingest',wraps=O.Executor.ingest) as ingest:
+            rechecked,=restore(fourth)
+        self.assertTrue(ingest.called)
+        self.assertEqual(rechecked,checked)
+        self.close_one(fourth)
+        # So does a different result validator.
+        fifth=self.executor()
+        with patch('trottertracks.rpe_plan_history_cache._validator_sources',return_value=[('other',)]), \
+                patch.object(O.Executor,'ingest',wraps=O.Executor.ingest) as ingest:
+            restore(fifth)
+        self.assertTrue(ingest.called)
+
     def test_resume_trusts_adopted_q3_publication_without_walking_it(self):
         first=self.executor()
         proposal=self.proposal('adopted-publication')
