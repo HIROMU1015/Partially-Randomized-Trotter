@@ -213,6 +213,17 @@ class EligibilityQueue(unittest.TestCase):
             self.assertNotEqual(replacement['attempt_id'], first['attempt_id'])
             self.assertEqual(ex.store.counts('METHOD'), 2)
             self.assertEqual([event['event'] for event in ex.store.events()].count('REDISPATCH_AFTER_DRY_CHECK'), 1)
+            # The productive scan keeps the short interval; empty rescans
+            # back off until a new rejection is reported.
+            self.assertEqual(ex.prelaunch_recovery_interval, C.PRELAUNCH_RECOVERY_SECONDS)
+            for expected in (10., 20., 40., 60., 60.):
+                ex._scan_local_prelaunch('local', 1)
+                self.assertEqual(ex.prelaunch_recovery_interval, expected)
+            ex.rpc('/v1/state', dict(host_id='local', job_id=first_job, attempt_id=replacement['attempt_id'],
+                state='UNKNOWN', detail=dict(reason='ValueError: Existing adapter dry-check failed',
+                    automatic_retry=False, resource_released=True, prelaunch_rejection=dict(
+                        evidence, attempt_id=replacement['attempt_id'], request_sha256=replacement['request_sha256']))))
+            self.assertEqual(ex.prelaunch_recovery_interval, C.PRELAUNCH_RECOVERY_SECONDS)
 
     def test_independent_probe_window_prioritizes_startable_preferred_grid(self):
         from trottertracks import rpe_scaled_shots as S

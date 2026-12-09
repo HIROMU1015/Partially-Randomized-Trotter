@@ -51,6 +51,8 @@ LIVE_READINESS_RETRY_SECONDS = 10
 # A waiting selector repeats an unchanged standby offer on every wakeup.
 # Within this interval the current queue keeps filling without a rescan.
 STANDBY_REOFFER_SECONDS = 1.
+PRELAUNCH_RECOVERY_SECONDS = 5.
+PRELAUNCH_RECOVERY_MAX_SECONDS = 60.
 
 
 def q3_dispatch_lane(proposal, method):
@@ -1993,6 +1995,10 @@ class DistributedExecutor(ConcurrentExecutor):
         self.prelaunch_recovery_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-prelaunch-recovery')
         self.prelaunch_recovery_future = None
         self.prelaunch_recovery_snapshot = (0., [])
+        # A scan that neither proposes a probe nor redispatches backs off;
+        # a newly reported dry-check rejection resets it.
+        self.prelaunch_recovery_interval = PRELAUNCH_RECOVERY_SECONDS
+        self.prelaunch_redispatches = 0
         self.worker_state_batch = None
         self.q3_completion_batch = None
         self.eligibility_policy_cache = {}
@@ -6652,7 +6658,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.prelaunch_recovery_future = None
             checked_at, challenges = self.prelaunch_recovery_snapshot
             now = time.monotonic()
-            if (self.prelaunch_recovery_future is None and now >= checked_at + 5.
+            if (self.prelaunch_recovery_future is None and now >= checked_at + self.prelaunch_recovery_interval
                     and not self.state.closed and not self.state.failure):
                 self.prelaunch_recovery_future = self.prelaunch_recovery_lane.submit(
                     self._scan_local_prelaunch, host, slots)
@@ -6660,12 +6666,22 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _scan_local_prelaunch(self, host, slots):
         started = time.monotonic()
+        redispatches = self.prelaunch_redispatches
         try:
             challenges = self._prelaunch_recovery_challenges(host, slots, None)
         except Exception as error:
             self.log(event='PRELAUNCH_RECOVERY_SCAN_FAILED', host_id=host, reason=str(error))
             challenges = []
         finished = time.monotonic()
+        with self.native_readiness_lock:
+            if challenges or self.prelaunch_redispatches != redispatches:
+                self.prelaunch_recovery_interval = PRELAUNCH_RECOVERY_SECONDS
+            else:
+                # Rows that were already found ineligible stay so until a new
+                # rejection or a changed host proof arrives; a changed proof
+                # is still seen within PRELAUNCH_RECOVERY_MAX_SECONDS.
+                self.prelaunch_recovery_interval = min(PRELAUNCH_RECOVERY_MAX_SECONDS,
+                                                       2*self.prelaunch_recovery_interval)
         if finished-started >= 1.:
             self.log(event='PRELAUNCH_RECOVERY_SCAN_TIMING', host_id=host,
                      seconds=finished-started, challenges=len(challenges))
@@ -6751,6 +6767,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     self._restore_task(self.store.row(job_id), demand=demand)
                     self.preparation_holds.pop(job_id, None)
                     self.eligibility_holds.pop(job_id, None)
+                    self.prelaunch_redispatches += 1
                     self.log(event='PRELAUNCH_REDISPATCH', job=job_id, host_id=host,
                              original_host_id=row['host_id'], original_attempt_id=row['attempt_id'])
                     self.state.cv.notify_all()
@@ -8466,6 +8483,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     job = self.run_dir/'jobs'/row['method']/row['job_id']
                     task = s.tasks.get(job)
                     detail = row['detail']
+                    if detail.get('prelaunch_rejection'):
+                        with self.native_readiness_lock:
+                            self.prelaunch_recovery_interval = PRELAUNCH_RECOVERY_SECONDS
                     if (detail.get(AuditPilot.ASSIGNED) is True and detail.get(AuditPilot.ENDED)
                             and detail.get('resource_released') is True and not detail.get('preparation_retry_hold')):
                         recovered = self._recover_local_pressure_audit(row,job,task)
