@@ -1,4 +1,5 @@
 """Synthetic resource bounds/slot trials and metadata-only relay discovery."""
+import pytest
 import importlib.util
 import json
 from pathlib import Path
@@ -1050,8 +1051,9 @@ def test_independent_cold_q3_headroom_keeps_unrelated_preparation_slots():
     assert q3 in offer['cold_q3_trial_classes']
 
 
-def test_independent_measured_count_dp_cpu_packs_fractional_demand():
-    kind='q3:count_dp:PR_DF:view:adapter:1:26:15'
+@pytest.mark.parametrize('evaluator', ['count_dp', 'finite_support'])
+def test_independent_measured_count_dp_cpu_packs_fractional_demand(evaluator):
+    kind='q3:'+evaluator+':PR_DF:view:adapter:1:26:15'
     p=profile(separate_task_resources=True,pack_measured_task_classes=True,measured_q3_cpu=True)
     f=feedback(0,1,ready_task_classes=[kind],ready_task_class_order=[kind]*95,
                mixed_task_class_quotas=True,
@@ -1067,6 +1069,11 @@ def test_independent_measured_count_dp_cpu_packs_fractional_demand():
     f['declared_task_class_resources'][kind]['cpu']=4
     _,wider=R.decide_slots(p,{},r,[sample],f,now=1)
     assert wider['capacity']==24
+    if evaluator=='finite_support':
+        # A serial runtime already charged one CPU keeps that charge.
+        f['declared_task_class_resources'][kind]['cpu']=1
+        _,serial=R.decide_slots(p,{},r,[dict(sample,dp_workers=1)],f,now=1)
+        assert serial['capacity']==95
 
 
 def test_adjacent_q3_trial_memory_uses_only_same_runtime_and_retains_fallback():

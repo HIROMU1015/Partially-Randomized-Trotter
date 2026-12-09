@@ -1284,12 +1284,20 @@ def _class_cpu_charge(sample, cpu):
 
 def _measured_count_dp_cpu(kind, sample, measured):
     fields = kind.split(':')
-    if len(fields) != 8 or fields[:2] != ['q3', 'count_dp'] or not fields[5].isdigit():
+    # Finite-support classes carry the same DP worker field. Their serial
+    # evaluator is otherwise recognized only by pinned adapter file hashes;
+    # on 2026-12-09 (H2) every finite-support class was charged 2 CPUs
+    # while its completed jobs used about 1.0-1.2, so CPU accounting showed
+    # about 100 of 96 cores at 48% node CPU and ready Q3 waited.
+    if (len(fields) != 8 or fields[0] != 'q3' or fields[1] not in ('count_dp', 'finite_support')
+            or not fields[5].isdigit()):
         return False
     # Only the same exact class's completed observations may lower ordinary
     # DP+controller reservations. Do not lower explicit wider reservations,
     # preparation footprints, or provisional/cross-source samples.
     workers = int(fields[5])
+    if fields[1] == 'finite_support' and max(sample.get('declared_cpu', 0), sample.get('dp_workers', 0)) < 2:
+        return False  # a recognized serial runtime already reserves one CPU
     observed = _positive(measured.get('average_cpu_cores')) or measured.get('observed_cpu_cores', 0)
     return (workers > 0 and measured.get('peak_rss_bytes', 0) > 0
             and 0 < observed < float('inf')
