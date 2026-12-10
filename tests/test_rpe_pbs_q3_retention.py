@@ -880,8 +880,13 @@ def test_running_part_converts_settled_adopted_proofs_to_hexz(running_big_proof)
     original = source.read_bytes()
     with pytest.raises(ValueError):
         compact(part, storage_lock, zstd=True, live=True)  # Only HEXZ for a running part.
+    stopped = compact(part, storage_lock, zstd=True, hex=True, live=True, stop=lambda: True)
+    assert stopped['archived'] == 0 and stopped['next_job_id'] is None and retained_proofs(stage, job) == {}
+    assert compact(part, storage_lock, zstd=True, hex=True, live=True, after_job_id='0'*20, stop=lambda: True,
+                   )['next_job_id'] == '0'*20   # Resume where the stopped pass left off.
     stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
     assert stats['failures'] == 0 and stats['archived'] == 1 and stats['unsettled'] == 0
+    assert stats['next_job_id'] is None   # The last row was examined: the next pass starts over.
     proof = retained_proofs(stage, job)[source.name]
     assert proof.encoding == rpe_q3_retention.HEXZ and all(not path.exists() for path in proof.paths)
     with proof.open() as stream:

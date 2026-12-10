@@ -30,6 +30,9 @@ STARTUP_MAINTENANCE_GRACE_SECONDS = 120
 # continues after the next regular maintenance pass.
 RUN_LIFECYCLE_IDLE_SECONDS = 1800
 LIVE_RECORDS_IDLE_SECONDS = 1800
+# Settled Q3 proofs of the running RUN: queue rows examined per part and pass.
+LIVE_PROOF_IDLE_SECONDS = 1800
+LIVE_PROOF_ROWS = 4000
 
 
 def scan_timeout(seconds, *, failed=False):
@@ -280,6 +283,61 @@ def run_live_record_maintenance(policy, namespace, stop, schedule, state, *, clo
         result[key] = sum(counts.get(key, 0) for counts in result.get('parts', {}).values())
     # A pass that used its whole budget or found the lock busy continues at the next maintenance pass.
     schedule['next'] = 0 if result['status'] in ('STOPPED', 'BUSY') else clock()+LIVE_RECORDS_IDLE_SECONDS
+    return result
+
+
+def run_live_proof_maintenance(policy, namespace, stop, schedule, state, *, scripts=None, clock=time.monotonic,
+                               rows=LIVE_PROOF_ROWS):
+    """Convert the gzipped Q3 proofs of the running RUN's settled, adopted attempts to HEXZ.
+
+    The running-part mode of scripts/compact_rpe_pbs_q3_results.py, a few
+    thousand queue rows per part and pass; `state` keeps each part's job-ID
+    cursor for this process and starts over after the last row, since rows
+    settle in no job-ID order. Only parts whose controller runs on this host
+    are converted (others are listed with `not_local`). Every reader since
+    ef65937758 restores the exact original gzip bytes, but verifies a HEXZ
+    proof about 16 times slower than gzip (H8, 2026-12-10: 0.18 s against
+    0.011 s), once per converted job in the next full inventory. Opt in with
+    `live_q3_hexz: true` in the storage policy. Returns the pass summary, or
+    None while not enabled or not due. Errors are reported in the summary and
+    never end regular maintenance.
+    """
+    if policy.get('live_q3_hexz') is not True or clock() < schedule.get('next', 0):
+        return None
+    result = dict(status='CHECKED', parts={})
+    try:
+        if scripts is not None and str(scripts) not in sys.path:
+            sys.path.append(str(scripts))
+        import compact_rpe_pbs_q3_results as compact
+
+        lock = Path(policy.get('exclusion_file', policy['sample_path'])).with_name('STORAGE_COPY_RECLAIM.lock')
+        parts = Path(namespace)/'independent-search/parts'
+        for part in sorted(parts.iterdir()) if parts.is_dir() else ():
+            if stop():
+                break
+            if part.is_symlink() or not (part/'worker').is_dir():
+                continue
+            try:
+                counts = compact.run(part, lock, zstd=True, hex=True, live=True, workers=2, samplers=False,
+                                     after_job_id=state.get(part.name), limit=rows, stop=stop,
+                                     progress=lambda event: None)
+            except BlockingIOError:
+                result['status'] = 'BUSY'
+                break
+            if counts.get('not_local'):
+                result['parts'][part.name] = dict(not_local=1)
+                continue
+            state[part.name] = counts['next_job_id']  # None: the next pass starts over.
+            if any(counts.get(key) for key in ('archived', 'failures')):
+                result['parts'][part.name] = {key: counts[key] for key in
+                                              ('archived', 'reclaimed_bytes', 'retained_bytes', 'failures', 'unsettled')}
+        if stop() and result['status'] == 'CHECKED':
+            result['status'] = 'STOPPED'
+    except Exception as error:  # Optional maintenance; the regular pass continues.
+        result = dict(status='ERROR', error=f'{type(error).__name__}: {str(error)[:300]}')
+    for key in ('archived', 'reclaimed_bytes', 'retained_bytes', 'failures'):
+        result[key] = sum(counts.get(key, 0) for counts in result.get('parts', {}).values())
+    schedule['next'] = 0 if result['status'] in ('STOPPED', 'BUSY') else clock()+LIVE_PROOF_IDLE_SECONDS
     return result
 
 
@@ -894,6 +952,7 @@ def main():
 
         lifecycle_schedule = {}
         live_records_schedule, live_records_state = {}, {}
+        live_proofs_schedule, live_proofs_state = {}, {}
 
         def maintain_storage():
             shutdown_progress.mark('storage-cleanup', 'waiting')
@@ -1002,6 +1061,17 @@ def main():
                         if live is not None:
                             storage.atomic_json(Path(maintenance_policy['sample_path']).with_name(
                                 'STORAGE_LIVE_RECORDS.json'), dict(epoch=time.time(), **live))
+                    if cleanup_on_completion and not stop_maintenance.is_set():
+                        # Settled Q3 proofs of this RUN as HEXZ (opt-in), off the optimizer's lanes.
+                        proof_budget = MaintenancePass()
+                        bind_storage_stop(proof_budget)
+                        shutdown_progress.mark('storage-cleanup', 'live-proofs')
+                        proofs = run_live_proof_maintenance(maintenance_policy, directory.parents[1],
+                                                            proof_budget.is_set, live_proofs_schedule,
+                                                            live_proofs_state, scripts=script.parent)
+                        if proofs is not None:
+                            storage.atomic_json(Path(maintenance_policy['sample_path']).with_name(
+                                'STORAGE_LIVE_PROOFS.json'), dict(epoch=time.time(), **proofs))
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                     if stop_maintenance.is_set():
                         break

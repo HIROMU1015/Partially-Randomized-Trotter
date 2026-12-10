@@ -219,8 +219,9 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
     `settled_live_attempt`) become HEXZ archives, and only on the host of the
     part's controller. Its OWNER.lock stays with the controller; every
     publication re-reads the attempt's queue row under the maintenance lock.
-    A pass then returns `not_local` (another host runs the part) and
-    `unsettled` counts. `stop()` ends a pass between batches.
+    A pass then returns `not_local` (another host runs the part), the
+    `unsettled` count and `next_job_id`, the cursor for the next pass (None
+    after the last row). `stop()` ends a pass between batches.
     """
     if progress is None:
         def progress(event):
@@ -325,6 +326,7 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         rows = [row for row in rows if row[1] > after_job_id]
     if selected_jobs is not None:
         rows = [row for row in rows if row[1] in selected_jobs]
+    more = limit is not None and len(rows) > limit
     if limit is not None:
         rows = rows[:limit]
     if batch_size is None:
@@ -334,6 +336,7 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for offset in range(0, len(rows), batch_size):
             if stop():
+                more = True
                 break
             if before_batch is not None and not zstd:
                 before_batch()
@@ -380,6 +383,11 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                         totals[key] += row.get(key, 0)
             progress(dict(event='PROGRESS', scanned=offset+len(selection),
                           last_job_id=selection[-1][1], **totals))
+            if live:
+                totals['last_job_id'] = selection[-1][1]
+    if live:
+        # A resume cursor for after_job_id while rows remain; None once the last row was examined.
+        totals['next_job_id'] = totals.pop('last_job_id', after_job_id) if more else None
     return totals
 
 
