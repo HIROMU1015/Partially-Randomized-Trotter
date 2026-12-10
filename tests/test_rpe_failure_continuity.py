@@ -477,3 +477,18 @@ def test_exact_replay_mixed_method_slice_continues_then_respects_boundary(tmp_pa
     assert events==[('batch',1),('batch',2),('wait',2)]
     assert driver.state['cycle']==2 and row['state']=='ACCEPTED' and not ex.prior_q3_holds
     assert driver.state['stop']['reason'] in ('SCOPE_HELD_Q3','EXPLICIT_STEP_LIMIT')
+
+
+def test_saved_exact_bounds_keep_their_decimal_text_with_the_fast_conversion():
+    # 2026-12-10 H6: the report's exact MSE bounds reached 235,680 digits.
+    import random
+    rng = random.Random(20261210)
+    values = [0, 1, -1, 10**1000, (1 << 16384) - 1, 1 << 16384, -(1 << 16385) + 3]
+    values += [rng.getrandbits(bits) * rng.choice((1, -1)) for bits in (16385, 20000, 65536, 200001, 400000)]
+    for value in values:
+        assert O._outcome_text(value) == str(value)
+        assert O._outcome_int(O._outcome_text(value)) == value
+    big = Fraction(rng.getrandbits(300000) | 1, rng.getrandbits(310000) | 1)
+    encoded = O.jsonable(dict(MSE_lower=big, MSE_upper=big))
+    assert encoded['MSE_lower'] == dict(numerator=str(big.numerator), denominator=str(big.denominator),
+                                        display=O.display(big))
