@@ -652,7 +652,9 @@ def test_hex_digits_restores_every_byte(monkeypatch):
     import random
     import sys
 
-    monkeypatch.setattr(rpe_q3_retention, '_SMALL_DIGITS', 40)  # exercise the split conversions
+    from trottertracks import rpe_hexz
+
+    monkeypatch.setattr(rpe_hexz, '_SMALL_DIGITS', 40)  # exercise the split conversions
     generator = random.Random(7)
     huge = 3**60000 * 2**5000 + 1  # beyond Python 3.11's default 4300-digit str/int limit
     with monkeypatch.context() as unlimited:
@@ -829,3 +831,20 @@ def test_transfer_cache_of_the_previous_validator_still_applies(ended_gzip_proof
     cache = TransferValidationCache(cache_path)
     cache.cache_mtime = newest + 1_000_000_000
     assert cache.verify(stage, job, completion) and cache.hits == 1
+
+
+def test_hexz_files_store_exact_bytes_and_refuse_delimiters(tmp_path):
+    from trottertracks import rpe_hexz
+
+    if shutil.which('zstd') is None:
+        pytest.skip('Zstandard CLI is unavailable')
+    data = json.dumps(_big_fraction_proof(), separators=(',', ':')).encode() + b'\n'
+    path = tmp_path/('HCHAIN_RESULT.json'+rpe_hexz.SUFFIX)
+    size = rpe_hexz.write_file(path, data, mode=0o440)
+    assert path.stat().st_size == size < len(gzip.compress(data)) and path.stat().st_mode & 0o777 == 0o440
+    assert rpe_hexz.read_file(path) == data and rpe_hexz.decode(path.read_bytes()) == data
+    with pytest.raises(FileExistsError):
+        rpe_hexz.write_file(path, data)
+    with pytest.raises(ValueError, match='delimiter'):
+        rpe_hexz.encode(b'{"x":"\x01"}')
+    assert rpe_hexz.read_file(path) == data and not list(tmp_path.glob('.hexz-*'))
