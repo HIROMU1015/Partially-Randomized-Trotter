@@ -1993,6 +1993,9 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              coordinator.staged_result_digest, retention.retained_proofs, retention._proof_paths,
              retention._blob_path, retention._legacy_gzip_header, retention.RetainedProof.open, optimizer.job_outcome)
-    pinned = {'hchain-pbs-history-seal-v11': '36a7fe76730934feb8b911b788e6a1ab96bfa3e773d0955b46e591ddeb955371'}
+    # v11 also covers the merged a42657 _same_bound_pair: it reads decimal text exactly as
+    # before and only adds 0x text (new RUNs), so every history an existing v11 seal
+    # vouches for still passes (2026-12-10 merge of the HEXZ and hex-report branches).
+    pinned = {'hchain-pbs-history-seal-v11': 'ef800df16b7f5f3434f12642229681b94f0a57dc18016cd13f11fab16d0ef4fa'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

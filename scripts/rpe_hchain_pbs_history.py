@@ -604,7 +604,8 @@ class AdoptedReceiptMemo:
 # The optional Zstandard tiers (gzipped transfers and per-member archives,
 # and their hexadecimal-digit HEXZ forms) preserve the exact existing
 # completion bytes, so they do not change the acceptance rules or stale an
-# existing seal.
+# existing seal. Likewise the 0x integers of new PBS RUN reports (a42657):
+# _same_bound_pair reads decimal text unchanged and only also accepts 0x text.
 HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v11'
 
 
