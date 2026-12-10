@@ -30,6 +30,8 @@ COMMON_MODULES = {
     'trottertracks/rpe_process_tags.py': 'rpe_process_tags.py',
     'trottertracks/_pbs_storage_report.py': 'rpe_worker_storage.py',
     'trottertracks/_pipeline_preparation_artifacts.py': 'rpe_preparation_artifacts.py',
+    # The standalone HEXZ codec (RPE_HEXZ_V1) for HCHAIN_RESULT.json.hexz and HEXZ archives.
+    'trottertracks/rpe_hexz.py': 'rpe_hexz.py',
 }
 
 

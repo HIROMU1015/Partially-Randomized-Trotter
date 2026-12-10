@@ -100,7 +100,33 @@ def decode_zstd(data):
                           check=True, timeout=600).stdout
 
 
+# HEXZ proofs (rpe_hexz SCHEMA 'RPE_HEXZ_V1', 2026-12-10): the compact JSON
+# with long decimal runs in hexadecimal, one Zstandard frame. Readers of this
+# file therefore know 'RPE_HEXZ_V1'.
+HEXZ_PROOF_STORAGE = 'HEXZ_JSON_V1'
+
+
+def hexz_codec():
+    # Loaded from this adapter's own root like the other Q3 helpers, and only
+    # for a HEXZ proof, so an older root without the codec keeps working.
+    return load_q3_helper('rpe_hexz')
+
+
+def proof_bytes(proof):
+    return (json.dumps(proof, allow_nan=False, separators=(',', ':')) + '\n').encode()
+
+
+def write_hexz_proof(path, proof):
+    """Write the exact compact JSON stream as one HEXZ frame, never a raw duplicate.
+
+    As for ZSTD_JSON_V1, the transfer digest covers these stored bytes.
+    """
+    hexz_codec().write_file(path, proof_bytes(proof))
+
+
 def read_proof(path):
+    if path.suffix=='.hexz':
+        return json.loads(hexz_codec().read_file(path))
     if path.suffix=='.gz':
         with gzip.open(path,'rt',encoding='utf-8') as stream:
             return json.load(stream)
@@ -110,7 +136,7 @@ def read_proof(path):
 
 
 PROOF_NAMES = {None: 'HCHAIN_RESULT.json', 'GZIP_JSON_V1': 'HCHAIN_RESULT.json.gz',
-               'ZSTD_JSON_V1': 'HCHAIN_RESULT.json.zst'}
+               'ZSTD_JSON_V1': 'HCHAIN_RESULT.json.zst', HEXZ_PROOF_STORAGE: 'HCHAIN_RESULT.json.hexz'}
 
 
 def check_registered_prices(registry, signal_sha, compiler, method, M):
@@ -848,6 +874,12 @@ def run(request, output, mode, *, route_views=None):
             if decode_zstd(subprocess.run(['zstd', '-q', '-c', f'-{ZSTD_PROOF_LEVEL}'], input=probe,
                                           stdout=subprocess.PIPE, check=True, timeout=60).stdout) != probe:
                 raise ValueError('The zstd tool does not reproduce an H-chain proof')
+        if format == HEXZ_PROOF_STORAGE:
+            # encode() itself checks that the frame decodes to the same bytes.
+            probe = b'{"hexz":"probe","n":123456789012345678901234567890}\n'
+            codec = hexz_codec()
+            if codec.decode(codec.encode(probe)) != probe:
+                raise ValueError('The HEXZ codec does not reproduce an H-chain proof')
         report = dict(status="DRY_CHECK_PASS", request_id=request['request_id'], route=KIND, mode='dry-check',
                       source=source, identity=identity, scientific_evaluation_calls=0)
         if 'q3_evaluation_policy' in source:
@@ -867,7 +899,8 @@ def run(request, output, mode, *, route_views=None):
               else finite_support_result(kernel, name, raw_rows, h, target))
     proof = dict(receipt, result=result)
     if format:
-        (write_zstd_proof if format == 'ZSTD_JSON_V1' else write_compressed_proof)(proof_path, proof)
+        {'ZSTD_JSON_V1': write_zstd_proof, HEXZ_PROOF_STORAGE: write_hexz_proof}.get(
+            format, write_compressed_proof)(proof_path, proof)
     else:
         write(proof_path, proof, compact=True)
     record = outcome(request, proof)

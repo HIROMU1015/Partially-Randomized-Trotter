@@ -163,6 +163,7 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
     if offline.get('mode') != 'independent':
         raise ValueError('The shared scoped PBS policy requires an independent RUN')
     distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True, hchain_zstd_proof=True,
+                       hchain_hexz_proof=True,
                        work_conserving_search=True, pbs_ready_buffer=True, pbs_q3_memory_backfill=True,
                        common_preparation_priority=True, finish_small_scaled_points=True,
                        controller_parallel=True, controller_queue_first=True, live_ready_refill=True,

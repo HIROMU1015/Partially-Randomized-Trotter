@@ -306,7 +306,7 @@ SUPERSEDED_LOG = 'distributed/SUPERSEDED_PROOFS_REMOVED.jsonl'
 
 def _proof_names():
     from .rpe_q3_retention import RESULTS
-    return frozenset(name + suffix for name in RESULTS for suffix in ('', '.gz', '.zst'))
+    return frozenset(name + suffix for name in RESULTS for suffix in ('', '.gz', '.zst', '.hexz'))
 
 
 def superseded_proofs(part):

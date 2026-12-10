@@ -2274,6 +2274,8 @@ def test_release_requires_a_launcher_that_bundles_its_own_worker_modules(tmp_pat
     # The launcher runs _pipeline_pbs_worker as its PBS transport; the 7a98
     # lanes were only in rpe_pbs_worker and never ran (2026-12-10 H8).
     assert sources['trottertracks/_collection_pbs_worker.py'] == root/'src/trottertracks/_pipeline_pbs_worker.py'
+    # The standalone HEXZ codec is bundled for HCHAIN_RESULT.json.hexz (2026-12-10).
+    assert sources['trottertracks/rpe_hexz.py'] == root/'src/trottertracks/rpe_hexz.py'
     for path in sources.values():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('current '+path.name)

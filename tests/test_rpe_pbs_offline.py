@@ -3151,6 +3151,7 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
         plan['settings']['node_q3_cpu_learning'] = False
         fixed['executor']['distributed']['hchain_compressed_proof'] = True
         fixed['executor']['distributed']['hchain_zstd_proof'] = True
+        fixed['executor']['distributed']['hchain_hexz_proof'] = True
         monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
 
     part = tmp_path/'part'
@@ -3217,6 +3218,8 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
     # A pinned or storage-bound adapter keeps its own (gzip) proof format.
     assert 'hchain_zstd_proof' not in before['executor']['distributed']
     assert 'hchain_zstd_proof' not in after['executor']['distributed']
+    assert 'hchain_hexz_proof' not in before['executor']['distributed']
+    assert 'hchain_hexz_proof' not in after['executor']['distributed']
 
 
 def test_independent_signal_resume_publishes_current_and_predecessor_adapters(tmp_path, monkeypatch):

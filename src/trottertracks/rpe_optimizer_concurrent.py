@@ -1101,7 +1101,10 @@ class ConcurrentExecutor(O.Executor):
             if self.expected_for(proposal['configuration_id'],compact)==req['expected']:
                 req['route']=compact
             req['completion_transport_version']='REFERENCE_ORIGINAL_REQUEST_V1'
-        if rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_zstd_proof') is True:
+        if rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_hexz_proof') is True:
+            # New RUNs from the HEXZ release (2026-12-10): rpe_hexz frame, written once.
+            req['hchain_proof_storage']='HEXZ_JSON_V1'
+        elif rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_zstd_proof') is True:
             # New RUNs whose Q3 adapter is this release: written once, never re-encoded.
             req['hchain_proof_storage']='ZSTD_JSON_V1'
         elif rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_compressed_proof') is True:

@@ -306,7 +306,8 @@ def local_handoff_scope(plan,receipt):
     local=distributed.get('local_worker')
     if not local:raise ValueError('No fixed RomuTail local worker in the original plan')
     # The local host's Q3 adapter writes the gzip proof format (no zstd tool is required there).
-    for key in ('pbs','pbs_pinned_settings','relay','pbs_offline_plan','legacy_relay_command','hchain_zstd_proof'):
+    for key in ('pbs','pbs_pinned_settings','relay','pbs_offline_plan','legacy_relay_command','hchain_zstd_proof',
+                'hchain_hexz_proof'):
         distributed.pop(key,None)
     distributed['execution_hosts']=[local['host_id']]
     if 'preparation_profiles' in distributed:
@@ -1361,6 +1362,7 @@ def part_documents(plan, part, profile, path):
             # and the gzip proof format.
             distributed.pop('hchain_cas_inputs', None)
             distributed.pop('hchain_zstd_proof', None)
+            distributed.pop('hchain_hexz_proof', None)
             if (not spec.get('hchain') or overlay.get('base_source') != settings['source']
                     or set(adapter) != {'adapter_root', 'adapter_manifest'}):
                 raise ValueError('Q3 adapter selection does not match the fixed H-chain plan')
@@ -1373,6 +1375,7 @@ def part_documents(plan, part, profile, path):
             bind_q3_storage_adapter(selected, storage_adapter)
             # A bound storage adapter has its own fixed proof format.
             distributed.pop('hchain_zstd_proof', None)
+            distributed.pop('hchain_hexz_proof', None)
             if fixed_h68_storage_bridge(storage_adapter):
                 distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
         if storage_policy := selected.get('storage_limit'):
