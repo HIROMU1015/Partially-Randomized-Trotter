@@ -1038,3 +1038,59 @@ def test_one_unmeasured_class_does_not_hold_measured_audits_to_the_full_guard(mo
     pending = dict(slots=len(chosen), resource_report=dict(pbs_live_headroom=mixed))
     again = offer((cold,)+(audit,)*39, pending=pending)
     assert again['poll_startup_pacing_reservations'] < len(chosen)
+
+
+def _live_cpu_offer(monkeypatch, jobs, *, used, allowed=94, shared=None, demand=None, machine=96):
+    monkeypatch.setenv('PBS_JOBID', 'job.pbs')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
+        dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
+    if shared is not None:
+        profile['slot_policy'] = dict(resource_limits=dict(cpu_count=allowed, shared_node_cpu_count=shared))
+    demand = demand or [dict(job=f'q{n}', cpu=1, age=0, seconds=30, **{'class': 'q3:finite_support'})
+                        for n in range(60)]
+    report = dict(limits={}, feedback=dict(live_headroom_ready=demand))
+    Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=allowed,
+        machine_cpu_count=machine, observed_live_cpu_cores=used, machine_mem_total_bytes=350*Pilot.GIB,
+        machine_mem_available_bytes=300*Pilot.GIB, clock=dict(monotonic=20, epoch=200)),
+        deque([(19, 300*Pilot.GIB)]), {'q3:finite_support': dict(peak_rss_bytes=Pilot.GIB, dp_workers=1)})
+    return report['pbs_live_headroom']
+
+
+def test_live_cpu_charges_only_unseen_part_of_recent_starts(monkeypatch):
+    # H4, 2026-12-10: about 35 starts in the last seconds were charged a full
+    # core each although the node-wide measurement already contained them.
+    early = dict(state='RUNNING', dp_workers=1, resource_class='q3:finite_support', launch_observed=True,
+                 recent_live_launch=True, startup_rss_growth_bytes=0)
+    unmeasured = _live_cpu_offer(monkeypatch, [early]*35, used=58.5)
+    assert unmeasured['cpu_accounting']['unseen_start_cpu'] == 35
+    assert unmeasured['wait'] == 'CPU_CAPACITY_WAIT'
+    seen = _live_cpu_offer(monkeypatch, [dict(early, recent_cpu_cores=0.9)]*35, used=58.5)
+    assert abs(seen['cpu_accounting']['unseen_start_cpu'] - 3.5) < 1e-9
+    assert abs(seen['cpu_accounting']['initial_available_cpu'] - (94-58.5-3.5)) < 1e-9
+    assert len(seen['jobs']) > 0 and seen['wait'] is None
+    # The complete-window peak still wins over a lower recent rate.
+    peak = _live_cpu_offer(monkeypatch, [dict(early, observed_cpu_cores=1., recent_cpu_cores=0.2)]*35, used=58.5)
+    assert peak['cpu_accounting']['unseen_start_cpu'] == 0
+    # A single-lane node keeps the node-wide bound unchanged.
+    assert 'shared_node_cpus' not in seen['cpu_accounting']
+
+
+def test_shared_node_lane_does_not_charge_sibling_lane_cpu(monkeypatch):
+    # H8, 2026-12-10: two lanes with 48 of 96 CPUs each both subtracted the
+    # node-wide ~48 busy cores and stopped at about half of the node.
+    running = dict(state='RUNNING', dp_workers=1, resource_class='q3:finite_support', launch_observed=True,
+                   observed_cpu_cores=1.0)
+    old = _live_cpu_offer(monkeypatch, [running]*30, used=48., allowed=48)
+    assert old['wait'] == 'CPU_CAPACITY_WAIT' and old['available_cpu'] < 1
+    lane = _live_cpu_offer(monkeypatch, [running]*30, used=48., allowed=48, shared=96)
+    accounting = lane['cpu_accounting']
+    assert accounting['shared_node_cpus'] == 96 and accounting['own_observed_cpu'] == 30
+    assert accounting["initial_available_cpu"] == 18  # min(48-30, 96-48)
+    assert lane['jobs'] and lane['wait'] is None and lane['offer_limit']['stop'] != 'CPU_CAPACITY_WAIT'
+    # The node bound still applies when the node is nearly full.
+    full = _live_cpu_offer(monkeypatch, [running]*30, used=95.5, allowed=48, shared=96)
+    assert full['wait'] == 'CPU_CAPACITY_WAIT'
+    # A lane at its own share waits even if the node has room.
+    own = _live_cpu_offer(monkeypatch, [running]*48, used=60., allowed=48, shared=96)
+    assert own['wait'] == 'CPU_CAPACITY_WAIT'

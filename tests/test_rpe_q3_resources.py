@@ -1854,3 +1854,33 @@ def test_serial_surrogate_cannot_erase_large_observed_parallel_peak():
     trial=R._cold_hchain_preparation_trial(samples,samples,[target],set(),r,
                                            2*gib,compile_shape_trials=True)
     assert trial[target]['peak_rss_bytes']==60*gib  # retain 2x actual parallel floor
+
+
+def test_owned_cpu_recent_rate_before_complete_window():
+    from trottertracks.rpe_q3_resources import owned_cpu_observation, owned_sample_changed, seen_cpu_cores
+    stamp=lambda t:{'clock_id':'clock','monotonic':t}
+    first=owned_cpu_observation({'cpu_seconds':0,'cpu_sample_consistent':True},{},stamp(10),window_seconds=5.)
+    assert 'recent_cpu_cores' not in first and seen_cpu_cores(first)==0
+    short=owned_cpu_observation({'cpu_seconds':1.8,'cpu_sample_consistent':True},first,stamp(12),window_seconds=5.)
+    assert short['observed_cpu_cores']==0 and short['cpu_baseline']==first['cpu_baseline']
+    assert short['recent_cpu_cores']==0.9 and seen_cpu_cores(short)==0.9
+    tiny=owned_cpu_observation({'cpu_seconds':0.5,'cpu_sample_consistent':True},first,stamp(10.5),window_seconds=5.)
+    assert 'recent_cpu_cores' not in tiny
+    full=owned_cpu_observation({'cpu_seconds':5,'cpu_sample_consistent':True},short,stamp(15),window_seconds=5.)
+    assert full['observed_cpu_cores']==1 and full['recent_cpu_cores']==1 and full['cpu_baseline']['monotonic']==15
+    # The per-sample rate alone does not force a durable rewrite.
+    assert not owned_sample_changed(dict(short, recent_cpu_cores=0.1), short)
+
+
+def test_shared_node_readiness_headroom_counts_only_own_lane():
+    from trottertracks.rpe_q3_resources import pbs_readiness_headroom, shared_node_cpus
+    resources=dict(machine_cpu_count=96,allowed_cpu_count=48,allocation_bounds_complete=True,
+                   machine_mem_available_bytes=300*1024**3)
+    # Node-wide 49% busy: the old rule leaves one check for a 48-CPU lane.
+    assert pbs_readiness_headroom(resources,49.)==1
+    assert pbs_readiness_headroom(resources,49.,own_cpu_cores=30.,node_cpus=96)==18
+    assert pbs_readiness_headroom(resources,99.,own_cpu_cores=30.,node_cpus=96)==1
+    assert pbs_readiness_headroom(dict(resources,allowed_cpu_count=96),49.,own_cpu_cores=30.,node_cpus=96)==48
+    assert shared_node_cpus(dict(slot_policy=dict(resource_limits=dict(cpu_count=48,shared_node_cpu_count=96))))==96
+    assert shared_node_cpus(dict(slot_policy=dict(resource_limits=dict(cpu_count=94))))is None
+    assert shared_node_cpus({}) is None

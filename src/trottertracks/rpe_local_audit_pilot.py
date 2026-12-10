@@ -496,19 +496,36 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                 or (job['state'] == 'RUNNING' and job.get('launch_observed') is False)]
     account = starting + early if measured_cpu is not None else (
         job for job in occupied if job.get(PHASED_Q3) not in ('checking', 'ready'))
-    used_cpu = measured_cpu or 0
+    unseen_cpu = 0
     for job in account:
         kind = job.get('resource_class')
         expected = compile_cpu.get(kind)
         if expected is None:
             expected = Resources._class_cpu_charge(peaks.get(kind) or job, cpus)
         # Charge only the part of a starting task's CPU demand that the
-        # current node observation has not already seen.
-        observed = (job.get('observed_cpu_cores') or 0) if measured_cpu is not None else 0
-        used_cpu += max(0, expected-observed)
+        # current node observation has not already seen. A task's complete
+        # CPU window takes several seconds; its rate since the last baseline
+        # is already part of the node-wide measurement. On H4 (2026-12-10)
+        # waves of about 35 such starts were charged a full core each on top
+        # of the node measurement, and offers stopped at about 60% CPU.
+        observed = Resources.seen_cpu_cores(job) if measured_cpu is not None else 0
+        unseen_cpu += max(0, expected-observed)
+    used_cpu = (measured_cpu or 0) + unseen_cpu
     if measured_cpu is None:
         used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
+    cpu_accounting = dict(allowed_cpu=cpus, observed_cpu=measured_cpu, unseen_start_cpu=unseen_cpu)
+    node_cpus = Resources.shared_node_cpus(profile)
+    if measured_cpu is not None and node_cpus is not None and node_cpus > cpus:
+        # A static share of a node shared with other package lanes. The
+        # node-wide measurement includes the siblings' tasks; charging all of
+        # it to this share stopped both H8 lanes at about half of the node
+        # (2026-12-10). Bound the share by this lane's own tasks and the node
+        # by the node-wide measurement.
+        own_cpu = sum(Resources.seen_cpu_cores(job) for job in occupied)
+        remaining_cpu = min(cpus-own_cpu-unseen_cpu, node_cpus-measured_cpu-unseen_cpu)
+        cpu_accounting.update(shared_node_cpus=node_cpus, own_observed_cpu=own_cpu)
+    cpu_accounting['initial_available_cpu'] = remaining_cpu
     memory_window = 0
     launch_guard = launch_unit = None
     measured_launch_sizing = (profile.get('slot_policy') or {}).get('measured_q3_launch_sizing', True) is not False
@@ -789,6 +806,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                          poll_reserved_launches=reserved_launches, poll_reserved_cpu=reserved_cpu,
                                          poll_startup_pacing_reservations=pacing_reservations,
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
+                                         cpu_accounting=dict(cpu_accounting, available_cpu=remaining_cpu),
                                          launch_guard_bytes=launch_guard, launch_unit_bytes=launch_unit,
                                          offer_bounds=offer_bounds, offer_limit=offer_limit,
                                          wait=None if chosen else reason,

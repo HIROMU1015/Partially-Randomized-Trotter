@@ -1610,6 +1610,9 @@ def lane_resources(resources, lanes):
         return resources
     share = deepcopy(resources)
     share['cpu_count'] = max(1, resources['cpu_count']//lanes)
+    # The lanes' tasks share one node-wide CPU measurement. Keep the whole
+    # node size so each lane can tell its own work from its siblings'.
+    share['shared_node_cpu_count'] = resources['cpu_count']
     share['memory_bytes'] = resources['memory_bytes']//lanes
     share['maximum_slots'] = max(1, resources['maximum_slots']//lanes)
     return share
@@ -1656,7 +1659,8 @@ class OfflineSearch:
             self.slots = min(resources['maximum_slots'], cpu_slots, memory//task_memory if task_memory else 0)
         self.profile['slots'] = self.slots
         self.profile['slot_policy'] = dict(mode='fixed', initial_slots=self.slots, max_slots=self.slots,
-            resource_limits={k: resources[k] for k in ('cpu_count', 'memory_bytes')})
+            resource_limits={k: resources[k] for k in ('cpu_count', 'memory_bytes', 'shared_node_cpu_count')
+                             if k in resources})
         if self.independent and self.slots:
             # Start with the known estimate, then let the ordinary local
             # worker's measured resource scheduler use the acquired node.

@@ -3579,6 +3579,7 @@ def test_package_lanes_of_one_process_never_share_a_package_lock(tmp_path, monke
     resources={'cpu_count':8,'maximum_slots':8,'memory_bytes':12*rpe_pbs.GIB}
     share=offline.lane_resources(resources,2)
     assert (share['cpu_count'],share['maximum_slots'],share['memory_bytes'])==(4,4,6*rpe_pbs.GIB)
+    assert share['shared_node_cpu_count']==8 and 'shared_node_cpu_count' not in resources
     assert offline.lane_resources(resources,1) is resources
     with pytest.raises(ValueError):offline.lane_resources(resources,0)
     monkeypatch.setattr(offline.fcntl,'flock',lambda *args:None)  # per-process POSIX emulation
@@ -3589,6 +3590,7 @@ def test_package_lanes_of_one_process_never_share_a_package_lock(tmp_path, monke
     for lane in range(2):
         search=OfflineSearch(plan,profile,allocation,share,popen=lambda command,**kwargs:Child(),lane=lane)
         search.validated_entry=ROOT/'scripts/run_rpe_schedule_search.py'
+        assert search.profile['slot_policy']['resource_limits']['shared_node_cpu_count']==8
         lanes.append(search)
     first,second=lanes
     assert first.advance(disconnected=False,runnable=True,batch=4)

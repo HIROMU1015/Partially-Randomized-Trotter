@@ -870,6 +870,41 @@ class WorkerTests(unittest.TestCase):
                 worker._update_readiness_headroom(report)
             assert report['readiness_headroom_limit'] == 1
 
+    def test_shared_node_lane_readiness_counts_only_its_own_tasks(self):
+        # H8, 2026-12-10: two 48-CPU lanes on one 96-CPU node each compared
+        # their share with the node-wide 49% and kept one readiness check.
+        worker = object.__new__(W.Worker)
+        worker.host_id = 'local'
+        worker.profile = {'parallel_hchain_readiness': True,
+                          'slot_policy': dict(resource_limits=dict(cpu_count=48, shared_node_cpu_count=96))}
+        worker._native_readiness_workers = 48
+        report = dict(slots=0, resources=dict(machine_cpu_count=96, allowed_cpu_count=48,
+                      allocation_bounds_complete=True, machine_mem_available_bytes=300*1024**3))
+        own = [dict(state='RUNNING', observed_cpu_cores=1.0)]*30 + [dict(state='TRANSFERRED', observed_cpu_cores=1.0)]*9
+        with patch.dict(os.environ, {'PBS_JOBID':'fixture', 'RPE_PBS_INDEPENDENT_PREPARATION':'1'}), \
+             patch.object(W.Resources, 'node_cpu_ticks', side_effect=[(0, 0), (490, 1000), (980, 2000)]):
+            worker._update_readiness_headroom(report, own)
+            worker._update_readiness_headroom(report, own)
+            assert report['readiness_headroom_limit'] == 18  # min(48-30, 96-47)
+            worker.profile['slot_policy']['resource_limits'].pop('shared_node_cpu_count')
+            worker._update_readiness_headroom(report, own)
+            assert report['readiness_headroom_limit'] == 1
+
+    def test_live_cpu_accounting_is_averaged_between_usage_events(self):
+        worker = object.__new__(W.Worker)
+        worker._note_live_cpu_accounting(dict(wait='CPU_CAPACITY_WAIT', cpu_accounting=dict(
+            allowed_cpu=48, observed_cpu=48., unseen_start_cpu=2., initial_available_cpu=-2., available_cpu=-2.,
+            shared_node_cpus=96, own_observed_cpu=30.)))
+        worker._note_live_cpu_accounting(dict(wait=None, offer_limit=dict(stop='DEMAND_EXHAUSTED'), cpu_accounting=dict(
+            allowed_cpu=48, observed_cpu=44., unseen_start_cpu=0., initial_available_cpu=4., available_cpu=0.,
+            shared_node_cpus=96, own_observed_cpu=26.)))
+        summary = worker._live_cpu_accounting_summary()
+        assert summary == dict(offers=2, cpu_wait_offers=1, shared_node_cpus=96, mean_allowed_cpu=48,
+                               mean_observed_cpu=46., mean_unseen_start_cpu=1., mean_own_observed_cpu=28.,
+                               mean_initial_available_cpu=1., mean_available_cpu=-1.)
+        worker._live_cpu_accounting = None
+        assert worker._live_cpu_accounting_summary() == {}
+
     def test_independent_pbs_utilization_records_periodic_counts_with_stable_capacity(self):
         worker = object.__new__(W.Worker)
         worker._resource_host = 'fixture-node'

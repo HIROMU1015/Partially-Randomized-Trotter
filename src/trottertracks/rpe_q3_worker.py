@@ -1211,7 +1211,8 @@ class Worker:
                           'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations')
                           if key in headroom},
                       'live_q3_wait_seconds': self._live_q3_wait_seconds.copy()
-                      if hasattr(self, '_live_q3_wait_seconds') else {}} if headroom else {}),
+                      if hasattr(self, '_live_q3_wait_seconds') else {},
+                      'live_cpu_accounting': self._live_cpu_accounting_summary()} if headroom else {}),
                   **({'audit_prefetch_ready': feedback['audit_prefetch_ready'],
                       'audit_prefetch_target': len(feedback['audit_prefetch_jobs'])}
                      if 'audit_prefetch_ready' in feedback else {}),
@@ -1220,6 +1221,36 @@ class Worker:
             pass  # An unavailable advisory log does not interrupt the worker.
         if hasattr(self, '_live_q3_wait_seconds'):
             self._live_q3_wait_seconds.clear()
+        self._live_cpu_accounting = None
+
+    LIVE_CPU_ACCOUNTING_FIELDS = ('allowed_cpu', 'observed_cpu', 'unseen_start_cpu', 'own_observed_cpu',
+                                  'initial_available_cpu', 'available_cpu')
+
+    def _note_live_cpu_accounting(self, headroom):
+        """Accumulate the live offer's CPU terms between usage events."""
+        accounting = headroom.get('cpu_accounting') or {}
+        total = getattr(self, '_live_cpu_accounting', None)
+        if total is None:
+            total = self._live_cpu_accounting = dict(offers=0, cpu_wait_offers=0)
+        total['offers'] += 1
+        total['cpu_wait_offers'] += int(headroom.get('wait') == 'CPU_CAPACITY_WAIT'
+                                        or (headroom.get('offer_limit') or {}).get('skipped', {}).get('CPU', 0) > 0)
+        for key in self.LIVE_CPU_ACCOUNTING_FIELDS:
+            value = accounting.get(key)
+            if type(value) in (int, float) and math.isfinite(value):
+                total[key] = total.get(key, 0.) + value
+                total[key+'_n'] = total.get(key+'_n', 0) + 1
+        if 'shared_node_cpus' in accounting:
+            total['shared_node_cpus'] = accounting['shared_node_cpus']
+
+    def _live_cpu_accounting_summary(self):
+        """Mean CPU terms of the live offers since the previous usage event."""
+        total = getattr(self, '_live_cpu_accounting', None) or {}
+        summary = {key: total[key] for key in ('offers', 'cpu_wait_offers', 'shared_node_cpus') if key in total}
+        for key in self.LIVE_CPU_ACCOUNTING_FIELDS:
+            if total.get(key+'_n'):
+                summary['mean_'+key] = round(total[key]/total[key+'_n'], 2)
+        return summary
 
     def _storage_offer(self, report):
         background = getattr(self, '_background_storage', None)
@@ -1671,7 +1702,7 @@ class Worker:
                     if 'pbs_overlap_pilot' in report else {}))
         else:
             state.pop('pbs_backfill_tuning', None)
-        self._update_readiness_headroom(report)
+        self._update_readiness_headroom(report, jobs)
         if preparation_observations:report['preparation_observations'] = preparation_observations
         report['preparation_class_version'] = 3
         if AuditPilot.audit_prefetch_enabled(self.profile):
@@ -1694,6 +1725,7 @@ class Worker:
             permits = AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
                                               state.get('task_resource_peaks', {}), pending_poll=pending_poll)
             headroom = report['pbs_live_headroom']
+            self._note_live_cpu_accounting(headroom)
             now = time.monotonic()
             previous_wait = getattr(self, '_live_q3_wait_sample', None)
             if not hasattr(self, '_live_q3_wait_seconds'):
@@ -1741,6 +1773,7 @@ class Worker:
                         'free_bytes', 'guard_bytes', 'launch_window', 'pending_launches', 'extra_compile_launches',
                         'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations',
                         'launch_guard_bytes', 'launch_unit_bytes', 'preflight_pending', 'offer_bounds', 'offer_limit',
+                        'early_observed_launches', 'cpu_accounting',
                     ) if key in headroom}
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
@@ -1782,7 +1815,7 @@ class Worker:
             if error.errno not in (errno.ENOSPC, errno.EDQUOT):
                 raise
 
-    def _update_readiness_headroom(self, report):
+    def _update_readiness_headroom(self, report, jobs=()):
         workers = getattr(self, '_native_readiness_workers', None)
         if (workers is None or self.profile.get('parallel_hchain_readiness') is not True
                 or self.host_id != 'local' or not os.environ.get('PBS_JOBID')
@@ -1795,8 +1828,13 @@ class Worker:
             # Keep metadata headroom inside the same PBS grant as execution,
             # even if the node reports more physical memory as available.
             resources = dict(resources, remaining_group_memory_bytes=AuditPilot.pbs_headroom(binding, resources) or 0)
+        node_cpus = Resources.shared_node_cpus(self.profile)
+        # A package lane's static share is compared with its own tasks; the
+        # node-wide CPU also contains the sibling lanes' work.
+        own = (sum(Resources.seen_cpu_cores(job) for job in jobs if job['state'] in Resources.OCCUPIED)
+               if node_cpus is not None else None)
         report['readiness_headroom_limit'] = min(workers, Resources.pbs_readiness_headroom(
-            resources, Resources.node_cpu_percent(previous_cpu, cpu)))
+            resources, Resources.node_cpu_percent(previous_cpu, cpu), own_cpu_cores=own, node_cpus=node_cpus))
 
     def _http(self, endpoint, payload):
         data = json.dumps(payload, allow_nan=False).encode()
