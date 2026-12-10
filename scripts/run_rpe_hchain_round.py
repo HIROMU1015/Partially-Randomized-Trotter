@@ -2174,12 +2174,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         saved_document = optimizer.jsonable(document, fraction_cache=report_fraction_cache,
                                             hex_integers=settings.get('hex_report_integers') is True)
         timing['jsonable_seconds'] = time.monotonic() - converting
-        stat = None
         if final and partition is None and settings.get("compressed_round_reports") is True:
             # New PBS RUNs keep only the archive form of a part's final report.
             # Intermediate reports stay ordinary JSON so the search is not slowed.
             from trottertracks.rpe_saved_report import write_report_archive
-            write_report_archive(result_path, saved_document)
+            stat = write_report_archive(result_path, saved_document, return_stat=True)
         else:
             stat = write(result_path, saved_document, compact=True, only_changed=True, timing=timing)
         checkpointing = time.monotonic()
@@ -2194,7 +2193,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         viewing = time.monotonic()
         timing['sidecar_seconds'] += viewing - checkpointing
         if partition is None:
-            publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
+            publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"), report_stat=stat)
         timing['view_seconds'] = time.monotonic() - viewing
         return timing
     try:

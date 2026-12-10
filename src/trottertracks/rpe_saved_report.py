@@ -59,9 +59,12 @@ def _method_state(methods):
 def write_methods_sidecar(path, methods, *, stat=None):
     """Cache resume fields of the exact report that was read or published."""
     path = Path(path)
-    if stat is None:
-        stat = saved_report_path(path).stat()
+    current_stat = saved_report_path(path).stat()
     state = _method_state(methods)
+    if stat is None:
+        stat = current_stat
+    elif report_revision(current_stat) != report_revision(stat):
+        return state  # Leave the newer publisher's checkpoint in place.
     target = methods_sidecar_path(path)
     checkpoint = dict(revision=report_revision(stat), methods=state)
     try:
@@ -152,14 +155,15 @@ def report_sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def write_report_archive(path, value):
+def write_report_archive(path, value, *, return_stat=False):
     """Save a final report of a new PBS RUN part directly in its archive form.
 
     The archive holds the bytes the ordinary compact writer would save
     (`rpe_local0_search.write(compact=True)`), so `restore_report` and every
     saved-report reader see the same report. The ordinary name, which holds
     an earlier intermediate projection, is removed once the archive is
-    durable. Returns False when the archive already holds these bytes.
+    durable. Returns False when nothing changed, or the published file's
+    stat when the caller needs to associate a checkpoint with those bytes.
     """
     from .rpe_q3_coordinator import _sync_directory
 
@@ -180,9 +184,19 @@ def write_report_archive(path, value):
                     stream.write(block)
             output.flush()
             os.fsync(output.fileno())
-            changed = not packed.is_file() or report_sha256(packed) != checksum.hexdigest()
+            stat = None
+            try:
+                existing = packed.open('rb')
+            except FileNotFoundError:
+                pass
+            else:
+                with existing, gzip.GzipFile(fileobj=existing, mode='rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').digest() == checksum.digest():
+                        stat = os.fstat(existing.fileno())
+            changed = stat is None
             if changed:
                 os.replace(temporary, packed)
+                stat = os.fstat(output.fileno())
         finally:
             temporary.unlink(missing_ok=True)
     if path.is_file() and not path.is_symlink():
@@ -190,7 +204,7 @@ def write_report_archive(path, value):
         changed = True
     if changed:
         _sync_directory(path.parent)
-    return changed
+    return stat if return_stat else changed
 
 
 PREVIOUS_LOG = 'ROUND_REPORTS_PREVIOUS.jsonl'

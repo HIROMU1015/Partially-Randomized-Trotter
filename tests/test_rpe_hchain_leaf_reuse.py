@@ -301,6 +301,15 @@ def test_preparation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, 
             list(history.predecessors(settings, different, None))
 
 
+def test_invalid_spectral_setting_cannot_reuse_a_signal_leaf(tmp_path):
+    executor, plan, settings, run, _, name, *_ = fixture(tmp_path)
+    for flag in (None, 0, 1, 'false'):
+        with pytest.raises(ValueError, match='spectral_signals'):
+            reuse_prior_leaves(executor, plan, dict(settings, spectral_signals=flag), {'signal': 1}, run)
+        assert not (run/name).exists()
+    assert reuse_prior_leaves(executor, plan, dict(settings, spectral_signals=False), {'signal': 1}, run) == 1
+
+
 def test_only_legacy_boolean_spectral_defaults_share_history(tmp_path, monkeypatch):
     import run_rpe_hchain_preparation as prep
     import rpe_hchain_pbs_history as history

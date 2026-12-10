@@ -327,7 +327,7 @@ def check_predecessor_coverage(settings):
                     raise ValueError('Missing started package in '+category+': '+str(sibling))
 
 
-def migrated_h2_q3_source(previous, plan):
+def migrated_h2_q3_source(previous, plan, settings):
     """Check the fixed source of an H2 shot-grid migration independently of old prices."""
     from trottertracks.rpe_hchain_scope import fixed_plan
 
@@ -346,6 +346,8 @@ def migrated_h2_q3_source(previous, plan):
             or any(old[key] != plan[key] for key in ('binding', 'target', 'compiler'))
             or old['scope']['h'] != plan['scope']['h']):
         raise ValueError('Prior H2 Q3 conditions differ from the migrated PLAN')
+    if not same_spectral_setting(previous, settings, plan, old):
+        raise ValueError('Previous H2 grid has a different fixed signal policy')
     return old
 
 
@@ -355,6 +357,14 @@ def same_spectral_setting(previous, current, plan, previous_plan=None):
     new = current.get('spectral_signals', False)
     if type(old) is not bool or type(new) is not bool or old is not new:
         return False
+    if previous_plan is not None:
+        from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
+        previous_backend = previous_plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND)
+        current_backend = plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND)
+        if json.dumps(previous_backend, sort_keys=True) != json.dumps(current_backend, sort_keys=True):
+            return False
+        if old and ('signal_backend' in previous_plan) != ('signal_backend' in plan):
+            return False  # Only the legacy command actually passes --spectral-signals.
     if ('spectral_signals' in previous) == ('spectral_signals' in current):
         return True
     return 'signal_backend' not in plan and 'signal_backend' not in (previous_plan or plan)
@@ -376,9 +386,7 @@ def scoped_q3_predecessor(previous, settings, plan, sha256):
         raise ValueError('Previous PBS Q3 package has different evaluation inputs')
     # A retained signal packet must still use the old fixed signal recipe
     # and the complete original schedule of that exact case.
-    from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
-    if (old.get('signal_backend', DEFAULT_SIGNAL_BACKEND) != plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND)
-            or not same_spectral_setting(previous, settings, plan, old)):
+    if not same_spectral_setting(previous, settings, plan, old):
         raise ValueError('Previous PBS Q3 package has a different fixed signal policy')
     return old
 
@@ -391,7 +399,7 @@ def legacy_h2_contract(settings, plan):
         if path.is_file():
             old = read(path)['hchain']
             if (old.get('plan') or {}).get('sha256') == legacy['plan_sha256']:
-                return migrated_h2_q3_source(old, plan).get('provider_contract')
+                return migrated_h2_q3_source(old, plan, settings).get('provider_contract')
     raise ValueError('The old H2 grid package is not a declared predecessor')
 
 
@@ -429,7 +437,7 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
             else:
                 raise ValueError('Previous PBS Q3 package belongs to neither declared H2 PLAN')
         migration = (scoped_q3_predecessor(old, settings, plan, migrated) if migrated
-                     else migrated_h2_q3_source(old, plan))
+                     else migrated_h2_q3_source(old, plan, settings))
         if migration is None and (any(old.get(k) != settings.get(k) for k in
                        ('provider_source', 'adaptive_kappa', 'adaptive_shots',
                         'adaptive_price_calibration'))

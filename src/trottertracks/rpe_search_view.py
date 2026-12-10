@@ -171,7 +171,7 @@ def _recover_search_view(report, revision, logical_run_id=None):
     return summary
 
 
-def publish_search_view(report, document=None, *, logical_run_id=None):
+def publish_search_view(report, document=None, *, logical_run_id=None, report_stat=None):
     """Optional view of the saved result. A display failure must not stop the search."""
     from .rpe_local0_search import write
 
@@ -182,6 +182,8 @@ def publish_search_view(report, document=None, *, logical_run_id=None):
         target = report.with_name(SUMMARY)
         stat = report.stat()
         revision = report_revision(stat)
+        if report_stat is not None and report_revision(report_stat) != revision:
+            return  # A newer report now owns the display summary.
         # The ordinary report writer can leave an unchanged report in place.
         with suppress(FileNotFoundError, ValueError):
             previous = read_report(target)

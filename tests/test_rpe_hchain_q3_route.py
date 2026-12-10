@@ -1775,6 +1775,31 @@ def test_scoped_successor_assigns_history_charges_to_its_selected_seeds(tmp_path
     assert ref['matching_q3_cases'] == {'local': ['local']}
 
 
+def test_old_h2_grid_requires_compatible_signal_settings(tmp_path, monkeypatch):
+    import rpe_hchain_pbs_history as history
+
+    case = dict(id='kept', method='FULL_PF', rounds=['kept'])
+    old = dict(owner='old-grid', binding={'system': 'H2'}, target=-1, compiler='test', cases=[case],
+               scope=dict(system='H2', h='1/8', scaled_shots={'h2_mk_expansion': True}))
+    path = tmp_path/'OLD_PLAN.json'
+    sha = write(path, old)
+    prior = dict(case_ids=['kept'], plan=dict(path=str(path), sha256=sha))
+    successor = dict(old, owner='new', h2_q3_predecessor=dict(owner=old['owner'], plan_sha256=sha))
+    settings = dict(pbs_q3_predecessors=[{}], spectral_signals=False)
+    monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda _: tmp_path)
+    write(tmp_path/'ROUND.json', dict(hchain=prior))
+    assert len(list(history.predecessors(settings, successor, None))) == 1
+    for flag in (True, None, 0, 'false'):
+        write(tmp_path/'ROUND.json', dict(hchain=dict(prior, spectral_signals=flag)))
+        with pytest.raises(ValueError, match='fixed signal policy'):
+            list(history.predecessors(settings, successor, None))
+        with pytest.raises(ValueError, match='fixed signal policy'):
+            history.legacy_h2_contract(settings, successor)
+    write(tmp_path/'ROUND.json', dict(hchain=dict(prior, spectral_signals=False)))
+    with pytest.raises(ValueError, match='fixed signal policy'):
+        list(history.predecessors(settings, dict(successor, signal_backend=dict(mode='state_vector', spectral_tail=False)), None))
+
+
 def test_chained_h2_plan_reads_each_generation_by_its_package_plan(tmp_path, monkeypatch):
     import rpe_hchain_pbs_history as history
 
@@ -1791,7 +1816,7 @@ def test_chained_h2_plan_reads_each_generation_by_its_package_plan(tmp_path, mon
     def scoped(old, settings, plan, sha):
         checked.append(('scoped', old['plan']['sha256'], sha))
         return migrated
-    def grid(old, plan):
+    def grid(old, plan, settings):
         checked.append(('grid', old['plan']['sha256']))
         return dict(owner='old-grid', cases=cases)
     monkeypatch.setattr(history, 'scoped_q3_predecessor', scoped)
@@ -1831,7 +1856,7 @@ def test_chained_h2_plan_reads_its_own_earlier_run_with_retained_route_owners(tm
         write(parts[name]/'ROUND.json', dict(hchain=dict(plan=dict(sha256=sha), case_ids=['kept'])))
     monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda ref: parts[ref['package']])
     monkeypatch.setattr(history, 'migrated_h2_q3_source',
-                        lambda old, plan: (dict(owner='old-grid', cases=cases, provider_contract={'grid': 1})
+                        lambda old, plan, settings: (dict(owner='old-grid', cases=cases, provider_contract={'grid': 1})
                                            if old['plan']['sha256'] == 'g'*64 else None))
     compared = []
     monkeypatch.setattr(history, 'compatible_fixed_plan',

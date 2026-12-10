@@ -712,6 +712,9 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
     The new graph has not been frozen yet. No job/attempt or budget record
     is synthesized: the original accepted owner remains the provenance.
     """
+    spectral_signals = settings.get('spectral_signals', False)
+    if type(spectral_signals) is not bool:
+        raise ValueError('spectral_signals must be a boolean')
     run=Path(run).resolve()
     # A lost graph in an existing invocation is not a new graph authorization.
     store=getattr(executor,'store',None)
@@ -832,8 +835,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 if not needed:
                     skipped_unneeded_batches += 1
                     continue
-                legacy_spectral = (stage == 'signal' and 'signal_backend' not in plan
-                                   and bool(settings.get('spectral_signals')))
+                legacy_spectral = stage == 'signal' and 'signal_backend' not in plan and spectral_signals
                 if ('--spectral-signals' in command) != legacy_spectral:
                     rejected['SPECTRAL_SIGNALS_DIFFERS']+=1;continue
                 fixed_sha = json.loads(row['contract'])['evaluation'].get('fixed_plan_sha256')
@@ -869,7 +871,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                 if not matching:
                     rejected['TARGET_ALREADY_PRESENT' if present else 'PACKET_TARGET_DIFFERS']+=1;continue
                 expected=preparation_request(packet,packet_sha,stage,batch,source=settings['provider_source'],
-                    assets=settings['assets'],spectral_signals=bool(settings.get('spectral_signals')),
+                    assets=settings['assets'],spectral_signals=spectral_signals,
                     openblas_coretype=core)['preparation']
                 if prep.get('input_hashes', []) != expected.get('input_hashes', []):
                     rejected['FIXED_GIT_INPUTS_DIFFER'] += 1

@@ -116,6 +116,28 @@ def test_change_only_writer_verifies_the_published_revision_without_reading_it(t
     assert json.loads(path.read_bytes()) == payload
 
 
+@pytest.mark.parametrize('already_archived', [False, True])
+def test_replaced_final_archive_keeps_the_new_holds_and_view(tmp_path, already_archived):
+    from trottertracks import rpe_search_view as view
+    from trottertracks.rpe_saved_report import saved_report_methods
+
+    report = tmp_path/'ROUND_RESULT.json'
+    old = {'methods': {'PR_DF': dict(stop_reason='WORK_SLICE_YIELDED', execution_holds=[])}}
+    new = {'methods': {'PR_DF': dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'held'}])}}
+    if already_archived:
+        write_report_archive(report, old)
+    old_stat = write_report_archive(report, old, return_stat=True)
+    assert old_stat.st_ino == archive_path(report).stat().st_ino
+    new_stat = write_report_archive(report, new, return_stat=True)
+    assert new_stat.st_ino != old_stat.st_ino
+    write_methods_sidecar(report, new['methods'], stat=new_stat)
+    write_methods_sidecar(report, old['methods'], stat=old_stat)
+    assert read_method_checkpoint(report) == saved_report_methods(report) == new['methods']
+    write(tmp_path/'APPLIED_SCOPE.json', {'run_id': 'synthetic', 'applied': {'requested': {'hchain_scope': {'system': 'H2'}}}})
+    view.publish_search_view(report, old, report_stat=old_stat)
+    assert not (tmp_path/view.SUMMARY).exists()
+
+
 def test_resume_checkpoint_rechecks_report_replaced_during_sidecar_read(tmp_path, monkeypatch):
     from pathlib import Path
     from trottertracks import rpe_saved_report as reports
