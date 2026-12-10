@@ -334,6 +334,88 @@ def test_pbs_price_readiness_uses_priority_as_order_without_excluding_ready_case
     assert not rows['waiting']['ready']
 
 
+def _prepared_item(run, document, *, inline):
+    raw = json.dumps(document, sort_keys=inline).encode('utf-8')
+    sha = hashlib.sha256(raw).hexdigest()
+    if inline:
+        return dict(sha256=sha, json=raw.decode('utf-8'))
+    path = Path(run)/'distributed/artifacts'/sha[:2]/sha
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    return dict(sha256=sha)
+
+
+def _priced_route(run, cid, *, owner, signal, delta=2, inline=True, extra=None):
+    configuration = dict(spec=dict(delta_pf=dict(numerator=delta, denominator=1), M=1))
+    rounds = [dict(m=0, q=1, R_outer=1, signal=dict(raw=[signal, 0.25]),
+                   signal_diagnostics=dict(spread=signal))]
+    packet = dict(run_id=owner, scope_owner=owner, kind='fixture', methods={'Full PF': rounds})
+    items = dict(configuration=_prepared_item(run, configuration, inline=inline),
+                 signal_packet=_prepared_item(run, packet, inline=inline), **(extra or {}))
+    return dict(configuration_ids=[cid], configurations={cid: items})
+
+
+@pytest.mark.parametrize('inline', [True, False])
+def test_prices_apply_to_an_earlier_owner_route_with_the_same_circuits(tmp_path, inline):
+    import run_rpe_hchain_round as runner
+
+    priced = _priced_route(tmp_path, 'a', owner='current', signal=0.5, inline=inline)
+    assert runner.same_priced_circuits(tmp_path, 'a', priced, priced)
+    history = _priced_route(tmp_path, 'a', owner='earlier', signal=0.5 + 2 ** -52, inline=not inline)
+    assert history['configurations']['a']['signal_packet'] != priced['configurations']['a']['signal_packet']
+    assert runner.same_priced_circuits(tmp_path, 'a', priced, history)
+    changed = _priced_route(tmp_path, 'a', owner='earlier', signal=0.5, delta=2 + 2 ** -51, inline=not inline)
+    assert not runner.same_priced_circuits(tmp_path, 'a', priced, changed)
+    rounds = _priced_route(tmp_path, 'a', owner='earlier', signal=0.5, inline=not inline)
+    packet = runner._prepared_document(tmp_path, rounds['configurations']['a']['signal_packet'])
+    packet['methods']['Full PF'][0]['q'] = 2
+    rounds['configurations']['a']['signal_packet'] = _prepared_item(tmp_path, packet, inline=not inline)
+    assert not runner.same_priced_circuits(tmp_path, 'a', priced, rounds)
+    pinned = _priced_route(tmp_path, 'a', owner='earlier', signal=0.5, extra=dict(registered_prices=dict(sha256='x')))
+    assert not runner.same_priced_circuits(tmp_path, 'a', priced, pinned)
+    forged = _priced_route(tmp_path, 'a', owner='earlier', signal=0.75, inline=True)
+    forged['configurations']['a']['signal_packet']['sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='differ from their hash'):
+        runner.same_priced_circuits(tmp_path, 'a', priced, forged)
+
+
+def test_price_install_accepts_history_route_and_logs_real_holds(tmp_path, monkeypatch):
+    import run_rpe_hchain_round as runner
+
+    method = 'FULL_PF'
+    cases = [dict(id=cid, method=method) for cid in ('history', 'changed', 'nonpositive')]
+    plan = dict(cases=cases, exploratory_price_cases=[case['id'] for case in cases])
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    rows = {case['id']: dict(ready=True, M=0, prices=None) for case in cases}
+    routes = {method: [_priced_route(tmp_path, 'history', owner='earlier', signal=0.5 + 2 ** -52, inline=False),
+                       _priced_route(tmp_path, 'changed', owner='earlier', signal=0.5, delta=3, inline=False),
+                       _priced_route(tmp_path, 'nonpositive', owner='earlier', signal=0.5, inline=False)]}
+    expected = {case['id']: dict(M=0) for case in cases}
+    requested, logged = [], []
+    monkeypatch.setattr(runner, 'install_signal_ready', lambda *args, **kwargs: set())
+    monkeypatch.setattr(runner, 'request_inputs', requested.append)
+
+    def prepared(provider, run, bound, case, models, **kwargs):
+        if case['id'] == 'nonpositive':
+            raise ValueError('Nonpositive H-chain price prediction at 1/X')
+        return ([dict(unit_price_RZ='3')], dict(signal_packet='current'),
+                _priced_route(run, case['id'], owner='current', signal=0.5))
+
+    monkeypatch.setattr(runner, 'prepared_case', prepared)
+    provider = SimpleNamespace(ready_batch=lambda probe, *args, **kwargs: probe,
+                               price_models=lambda *args, **kwargs: ({}, {}),
+                               select_cases=lambda plan, cases: dict(plan, cases=cases))
+    assert runner.install_ready(provider, plan, tmp_path, rows, routes, expected, spec, final=False,
+                                log=lambda **event: logged.append(event)) == {method}
+    assert rows['history']['prices'] == [3] and 'preparation_hold' not in rows['history']
+    assert [request['configuration_id'] for request in requested] == ['history']
+    assert rows['changed']['prices'] is None and rows['nonpositive']['prices'] is None
+    assert rows['changed']['preparation_hold'] == 'Prepared prices and accepted Q3 use different signals'
+    assert logged == [dict(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=2, reasons={
+        'Prepared prices and accepted Q3 use different signals': 1,
+        'Nonpositive H-chain price prediction at 1/X': 1})]
+
+
 def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):
     ex = optimizer.Executor.__new__(optimizer.Executor)
     ex.method, ex.run_dir, ex.contract = 'FULL_PF', tmp_path, 'fixture'
