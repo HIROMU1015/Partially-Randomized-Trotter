@@ -465,6 +465,56 @@ def test_nonpositive_price_waits_for_complete_exact_receipts_or_changed_model(tm
     assert updated[0]['kind'] == 'CONDITIONAL_COMPILED_PRICE_MODEL'
 
 
+def test_registered_price_source_survives_new_receipts_and_resume(tmp_path, monkeypatch):
+    from trottertracks import rpe_hchain_prices as prices
+
+    cell = dict(id='fixed', m=0, q=64, R_outer=4, actual_step='1')
+    case = dict(id='candidate', method='PR_DF', rounds=[cell])
+    plan = dict(owner='fixed', target=-1, binding={}, compiler='fixed',
+                scope=dict(system='H2', M=0))
+    estimate = dict(domain=dict(route=dict(actual_step='1')),
+                    features=['one'], coefficients={'one': dict(numerator=-1, denominator=1)})
+    models = {('group', axis): dict(estimate=estimate, direct={}) for axis in ('X', 'Y')}
+    provider = SimpleNamespace(group_key=lambda _: 'group', path_count=lambda *args: 1,
+                               receipt_counts=lambda p, c, path, i: json.loads(path.read_bytes()),
+                               enc=str, sha=lambda path: 'verified')
+    provider.read = lambda path: json.loads(path.read_bytes())
+
+    def retain(path, value):
+        if path.exists():
+            assert provider.read(path) == value
+        else:
+            write(path, value)
+
+    provider.retain = retain
+    folder = tmp_path/'cases'/'candidate'
+    folder.mkdir(parents=True)
+    entry = dict(configuration_id='candidate', configuration=str(folder/'CONFIGURATION.json'),
+                 configuration_sha256='configuration', signal_packet_sha256='signal')
+    monkeypatch.setattr(hchain, 'prepared_signal_inputs', lambda *args: entry)
+    monkeypatch.setattr(hchain, 'prepared_route', lambda *args, **kwargs: {})
+    matched = {'fixed': dict(path=str(tmp_path/'matched_price_models'/'probe'/'initial.decision.json'),
+                            sha256='verified', models={axis: dict(features=['one'], coefficients={
+                                'one': dict(numerator=8, denominator=1)}) for axis in ('X', 'Y')})}
+    def prepare(**options):
+        return hchain.prepared_case(provider, tmp_path, plan, case, models, interpreter=sys.executable,
+                                    common_prices=True, **options)[0]
+
+    registered = prepare(matched_recovery=matched)
+    original = (folder/'REGISTERED_PRICES.json').read_bytes()
+    receipts = tmp_path/'prices'
+    receipts.mkdir()
+    write(receipts/'fixed-0.json', {'X': 12, 'Y': 13})
+    held = {}
+    with pytest.raises(ValueError, match='Nonpositive H-chain price prediction'):
+        prepare(nonpositive=held)
+    assert prepare(nonpositive=held, matched_recovery=matched) == registered
+    assert (folder/'REGISTERED_PRICES.json').read_bytes() == original
+    direct = prices.price_axes(provider, tmp_path, case, models, plan=plan)
+    assert prices.price_axes(provider, tmp_path, case, models, plan=plan,
+                            matched_recovery=matched, registered_axes=direct) == direct
+
+
 def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):
     ex = optimizer.Executor.__new__(optimizer.Executor)
     ex.method, ex.run_dir, ex.contract = 'FULL_PF', tmp_path, 'fixture'

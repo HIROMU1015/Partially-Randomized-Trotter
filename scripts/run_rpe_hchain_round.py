@@ -2073,7 +2073,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     def report(*,final=False,wave=False):
         if wave and independent_round and settings.get('compact_intermediate_reports') is True:
             from rpe_hchain_reporting import wave_progress
-            progress = wave_progress(results)
+            from trottertracks.rpe_saved_report import read_method_checkpoint
+            progress = wave_progress(results, previous_methods=read_method_checkpoint(result_path))
             if progress and not held_results and not any(getattr(executor, 'execution_holds', {}).values()):
                 write(progress_path, dict(report_phase='INTERMEDIATE', scope_owner=plan['owner'],
                                            methods=progress, ready=sum(row['ready'] for row in rows.values()),

@@ -1,5 +1,6 @@
 """Lossless storage for closed PBS round reports."""
 
+import errno
 import gzip
 import hashlib
 import json
@@ -38,9 +39,20 @@ def open_saved_report(path):
         return gzip.open(archive_path(path), 'rb')
 
 
+_STALE_RETRIES = 5
+
+
 def read_saved_report(path, **options):
-    with open_saved_report(path) as source:
-        return json.loads(source.read(), **options)
+    # A shared report can be replaced by another NFS client while being
+    # read. Reopen the current complete file on a stale handle.
+    for attempt in range(_STALE_RETRIES + 1):
+        try:
+            with open_saved_report(path) as source:
+                return json.loads(source.read(), **options)
+        except OSError as error:
+            if error.errno != errno.ESTALE or attempt == _STALE_RETRIES:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def methods_sidecar_path(path):
@@ -94,7 +106,9 @@ def read_method_checkpoint(path):
                 if (isinstance(methods, dict) and all(isinstance(row, dict)
                         and 'stop_reason' in row and isinstance(row.get('execution_holds'), list)
                         for row in methods.values())):
-                    return methods
+                    if report_revision(saved_report_path(path).stat()) == revision:
+                        return methods
+                    continue
         except (OSError, ValueError, KeyError, TypeError):
             pass
         # Legacy sidecars can contain just the stop reasons. Restore the

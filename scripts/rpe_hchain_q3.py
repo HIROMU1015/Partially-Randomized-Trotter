@@ -244,10 +244,13 @@ def prepared_case(provider, directory, plan, case, models, *, interpreter, view=
     if common_prices:
         from trottertracks.rpe_hchain_prices import price_axes, register_prices
 
+        registered = directory/'cases'/case['id']/'REGISTERED_PRICES.json'
+        label = METHOD_LABELS[case['method']]
+        previous_axes = provider.read(registered)['methods'][label]['axes'] if registered.is_file() else ()
         axes = price_axes(provider, directory, case, models, plan=plan, nonpositive=nonpositive,
-                          matched_recovery=matched_recovery)
+                          matched_recovery=matched_recovery, registered_axes=previous_axes)
         entry = prepared_signal_inputs(provider, directory, plan, case)
-        price_path = register_prices(provider, plan, METHOD_LABELS[case['method']], entry, axes)
+        price_path = register_prices(provider, plan, label, entry, axes)
     else:
         axes, entry, price_path = provider.candidate_inputs(directory, plan, case, models)
     route = prepared_route(entry, price_path, owner=plan["owner"], target=plan["target"],

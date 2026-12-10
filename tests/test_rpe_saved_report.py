@@ -65,6 +65,32 @@ def test_resume_checkpoint_matches_the_published_report_revision(tmp_path, monke
     assert write_method_checkpoint(path, replacement) == replacement
 
 
+def test_resume_checkpoint_rechecks_report_replaced_during_sidecar_read(tmp_path, monkeypatch):
+    from pathlib import Path
+    from trottertracks import rpe_saved_report as reports
+
+    path = tmp_path/'ROUND_RESULT.json'
+    previous = {'PR_DF': dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'old'}])}
+    current = {'PR_DF': dict(stop_reason='UNRESOLVED_SCALED_SCOPE', execution_holds=[])}
+    write(path, {'methods': previous})
+    write_method_checkpoint(path, previous)
+    sidecar = reports.methods_sidecar_path(path)
+    read_bytes = Path.read_bytes
+    replaced = False
+
+    def replace_during_read(file):
+        nonlocal replaced
+        content = read_bytes(file)
+        if file == sidecar and not replaced:
+            replaced = True
+            write(path, {'methods': current})
+        return content
+
+    monkeypatch.setattr(Path, 'read_bytes', replace_during_read)
+    assert read_method_checkpoint(path) == current
+    assert replaced
+
+
 def test_existing_archive_of_different_report_is_kept_as_a_previous_version(tmp_path):
     report = tmp_path / 'ROUND_RESULT.json'
     earlier = (json.dumps(dict(methods={}, value='x' * 100_000)) + '\n').encode()
@@ -143,3 +169,40 @@ def test_final_report_archive_matches_the_ordinary_compact_report(tmp_path):
     assert compact_report(report) is None
     assert restore_report(report)
     assert json.loads(report.read_bytes()) == changed
+
+
+@pytest.mark.parametrize('failures, recovers', [(2, True), (99, False)])
+def test_a_report_replaced_on_another_nfs_client_is_reopened(tmp_path, monkeypatch, failures, recovers):
+    import errno
+    import io
+
+    from trottertracks import rpe_saved_report
+
+    report = tmp_path / 'RESULTS.json'
+    write(report, dict(changes=7))
+    real = rpe_saved_report.open_saved_report
+    calls = []
+
+    class Stale(io.BytesIO):
+        def read(self, *args):
+            raise OSError(errno.ESTALE, 'Stale file handle')
+
+    def flaky(path):
+        calls.append(path)
+        return Stale() if len(calls) <= failures else real(path)
+
+    monkeypatch.setattr(rpe_saved_report, 'open_saved_report', flaky)
+    monkeypatch.setattr(rpe_saved_report.time, 'sleep', lambda seconds: None)
+    if recovers:
+        assert read_saved_report(report) == dict(changes=7)
+        assert rpe_q3_worker.read(report) == dict(changes=7)
+    else:
+        with pytest.raises(OSError) as raised:
+            read_saved_report(report)
+        assert raised.value.errno == errno.ESTALE
+        assert len(calls) == rpe_saved_report._STALE_RETRIES + 1
+
+
+def test_other_read_errors_are_not_retried(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        read_saved_report(tmp_path / 'missing.json')

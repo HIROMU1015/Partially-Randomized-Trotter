@@ -496,6 +496,10 @@ def test_pbs_wave_progress_omits_exact_rows_and_preserves_reports_for_holds():
     assert wave_progress({'PR_DF': dict(row, stop_reason='SCALED_SHOT_GRID_COMPLETE')}) is None
     assert wave_progress({'PR_DF': dict(
         row, by_configuration=[dict(allocations=[dict(status='UNKNOWN')])])}) is None
+    assert wave_progress({'PR_DF': row}, previous_methods={
+        'PR_DF': dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'a'}])}) is None
+    assert wave_progress({'PR_DF': row}, previous_methods={
+        'PR_DF': dict(stop_reason='UNRESOLVED_SCALED_SCOPE', execution_holds=[])}) is not None
 
 
 def test_lossless_compressed_proof_and_collect_match_legacy(tmp_path,monkeypatch):

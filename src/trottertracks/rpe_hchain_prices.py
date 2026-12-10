@@ -96,11 +96,22 @@ def _saved_direct_price(provider, plan, run, cell, axis):
         return None  # Complete cohorts, including every PR path, are required.
 
 
-def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matched_recovery=None):
+def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matched_recovery=None,
+               registered_axes=()):
     if nonpositive is None:
         nonpositive = {}
     recovered = {}
     matched_recovery = matched_recovery or {}
+    previous = {(row['m'], row['axis']): row for row in registered_axes}
+
+    def previous_kind(cell, axis):
+        row = previous.get((cell['m'], axis), {})
+        evidence = row.get('price_evidence')
+        if isinstance(evidence, dict) and evidence.get('path'):
+            if Path(evidence['path']).parent.parent.name == 'matched_price_models':
+                return 'MATCHED_MODEL'
+        return row.get('kind')
+
     # A held case can share most of its axes and model files with other cases.
     # Test its known failed axes first, before reconstructing positive evidence.
     if nonpositive:
@@ -115,8 +126,9 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                         or estimate['domain']['route']['actual_step'] != cell['actual_step']
                         or cell['id'] in model['direct']):
                     continue
-                saved = _saved_direct_price(provider, plan, run, cell, axis)
-                if saved is None and cell['id'] not in matched_recovery:
+                preferred = previous_kind(cell, axis)
+                saved = None if preferred == 'MATCHED_MODEL' else _saved_direct_price(provider, plan, run, cell, axis)
+                if saved is None and (cell['id'] not in matched_recovery or preferred == 'DIRECT_COMPILED_RZ'):
                     raise ValueError(f"Nonpositive H-chain price prediction at {cell['m']}/{axis}")
                 if saved is not None:
                     recovered[key] = saved
@@ -125,14 +137,21 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
         m = cell["m"]
         for axis in ("X", "Y"):
             model = models[provider.group_key(cell), axis]
+            preferred = previous_kind(cell, axis)
             if (cell['id'], axis) in recovered:
                 price, evidence = recovered[cell['id'], axis]
                 kind = "DIRECT_COMPILED_RZ"
-            elif cell["id"] in model["direct"]:
+            elif cell["id"] in model["direct"] and preferred in (None, 'DIRECT_COMPILED_RZ'):
                 axis_price = model["direct"][cell["id"]]
                 price = provider.exact(axis_price["price"])
                 kind, evidence = "DIRECT_COMPILED_RZ", axis_price["source"]
-            elif cell['id'] in matched_recovery:
+            elif preferred == 'DIRECT_COMPILED_RZ':
+                saved = _saved_direct_price(provider, plan, run, cell, axis)
+                if saved is None:
+                    raise ValueError(f"Registered direct H-chain price unavailable at {m}/{axis}")
+                price, evidence = saved
+                kind = "DIRECT_COMPILED_RZ"
+            elif cell['id'] in matched_recovery and preferred in (None, 'MATCHED_MODEL'):
                 proof = matched_recovery[cell['id']]
                 price = linear.predict(proof['models'][axis], features(cell))
                 kind = "CONDITIONAL_COMPILED_PRICE_MODEL"
@@ -148,7 +167,9 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                 price = linear.predict(estimate, features(cell))
                 if price <= 0:
                     nonpositive[cell['id'], axis] = estimate['features'], estimate['coefficients']
-                    saved = _saved_direct_price(provider, plan, run, cell, axis)
+                    # Reconstruct the original registration on Resume, even
+                    # if a different price receipt has since been published.
+                    saved = None if preferred == 'MATCHED_MODEL' else _saved_direct_price(provider, plan, run, cell, axis)
                     if saved is None:
                         raise ValueError(f"Nonpositive H-chain price prediction at {m}/{axis}")
                     price, evidence = saved
