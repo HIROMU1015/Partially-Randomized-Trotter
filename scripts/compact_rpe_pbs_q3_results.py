@@ -139,8 +139,12 @@ ZSTD_SCOPES = ('transfers', 'archives', 'all')
 
 def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         job_id=None, after_job_id=None, selected_jobs=None, before_batch=None, zstd_scope='transfers',
-        batch_size=None, samplers=True, progress=None):
+        batch_size=None, samplers=True, progress=None, hex=False):
     """With zstd, scope selects gzipped transfer proofs, older gzip archives or both.
+
+    With `hex` (needs `zstd`), new archives use the HEXZ encodings and, under
+    scope 'all', retired Zstandard archives are re-encoded the same way.
+    Use it only when every reader of the part knows the HEXZ schemas.
 
     A Zstandard batch is prepared before `before_batch` is consulted: preparation
     only reads the ended part and writes node-local scratch, so a live gate that
@@ -156,6 +160,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         raise ValueError('Select either Zstandard compaction or restoration')
     if zstd_scope not in ZSTD_SCOPES:
         raise ValueError('Unknown Zstandard scope')
+    if hex and not zstd:
+        raise ValueError('Hexadecimal digits need Zstandard compaction')
     require_ended(part)
     queue, generation, rows = accepted(part)
 
@@ -176,16 +182,19 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                 raise ValueError('Published Q3 request differs from accepted owner')
             if scratch is not None:
                 from rpe_hchain_pbs_history import TransferValidationCache
-                from trottertracks.rpe_q3_retention import prepare_zstd_files, prepare_zstd_proof
+                from trottertracks.rpe_q3_retention import prepare_hex_upgrade, prepare_zstd_files, prepare_zstd_proof
 
                 before = TransferValidationCache._signature(stage, job)
                 if before is None:
                     raise ValueError('Cannot verify the ended Q3 transfer identity')
                 prepared = kind = None
                 if zstd_scope != 'transfers':
-                    prepared, kind = prepare_zstd_files(stage, job, completion, scratch/(jid+'.files')), 'files'
+                    prepared, kind = prepare_zstd_files(stage, job, completion, scratch/(jid+'.files'),
+                                                        hex=hex), 'files'
                 if prepared is None and zstd_scope != 'archives':
-                    prepared, kind = prepare_zstd_proof(stage, job, completion, scratch/jid), 'transfer'
+                    prepared, kind = prepare_zstd_proof(stage, job, completion, scratch/jid, hex=hex), 'transfer'
+                if prepared is None and hex and zstd_scope == 'all':
+                    prepared, kind = prepare_hex_upgrade(stage, job, completion, scratch/(jid+'.hex')), 'upgrade'
                 if prepared is None:
                     return {}
                 if TransferValidationCache._signature(stage, job) != before:
@@ -208,16 +217,16 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
 
     def publish(row):
         from rpe_hchain_pbs_history import TransferValidationCache
-        from trottertracks.rpe_q3_retention import publish_zstd_files, publish_zstd_proof
+        from trottertracks.rpe_q3_retention import publish_hex_upgrade, publish_zstd_files, publish_zstd_proof
 
         stage, job, before, prepared, kind = row['publication']
         try:
             if TransferValidationCache._signature(stage, job) != before:
                 raise ValueError('Ended Q3 transfer changed before archive publication')
             previous_bytes = archive_bytes(retained_proofs(stage, job))
-            if kind == 'files':
-                # The superseded gzip frames were part of the previous archive.
-                reclaimed = publish_zstd_files(prepared, job.parent.name)
+            if kind in ('files', 'upgrade'):
+                # The superseded frames were part of the previous archive.
+                reclaimed = (publish_zstd_files if kind == 'files' else publish_hex_upgrade)(prepared, job.parent.name)
                 previous_bytes -= reclaimed
             else:
                 reclaimed = publish_zstd_proof(prepared, job.parent.name)
@@ -293,6 +302,8 @@ def main():
     parser.add_argument('--zstd', action='store_true', help='Repack completed gzip proofs with Zstandard')
     parser.add_argument('--zstd-scope', choices=ZSTD_SCOPES, default='transfers',
                         help='transfers: gzipped transfer proofs; archives: older gzip archives; all: both')
+    parser.add_argument('--hex', action='store_true',
+                        help='Write long decimal runs in hexadecimal (HEXZ); readers must know the HEXZ schemas')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--job-id')
     selection.add_argument('--after-job-id')
@@ -304,8 +315,8 @@ def main():
         parser.error('Use the molecule storage maintenance lock and a positive limit')
     if args.zstd and not args.apply:
         parser.error('--zstd requires --apply')
-    if args.zstd_scope != 'transfers' and not args.zstd:
-        parser.error('--zstd-scope requires --zstd')
+    if (args.zstd_scope != 'transfers' or args.hex) and not args.zstd:
+        parser.error('--zstd-scope and --hex require --zstd')
     if any(value is not None and not re.fullmatch(r'[a-f0-9]{20}', value)
            for value in (args.job_id, args.after_job_id)):
         parser.error('Expected a 20-digit hexadecimal job ID')
@@ -313,7 +324,7 @@ def main():
     on_compute_node()
     os.nice(10)
     totals = run(args.part, args.storage_lock, restore=args.restore, limit=args.limit, zstd=args.zstd,
-                 job_id=args.job_id, after_job_id=args.after_job_id, zstd_scope=args.zstd_scope)
+                 job_id=args.job_id, after_job_id=args.after_job_id, zstd_scope=args.zstd_scope, hex=args.hex)
     print(json.dumps(dict(event='FINISHED', part=str(args.part), **totals)), flush=True)
     return bool(totals['failures'])
 

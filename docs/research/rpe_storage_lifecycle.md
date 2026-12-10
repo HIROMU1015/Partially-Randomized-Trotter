@@ -97,12 +97,14 @@
 3. 整理できるRUN（`ENDED`、または保留が過ぎた `INTERRUPTED`）のうち、現在の証拠について整理が終わっていないものを、終了の古い順に選ぶ。
    - 稼働セッションの SPEC・PROFILE・PLAN・ROUND がそのRUNを名指ししている場合（前のRUNとして履歴を読むなど）は、パックなどの手順を行わない（`LIVE_READER`）。
      - 名指ししている全セッションの制御側コードがzstdのアーカイブ形式を読める場合だけ、`q3-zstd` は行う（`sweep_rpe_pbs_ended_storage.py` と同じ条件）。結果は `PARTIAL` になり、残りの手順は名指しが無くなってから行う。
+     - さらに全セッションのコードが16進のアーカイブ形式（HEXZ、下記）を読める場合だけ、`q3-zstd` は16進で書き、`q3-hex` も行う。読めないセッションがあれば、`q3-zstd` は従来の10進のzstdで書く。
      - この確認は180秒ごとに繰り返す。
 4. partごとに次の手順を順に行う。どれも既存の終了part用ツールをそのまま使う。
 
 | 手順 | 内容 | 既存ツール |
 | --- | --- | --- |
 | `q3-zstd` | 採用済みQ3証跡をzstdへ（転送用gzipと旧アーカイブの両方） | `compact_rpe_pbs_q3_results.run` |
+| `q3-hex` | 退役済みのzstdアーカイブを16進のHEXZ形式へ書き直す（2026-12-10追加。下記） | `compact_rpe_pbs_q3_results.run`（`hex`） |
 | `superseded-proofs` | 置き換えられた試行の証跡を削除（2段目で追加。下記） | `rpe_run_lifecycle.superseded_proofs` |
 | `attempt-records-pack` | 確定した試行のworker側記録をパック | `file_pack_sweep` |
 | `pf-workspace-pack` | 旧PF候補の作業領域をパック | `file_pack_sweep` |
@@ -114,6 +116,24 @@
 - 進み具合は RUN直下の `RUN_LIFECYCLE.json`（`RPE_RUN_LIFECYCLE_V1`）に残す。Q3は `after_job_id` の位置から再開する。時間切れ・ロック待ち・RUNの再開（証拠の変化）で止まった手順は、次の回に続きから行う。
 - ロック以外の理由で失敗した手順は、エラーを記録して終わったものとして扱う（同じ証拠のまま繰り返さない）。RUNが再開して閉じ直した場合は、最初からやり直す。済んだ項目は各ツールが飛ばす。
 - 台帳にジャーナルが残っているpartでは、`attempt-records-pack` を行わない（その選択はジャーナルを読まないため）。
+
+### Q3証跡の16進形式（HEXZ、2026-12-10）
+
+ユーザー承認（2026-12-10）：人が直接読まなくてよい既存データを、大きく減らせる形式に変える。分担は、新しいRUNの書き出しをチャット12、既存データの変換をClaude Code（チャットA）とする。
+
+- 背景：H-chainの証跡（`HCHAIN_RESULT`）は中身の98%が10進の巨大な整数（厳密な分数の分子・分母）である。分母の多くは2のべき乗なので、16進にすると末尾が0の連続になり、圧縮が大きく効く。
+  - H6の稼働RUN（ff16）の証跡40件で計測：今のgzip 21.7 MB → 10進のままzstd-19で9.4 MB → 16進＋zstd-19で5.4 MB（今の25%）。
+- 形式（`trottertracks/rpe_q3_retention.py`）
+  - `RPE_Q3_PROOF_HEXZ_V1`・`RPE_Q3_PROOF_HEXZ_LEGACY_GZIP_V1`・`RPE_Q3_PROOF_HEXZ_FILES_V1`。それぞれ `ZSTD`・`ZSTD_LEGACY_GZIP`・`ZSTD_FILES` と同じ並べ方で、zstdの前に、先頭が0でない20桁以上の10進の数字の並びを、制御文字 `\x01`・`\x02` で囲んだ16進に置き換える（`hex_digits`）。読むときは逆に戻す（`decimal_digits`）。JSONの文字列は生の制御文字を含まないので、戻した結果は元のバイト列と完全に一致する。含むものは置き換えない。
+  - zstdのレベルは19。ファイル名は `.hex.zst`。
+  - 変換は、元のバイト列を完全に再現できること（記録したSHA-256と、採用時の完了digest）を、計算ノードの作業領域で確かめてから公開する。古いzstdの塊は、新しい記録を書いた後にだけ消す。途中で止まった場合は次の回に続きを行う。
+  - 大きな整数の10進・16進の変換は、Python 3.11の桁数制限と2乗の時間を避けるため、半分ずつ分けて行う（10進への変換はCPython 3.12と同じ方法。`rpe_method_optimizer._outcome_text` と同じ）。
+- 読む側：`retained_proofs` と `RetainedProof.open` が新しい形式を読む。転送の検証キャッシュは、前の検証器のものを引き続き使う（`COMPATIBLE_TRANSFER_VALIDATORS`）。履歴の封印（`HISTORY_SEAL_VERSION`）も、元のバイト列を変えないので版を上げない。
+- 寿命管理
+  - 新しく整理するRUNでは、`q3-zstd` が直接16進で書く。
+  - 既に封印したRUNは、`q3-hex` のために開き直し、終わったら封印し直す（変わらないファイルのダイジェストは再利用する）。読み手のセッションが16進を読めないうちは、封印したままにして日々の照合を続ける。
+- 稼働中のRUNが読むRUNの変換は、全セッションに新しい読み取り側が配備されてから自動で始まる（`reads_schemas` の確認による）。
+- 対象外（今回）：新しい形式のRUNの転送証跡（`HCHAIN_RESULT.json.zst`）は、転送digestがzstdのバイト列に掛かるため変換しない。新しいRUNでは書き出し側（チャット12）が16進で書く。
 
 ### 確認と復元
 
