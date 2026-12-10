@@ -145,9 +145,14 @@ def read_method_checkpoint(path):
         except FileNotFoundError:
             continue
         try:
-            return write_methods_sidecar(path, methods, stat=before)
+            state = write_methods_sidecar(path, methods, stat=before)
         except OSError:
-            return _method_state(methods)
+            state = _method_state(methods)
+        try:
+            if report_revision(saved_report_path(path).stat()) == report_revision(before):
+                return state
+        except FileNotFoundError:
+            continue
 
 
 def report_sha256(path):

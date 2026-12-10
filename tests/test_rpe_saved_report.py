@@ -164,6 +164,23 @@ def test_resume_checkpoint_rechecks_report_replaced_during_sidecar_read(tmp_path
     assert replaced
 
 
+def test_checkpoint_migration_retries_when_the_archive_changes_during_publication(tmp_path, monkeypatch):
+    from trottertracks import rpe_saved_report as reports
+
+    path = tmp_path/'ROUND_RESULT.json'
+    old = {'PR_DF': dict(stop_reason='WORK_SLICE_YIELDED', execution_holds=[])}
+    new = {'PR_DF': dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'held'}])}
+    write_report_archive(path, {'methods': old})
+    def replace_on_publication(report, methods, *, stat):
+        if methods == old:
+            write_report_archive(report, {'methods': new})
+        return write_methods_sidecar(report, methods, stat=stat)
+
+    monkeypatch.setattr(reports, 'write_methods_sidecar', replace_on_publication)
+    assert read_method_checkpoint(path) == new
+    assert reports.saved_report_methods(path) == new
+
+
 def test_existing_archive_of_different_report_is_kept_as_a_previous_version(tmp_path):
     report = tmp_path / 'ROUND_RESULT.json'
     earlier = (json.dumps(dict(methods={}, value='x' * 100_000)) + '\n').encode()
