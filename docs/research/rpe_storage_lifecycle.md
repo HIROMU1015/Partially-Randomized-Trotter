@@ -141,6 +141,22 @@
 - 稼働中のRUNが読むRUNの変換は、全セッションに新しい読み取り側が配備されてから自動で始まる（`reads_schemas` の確認による）。
 - 対象外（今回）：新しい形式のRUNの転送証跡（`HCHAIN_RESULT.json.zst`）は、転送digestがzstdのバイト列に掛かるため変換しない。新しいRUNでは書き出し側（チャット12）が16進で書く。
 
+### 稼働中のRUNの確定済み証跡（HEXZ、2026-12-10）
+
+ユーザー承認（2026-12-10）：稼働中のRUNを止めずに、確定済みジョブの証跡をHEXZにする。まず別プロセスで少数を試し、問題がなければストレージworkerに組み込む（次の版更新に同梱）。
+
+- 背景：版更新は同じRUNのまま続くので、稼働中のRUNは終わらない。新しいRUNの書き出し（`hchain_hexz_proof`）はRUNの開始時に決まるため、今のRUNの証跡はgzipのまま増え続ける。
+- 実装：`scripts/compact_rpe_pbs_q3_results.py` の `--live`（`run(..., live=True)`。`--zstd --hex` が必要）。
+  - 対象のパート：コントローラがこのホストで動いている（`local_live_owner`）。キューはWALのSQLiteなので、ほかのホストからは開かない。
+  - 対象の行：`ACCEPTED`、採用済み（`adopted_epoch`あり）、準備ジョブ以外（`live_rows`）。コントローラの再起動時に転送を公開し直すのは未採用の行だけなので、採用済みに限れば公開処理と競合しない。採用はジョブの `OUTCOME.json` を読み終えている。
+  - 確定の条件（`settled_live_attempt`）：workerが同じジョブ・試行で `TRANSFERRED` を記録してから30分以上たっている、`workspace` がない、ジョブの `OUTCOME.json`・`PROCESS_RETURN.json` が公開済み。証跡の3つのリンク（転送・ジョブ・worker）が同じ実体であることは、終了RUNと同じく変換の側で確かめる（遅延証拠で届いた証跡はリンク数が合わず、変換しない）。
+  - `OWNER.lock` はコントローラが持ったまま。公開の直前に、メンテナンスロックの下でキューの行を読み直し、行が変わっていればその試行は変えない（`LIVE_OWNER_CHANGED`）。
+  - 読む側：コントローラは受理後に証跡を読まない（`OUTCOME.json` だけ）。証跡を読む履歴・inventoryは `retained_proofs` を通り、元のgzipのバイト列を再現する（ef65937758以降）。
+  - 結果に `not_local`（別ホストのパート）、`unsettled`（未確定で見送った行）、`next_job_id`（次の回の開始位置。最後の行まで見たらNone）を返す。
+- ストレージworker：`run_live_proof_maintenance`（`scripts/run_rpe_pbs_storage_worker.py`）。保存方針に `live_q3_hexz: true` がある場合だけ動く（既定では動かない）。1パートにつき1回4000行（`LIVE_PROOF_ROWS`）、続きの位置をプロセス内に持つ。結果は `STORAGE_LIVE_PROOFS.json`。
+- 試験（H8 667e のパート e9c8、ノード006、2026-12-10）：キュー先頭の40行を変換した。失敗0、22秒、削減17.3 MB・新たな保持4.7 MB（1件あたり約73%減）。変換した40件は読み取り照合ですべて一致し、コントローラは変換後も投入・採用を続けた。
+- 代償：HEXZの照合は1件あたり平均0.18秒で、gzipの0.011秒の約16倍かかる。照合キャッシュは変換で使えなくなるので、変換したジョブは次に全件を照合するときに一度ずつ遅くなる（H8の約9万件なら全体で約4時間）。全件の照合は、RUNを終えるとき・新しいRUNが前のRUNの履歴を取り込むとき・同じRUNの版更新での使用回数の数え直し（961e7f52bfで省く）に行う。
+
 ### 確認と復元
 
 - 状態の確認（読むだけ）：`maintain_rpe_run_lifecycle.py status --molecule <分子ディレクトリ>`

@@ -522,6 +522,62 @@ def test_storage_worker_packs_settled_launch_receipts_of_the_running_run(tmp_pat
     assert schedule['next'] == 3800+W.LIVE_RECORDS_IDLE_SECONDS
 
 
+def test_storage_worker_converts_settled_proofs_of_the_running_run_when_enabled(tmp_path, monkeypatch):
+    import compact_rpe_pbs_q3_results as compact
+
+    storage = tmp_path/'storage'
+    storage.mkdir()
+    policy = dict(sample_path=str(tmp_path/'SAMPLE.json'), exclusion_file=str(storage/'EXCLUDED.json'),
+                  live_q3_hexz=True)
+    namespace = tmp_path/'run'
+    for name in ('b', 'a', 'c', 'd'):
+        (namespace/'independent-search/parts'/name/'worker').mkdir(parents=True)
+    (namespace/'independent-search/parts/c/worker').rmdir()   # Not a worker part.
+    calls = []
+    results = {'a': [dict(archived=2, reclaimed_bytes=9, retained_bytes=3, failures=0, unsettled=1,
+                          next_job_id='1'*20),
+                     dict(archived=0, reclaimed_bytes=0, retained_bytes=0, failures=0, unsettled=0,
+                          next_job_id=None)],
+               'b': [dict(archived=0, reclaimed_bytes=0, retained_bytes=0, failures=0, unsettled=0,
+                          next_job_id=None)],
+               'd': [dict(archived=0, reclaimed_bytes=0, retained_bytes=0, failures=0, not_local=1)]}
+
+    def run(part, lock, **options):
+        calls.append((part.name, lock.name, options['after_job_id'], options['live'], options['hex'],
+                      options['samplers'], options['limit']))
+        result = results[part.name]
+        if isinstance(result, Exception):
+            raise result
+        return result.pop(0) if len(result) > 1 else result[0]
+
+    monkeypatch.setattr(compact, 'run', run)
+    clock = iter([0, 0, 5, 1900, 1900, 3800, 3800, 3801, 3801, 3802, 3802]).__next__
+    schedule, state = {}, {}
+    # Opt-in only.
+    assert W.run_live_proof_maintenance(dict(policy, live_q3_hexz=None), namespace, lambda: False,
+                                        schedule, state) is None
+    result = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert result['status'] == 'CHECKED' and result['archived'] == 2 and result['reclaimed_bytes'] == 9
+    assert result['parts'] == {'a': dict(archived=2, reclaimed_bytes=9, retained_bytes=3, failures=0, unsettled=1),
+                               'd': dict(not_local=1)}
+    assert [call[:3] for call in calls] == [('a', 'STORAGE_COPY_RECLAIM.lock', None), ('b', 'STORAGE_COPY_RECLAIM.lock', None),
+                                            ('d', 'STORAGE_COPY_RECLAIM.lock', None)]
+    assert all(call[3:6] == (True, True, False) and call[6] == W.LIVE_PROOF_ROWS for call in calls)
+    assert state == {'a': '1'*20, 'b': None} and schedule == dict(next=W.LIVE_PROOF_IDLE_SECONDS)
+    assert W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock) is None
+    result = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert calls[3][:3] == ('a', 'STORAGE_COPY_RECLAIM.lock', '1'*20) and state['a'] is None
+    # The maintenance lock stayed busy: try again at the next maintenance pass.
+    results['a'] = BlockingIOError()
+    busy = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert busy['status'] == 'BUSY' and schedule['next'] == 0
+    stopped = W.run_live_proof_maintenance(policy, namespace, lambda: True, schedule, state, clock=clock)
+    assert stopped['status'] == 'STOPPED' and schedule['next'] == 0
+    results['a'] = RuntimeError('broken')
+    error = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert error['status'] == 'ERROR' and error['error'] == 'RuntimeError: broken'
+
+
 def test_lifecycle_pass_writes_few_ended_runs_per_pass(tmp_path, storage_lock):
     started = time.time()
     names = ['3'*20, '4'*20, '5'*20]
