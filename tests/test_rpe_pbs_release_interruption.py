@@ -188,6 +188,38 @@ def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_pat
     assert store.technical_retry_charges('PR_DF')==0
 
 
+
+@pytest.mark.parametrize('fault', [None, 'no_outcome', 'unknown_outcome', 'collected', 'transferred', 'job_stop'])
+def test_release_recomputes_a_q3_signalled_just_after_its_verdict(tmp_path,monkeypatch,fault):
+    # 2026-12-10 H8: a PR_DF wrote OUTCOME and HCHAIN_RESULT, then the 30 s
+    # release grace signalled it before exit. The exact verdict is retained
+    # in the old attempt; the job is recomputed rather than holding the RUN.
+    f=fixture(tmp_path,monkeypatch)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    assert len(release.request_interruptions(path,sessions,update))==1
+    inventory=ended(f)
+    put(worker/'HCHAIN_RESULT.json.gz',dict(result=True))
+    status='UNKNOWN' if fault=='unknown_outcome' else 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'
+    if fault!='no_outcome':
+        put(worker/'OUTCOME.json',dict(status=status,MSE_upper=10**5000))
+    if fault=='collected':
+        put(worker/'COLLECTED_OUTCOME.json',dict(status=status))
+    if fault=='transferred':
+        transfer=part/'distributed/transfers'/owner['job_id']/owner['attempt_id']
+        put(transfer/'OUTCOME.json',dict(status=status))
+    if fault=='job_stop':
+        put(job/'STOP.json',dict(reason='SCIENTIFIC_STOP'))
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    assert bool(restored)==(fault is None)
+    if fault is None:
+        assert store.row('job')['state']=='QUEUED' and store.technical_retry_charges('PR_DF')==1
+        retry=store.events()[-1]['detail']['retry']
+        assert retry['signalled_after_verdict']==dict(status=status,attempt_dir=str(worker))
+        # The old attempt and its verdict are kept.
+        assert (worker/'OUTCOME.json').is_file() and (worker/'HCHAIN_RESULT.json.gz').is_file()
+    else:
+        assert store.row('job')['state']=='UNKNOWN' and store.technical_retry_charges('PR_DF')==0
+
 def test_repeated_interruption_counts_already_stopped_unretired_attempt(tmp_path, monkeypatch):
     f=fixture(tmp_path,monkeypatch,budget=3)
     path,sessions,update,root,allocation,part,store,worker,job,owner=f

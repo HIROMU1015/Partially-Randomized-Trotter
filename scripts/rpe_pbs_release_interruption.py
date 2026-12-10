@@ -120,6 +120,38 @@ def request_interruptions(plan_path, sessions, update, *, include_compile=False,
     return requested
 
 
+VERDICTS=('MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
+
+
+def signalled_verdict(worker, job, transfer):
+    """(verdict, evidence versions) of a Q3 signalled only after its own complete verdict, else None.
+
+    Only the worker's own attempt directory may hold the result: nothing was
+    transferred or collected, and no STOP of any kind exists anywhere.
+    """
+    import os
+    from trottertracks.rpe_q3_recovery import evidence_version
+    if any(potential_scientific_evidence(p) or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
+           for p in (job,transfer)):
+        return None
+    versions={worker:evidence_version(worker)}
+    for current,dirs,files in os.walk(worker):
+        dirs[:]=[d for d in dirs if d not in ('_dry_check','attempt-history')]
+        if Path(current)!=worker or any(name=='STOP' or name.endswith('STOP.json') for name in files) or any(
+                name in files for name in ('COLLECTED_OUTCOME.json','API_RETURN.json')):
+            return None
+    try:
+        # Read verdict metadata only; exact numbers stay unconverted text.
+        outcome=json.loads((worker/'OUTCOME.json').read_bytes(),parse_int=str)
+    except (OSError,ValueError):
+        return None
+    if not isinstance(outcome,dict) or outcome.get('status') not in VERDICTS:
+        return None
+    for name in ('OUTCOME.json','PROCESS_RETURN.json',*(n for n in os.listdir(worker) if n.startswith('HCHAIN_RESULT'))):
+        versions[worker/name]=evidence_version(worker/name)
+    return dict(status=outcome['status'],attempt_dir=str(worker)),versions
+
+
 def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=False):
     """Build retirement plan solely from exact old receipts, not a new verdict."""
     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
@@ -142,13 +174,21 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
             or retry_blocked_by_detail(detail,historical=True)):
         return None
     # Even a known release signal must not hide a result or a scientific STOP.
-    if any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
+    # One exception (user decision 2026-12-10): a Q3 that finished its exact
+    # deterministic evaluation just as the release signal arrived (H8: PR_DF
+    # wrote OUTCOME at 569 s, then SIGTERM before exit) is recomputed. Its
+    # verdict stays in the retained attempt and is named in the retry record.
+    signalled = None if user_resume else signalled_verdict(worker,job,transfer)
+    if signalled is None and any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
            or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
            for p in (worker,job,transfer)):
         return None
     versions={}
-    if retry_blocked_by_saved_evidence((worker,job,transfer),historical=True,versions=versions):
+    if retry_blocked_by_saved_evidence((job,transfer) if signalled else (worker,job,transfer),
+                                       historical=True,versions=versions):
         return None
+    if signalled:
+        versions.update(signalled[1])
     with store._connection() as db:
         count=db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",
                          (row['job_id'],)).fetchone()[0]
@@ -156,6 +196,8 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
     # This proof is distinct from automatic technical-failure classification.
     retry=dict(proof,reason=('USER_RESUME_ENDED_OPERATOR_STOP' if user_resume else 'PBS_RELEASE_HANDOFF_INTERRUPTED'),
                scientific_execution_started=True)
+    if signalled:
+        retry['signalled_after_verdict']=signalled[0]
     if not user_resume:retry['release_update']=update
     return row,retry,count,versions
 
