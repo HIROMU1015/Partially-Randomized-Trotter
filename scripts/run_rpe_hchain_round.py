@@ -2184,8 +2184,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             stat = write(result_path, saved_document, compact=True, only_changed=True, timing=timing)
         checkpointing = time.monotonic()
         try:
-            # Workers read only these stop reasons on claim and rollover; a
-            # large report would otherwise be parsed in full each time.
+            # Workers and the controller share the revision-bound stop reasons and execution holds.
             from trottertracks.rpe_saved_report import write_methods_sidecar
             write_methods_sidecar(result_path, saved_document['methods'], stat=stat)
         except OSError:

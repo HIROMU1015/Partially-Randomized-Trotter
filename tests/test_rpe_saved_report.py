@@ -10,7 +10,7 @@ from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_saved_report import (
     PREVIOUS_LOG, archive_path, compact_report, previous_archive_path, read_saved_report, report_sha256,
     read_method_checkpoint, restore_report, retire_previous_archive, saved_report_path,
-    write_method_checkpoint, write_report_archive,
+    write_methods_sidecar, write_report_archive,
 )
 
 
@@ -62,7 +62,7 @@ def test_resume_checkpoint_matches_the_published_report_revision(tmp_path, monke
     write(path, {'methods': replacement})
     assert read_method_checkpoint(path) == replacement
     assert read(path)['methods'] == replacement
-    assert write_method_checkpoint(path, replacement) == replacement
+    assert write_methods_sidecar(path, replacement) == replacement
 
 
 def test_missing_checkpoint_recovers_holds_then_serves_optimizer_and_worker(tmp_path, monkeypatch):
@@ -74,7 +74,7 @@ def test_missing_checkpoint_recovers_holds_then_serves_optimizer_and_worker(tmp_
     write(path, dict(methods=dict(PR_DF=row)))
     assert not reports.methods_sidecar_path(path).exists()
     assert reports.read_method_checkpoint(path) == {'PR_DF': row}
-    assert reports.saved_report_methods(path) == {'PR_DF': {'stop_reason': 'UNKNOWN_RESULT'}}
+    assert reports.saved_report_methods(path) == {'PR_DF': row}
     with monkeypatch.context() as patch:
         patch.setattr(reports, 'read_saved_report', lambda *a: pytest.fail('full report read'))
         assert reports.read_method_checkpoint(path)['PR_DF']['execution_holds'] == row['execution_holds']
@@ -124,7 +124,7 @@ def test_resume_checkpoint_rechecks_report_replaced_during_sidecar_read(tmp_path
     previous = {'PR_DF': dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'old'}])}
     current = {'PR_DF': dict(stop_reason='UNRESOLVED_SCALED_SCOPE', execution_holds=[])}
     write(path, {'methods': previous})
-    write_method_checkpoint(path, previous)
+    write_methods_sidecar(path, previous)
     sidecar = reports.methods_sidecar_path(path)
     read_bytes = Path.read_bytes
     replaced = False

@@ -20,7 +20,7 @@ import time
 
 from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
-from .rpe_saved_report import (report_revision, report_sha256, saved_report_methods, saved_report_path,
+from .rpe_saved_report import (read_method_checkpoint, report_revision, report_sha256, saved_report_methods, saved_report_path,
                                 write_methods_sidecar)
 
 
@@ -3784,12 +3784,12 @@ def report_job(key, revision, argv):
 
 
 def run_report_job(argv):
-    """Child: record a saved report's method stop reasons, optionally its compact block view."""
+    """Child: record a saved report's resume fields, optionally its compact block view."""
     kind, report = argv[0], Path(argv[1])
     saved = saved_report_path(report)
     before = saved.stat()
     value = read(report)
-    if report_revision(saved.stat()) != report_revision(before):
+    if report_revision(saved_report_path(report).stat()) != report_revision(before):
         return 3
     write_methods_sidecar(report, value.get('methods', {}), stat=before)
     if kind == 'compact':
@@ -3808,7 +3808,7 @@ def run_report_job(argv):
 
 
 def saved_round_methods(part):
-    """A part report's {method: {stop_reason}}; None while a large one is summarized in a child."""
+    """Resume fields; None while a large report is summarized off the worker thread."""
     report = Path(part)/'ROUND_RESULT.json'
     methods = saved_report_methods(report)
     if methods is not None:
@@ -3816,7 +3816,7 @@ def saved_round_methods(part):
     saved = saved_report_path(report)
     stat = saved.stat()
     if stat.st_size <= INLINE_REPORT_BYTES:
-        return read(report).get('methods', {})
+        return read_method_checkpoint(report)
     if report_job(str(saved), report_revision(stat), ['methods', str(report)]):
         return saved_report_methods(report)
     return None

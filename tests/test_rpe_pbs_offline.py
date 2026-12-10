@@ -3434,13 +3434,17 @@ def _finish_report_jobs(offline, timeout=60):
 
 @pytest.mark.parametrize('compressed', [False, True])
 def test_large_block_reports_are_read_in_a_child_off_the_worker_thread(tmp_path, monkeypatch, compressed):
-    from trottertracks.rpe_saved_report import methods_sidecar_path, saved_report_methods
+    from trottertracks import rpe_saved_report as saved_reports
+    from trottertracks.rpe_saved_report import methods_sidecar_path, saved_report_methods, read_method_checkpoint
     offline, search, part, expected = _compressed_report_block(tmp_path, compressed)
     monkeypatch.setattr(offline, 'INLINE_REPORT_BYTES', 0)
     reports = search.directory/'reports/block'
     target = reports/(offline.COMPRESSED_BLOCK_REPORT if compressed else 'ROUND_RESULT.json')
     loads = []
     monkeypatch.setattr(offline, 'read', lambda path: loads.append(path) or read(path))
+    real_read = saved_reports.read_saved_report
+    monkeypatch.setattr(saved_reports, 'read_saved_report', lambda path, **options:
+                        loads.append(path) or real_read(path, **options))
     first = search._block_reports(part, {})
     assert set(first['reports']) == {'SCOPE_MAP.json'} and not target.exists()  # offered on a later pass
     assert offline.saved_round_methods(part) is None  # the same child also records the stop reasons
@@ -3451,19 +3455,24 @@ def test_large_block_reports_are_read_in_a_child_off_the_worker_thread(tmp_path,
                if compressed else target.read_bytes())
     assert content == expected and observed['report_revision'] > first['report_revision']
     assert not list(reports.glob('*.tmp')) and not loads  # the worker itself never parsed the report
-    stops = dict(FULL_PF=dict(stop_reason='EXPLORATORY_GRID_COMPLETE'))
+    stops = dict(FULL_PF=dict(stop_reason='EXPLORATORY_GRID_COMPLETE', execution_holds=[]))
     assert offline.saved_round_methods(part) == saved_report_methods(part/'ROUND_RESULT.json') == stops
     # A new report version invalidates the recorded stop reasons.
-    atomic(part/'ROUND_RESULT.json', dict(methods=dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT'))))
+    current = dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'held'}]))
+    atomic(part/'ROUND_RESULT.json', dict(methods=current))
     assert saved_report_methods(part/'ROUND_RESULT.json') is None
+    report = part/'ROUND_RESULT.json'
+    # A previous release can have written a valid revision with only stop reasons.
+    atomic(methods_sidecar_path(report), dict(revision=saved_reports.report_revision(report.stat()),
+                                             methods=dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT'))))
     assert offline.saved_round_methods(part) is None
     _finish_report_jobs(offline)
-    assert offline.saved_round_methods(part) == dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT'))
+    assert offline.saved_round_methods(part) == read_method_checkpoint(report) == current
     assert methods_sidecar_path(part/'ROUND_RESULT.json').name == 'ROUND_RESULT.methods.json' and not loads
     # Small reports are still read in place.
     monkeypatch.setattr(offline, 'INLINE_REPORT_BYTES', 1 << 30)
     methods_sidecar_path(part/'ROUND_RESULT.json').unlink()
-    assert offline.saved_round_methods(part) == dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT')) and loads
+    assert offline.saved_round_methods(part) == current and loads
 
 
 def test_report_writer_records_method_stop_reasons_for_its_exact_version(tmp_path):
@@ -3471,12 +3480,13 @@ def test_report_writer_records_method_stop_reasons_for_its_exact_version(tmp_pat
     path = tmp_path/'ROUND_RESULT.json'
     atomic(path, dict(methods=dict(FULL_PF=dict(stop_reason='STEP_LIMIT', trace=[1]*10), PR_DF={})))
     write_methods_sidecar(path, read(path)['methods'])
-    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT'), PR_DF=dict(stop_reason=None))
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT', execution_holds=[]),
+                                             PR_DF=dict(stop_reason=None, execution_holds=[]))
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith('.methods-')] == []
     write_report_archive(path, dict(methods=dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE'))))
     assert saved_report_methods(path) is None  # the archive is a different saved version
     write_methods_sidecar(path, dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE')))
-    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE'))
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE', execution_holds=[]))
 
 
 def test_report_child_imports_from_the_transport_checkout_when_the_module_is_bundled(tmp_path, monkeypatch):
@@ -3494,7 +3504,7 @@ def test_report_child_imports_from_the_transport_checkout_when_the_module_is_bun
     _finish_report_jobs(offline)
     assert offline._REPORT_JOBS['bundled']['process'].returncode == 0
     assert offline.report_job('bundled', revision, ['methods', str(path)]) is True
-    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT'))
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT', execution_holds=[]))
 
 
 def test_restart_converts_saved_block_reports_to_the_offered_form(tmp_path):
