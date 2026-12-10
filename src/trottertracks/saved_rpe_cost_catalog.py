@@ -14,6 +14,8 @@ import subprocess
 import sys
 import time
 
+from .rpe_kappa_schedule import exact_int
+
 from .baseline_signal_pipeline import blob
 
 # Published exact Q3 bounds contain integers longer than Python's default limit.
@@ -58,7 +60,7 @@ def exact_ratio(numerator, denominator):
 
 
 def frac(v):
-    return exact_ratio(int(v['numerator']), int(v['denominator'])) if isinstance(v, dict) else Fraction(str(v))
+    return exact_ratio(exact_int(v['numerator']), exact_int(v['denominator'])) if isinstance(v, dict) else Fraction(str(v))
 
 
 def enc(v):
@@ -79,7 +81,7 @@ def display(v):
     # Formatting only: exact round-to-nearest, ties-to-even, without
     # converting huge exact rational operands to Decimal or binary floats.
     if isinstance(v, dict):
-        numerator, denominator = int(v['numerator']), int(v['denominator'])
+        numerator, denominator = exact_int(v['numerator']), exact_int(v['denominator'])
     else:
         value = v if isinstance(v, Fraction) else frac(v)
         numerator, denominator = value.numerator, value.denominator

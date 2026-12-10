@@ -521,6 +521,8 @@ def resolve(config, requested):
             settings['parallel_price_axes'] = True
             # Each PBS part saves its final report only as the lossless archive.
             settings['compressed_round_reports'] = True
+            # Report integers above 1000 digits are saved in linear-time hexadecimal.
+            settings['hex_report_integers'] = True
         if uses_pbs and policy.get("pbs_preparation_resources"):
             from .rpe_pbs import apply_preparation_resources
             apply_preparation_resources(distributed, policy["pbs_preparation_resources"])

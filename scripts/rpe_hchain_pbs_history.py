@@ -681,7 +681,8 @@ def _same_bound_pair(first, second):
         if type(value) is int:
             return value
         if isinstance(value, str):
-            return optimizer._outcome_int(value)
+            from trottertracks.rpe_kappa_schedule import exact_int
+            return exact_int(value)
         raise ValueError('Not an exact integer')
 
     def pair(value):

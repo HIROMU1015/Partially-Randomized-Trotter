@@ -2036,7 +2036,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             from rpe_hchain_reporting import intermediate_report
             document=intermediate_report(document)
         document['methods'] = {**document['methods'], **held_results}
-        saved_document = optimizer.jsonable(document)
+        saved_document = optimizer.jsonable(document, hex_integers=settings.get('hex_report_integers') is True)
         if final and partition is None and settings.get("compressed_round_reports") is True:
             # New PBS RUNs keep only the archive form of a part's final report.
             # Intermediate reports stay ordinary JSON so the search is not slowed.

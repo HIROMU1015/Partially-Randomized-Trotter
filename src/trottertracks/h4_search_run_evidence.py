@@ -244,7 +244,8 @@ def _scaled_horizon_directions(rows):
             return None
         try:
             if isinstance(cost, dict):
-                return Fraction(int(cost['numerator']), int(cost['denominator']))
+                from .rpe_kappa_schedule import exact_int
+                return Fraction(exact_int(cost['numerator']), exact_int(cost['denominator']))
             return Fraction(cost) if type(cost) is int or isinstance(cost, str) else None
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             return None

@@ -1961,9 +1961,16 @@ def own_price_comparison(candidates, vectors):
     return rows
 
 
-def jsonable(value, *, fraction_cache=None):
+def jsonable(value, *, fraction_cache=None, hex_integers=False):
+    """JSON form of a search document; ``hex_integers`` only for new PBS RUN reports.
+
+    With ``hex_integers`` integers above 3322 bits (1000 digits) are saved
+    as ``0x`` text, read back by ``rpe_kappa_schedule.exact_int``. Decimal
+    conversion is superlinear; the 2026-12-10 H6 report was 86% such digits.
+    """
     previous = {} if fraction_cache is None else fraction_cache
     current = {}
+    text = hex if hex_integers else _outcome_text
 
     def convert(item):
         if isinstance(item, Fraction):
@@ -1976,9 +1983,11 @@ def jsonable(value, *, fraction_cache=None):
             key = n, d
             encoded = current.get(key) or previous.get(key)
             if encoded is None:
-                encoded = _outcome_text(n), _outcome_text(d), display(item)
+                encoded = text(n), text(d), display(item)
             current[key] = encoded
             return dict(numerator=encoded[0], denominator=encoded[1], display=encoded[2])
+        if hex_integers and type(item) is int and item.bit_length() > 3322:
+            return hex(item)
         if isinstance(item, dict):
             return {str(k): convert(v) for k, v in item.items() if k != 'generated_configuration'
                     and (k not in ('prices', 'candidate') or not isinstance(v, (list, dict)))}
