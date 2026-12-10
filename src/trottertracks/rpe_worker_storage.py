@@ -1147,8 +1147,14 @@ def _ended_storage_generation(molecule):
         ended = _ended_namespace_generation(run, measurement=True)
         if ended is not None:
             info = run.stat()
-            result[str(run)] = [info.st_ino, info.st_ctime_ns, ended,
-                                _historical_mutation_identity(run, check_writer=True)]
+            try:
+                marker = _historical_mutation_identity(run, check_writer=True)
+            except BlockingIOError:
+                # Still exclude this ended RUN from the active walk. Its
+                # subtotal cannot be read or renewed until the writer exits.
+                result[str(run)] = None
+            else:
+                result[str(run)] = [info.st_ino, info.st_ctime_ns, ended, marker]
     return result
 
 
@@ -1228,6 +1234,9 @@ def _sealed_since_idle_visit(run):
 def _read_ended_storage_subtotals(cache, identity, binding):
     records = {}
     for run, key in binding.items():
+        if key is None:
+            records[run] = None
+            continue
         sealed = sealed_run_bytes(run, key)
         if sealed is not None:
             # Age 0 and no free-space reference: a sealed RUN is never due.
@@ -1238,22 +1247,28 @@ def _read_ended_storage_subtotals(cache, identity, binding):
 
 
 def _refresh_ended_storage_subtotals(molecule, cache, identity, binding, runs, timeout):
+    """Cache each unchanged RUN independently; return the RUNs actually saved."""
     historical = {}
     free_before = shutil.disk_usage(molecule).free
     started = time.monotonic()
     options = {'independent_roots': True} if len(runs) > 1 else {}
     _parallel_used_bytes(runs, timeout=timeout, excluded_paths=(), observations=historical, **options)
-    if storage_stopping() or _ended_storage_generation(molecule) != binding or set(historical) != set(runs):
-        return False
+    if storage_stopping() or set(historical) != set(runs):
+        return None
+    after = _ended_storage_generation(molecule)
     clock = stamp()
     free_bytes = max(free_before, shutil.disk_usage(molecule).free)
     seconds = time.monotonic()-started
     cache.mkdir(exist_ok=True)
+    saved = set()
     for run in runs:
+        if binding[run] is None or binding[run] != after.get(run):
+            continue
         atomic_json(cache/(Path(run).name+'.json'),
                     dict(policy=identity, generation=binding[run], epoch=clock['epoch'], clock=clock,
                          bytes=historical[run]['bytes'], free_bytes=free_bytes, renewal_seconds=seconds))
-    return True
+        saved.add(run)
+    return saved
 
 
 def ended_storage_renewal_budget(record, scan_due, *, low_water_seconds, max_age):
@@ -1299,18 +1314,30 @@ def renew_ended_storage_subtotals(policy, sample, *, timeout):
         threshold = HISTORICAL_STORAGE_RECHECK-historical_renewal_lead(
             dict(report, historical_renewal_seconds=observed))
         due = [run for run, entry in records.items()
-               if (entry is not None and entry[1] >= threshold)
-               or (entry is None and (cache/(Path(run).name+'.json')).is_file())]
+               if binding[run] is not None and ((entry is not None and entry[1] >= threshold)
+               or (entry is None and (cache/(Path(run).name+'.json')).is_file()))]
         if due:
             remaining = deadline-time.monotonic()
-            if remaining <= observed or not _refresh_ended_storage_subtotals(
-                    molecule, cache, identity, binding, due, remaining):
+            if remaining <= observed or _refresh_ended_storage_subtotals(
+                    molecule, cache, identity, binding, due, remaining) != set(due):
                 return None
             records = _read_ended_storage_subtotals(cache, identity, binding)
         ages = [entry[1] for entry in records.values() if entry is not None]
         return max(SAMPLE_SECONDS, threshold-max(ages)) if ages else None
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
+
+
+def _wait_for_ended_writer(runs, remaining):
+    """Poll only contended markers rather than enumerating every session on NFS."""
+    while True:
+        time.sleep(min(1., remaining()))
+        for run in runs:
+            try:
+                _historical_mutation_identity(run, check_writer=True)
+            except BlockingIOError:
+                continue
+            return
 
 
 def _historical_storage_measure(policy, identity, sample, *, timeout, observations):
@@ -1323,7 +1350,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
 
     def remaining():
         seconds = timeout-(time.monotonic()-start)
-        if seconds <= 0:
+        if seconds <= 0 or storage_stopping():
             raise subprocess.TimeoutExpired('historical storage measurement', timeout)
         return seconds
 
@@ -1343,7 +1370,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             return None
 
         records = _read_ended_storage_subtotals(cache, identity, binding)
-        renew = [run for run, record in records.items() if record is None]
+        renew = [run for run, record in records.items() if record is None and binding[run] is not None]
         valid = sorted((run for run, record in records.items() if record is not None),
                        key=lambda run: (-records[run][1], run))
         if valid:
@@ -1360,17 +1387,52 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
                 horizon = max(records[run][0]['renewal_seconds'] for run in valid)
                 horizon = min(lease//2, horizon+active_budget+2*SAMPLE_SECONDS)
                 renew.extend(run for run in valid if run not in renew and records[run][1] >= lease-horizon)
-        if renew and not _refresh_ended_storage_subtotals(molecule, cache, identity, binding, renew, remaining()):
-            return None
+        refreshed = set()
+        if renew:
+            saved = _refresh_ended_storage_subtotals(molecule, cache, identity, binding, renew, remaining())
+            if saved is None:
+                return None
+            refreshed.update(saved)
 
         current = {}
+        free_before_active = shutil.disk_usage(molecule).free
         active = _parallel_used_bytes(policy['roots'], timeout=remaining(), excluded_paths=tuple(binding), observations=current)
-        records = _read_ended_storage_subtotals(cache, identity, binding)
-        if any(record is None for record in records.values()) or _ended_storage_generation(molecule) != binding:
-            return None  # The active walk may outlast a lease or race maintenance.
+        active_finished = time.monotonic()
+        # The active walk already counted the complement of these paths.
+        # A change in membership requires a joint walk. A managed write
+        # within one of the same paths only invalidates that RUN's subtotal.
+        repaired_after_active = False
+        while True:
+            remaining()
+            records = _read_ended_storage_subtotals(cache, identity, binding)
+            after = _ended_storage_generation(molecule)
+            if after.keys() != binding.keys():
+                return None
+            if after != binding:
+                binding = after
+                continue
+            missing = [run for run, entry in records.items() if entry is None]
+            if not missing:
+                break
+            repaired_after_active = True
+            ready = [run for run in missing if binding[run] is not None]
+            if ready:
+                saved = _refresh_ended_storage_subtotals(molecule, cache, identity, binding, ready, remaining())
+                if saved is None:
+                    return None
+                refreshed.update(saved)
+            else:
+                _wait_for_ended_writer(missing, remaining)
         oldest_age = max(age for saved, age in records.values())
         free = shutil.disk_usage(molecule).free
-        loss = max(0, max(saved['free_bytes'] for saved, age in records.values())-free)
+        free_reference = max(saved['free_bytes'] for saved, age in records.values())
+        if repaired_after_active:
+            # A repair must not restart the freshness clock for the active walk.
+            oldest_age = max(oldest_age, time.monotonic()-active_finished)
+            if oldest_age >= HISTORICAL_STORAGE_RECHECK:
+                return None
+            free_reference = max(free_reference, free_before_active)
+        loss = max(0, free_reference-free)
         # The cached totals count each hardlink once per RUN. A shared inode
         # can only add to this sum; ask for a joint accurate total near quota.
         used = active+sum(saved['bytes'] for saved, age in records.values())+loss
@@ -1382,7 +1444,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         if used >= min(boundary, next_boundary):
             return None
         observations.update(current)
-        observations.update({run: dict(bytes=saved['bytes'], reused=run not in renew,
+        observations.update({run: dict(bytes=saved['bytes'], reused=run not in refreshed,
                                        **({'sealed': True} if saved.get('sealed') else {}))
                              for run, (saved, age) in records.items()})
         observations[str(molecule)].update(

@@ -13,9 +13,11 @@ stops seen in the H4/H6/H8 PROGRESS logs on 2026-12-06:
 """
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -500,8 +502,12 @@ def test_managed_change_renews_one_run_and_invalidates_its_previous_offer(histor
     scans.clear()
     with S.historical_storage_mutation(runs[0]/'payload'):
         (runs[0]/'payload').write_bytes(b'g'*(4*4096))
-        assert S._historical_storage_measure(policy, identity, sample, timeout=10, observations={}) is None
-        assert scans == []
+        seen = {}
+        with pytest.raises(subprocess.TimeoutExpired):
+            S.measure_compute_storage(policy, identity, sample, timeout=0.2, observations=seen, reclaim_start=0)
+        assert not seen
+        assert all(excluded for _, excluded, _ in scans)
+    scans.clear()
     # At the next normal metadata refresh, even a fresh-looking offer under
     # the previous token is ineligible for reuse.
     S._observed_history_mutations.cache_clear()
@@ -511,6 +517,62 @@ def test_managed_change_renews_one_run_and_invalidates_its_previous_offer(histor
     assert scans[0] == ((str(runs[0]),), (), False)
     assert scans[1][0] == (str(molecule),)
     assert all(seen[str(run)]['reused'] for run in runs[1:])
+
+
+@pytest.mark.parametrize('mutation_phase', ['ended batch', 'active walk', 'writer at start'])
+def test_changed_ended_run_is_the_only_one_remeasured(historical_runs, monkeypatch, mutation_phase):
+    molecule, runs, active, sample, policy, identity, _, scans = historical_runs
+    changed = runs[1]
+    payload = changed/'payload'
+    walk = S._parallel_used_bytes
+
+    def change_during_walk(roots, **kwargs):
+        used = walk(roots, **kwargs)
+        if len(roots) == len(runs) and mutation_phase == 'ended batch':
+            with S.historical_storage_mutation(payload):
+                payload.write_bytes(b'y'*65536)
+        elif kwargs['excluded_paths']:
+            if mutation_phase == 'writer at start':
+                payload.write_bytes(b'y'*65536)
+                writer.close()
+            elif mutation_phase == 'active walk':
+                with S.historical_storage_mutation(payload):
+                    payload.write_bytes(b'y'*65536)
+        return used
+
+    monkeypatch.setattr(S, '_parallel_used_bytes', change_during_walk)
+    seen = {}
+    with ExitStack() as writer:
+        if mutation_phase == 'writer at start':
+            writer.enter_context(S.historical_storage_mutation(payload))
+        used, _ = S.measure_compute_storage(policy, identity, sample, timeout=10, observations=seen, reclaim_start=0)
+    assert len(scans) == 3
+    expected = set(map(str, runs))
+    if mutation_phase == 'writer at start':
+        expected.remove(str(changed))
+    assert set(scans[0][0]) == expected and scans[0][2]
+    assert scans[1][0] == (str(molecule),) and set(scans[1][1]) == set(map(str, runs))
+    assert scans[2] == ((str(changed),), (), False)
+    assert used == walk([molecule], timeout=10, excluded_paths=(), observations={})
+    assert seen[str(changed)]['bytes'] == walk([changed], timeout=10, excluded_paths=(), observations={})
+
+
+def test_run_reopening_during_active_walk_requires_joint_scan(historical_runs, monkeypatch):
+    molecule, runs, active, sample, policy, identity, _, scans = historical_runs
+    walk = S._parallel_used_bytes
+
+    def reopen(roots, **kwargs):
+        used = walk(roots, **kwargs)
+        if kwargs['excluded_paths']:
+            (runs[0]/'allocations/new').mkdir()
+        return used
+
+    monkeypatch.setattr(S, '_parallel_used_bytes', reopen)
+    seen = {}
+    used, _ = S.measure_compute_storage(policy, identity, sample, timeout=10, observations=seen, reclaim_start=0)
+    assert scans[-1] == ((str(molecule),), (), False)
+    assert used == walk([molecule], timeout=10, excluded_paths=(), observations={})
+    assert 'historical_mutations' not in seen[str(molecule)]
 
 
 def test_optional_ended_cleanup_waits_for_joint_admission_sample(historical_runs):
@@ -655,7 +717,7 @@ def test_estimated_growth_near_reserve_keeps_exact_sample_until_joint_scan(histo
     assert 'historical_mutations' not in result
 
 
-def test_subtotal_expiring_during_active_walk_cannot_authorize_intake(historical_runs, monkeypatch):
+def test_subtotal_expiring_during_active_walk_is_remeasured_before_use(historical_runs, monkeypatch):
     molecule, runs, active, sample, policy, identity, report, scans = historical_runs
     S._historical_storage_measure(policy, identity, sample, timeout=10, observations={})
     _age_cache(sample.with_suffix('.ended-runs')/(runs[0].name+'.json'), 1150)
@@ -673,7 +735,12 @@ def test_subtotal_expiring_during_active_walk_cannot_authorize_intake(historical
         return previous_walker(roots, **kw)
     monkeypatch.setattr(S, 'stamp', stamp)
     monkeypatch.setattr(S, '_parallel_used_bytes', scan)
-    assert S._historical_storage_measure(policy, identity, sample, timeout=10, observations={}) is None
+    scans.clear()
+    observed = {}
+    assert S._historical_storage_measure(policy, identity, sample, timeout=10, observations=observed) is not None
+    # The oldest was renewed before the active walk. The second expired during it.
+    assert [batch for batch, excluded, _ in scans if not excluded] == [(str(runs[0]),), (str(runs[1]),)]
+    assert not observed[str(runs[1])]['reused']
 
 
 def test_restore_staging_invalidates_storage_even_when_other_files_shrink(historical_runs):
