@@ -848,3 +848,90 @@ def test_hexz_files_store_exact_bytes_and_refuse_delimiters(tmp_path):
     with pytest.raises(ValueError, match='delimiter'):
         rpe_hexz.encode(b'{"x":"\x01"}')
     assert rpe_hexz.read_file(path) == data and not list(tmp_path.glob('.hexz-*'))
+
+
+@pytest.fixture
+def running_big_proof(ended_big_proof):
+    """The same accepted proof in a part whose controller still runs on this host."""
+    import subprocess
+    import sys
+    import time
+    part, storage_lock, stage, job, source, completion = ended_big_proof
+    (part/'STOP_REQUESTED.json').unlink()
+    worker = part/'worker'/job.name/stage.name
+    (worker/'ASSIGNMENT.json').write_text(json.dumps({'job_id': job.name, 'attempt_id': stage.name}))
+    (worker/'WORKER_STATE.json').write_text('{"state": "TRANSFERRED"}')
+    old = time.time()-7200
+    os.utime(worker/'WORKER_STATE.json', (old, old))
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('ALTER TABLE jobs ADD COLUMN adopted_epoch')
+        db.execute('UPDATE jobs SET adopted_epoch=1')
+    controller = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', '--run-dir', str(part)])
+    (part/'distributed/ENDPOINT.json').write_text(json.dumps({'pid': controller.pid}))
+    try:
+        yield part, storage_lock, stage, job, source, completion
+    finally:
+        controller.kill()
+        controller.wait()
+
+
+def test_running_part_converts_settled_adopted_proofs_to_hexz(running_big_proof):
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    original = source.read_bytes()
+    with pytest.raises(ValueError):
+        compact(part, storage_lock, zstd=True, live=True)  # Only HEXZ for a running part.
+    stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
+    assert stats['failures'] == 0 and stats['archived'] == 1 and stats['unsettled'] == 0
+    proof = retained_proofs(stage, job)[source.name]
+    assert proof.encoding == rpe_q3_retention.HEXZ and all(not path.exists() for path in proof.paths)
+    with proof.open() as stream:
+        assert stream.read() == original
+    assert verified_staged_result(stage, job, completion)
+    assert (job/'OUTCOME.json').is_file() and (stage/'OUTCOME.json').samefile(job/'OUTCOME.json')
+    assert compact(part, storage_lock, zstd=True, hex=True, live=True)['archived'] == 0
+
+
+@pytest.mark.parametrize('change', ['other_host', 'fresh', 'not_transferred', 'workspace', 'not_adopted',
+                                    'other_attempt', 'unpublished'])
+def test_running_part_keeps_proofs_of_unsettled_attempts(running_big_proof, change):
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    worker = part/'worker'/job.name/stage.name
+    if change == 'other_host':
+        (part/'distributed/ENDPOINT.json').write_text(json.dumps({'pid': os.getpid()}))
+    elif change == 'fresh':
+        os.utime(worker/'WORKER_STATE.json')
+    elif change == 'not_transferred':
+        (worker/'WORKER_STATE.json').write_text('{"state": "COMPLETED_PENDING_TRANSFER"}')
+        os.utime(worker/'WORKER_STATE.json', (1, 1))
+    elif change == 'workspace':
+        (worker/'workspace').mkdir()
+    elif change == 'other_attempt':
+        (worker/'ASSIGNMENT.json').write_text(json.dumps({'job_id': job.name, 'attempt_id': 'c'*32}))
+    elif change == 'unpublished':
+        (job/'PROCESS_RETURN.json').unlink()
+    else:
+        with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+            db.execute('UPDATE jobs SET adopted_epoch=NULL')
+    original = source.read_bytes()
+    stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
+    assert stats['archived'] == 0 and stats['failures'] == 0
+    assert stats.get('not_local') == (1 if change == 'other_host' else None)
+    assert stats['unsettled'] == (1 if change in ('fresh', 'not_transferred', 'workspace', 'other_attempt',
+                                                  'unpublished') else 0)
+    assert retained_proofs(stage, job) == {} and source.read_bytes() == original
+    assert source.stat().st_nlink == 3
+
+
+def test_running_part_rechecks_the_queue_before_publication(running_big_proof, monkeypatch):
+    import compact_rpe_pbs_q3_results as tool
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    reads = []
+    original_rows = tool.live_rows
+
+    def rows(target, job_ids=None):
+        reads.append(job_ids)
+        return original_rows(target, job_ids) if job_ids is None else []  # Requeued meanwhile.
+    monkeypatch.setattr(tool, 'live_rows', rows)
+    stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
+    assert stats['archived'] == 0 and stats['failures'] == 1 and reads == [None, [job.name]]
+    assert retained_proofs(stage, job) == {} and source.stat().st_nlink == 3
