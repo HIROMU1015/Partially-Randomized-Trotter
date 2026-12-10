@@ -13,6 +13,16 @@ PBS_TRANSPORT = 'trottertracks/_collection_pbs_worker.py'
 Q3_TRANSPORT = 'trottertracks/_collection_q3_worker.py'
 PREPARATION = 'trottertracks/_pipeline_pbs_preparation_batch.py'
 COMMON_MODULES = {
+    # Every member has a release source (2026-12-10). Pinned base copies had
+    # kept the 7a98 package lanes, the 63ef finite-support CPU learning and
+    # the 8afc compact result names off the nodes.
+    'trottertracks/_collection_pbs_worker.py': '_pipeline_pbs_worker.py',
+    'trottertracks/_collection_q3_worker.py': '_pipeline_pbs_q3_worker.py',
+    'trottertracks/_pipeline_q3_resources.py': 'rpe_q3_resources.py',
+    'trottertracks/_pipeline_host_profiles.py': 'rpe_host_profiles.py',
+    'trottertracks/_pipeline_q3_coordinator.py': 'rpe_q3_coordinator.py',
+    'trottertracks/_pipeline_release_deployment.py': '_pipeline_release_deployment.py',
+    'trottertracks/rpe_dry_check_recovery.py': 'rpe_dry_check_recovery.py',
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
     'trottertracks/rpe_hchain_mapper.py': 'rpe_hchain_mapper.py',
     'trottertracks/rpe_pbs_attempt_control.py': 'rpe_pbs_attempt_control.py',

@@ -1582,6 +1582,23 @@ def lane_claimed(path):
     return str(Path(path)/'OWNER.lock') in _PROCESS_CLAIMS
 
 
+def package_lanes(plan, profile, directory, resources):
+    """The worker's package searches: up to ``offline_concurrent_packages`` at once.
+
+    A node may run several fixed packages concurrently, each with a static
+    share of the allocation (one-node H8 after the loss of its second
+    reservation, 2026-12-10).
+    """
+    lanes = profile['pbs'].get('offline_concurrent_packages', 1)
+    if type(lanes) is not int or lanes < 1:
+        raise ValueError('PBS offline_concurrent_packages must be a positive integer')
+    if lanes > 1 and independent_plan(plan):
+        lanes = min(lanes, max(1, len(pbs_units(plan))))
+        share = lane_resources(resources, lanes)
+        return [OfflineSearch(plan, profile, directory, share, lane=lane) for lane in range(lanes)]
+    return [OfflineSearch(plan, profile, directory, resources)]
+
+
 def lane_resources(resources, lanes):
     """One package lane's static share of the acquired node."""
     if type(lanes) is not int or lanes < 1:

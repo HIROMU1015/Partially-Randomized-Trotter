@@ -3599,3 +3599,24 @@ def test_package_lanes_of_one_process_never_share_a_package_lock(tmp_path, monke
     first.claim.close();first.claim=None
     assert not offline.lane_claimed(released) and offline.lane_claimed(second.part)
     second.claim.close();second.claim=None
+
+
+def test_the_launcher_worker_opens_one_search_per_package_lane(tmp_path, monkeypatch):
+    # 2026-12-10 H8: concurrent_packages=2 never claimed the second package,
+    # because the PBS launcher's worker (_pipeline_pbs_worker) had no lanes.
+    import trottertracks.rpe_pbs_offline as offline
+    plan=independent_fixture(tmp_path/'run')
+    allocation=tmp_path/'remote'/'allocations'/'pbs1'; allocation.mkdir(parents=True)
+    resources={'cpu_count':8,'maximum_slots':8,'memory_bytes':12*rpe_pbs.GIB}
+    def profile(**pbs):
+        return {'host_id':'pbs1','dp_workers':2,
+                'pbs':{'library_threads':1,'independent_root':str(tmp_path/'remote'/'independent-search'),**pbs}}
+    lanes=offline.package_lanes(plan,profile(offline_concurrent_packages=2),allocation,resources)
+    whole,=offline.package_lanes(plan,profile(),allocation,resources)
+    assert [s.lane for s in lanes]==[0,1] and whole.lane==0
+    assert all(s.slots<=4 for s in lanes) and whole.slots>lanes[0].slots
+    many=offline.package_lanes(plan,profile(offline_concurrent_packages=9),allocation,resources)
+    assert len(many)==len(offline.pbs_units(plan))
+    with pytest.raises(ValueError):offline.package_lanes(plan,profile(offline_concurrent_packages=0),allocation,resources)
+    source=(ROOT/'src/trottertracks/_pipeline_pbs_worker.py').read_text()
+    assert 'package_lanes(' in source and 'offline_searches' in source

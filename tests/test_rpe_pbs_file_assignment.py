@@ -2271,6 +2271,9 @@ def test_release_requires_a_launcher_that_bundles_its_own_worker_modules(tmp_pat
     import build_rpe_pbs_combined_worker as build
     root = tmp_path/'release'
     sources = build.bundled_sources(root)
+    # The launcher runs _pipeline_pbs_worker as its PBS transport; the 7a98
+    # lanes were only in rpe_pbs_worker and never ran (2026-12-10 H8).
+    assert sources['trottertracks/_collection_pbs_worker.py'] == root/'src/trottertracks/_pipeline_pbs_worker.py'
     for path in sources.values():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('current '+path.name)
@@ -2278,13 +2281,14 @@ def test_release_requires_a_launcher_that_bundles_its_own_worker_modules(tmp_pat
     with zipfile.ZipFile(launcher, 'w') as bundle:
         for member, path in sources.items():
             bundle.writestr(member, path.read_text())
-        bundle.writestr('trottertracks/_collection_pbs_worker.py', 'pinned transport')
+        bundle.writestr('trottertracks/_unmapped_extra.py', 'pinned extra')
     target = dict(python=str(launcher), transport_root=str(root))
     assert build.stale_bundled_modules(launcher, root) == []
     assert assignment.release_launcher_staleness(target, rolling=False) == []
     (root/'src/trottertracks/rpe_pbs_offline.py').write_text('newer worker')
     (root/'scripts/run_rpe_pbs_storage_worker.py').write_text('newer storage worker')
-    stale = ['__main__.py', 'trottertracks/rpe_pbs_offline.py']
+    (root/'src/trottertracks/_pipeline_pbs_worker.py').write_text('newer transport')
+    stale = ['__main__.py', 'trottertracks/_collection_pbs_worker.py', 'trottertracks/rpe_pbs_offline.py']
     assert build.stale_bundled_modules(launcher, root) == stale
     with pytest.raises(ValueError, match='Rebuild the worker launcher.*rpe_pbs_offline'):
         assignment.release_launcher_staleness(target, rolling=False)
