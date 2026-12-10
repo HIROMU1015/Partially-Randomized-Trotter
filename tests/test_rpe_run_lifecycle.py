@@ -78,7 +78,9 @@ def accepted_proof(part, jid='a'*20, attempt='b'*32):
     for base in (stage, job, worker):
         base.mkdir(parents=True)
     source = stage/'HCHAIN_RESULT.json.gz'
-    write_compressed_proof(source, {'proof': list(range(3000))*60})
+    # Exact fractions with power-of-two denominators, as in H-chain MSE bounds.
+    bounds = [[(3**(400+index) * 7) | 1, 2**(1500+index)] for index in range(120)]
+    write_compressed_proof(source, {'bounds': bounds*4, 'proof': list(range(3000))*60})
     source.chmod(0o440)
     for base in (job, worker):
         (base/source.name).hardlink_to(source)
@@ -256,7 +258,7 @@ def test_lifecycle_pass_compacts_settled_storage_and_restores_exactly(ended_mole
     assert json.loads((case.run/L.END_RECORD).read_bytes())['state'] == 'ENDED'
 
     proof = retained_proofs(case.stage, case.job)[case.source.name]
-    assert proof.encoding == rpe_q3_retention.ZSTD
+    assert proof.encoding == rpe_q3_retention.HEXZ  # no live reader: hexadecimal digit runs
     assert verified_staged_result(case.stage, case.job, case.completion)
     assert not (case.part/'ROUND_RESULT.json').exists()
     assert read_saved_report(case.part/'ROUND_RESULT.json') == case.report
@@ -345,7 +347,7 @@ def test_lifecycle_pass_resumes_after_its_budget_and_finishes_partial_packs(ende
     monkeypatch.setattr(M, 'STEP_ACTIONS', {name: counted(name) for name in M.STEPS})
     first = M.lifecycle_pass(case.molecule, case.lock, stop=lambda: 'attempt-records-pack' in calls)
     assert first['status'] == 'STOPPED' and first['reason'] == 'PASS_BUDGET'
-    assert calls == ['q3-zstd', 'superseded-proofs', 'attempt-records-pack']
+    assert calls == ['q3-zstd', 'q3-hex', 'superseded-proofs', 'attempt-records-pack']
     progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
     assert progress['parts']['example']['q3-zstd']['after_job_id'] == 'a'*20 and not progress['complete']
 
@@ -391,12 +393,26 @@ def test_lifecycle_pass_skips_read_runs_and_yields_to_other_passes(ended_molecul
     assert case.source.exists() and (case.part/'ROUND_RESULT.json').exists()
     assert not (case.run/L.LIFECYCLE_RECORD).exists() and not (case.run/L.END_RECORD).exists()
 
-    # A reader whose controller code reads the Zstandard archives still allows the Q3 step only.
-    worker_root = Path(rpe_q3_retention.__file__).resolve().parents[2]
-    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(worker_root))))
+    # A reader whose controller code reads the Zstandard archives, but not the
+    # hexadecimal ones, still allows the Q3 step only, without hexadecimal runs.
+    older = case.root/'older-worker'
+    (older/'src/trottertracks').mkdir(parents=True)
+    (older/'src/trottertracks/rpe_q3_retention.py').write_text(repr([
+        rpe_q3_retention.ZSTD, rpe_q3_retention.ZSTD_LEGACY_GZIP, rpe_q3_retention.ZSTD_FILES]))
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(older))))
     partial = M.lifecycle_pass(case.molecule, case.lock)
     assert partial['status'] == 'PARTIAL' and partial['steps'] == ['q3-zstd']
     assert retained_proofs(case.stage, case.job)[case.source.name].encoding == rpe_q3_retention.ZSTD
+    assert (case.part/'ROUND_RESULT.json').exists() and all(path.exists() for path in case.records)
+    assert M.lifecycle_pass(case.molecule, case.lock)['deferred'] == {NAME: 'LIVE_READER'}
+
+    # A reader of the current code also allows the hexadecimal re-encoding.
+    worker_root = Path(rpe_q3_retention.__file__).resolve().parents[2]
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(worker_root))))
+    partial = M.lifecycle_pass(case.molecule, case.lock)
+    assert partial['status'] == 'PARTIAL' and partial['steps'] == ['q3-zstd', 'q3-hex']
+    assert retained_proofs(case.stage, case.job)[case.source.name].encoding == rpe_q3_retention.HEXZ
+    assert verified_staged_result(case.stage, case.job, case.completion)
     assert (case.part/'ROUND_RESULT.json').exists() and all(path.exists() for path in case.records)
     again = M.lifecycle_pass(case.molecule, case.lock)
     assert again['status'] == 'IDLE' and again['deferred'] == {NAME: 'LIVE_READER'}
@@ -423,7 +439,7 @@ def test_interrupted_run_waits_for_its_hold_and_keeps_unsettled_items(tmp_path, 
     assert source.exists()
     held = M.lifecycle_pass(molecule, storage_lock)
     assert held['status'] == 'COMPLETE' and held['state'] == 'INTERRUPTED'
-    assert retained_proofs(stage, job)[source.name].encoding == rpe_q3_retention.ZSTD
+    assert retained_proofs(stage, job)[source.name].encoding == rpe_q3_retention.HEXZ
     assert verified_staged_result(stage, job, completion)
     assert all(path.exists() for path in records if '9'*20 in path.parts)
 
@@ -852,3 +868,41 @@ def test_worker_ended_cleanup_does_not_revisit_a_run_sealed_after_an_idle_visit(
     result = cleanup()
     assert result['ended_namespace_checked'] == str(case.run) and 'ended_namespaces_sealed_idle' not in result
     assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is None
+
+
+def test_a_run_sealed_before_the_hex_step_reopens_for_it_and_is_sealed_again(ended_molecule, monkeypatch):
+    case = ended_molecule
+    with monkeypatch.context() as before:  # the release before the q3-hex step
+        before.setattr(M, 'STEPS', tuple(name for name in M.STEPS if name != 'q3-hex'))
+        first = M.lifecycle_pass(case.molecule, case.lock)
+        assert first['status'] == 'COMPLETE' and first['sealed']
+        assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+    assert retained_proofs(case.stage, case.job)[case.source.name].encoding == rpe_q3_retention.ZSTD
+    record = sealed_record(case.run)
+
+    # A live reader without the HEXZ schemas keeps the RUN sealed and unchanged.
+    reader = case.root/'H6'/OTHER
+    directory = session(reader, 'r'*8)
+    (directory/'SPEC.json').write_text(json.dumps(dict(predecessor=str(case.run))))
+    older = case.root/'older-worker'
+    (older/'src/trottertracks').mkdir(parents=True)
+    (older/'src/trottertracks/rpe_q3_retention.py').write_text(repr([
+        rpe_q3_retention.ZSTD, rpe_q3_retention.ZSTD_LEGACY_GZIP, rpe_q3_retention.ZSTD_FILES]))
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(older))))
+    assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+    assert M.current_seal(case.run, L.maintainable_generation(case.run)) is not None
+    assert M.status(case.molecule)[0]['sealed'] is True
+
+    # Once its readers know HEXZ, the RUN reopens for the step and is sealed again.
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(
+        worker_root=str(Path(rpe_q3_retention.__file__).resolve().parents[2]))))
+    again = M.lifecycle_pass(case.molecule, case.lock)
+    assert again['status'] == 'COMPLETE' and again['sealed'], again
+    proof = retained_proofs(case.stage, case.job)[case.source.name]
+    assert proof.encoding == rpe_q3_retention.HEXZ
+    assert verified_staged_result(case.stage, case.job, case.completion)
+    progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
+    assert progress['parts']['example']['q3-hex']['done'] and progress['complete']
+    assert sealed_record(case.run)['sealed_epoch'] >= record['sealed_epoch']
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+    assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
