@@ -3571,6 +3571,8 @@ class ControllerFailures(unittest.TestCase):
         view = ex.for_method('PR_PAULI')
         view.note_selector_status(phase='AWAITING_INPUTS', phase_epoch=time.time() - 30,
                                   small_point_wait=dict(blocking_M=12, blocking_grid_k=-12, reason='INPUT_WAITING'))
+        view.note_search_progress('PR_PAULI', dict(configurations=dict(settled=1, in_progress=1), total=2,
+                                                   settled_fraction=0.5))
         with ex.state.cv:
             view.standby = deque([self.proposal('later')])
             ex.state.standby_views = {'PR_PAULI': view}
@@ -3592,6 +3594,9 @@ class ControllerFailures(unittest.TestCase):
         self.assertGreaterEqual(selector['phase_age_seconds'], 30)
         self.assertEqual(selector['small_point_wait']['blocking_M'], 12)
         self.assertEqual(selector['standby_remaining'], 1)
+        progress = value['search_progress']['PR_PAULI']
+        self.assertEqual((progress['total'], progress['settled_fraction']), (2, 0.5))
+        self.assertIn('observed_age_seconds', progress)
         self.assertEqual(selector['queued_speculative'] + selector['queued_demand'], 1)
         self.assertEqual(value['queue']['active_jobs']['PR_PAULI'], {'QUEUED': 1})
         self.assertIn('server1', value['queue']['hosts'])

@@ -1484,6 +1484,8 @@ def wait_partition(run, executor):
 
 
 HCHAIN_LIMIT_STOPS = {"Q3_BUDGET_EXHAUSTED", "STEP_LIMIT"}
+# Advisory PR_DF κ-family progress refresh for CONTROLLER_STATUS.json.
+KAPPA_PROGRESS_SECONDS = 30.
 
 
 def termination_reason(methods, *, exhausted=False):
@@ -2180,10 +2182,24 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 published_ranks = updated
                 published_kappa = kappa
 
+        kappa_progress = dict(revision=None, next=0.)
+
+        def publish_kappa_progress():
+            # Advisory CONTROLLER_STATUS.json progress of the PR_DF κ families.
+            if adaptive is None or not hasattr(executor, 'note_search_progress'):
+                return
+            revision = getattr(adaptive, 'progress_revision', 0)
+            now = time.monotonic()
+            if revision == kappa_progress['revision'] or now < kappa_progress['next']:
+                return
+            kappa_progress.update(revision=revision, next=now + KAPPA_PROGRESS_SECONDS)
+            executor.note_search_progress('PR_DF_KAPPA_FAMILIES', adaptive.progress())
+
         def advance_adaptive(outcomes, *, updated_ids=None):
             nonlocal cases, initial_price_plan, plan
             start_wave = len(adaptive.waves)
             added = adaptive.advance(outcomes, updated_ids=updated_ids)
+            publish_kappa_progress()
             if not added:
                 return False
             cases = adaptive.physical_cases
@@ -2470,6 +2486,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             signal_order_dirty = True
                 if signal_order_dirty:
                     publish_preparation_priorities()
+                publish_kappa_progress()
                 if (observations is not None and not observations.empty()
                         and not executor.state.failure and not executor._user_stop_requested()
                         and not controller_rollover_for_run(run)):

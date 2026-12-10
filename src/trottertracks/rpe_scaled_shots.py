@@ -537,6 +537,39 @@ def incumbent_leverage_evidence(name, groups, cutoff, threshold):
     return evidence
 
 
+# Advisory progress in CONTROLLER_STATUS.json; no search decision reads it.
+SEARCH_PROGRESS_SECONDS = 300.
+PROGRESS_UNRESOLVED = frozenset({'PENDING', 'INPUT_WAITING', 'TECHNICAL_HOLD', 'IN_PROGRESS', 'UNKNOWN',
+                                 'INCONCLUSIVE'})
+
+
+def group_progress(group, best, dominated):
+    """Classify one configuration's grid search for progress display only.
+
+    ``settled``: no unresolved grid point can still undercut the cheapest PASS
+    (the same competitor rule as the final summary), or every point is
+    resolved. Points the method incumbent already dominates do not count.
+    The other classes are ``input_waiting`` (inputs or prices pending),
+    ``in_progress`` (some point resolved) and ``not_started``.
+    """
+    if group['candidate'].get('unsupported_horizon'):
+        return 'outside_domain'
+    started = blocked = False
+    for row in group['rows']:
+        status = row['status']
+        if status not in ('PENDING', 'INPUT_WAITING'):
+            started = True
+        k = row['smallest_grid_k']
+        if (status in PROGRESS_UNRESOLVED and k is not None and not dominated(group, row)
+                and (best is None or row['cost'] is None or (row['cost'], k) < (best['cost'], best['smallest_grid_k']))):
+            blocked = True
+    if not blocked and not group.get('adaptive_wait'):
+        return 'settled'
+    if not group['ready']:
+        return 'input_waiting'
+    return 'in_progress' if started else 'not_started'
+
+
 def independent_kappa_grid(allocations):
     """An entire κ grid settled by evidence independent of other candidates."""
     from .rpe_method_optimizer import PASS, FAIL
@@ -561,7 +594,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         input_registration_scope=None, history_catchup=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None,
-        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1331,10 +1364,29 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     if not pending_initial and (handoff := register_initial(candidates)) is not None:
         return handoff
+    next_progress = 0.
+
+    def report_search_progress():
+        nonlocal next_progress
+        if on_search_progress is None or monotonic() < next_progress:
+            return
+        started = monotonic()
+        next_progress = started + SEARCH_PROGRESS_SECONDS
+        counts = dict.fromkeys(('settled', 'outside_domain', 'in_progress', 'input_waiting', 'not_started'), 0)
+        for group in groups.values():
+            counts[group_progress(group, best_for(group, True), cutoff.dominates)] += 1
+        counts['not_registered'] = len(pending_initial)
+        total = sum(counts.values())
+        on_search_progress(dict(configurations=counts, total=total,
+                                settled_fraction=round((counts['settled'] + counts['outside_domain']) / total, 4)
+                                if total else None,
+                                compute_seconds=round(monotonic() - started, 3)))
+
     last_wait = None
     last_input_wait = None
     last_readiness_probe = None
     while True:
+        report_search_progress()
         # A same-RUN handoff can arrive with all heads awaiting dispatch.
         # Stop before refreshing history or ranking another wave. The normal
         # summary still records a failure, evidence conflict, or reached limit.

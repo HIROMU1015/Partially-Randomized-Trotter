@@ -1411,6 +1411,14 @@ class ConcurrentExecutor(O.Executor):
         with self.state.cv:
             self._selector_status_entry().update(fields)
 
+    def note_search_progress(self, key, summary):
+        """Record advisory search progress (per method, or κ families) for CONTROLLER_STATUS.json."""
+        with self.state.cv:
+            progress = getattr(self.state, 'search_progress', None)
+            if progress is None:
+                progress = self.state.search_progress = {}
+            progress[key] = dict(summary, observed_epoch=time.time())
+
     def _selector_status_snapshot(self):
         """Copy the selector notes and their standby queues (caller holds the shared condition)."""
         s = self.state
@@ -8522,6 +8530,8 @@ class DistributedExecutor(ConcurrentExecutor):
             selectors={method: _status_ages(note, now)
                        for method, note in sorted(getattr(s, 'selector_status', {}).items(), key=lambda item: str(item[0]))},
             queue=None if queue is None else _status_ages(queue, now),
+            search_progress={key: _status_ages(value, now)
+                             for key, value in sorted(dict(getattr(s, 'search_progress', None) or {}).items())},
             hosts=hosts, metrics=metrics)
 
     def _report_queue_snapshot(self):

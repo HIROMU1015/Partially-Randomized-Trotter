@@ -63,6 +63,25 @@ def selector_lines(method, note):
     return lines
 
 
+def percent(value):
+    return '-' if value is None else f'{100 * value:.1f}%'
+
+
+def progress_lines(key, entry):
+    """Advisory search progress; counts, not a fraction of remaining time."""
+    if 'configurations' in entry:
+        counts = entry['configurations']
+        return [f'  progress {key}: {percent(entry.get("settled_fraction"))} of {entry.get("total")} configurations'
+                f' settled ({age(entry, "observed")} ago); '
+                + ', '.join(f'{name} {count}' for name, count in counts.items())]
+    return [f'  progress {key}: {entry.get("closed")}/{entry.get("families")} families closed'
+            f' ({percent(entry.get("closed_fraction"))}), κ points {percent(entry.get("kappa_point_fraction"))}'
+            f' (settled {entry.get("kappa_points_settled")}, remaining about'
+            f' {entry.get("kappa_points_remaining_estimate")}, without bound {entry.get("families_without_bound")}'
+            f', unassessed {entry.get("unassessed")}; {age(entry, "observed")} ago)',
+            f'    by status {entry.get("by_status")}']
+
+
 def summary(status):
     controller = status.get('controller', {})
     written = status.get('written', {})
@@ -72,6 +91,8 @@ def summary(status):
              f', RPE_PBS_INDEPENDENT_PREPARATION={environment.get("RPE_PBS_INDEPENDENT_PREPARATION")}']
     for method, note in status.get('selectors', {}).items():
         lines.extend(selector_lines(method, note))
+    for key, entry in status.get('search_progress', {}).items():
+        lines.extend(progress_lines(key, entry))
     queue = status.get('queue')
     if queue is None:
         lines.append('  queue: not observed yet')

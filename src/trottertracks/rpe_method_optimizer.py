@@ -2757,6 +2757,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             allocation_owners=allocation_owners, empty_initial_history=empty_initial_history,
                                             on_small_point_wait=(lambda detail: report_small_point_wait(ex, detail))
                                             if executor is not None and finish_small else None,
+                                            on_search_progress=(lambda summary: ex.note_search_progress(name, summary))
+                                            if executor is not None and hasattr(ex, 'note_search_progress') else None,
                                             input_registrations_pending=input_registrations_pending,
                                             input_registration_scope=input_registration_scope,
                                             history_catchup=history_catchup,

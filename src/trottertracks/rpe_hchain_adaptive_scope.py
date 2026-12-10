@@ -10,8 +10,8 @@ import math
 from pathlib import Path
 
 from .rpe_kappa_schedule import _frac
-from .rpe_schedule_search import (INITIAL_ABSOLUTE_KAPPA, adaptive_kappa_points, adaptive_point_status,
-                                  width_ratios_to_two)
+from .rpe_schedule_search import (INITIAL_ABSOLUTE_KAPPA, KAPPA_FAMILY_CLOSED, adaptive_kappa_points,
+                                  adaptive_point_status, kappa_remaining_estimate, width_ratios_to_two)
 
 
 from .rpe_hchain_mapper import family_key, physical_schedule, mapped_case, verify_mapper
@@ -70,7 +70,7 @@ def unresolved_kappa_hold(row):
             or bool(_kappa_grid_blockers(row, ('INCONCLUSIVE', 'TECHNICAL_HOLD', 'UNKNOWN'))))
 
 
-def kappa_frontier(cases, results, aliases=None, *, maximum=None):
+def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None):
     """Next exact κ per physical family, with unresolved results kept separate.
 
     Never treats an incomplete shot search or cost/method hold as an evaluated
@@ -98,6 +98,8 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None):
             choices = [(kappa, reason) for kappa, reason in choices if kappa <= maximum]
             if not choices:
                 status = 'KAPPA_LIMIT_REACHED'
+        if observe is not None:
+            observe((formula, prefix, width, order, horizon), points, status)
         frontier.append(dict(formula=formula, prefix=prefix, width_over_h=str(width), K=order,
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
         if horizon is not None:
@@ -191,7 +193,56 @@ class AdaptiveCases:
         maximum = self.plan["scope"].get("maximum_kappa")
         cases = self.cases if families is None else (c for key in families for c in self.cases_by_family[key])
         return kappa_frontier(cases, results, self.aliases,
-                              maximum=None if maximum is None else _frac(maximum))
+                              maximum=None if maximum is None else _frac(maximum), observe=self._observe_family)
+
+    def _observe_family(self, key, points, status):
+        # Advisory progress only: the latest frontier decision seen per family.
+        if key not in self.families:
+            return
+        settled = sum(p['status'] not in ('PENDING', 'UNAVAILABLE') for p in points)
+        row = (status, settled, len(points) - settled, kappa_remaining_estimate(points, status))
+        if getattr(self, 'family_progress', None) is None:
+            self.family_progress = {}
+        if self.family_progress.get(key) != row:
+            self.family_progress[key] = row
+            self.progress_revision = getattr(self, 'progress_revision', 0) + 1
+
+    def progress(self):
+        """Advisory PR_DF κ-family progress for CONTROLLER_STATUS.json.
+
+        The seed PLAN fixes the families; only κ points are added. A family is
+        counted from its latest frontier decision in this controller. Families
+        not yet decided here are reported as ``unassessed``. ``remaining`` is
+        the bisection estimate of :func:`kappa_remaining_estimate`; families
+        still extending upward have no bound and are counted separately.
+        """
+        seen = getattr(self, 'family_progress', None) or {}
+        statuses = {}
+        settled = pending = remaining = bounded_settled = 0
+        extending = 0
+        for key in self.families:
+            row = seen.get(key)
+            if row is None:
+                continue
+            status, done, waiting, estimate = row
+            statuses[status] = statuses.get(status, 0) + 1
+            settled += done
+            pending += waiting
+            if estimate is None:
+                extending += 1
+            else:
+                remaining += estimate
+                bounded_settled += done
+        assessed = sum(statuses.values())
+        closed = sum(n for status, n in statuses.items() if status in KAPPA_FAMILY_CLOSED)
+        known = bounded_settled + remaining
+        return dict(families=len(self.families), assessed=assessed, unassessed=len(self.families) - assessed,
+                    closed=closed, by_status=dict(sorted(statuses.items())),
+                    kappa_points_settled=settled, kappa_points_pending=pending,
+                    kappa_points_remaining_estimate=remaining, families_without_bound=extending,
+                    closed_fraction=round(closed / len(self.families), 4) if self.families else None,
+                    # Over families with a known bound only.
+                    kappa_point_fraction=round(bounded_settled / known, 4) if known else None)
 
     def live_outcomes(self, completed, settled, configurations, updated_ids, excluded):
         """Carry independent earlier results into an ordinary live κ decision."""
