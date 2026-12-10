@@ -63,7 +63,7 @@ class TimingTests(unittest.TestCase):
                     finished.set()
 
             with patch.object(index, '_refresh', side_effect=observe_refresh) as refresh_call, \
-                    patch.object(T, '_q3_forecast_observations', side_effect=load):
+                    patch.object(T._ForecastObservationIndex, 'update', side_effect=load):
                 index.refresh(background=True)
                 try:
                     self.assertTrue(entered.wait(2))
@@ -160,6 +160,97 @@ class TimingTests(unittest.TestCase):
         estimate, = queued['estimates']
         self.assertEqual((estimate['basis'], estimate['seconds'], estimate['sample_count']),
                          ('MEASURED_SIZE', 99.0, 1))
+
+    def test_incremental_forecast_index_matches_full_rebuild_and_decodes_each_request_once(self):
+        from contextlib import closing
+        from trottertracks.rpe_host_profiles import (
+            initialize_q3_cpu_history, q3_cpu_measurement_key, record_q3_cpu_samples,
+        )
+
+        profile = dict(host_id='local', root='/worker', interpreter='/python', dp_workers=3, task_cpu_count=4)
+        narrow = dict(profile, dp_workers=1, task_cpu_count=2)
+        route = dict(kind='hchain_scoped_q3', view_commit='view', binding=dict(system='H2'))
+
+        def request(rounds, source='source'):
+            return dict(method='FULL_PF', route=route, optimizer_source=source,
+                        N_X=[2]*rounds, N_Y=[2]*rounds, origin=dict(M=rounds-1))
+
+        def sample(job, q, runtime, seconds):
+            return dict(key=q3_cpu_measurement_key(q, runtime),
+                        timing_class=q3_cpu_measurement_key(q, runtime, timing_class=True),
+                        job_id=job, task_cpu_count=runtime['task_cpu_count'],
+                        dp_workers=runtime['dp_workers'], wall_seconds=seconds)
+
+        def normalized(observations):
+            return {key: sorted(values) for key, values in observations.items() if values}
+
+        with tempfile.TemporaryDirectory() as d:
+            directory = Path(d) / 'distributed'
+            directory.mkdir()
+            history = directory / 'Q3_CPU.node.sqlite3'
+            initialize_q3_cpu_history(history)
+            queue = directory / 'QUEUE.sqlite3'
+            with closing(sqlite3.connect(queue)) as db, db:
+                db.execute("""CREATE TABLE jobs (job_id TEXT PRIMARY KEY, method TEXT, request TEXT,
+                    eligibility TEXT, state TEXT, host_id TEXT, enqueued_epoch REAL,
+                    assigned_epoch REAL, completed_epoch REAL)""")
+
+            def add(job, q, runtime, state, completed):
+                with closing(sqlite3.connect(queue)) as db, db:
+                    db.execute('INSERT OR REPLACE INTO jobs VALUES (?,?,?,?,?,?,?,?,?)',
+                               (job, q['method'], json.dumps(q),
+                                json.dumps(dict(execution_profiles={'local': runtime})),
+                                state, 'local', 1, 1, completed))
+
+            def check(index):
+                with closing(sqlite3.connect(queue.as_uri() + '?mode=ro', uri=True)) as db:
+                    full = normalized(T._q3_forecast_observations(db, history))
+                    incremental = normalized(index.update(db, history))
+                self.assertEqual(incremental, full)
+                return full
+
+            index = T._ForecastObservationIndex()
+            add('a', request(2), profile, 'ACCEPTED', 10)
+            add('b', request(3), profile, 'ACCEPTED', 11)
+            add('narrow', request(3), narrow, 'ACCEPTED', 12)
+            add('late', request(3), profile, 'RUNNING', None)
+            record_q3_cpu_samples(history, [
+                sample('a', request(2), profile, 30.), sample('b', request(3), profile, 90.),
+                sample('narrow', request(3), narrow, 400.),
+                # a timing whose queue row is not accepted yet, and one of
+                # another queue that shares this node history
+                sample('late', request(3), profile, 70.),
+                sample('elsewhere', request(3), profile, 5.)])
+            first = check(index)
+            self.assertEqual(sum(map(len, first.values())), 3)
+            observations = index.samples
+            # Nothing new: no request is decoded and the snapshot object stays.
+            with patch.object(T, '_q3_forecast_sample', side_effect=AssertionError('request decoded again')):
+                with closing(sqlite3.connect(queue.as_uri() + '?mode=ro', uri=True)) as db:
+                    self.assertIs(index.update(db, history), observations)
+            # The pending timing is read once its job is accepted; a new
+            # timing of an unrelated source is filtered like the full scan.
+            add('late', request(3), profile, 'ACCEPTED', 13)
+            add('other', request(3, 'different'), profile, 'ACCEPTED', 14)
+            record_q3_cpu_samples(history, [sample('other', request(3, 'different'), profile, 50.)])
+            decoded = []
+            original = T._q3_forecast_sample
+
+            def counted(*args, **kwargs):
+                decoded.append(args[0])
+                return original(*args, **kwargs)
+
+            with patch.object(T, '_q3_forecast_sample', side_effect=counted):
+                second = check(index)
+            self.assertEqual(len(decoded), 2 + 5)  # the incremental index read only late/other
+            self.assertIsNot(index.samples, observations)
+            self.assertEqual(sum(map(len, second.values())), 5)
+            self.assertEqual(normalized(observations), first)  # the earlier snapshot is unchanged
+
+            priority = T.Q3PriorityTimings(d, history)
+            priority.refresh()
+            self.assertEqual(normalized(priority.observations), second)
+            self.assertEqual(priority.estimate(request(3), profile), 80.0)
 
     def test_single_horizon_class_priority_does_not_open_request_history(self):
         from trottertracks.rpe_host_profiles import (

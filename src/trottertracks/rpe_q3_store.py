@@ -329,6 +329,8 @@ class JobStore:
         self._read_jobs='jobs'
         self._owned_lock=threading.Lock()
         self._owned_snapshot=None
+        self._adopted_scaled_lock=threading.Lock()
+        self._adopted_scaled={}
         self._allocation_owner_inputs={}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as db:
@@ -1307,23 +1309,76 @@ class JobStore:
                 "SELECT job_id FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NULL "
                 "ORDER BY completed_epoch,job_id", (method,))]
 
-    def adopted_scaled_results(self, method, *, cycle_boundary_only=False):
-        """Already adopted same-RUN Q3; never recreate an owner or charge."""
+    @staticmethod
+    def _adopted_scaled_rows(db, method, *, cycle_boundary_only=False, job_ids=None):
         boundary_filter = ("AND json_extract(detail,'$.scaled_cycle_boundary')=1"
                            if cycle_boundary_only else '')
-        with self._connection() as db:
-            return {row['job_id']:dict(row) for row in db.execute(f"""
+        job_filter = ('AND job_id IN (' + ','.join('?' for _ in job_ids) + ')'
+                      if job_ids is not None else '')
+        return db.execute(f"""
                 SELECT job_id,attempt_id,request_sha256,completion_sha256,
                        json_extract(detail,'$.outcome_status') AS outcome_status,
                        json_extract(detail,'$.scaled_cycle_boundary') AS scaled_cycle_boundary,
-                       json_extract(request,'$.configuration_id') AS configuration_id
+                       json_extract(request,'$.configuration_id') AS configuration_id,
+                       adopted_epoch
                 FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
                 AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
                 AND json_extract(request,'$.origin.kind')='RPE_SCALED_SHOTS_V1'
                 AND json_extract(detail,'$.outcome_status') IN (
                     'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
-                {boundary_filter}
-                ORDER BY adopted_epoch,job_id""",(method,))}
+                {boundary_filter} {job_filter}
+                ORDER BY adopted_epoch,job_id""", (method, *(job_ids or ())))
+
+    @staticmethod
+    def _adopted_scaled_entry(row):
+        value = dict(row)
+        return (value.pop('adopted_epoch'), value['job_id']), value
+
+    def adopted_scaled_results(self, method, *, cycle_boundary_only=False):
+        """Already adopted same-RUN Q3; never recreate an owner or charge.
+
+        Each selector boundary of a multi-horizon search asks for every
+        adopted result of its method.  An adopted scientific verdict never
+        changes (technical retries reset only UNKNOWN outcomes), so after one
+        full read this process reads only the rows named by later ADOPT
+        events.  It no longer extracts the request JSON of every adopted row
+        (a shared-filesystem overflow read per row) at each boundary.
+        Rows are shared with the cache: callers must not modify them.
+        """
+        if cycle_boundary_only:
+            with self._connection() as db:
+                return {row['job_id']: self._adopted_scaled_entry(row)[1]
+                        for row in self._adopted_scaled_rows(db, method, cycle_boundary_only=True)}
+        with self._adopted_scaled_lock:
+            cached = self._adopted_scaled.get(method)
+            with self._connection(snapshot=True) as db:
+                sequence = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+                if cached is None:
+                    entries = {}
+                    for row in self._adopted_scaled_rows(db, method):
+                        key, value = self._adopted_scaled_entry(row)
+                        entries[value['job_id']] = (key, value)
+                    added = []
+                else:
+                    seen, entries = cached
+                    jobs = list(dict.fromkeys(job for (job,) in db.execute(
+                        "SELECT job_id FROM events WHERE sequence>? AND sequence<=? AND event='ADOPT' "
+                        "ORDER BY sequence", (seen, sequence))))
+                    added = []
+                    for start in range(0, len(jobs), 500):
+                        added.extend(self._adopted_scaled_entry(row) for row in self._adopted_scaled_rows(
+                            db, method, job_ids=jobs[start:start+500]))
+            if added:
+                keys = [key for key, _ in added]
+                last = next(reversed(entries.values()))[0] if entries else None
+                in_order = (keys == sorted(keys) and (last is None or keys[0] > last)
+                            and not any(row['job_id'] in entries for _, row in added))
+                entries = dict(entries)
+                entries.update((row['job_id'], (key, row)) for key, row in added)
+                if not in_order:
+                    entries = dict(sorted(entries.items(), key=lambda item: item[1][0]))
+            self._adopted_scaled[method] = (sequence, entries)
+            return {job: row for job, (_, row) in entries.items()}
 
     def unadopted_preparation_successes(self):
         """Compact, durable inbox of successful preparation receipts."""

@@ -10724,6 +10724,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if task is not None:
                 task.validated_transfer = None
         super()._adopt_answer(job, proposal, answer)
+        if current and current['state'] == 'ACCEPTED':
+            self._release_adopted_task(job, current['request_sha256'])
         if (current and current['state'] == 'ACCEPTED' and current.get('host_id') == 'local' and current.get('attempt_id')
                 and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
             from .rpe_worker_storage import reclaim_transferred_attempt
@@ -10732,6 +10734,33 @@ class DistributedExecutor(ConcurrentExecutor):
             spool = Path(profile.get('work_dir') or self.run_dir/'worker')
             reclaim_transferred_attempt(profile.get('storage_limit'), spool/job.name/current['attempt_id'])
         return True
+
+    def _release_adopted_task(self, job, request_sha256):
+        """Free what a finished, durably adopted Q3 task no longer uses.
+
+        The task object stays in ``state.tasks`` as DONE, so every lookup
+        (standby re-offers, ``_enqueue``, ``answer``) behaves as before.
+        Only its per-task executor copy (``for_method``), its decoded route
+        and its timing input are dropped; scheduler loops read just
+        ``view.method`` and ``rule['kind']`` of a DONE task.  The readiness
+        decision of the accepted request is not consulted again either.  A
+        restarted controller keeps none of these for accepted rows.
+        """
+        s = self.state
+        with s.cv:
+            cache = self.eligibility_policy_cache.get('live_checks')
+            if cache is not None:
+                cache.pop((job.name, request_sha256), None)
+            task = s.tasks.get(job)
+            if (task is None or task.status != 'DONE' or task.error is not None
+                    or job in s.pids or job in s.external
+                    or getattr(task.view, 'method', None) != self.method):
+                return
+            rule = task.rule
+            if isinstance(rule, dict) and set(rule) != {'kind'}:
+                task.rule = {'kind': rule.get('kind')}
+            task.view = self
+            task.__dict__.pop('q3_timing_input', None)
 
     def scope_unknown(self, job, proposal, answer):
         answer = super().scope_unknown(job, proposal, answer)

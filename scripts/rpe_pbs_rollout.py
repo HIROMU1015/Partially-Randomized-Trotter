@@ -137,7 +137,19 @@ def observe():
     # A worker running several package lanes keeps one record per lane.
     lanes=[read(path) or {} for path in sorted(directory.glob('CONTROLLER_ROLLOVER.lane*.json'))] if rolling else []
     control=(read(directory/'CONTROL.json') or {}) if rolling else {}
-    hold=read(Path(destination)/'HOLD.json')
+    applied_path,hold_path=Path(destination)/'APPLIED.json',Path(destination)/'HOLD.json'
+    applied,hold=read(applied_path),read(hold_path)
+    superseded=None
+    # A keeper started from an older release can poll the inbox first and
+    # hold an assignment that the attached apply then installs. A later
+    # APPLIED receipt for this session supersedes that HOLD; a HOLD written
+    # after the receipt still stops the rollout.
+    if hold is not None and (applied or {}).get('token')==token:
+        try:
+            if applied_path.stat().st_mtime_ns>=hold_path.stat().st_mtime_ns:
+                superseded,hold=hold,None
+        except OSError:
+            pass
     held=[lane for lane in [rollout,*lanes] if lane and lane.get('update')==update and lane.get('status')=='HOLD']
     if rolling and control.get('stop') is True:
         hold={'reason':'PBS_SESSION_STOP'}
@@ -147,7 +159,9 @@ def observe():
         state={k:state.get(k) for k in ('state','source_sha','ready','independent_active','clock_id','host_id')},
         fresh_heartbeat=fresh,heartbeat_age_seconds=age,staged_release_ready=staged_ready,
         local_clock_confirmed=bool(clock and state.get('clock_id')==clock),
-        applied=read(Path(destination)/'APPLIED.json'),hold=hold)
+        applied=applied,hold=hold)
+    if superseded is not None:
+        report['superseded_hold']=superseded
     if rolling:
         report['controller_rollover']=rollout
         if lanes:

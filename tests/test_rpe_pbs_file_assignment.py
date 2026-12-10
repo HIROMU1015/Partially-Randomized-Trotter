@@ -2922,6 +2922,51 @@ def test_rollout_probe_checks_actual_heartbeat_freshness(tmp_path,age,matching_j
     assert report['fresh_heartbeat'] is expected
 
 
+@pytest.mark.parametrize('order,receipt_token,stop,superseded', [
+    ('hold-then-applied', 'session', False, True),
+    ('applied-then-hold', 'session', False, False),
+    ('hold-then-applied', 'other', False, False),
+    ('hold-only', 'session', False, False),
+    ('hold-then-applied', 'session', True, True),
+])
+def test_rollout_probe_treats_a_later_apply_receipt_as_superseding_hold(
+        tmp_path, order, receipt_token, stop, superseded):
+    import os
+    import socket
+    import time
+    import rpe_pbs_rollout as rollout
+    root=tmp_path/'root';token='a'*32;job='123.fixture';node=socket.gethostname()
+    session=root/'allocations'/token;session.mkdir(parents=True)
+    update=dict(worker_source='b'*40)
+    if stop:
+        update['keep_running_attempts']=True
+        put(session/'CONTROL.json',dict(stop=True))
+    put(session/'SESSION_START.json',dict(job_id=job,epoch=time.time()-300))
+    put(session/'STATE.json',dict(state='READY',ready=True,independent_active=True,
+        source_sha=update['worker_source'],epoch=time.time(),hostname=node,job_id=job))
+    # An older keeper held the inbox copy before the attached apply ran.
+    packet=tmp_path/'packet';old_hold=dict(reason='Interrupted recovery session set differs')
+    put(packet/'HOLD.json',old_hold)
+    if order!='hold-only':
+        put(packet/'APPLIED.json',dict(token=token if receipt_token=='session' else 'c'*32,pilot='d'*32,
+                                       stopped_before_registration=False))
+        now=time.time_ns()
+        first,second=('HOLD.json','APPLIED.json') if order=='hold-then-applied' else ('APPLIED.json','HOLD.json')
+        os.utime(packet/first,ns=(now-38*10**9,now-38*10**9))
+        os.utime(packet/second,ns=(now,now))
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    report=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,
+        str(root),token,'',json.dumps(update),job,node,str(packet),
+        '--wait-attach','5','--wait-task','0'],env=env,timeout=30))
+    assert report.get('superseded_hold')==(old_hold if superseded else None)
+    if stop:
+        # A session stop still holds the rollout after the receipt.
+        assert report['hold']=={'reason':'PBS_SESSION_STOP'}
+    else:
+        assert report['hold']==(None if superseded else old_hold)
+
+
 @pytest.mark.parametrize('rolling', [False, True])
 def test_rollout_probe_observes_only_new_controller_task_on_its_clock(tmp_path, rolling):
     import os, socket, sqlite3, time

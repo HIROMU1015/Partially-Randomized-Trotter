@@ -3914,6 +3914,42 @@ class ControllerFailures(unittest.TestCase):
         view.refresh_scaled_completions({'early'})
         self.assertEqual(list(view.read_scaled_completions(lambda key: proposal)), [])
 
+    def test_adopted_task_keeps_its_entry_but_releases_copied_context(self):
+        executor = self.executor()
+        view = executor.for_method('PR_PAULI')
+        proposal = dict(self.proposal('released'), origin=dict(kind=S.RULE, M=1))
+        task = view._enqueue(proposal, demand=True)
+        self.assertIsNot(task.view, view)  # a per-task copy of the executor
+        assignment, = self.poll(executor)['assignments']
+        executor.rpc('/v1/complete', self.completion(assignment))
+        row = executor.store.row(task.job.name)
+        live_checks = executor.eligibility_policy_cache.setdefault('live_checks', {})
+        live_checks[(task.job.name, row['request_sha256'])] = (0., frozenset(), {})
+        live_checks[('other-job', row['request_sha256'])] = (0., frozenset(), {})
+        task.q3_timing_input = (dict(route=task.rule), None)
+        kind = task.rule['kind']
+        self.assertGreater(len(task.rule), 1)
+
+        accepted, = view.read_scaled_completions(lambda key: proposal)
+        self.assertIsNotNone(executor.store.row(task.job.name)['adopted_epoch'])
+        self.assertIs(executor.state.tasks[task.job], task)
+        self.assertEqual(task.status, 'DONE')
+        self.assertTrue(task.event.is_set())
+        self.assertEqual(task.rule, {'kind': kind})
+        self.assertIs(task.view, view)
+        self.assertFalse(hasattr(task, 'q3_timing_input'))
+        self.assertNotIn((task.job.name, row['request_sha256']), live_checks)
+        self.assertIn(('other-job', row['request_sha256']), live_checks)
+        # Lookups of the adopted owner behave as before the release.
+        self.assertIs(view._enqueue(proposal, demand=True), task)
+        self.assertTrue(view._standby_has_task(proposal))
+        again = view.answer(proposal)
+        self.assertEqual((again['status'], again['MSE_lower'], again['MSE_upper']),
+                         (accepted[1]['status'], accepted[1]['MSE_lower'], accepted[1]['MSE_upper']))
+        self.assertEqual(executor.store.counts('PR_PAULI'), 1)
+        self.assertEqual(executor.metrics()['new_real_route_launches'],
+                         int(kind not in ('artificial', 'preparation')))
+
     def test_resume_adopted_scaled_history_before_standby_and_late_registration(self):
         first=self.executor()
         proposal=dict(self.proposal('early'),origin=dict(kind=S.RULE,M=1))
