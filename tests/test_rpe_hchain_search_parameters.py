@@ -231,6 +231,7 @@ def test_scoped_pbs_policy_preserves_workload_sizes_and_uses_dynamic_q3(previous
     apply_new_scoped_pbs_policy(distributed, offline, 'H2')
     assert distributed['hchain_cas_inputs'] is True and distributed['hchain_compressed_proof'] is True
     assert distributed['hchain_zstd_proof'] is True and distributed['publication_check_index'] is True
+    assert distributed['hchain_hexz_proof'] is True
     assert all(distributed[key] is True for key in (
         'work_conserving_search', 'pbs_ready_buffer', 'pbs_q3_memory_backfill', 'common_preparation_priority',
         'finish_small_scaled_points'))

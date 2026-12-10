@@ -544,6 +544,31 @@ def test_zstd_proof_holds_the_exact_compact_json_and_collects(tmp_path,monkeypat
         q.run(dict(request,hchain_proof_storage='ZSTD_JSON_V2'),tmp_path,'collect')
 
 
+@pytest.mark.skipif(shutil.which('zstd') is None, reason='requires the zstd tool of the compute nodes')
+def test_hexz_proof_holds_the_exact_compact_json_and_collects(tmp_path,monkeypatch):
+    import rpe_hchain_q3 as q
+    from trottertracks import rpe_hexz
+    proof=dict(request_id='fixture',source={'fixed':'source'},identity={'id':'fixed'},
+               result=dict(method='Full PF',status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD',
+                           MSE_lower=0,MSE_upper=str(3**5000)+'/'+str(2**9000),intermediate=[10**1000+7]*30))
+    old=tmp_path/'plain.json';stored=tmp_path/'HCHAIN_RESULT.json.hexz'
+    q.write(old,proof,compact=True)
+    q.write_hexz_proof(stored,proof)
+    # Byte-exact: the stored frame restores the same compact JSON as the other formats.
+    assert rpe_hexz.read_file(stored)==old.read_bytes()==q.proof_bytes(proof)
+    assert q.read_proof(stored)==proof
+    assert stored.stat().st_size<old.stat().st_size/10
+    assert "'RPE_HEXZ_V1'" in Path(q.__file__).read_text()
+    with pytest.raises(FileExistsError):
+        q.write_hexz_proof(stored,proof)
+    monkeypatch.setattr(q,'request_inputs',lambda request:('Full PF',[],[],1,0,proof['source'],proof['identity']))
+    request={'request_id':'fixture','hchain_proof_storage':'HEXZ_JSON_V1'}
+    assert q.PROOF_NAMES['HEXZ_JSON_V1']=='HCHAIN_RESULT.json.hexz'
+    assert q.run(request,tmp_path,'collect')==0
+    assert json.loads((tmp_path/'OUTCOME.json').read_text())==q.outcome(request,proof)
+    assert not any((tmp_path/name).exists() for name in
+                   ('HCHAIN_RESULT.json','HCHAIN_RESULT.json.gz','HCHAIN_RESULT.json.zst'))
+
 def test_existing_queue_is_not_treated_as_new_graph(tmp_path):
     executor,plan,settings,run,prior,name,manifest,old,db=fixture(tmp_path)
     from trottertracks.rpe_q3_store import JobStore

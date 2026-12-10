@@ -222,8 +222,44 @@ def controller_rollover_for_run(run):
     return part == Path(run) and controller_rollover_requested(part)
 
 
-def defer_rollover_reports(results, *, progress_saved=False):
-    """Keep normal reporting for terminal decisions and unresolved evidence."""
+def release_handoff_requested(part):
+    """The gateway stops this package for a same-RUN release update.
+
+    The successor session resumes the package from the same queue ledger,
+    as after a live controller switch, but the running attempts finish
+    first. Only report deferral follows from it: attempt ownership and
+    launches keep the ordinary STOP behaviour.
+    """
+    if part is None:
+        return False
+    marker = read(part/'STOP_REQUESTED.json')
+    return (isinstance(marker, dict) and marker.get('reason') == 'PBS_BLOCK_HANDOFF'
+            and isinstance(marker.get('release_update'), dict))
+
+
+def report_handoff_requested(part):
+    """A handoff whose successor replays this package's ledger (live switch or release)."""
+    return controller_rollover_requested(part) or release_handoff_requested(part)
+
+
+def report_handoff_for_run(run):
+    part = controller_rollover_part()
+    return part == Path(run) and report_handoff_requested(part)
+
+
+def defer_rollover_reports(results, *, progress_saved=False, ledger_replayed=False):
+    """Keep normal reporting for terminal decisions and unresolved evidence.
+
+    ``ledger_replayed`` is for the independent H-chain package driver. Its
+    successor restores adopted Q3 answers, charges and owners from the
+    original queue ledger and job receipts, not from ROUND_RESULT. There an
+    open scaled scope is not a decision: its new calls are durable, and
+    INCONCLUSIVE outcomes and closure-validation candidates are derived again
+    from the same answers. Rewriting the multi-GB full report only delayed the
+    successor (2026-12-10: 18-30 min per node). Execution holds, prior Q3
+    holds, technical recovery and TECHNICAL_HOLD/UNKNOWN allocations still
+    keep the normal report.
+    """
     for result in results.values():
         reason = result.get('stop_reason')
         holds = result.get('execution_holds', ())
@@ -233,6 +269,15 @@ def defer_rollover_reports(results, *, progress_saved=False):
             continue
         if holds or result.get('prior_q3_holds'):
             return False
+        if ledger_replayed and reason == 'WORK_SLICE_YIELDED':
+            continue
+        if ledger_replayed and reason == 'UNRESOLVED_SCALED_SCOPE':
+            groups = result.get('by_configuration')
+            if (result.get('scaled_shots', {}).get('technical_recovery') or not isinstance(groups, list)
+                    or any(allocation.get('status') in ('TECHNICAL_HOLD', 'UNKNOWN')
+                           for group in groups for allocation in group.get('allocations', ()))):
+                return False
+            continue
         if (reason == 'WORK_SLICE_YIELDED' and progress_saved
                 and type(result.get('new_calls')) is int and result['new_calls'] > 0):
             continue

@@ -271,10 +271,10 @@ def test_zstd_archive_keeps_prior_cache_and_restores_exact_gzip(ended_gzip_proof
     assert cache.verify(stage, job, completion) and cache.hits == 1
 
     prepare = rpe_q3_retention.prepare_zstd_proof
-    def outside_lock(*args):
+    def outside_lock(*args, **kwargs):
         with storage_lock.open('rb') as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return prepare(*args)
+        return prepare(*args, **kwargs)
 
     monkeypatch.setattr(rpe_q3_retention, 'prepare_zstd_proof', outside_lock)
     assert compact(part, storage_lock)['archived'] == 0
@@ -305,9 +305,9 @@ def test_zstd_batches_are_prepared_before_the_live_gate_is_consulted(ended_gzip_
     calls = []
     prepare = rpe_q3_retention.prepare_zstd_proof
 
-    def recording(*args):
+    def recording(*args, **kwargs):
         calls.append('prepare')
-        return prepare(*args)
+        return prepare(*args, **kwargs)
 
     def closed():
         calls.append('gate')
@@ -379,8 +379,8 @@ def test_zstd_archive_keeps_original_on_encoder_or_input_change(ended_gzip_proof
         db.execute('UPDATE jobs SET completion_sha256=?', (completion,))
 
     prepare = rpe_q3_retention.prepare_zstd_proof
-    def change_after_verification(*args):
-        prepared = prepare(*args)
+    def change_after_verification(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
         assert prepared is not None
         (stage/'OUTCOME.json').write_text('{"changed":true}')
         return prepared
@@ -646,3 +646,297 @@ def test_zstd_files_finishes_interrupted_retirement(ended_gzip_archive, monkeypa
     assert stats['archived'] == 1 and stats['reclaimed_bytes'] > 0
     assert not any(proof.blob.exists() for proof in gzip_archive.values())
     assert verified_staged_result(stage, job, case.completion)
+
+
+def test_hex_digits_restores_every_byte(monkeypatch):
+    import random
+    import sys
+
+    from trottertracks import rpe_hexz
+
+    monkeypatch.setattr(rpe_hexz, '_SMALL_DIGITS', 40)  # exercise the split conversions
+    generator = random.Random(7)
+    huge = 3**60000 * 2**5000 + 1  # beyond Python 3.11's default 4300-digit str/int limit
+    with monkeypatch.context() as unlimited:
+        if hasattr(sys, 'set_int_max_str_digits'):
+            unlimited.setattr(sys, 'get_int_max_str_digits', sys.get_int_max_str_digits)
+            sys.set_int_max_str_digits(0)
+            text = str(huge).encode()
+            sys.set_int_max_str_digits(4300)
+        else:
+            text = str(huge).encode()
+    samples = [
+        b'{"numerator":' + text + b',"denominator":' + str(2**9000).encode() + b'}\n',
+        b'[-12345678901234567890123,0012345678901234567890123,1234567890123456789,'
+        b'"ab12345678901234567890cd",1.12345678901234567890123e+45]',
+        b'',
+    ]
+    for _ in range(200):
+        samples.append(bytes(generator.choice(b'0123456789-.,e[]"ax') for _ in range(generator.randrange(200))))
+    for data in samples:
+        encoded = rpe_q3_retention.hex_digits(data)
+        assert rpe_q3_retention.decimal_digits(encoded) == data
+    encoded = rpe_q3_retention.hex_digits(samples[0])
+    assert len(encoded) < len(samples[0]) and b'\x01' in encoded
+    # Leading zeros and runs shorter than HEX_DIGITS stay as written.
+    assert b'0012345678901234567890123' in rpe_q3_retention.hex_digits(samples[1])
+    assert b',1234567890123456789,' in rpe_q3_retention.hex_digits(samples[1])
+    # Control bytes that would delimit a run leave the data unencodable.
+    assert rpe_q3_retention.hex_digits(b'{"x":"\x01"}') is None
+
+
+def _big_fraction_proof():
+    # Exact fractions with power-of-two denominators, like the H-chain MSE bounds,
+    # repeated beyond the gzip window as bounds recur across a proof.
+    bounds = [[(3**(400+index) * 7) | 1, 2**(1500+index)] for index in range(120)]
+    return {'bounds': bounds*4, 'proof': list(range(2000))}
+
+
+@pytest.fixture
+def ended_big_proof(ended_gzip_proof):
+    part, storage_lock, stage, job, source, _ = ended_gzip_proof
+    for path in [source, job/source.name, part/'worker'/job.name/stage.name/source.name]:
+        path.unlink()
+    write_compressed_proof(source, _big_fraction_proof())
+    source.chmod(0o440)
+    for base in (job, part/'worker'/job.name/stage.name):
+        (base/source.name).hardlink_to(source)
+    completion = staged_result_digest({path.name: path for path in stage.iterdir()})
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('UPDATE jobs SET completion_sha256=?', (completion,))
+    return part, storage_lock, stage, job, source, completion
+
+
+def test_hex_archive_writes_new_proofs_and_restores_exact_gzip(ended_big_proof):
+    part, storage_lock, stage, job, source, completion = ended_big_proof
+    original = source.read_bytes()
+    stats = compact(part, storage_lock, zstd=True, hex=True)
+    assert stats['failures'] == 0 and stats['archived'] == 1
+    proof = retained_proofs(stage, job)[source.name]
+    assert proof.encoding == rpe_q3_retention.HEXZ and proof.blob.name.endswith('.hex.zst')
+    assert json.loads(proof.marker.read_bytes())['schema'] == 'RPE_Q3_PROOF_HEXZ_V1'
+    assert all(not path.exists() for path in proof.paths)
+    with proof.open() as stream:
+        assert stream.read() == original
+    assert verified_staged_result(stage, job, completion)
+    assert compact(part, storage_lock, zstd=True, zstd_scope='all', hex=True)['archived'] == 0
+    assert compact(part, storage_lock, restore=True)['restored_paths'] == 3
+    assert not proof.marker.exists() and not proof.blob.exists()
+    assert all(path.read_bytes() == original and path.stat().st_mode & 0o777 == 0o440 for path in proof.paths)
+    assert verified_staged_result(stage, job, completion)
+
+
+def test_hex_upgrade_reencodes_a_zstd_archive_and_finishes_an_interrupted_retirement(ended_big_proof, monkeypatch):
+    part, storage_lock, stage, job, source, completion = ended_big_proof
+    original = source.read_bytes()
+    assert compact(part, storage_lock, zstd=True)['archived'] == 1
+    zstd = retained_proofs(stage, job)[source.name]
+    assert zstd.encoding == rpe_q3_retention.ZSTD
+    # Without hex (or outside scope 'all') a Zstandard archive is left as it is.
+    assert compact(part, storage_lock, zstd=True, zstd_scope='all')['archived'] == 0
+    assert compact(part, storage_lock, zstd=True, hex=True)['archived'] == 0
+
+    unlink = Path.unlink
+
+    def interrupted(path, *args, **kwargs):
+        if path == zstd.blob:
+            raise OSError('interrupted before the Zstandard blob was retired')
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as publishing:
+        publishing.setattr(Path, 'unlink', interrupted)
+        assert compact(part, storage_lock, zstd=True, zstd_scope='all', hex=True)['failures'] == 1
+    upgraded = retained_proofs(stage, job)[source.name]
+    assert upgraded.encoding == rpe_q3_retention.HEXZ and zstd.blob.exists()
+    assert verified_staged_result(stage, job, completion)
+    stats = compact(part, storage_lock, zstd=True, zstd_scope='all', hex=True)
+    assert stats['archived'] == 1 and stats['reclaimed_bytes'] > 0 and not zstd.blob.exists()
+    with upgraded.open() as stream:
+        assert stream.read() == original
+    assert compact(part, storage_lock, zstd=True, zstd_scope='all', hex=True)['archived'] == 0
+    assert compact(part, storage_lock, restore=True)['restored_paths'] == 3
+    assert all(path.read_bytes() == original for path in upgraded.paths)
+
+
+def test_hex_upgrade_saves_more_than_zstd_on_exact_fractions(ended_big_proof, tmp_path):
+    part, storage_lock, stage, job, source, completion = ended_big_proof
+    assert compact(part, storage_lock, zstd=True)['archived'] == 1
+    zstd_size = retained_proofs(stage, job)[source.name].blob.stat().st_size
+    assert compact(part, storage_lock, zstd=True, zstd_scope='all', hex=True)['archived'] == 1
+    hex_size = retained_proofs(stage, job)[source.name].blob.stat().st_size
+    assert hex_size < 0.8 * zstd_size
+
+
+def test_hex_files_archive_from_gzip_and_from_zstd_files(ended_gzip_archive):
+    case = ended_gzip_archive
+    stage, job, jid, completion = case.stage, case.job, case.jid, case.completion
+    stats = compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives', hex=True)
+    assert stats['failures'] == 0 and stats['archived'] == 1
+    archive = retained_proofs(stage, job)
+    assert {proof.encoding for proof in archive.values()} == {rpe_q3_retention.HEXZ_FILES}
+    assert json.loads(next(iter(archive.values())).marker.read_bytes())['schema'] == 'RPE_Q3_PROOF_HEXZ_FILES_V1'
+    for name, proof in archive.items():
+        assert proof.blob.name.endswith('.hex.zst')
+        with proof.open() as stream:
+            assert stream.read() == case.originals[Path(name).name]
+    assert verified_staged_result(stage, job, completion)
+    assert compact(case.part, case.storage_lock, restore=True)['restored_paths'] == 9
+    assert not any(path.exists() for proof in archive.values() for path in (proof.marker, proof.blob))
+    assert verified_staged_result(stage, job, completion)
+
+    # Archive again, as Zstandard files first, then upgrade them.
+    assert compact(case.part, case.storage_lock)['archived'] == 1
+    assert compact(case.part, case.storage_lock, zstd=True, zstd_scope='archives')['archived'] == 1
+    files = retained_proofs(stage, job)
+    assert {proof.encoding for proof in files.values()} == {rpe_q3_retention.ZSTD_FILES}
+    stats = compact(case.part, case.storage_lock, zstd=True, zstd_scope='all', hex=True)
+    assert stats['failures'] == 0
+    upgraded = retained_proofs(stage, job)
+    if stats['archived']:
+        assert {proof.encoding for proof in upgraded.values()} == {rpe_q3_retention.HEXZ_FILES}
+        assert not any(proof.blob.exists() for proof in files.values())
+    else:  # Too small to save a block: the Zstandard archive stays.
+        assert upgraded == files
+    for name, proof in upgraded.items():
+        with proof.open() as stream:
+            assert stream.read() == case.originals[Path(name).name]
+    assert verified_staged_result(stage, job, completion)
+
+
+def test_hex_keeps_plain_zstd_for_a_proof_with_control_bytes(ended_gzip_proof):
+    part, storage_lock, stage, job, source, _ = ended_gzip_proof
+    for path in [source, job/source.name, part/'worker'/job.name/stage.name/source.name]:
+        path.unlink()
+    write_compressed_proof(source, {'note': '\x01', 'proof': list(range(3000))*60})
+    for base in (job, part/'worker'/job.name/stage.name):
+        (base/source.name).hardlink_to(source)
+    completion = staged_result_digest({path.name: path for path in stage.iterdir()})
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('UPDATE jobs SET completion_sha256=?', (completion,))
+    # json.dump escapes the control character, so the stored text has none.
+    assert b'\x01' not in gzip.decompress(source.read_bytes())
+    assert compact(part, storage_lock, zstd=True, hex=True)['archived'] == 1
+    assert retained_proofs(stage, job)[source.name].encoding == rpe_q3_retention.HEXZ
+    assert verified_staged_result(stage, job, completion)
+
+
+def test_transfer_cache_of_the_previous_validator_still_applies(ended_gzip_proof):
+    part, storage_lock, stage, job, source, completion = ended_gzip_proof
+    cache_path = part/'PBS_RELEASE_TRANSFER_CACHE.json'
+    signature, newest, _ = TransferValidationCache._signature(stage, job)
+    cache_path.write_text(json.dumps({
+        'validator': 'dd80a1a81bb86ca1155db383140a98b2dbb5187b9c0664874d51b2552307f42d',
+        'entries': {str(stage): {'completion': completion, 'signature': signature}},
+    }))
+    cache = TransferValidationCache(cache_path)
+    cache.cache_mtime = newest + 1_000_000_000
+    assert cache.verify(stage, job, completion) and cache.hits == 1
+
+
+def test_hexz_files_store_exact_bytes_and_refuse_delimiters(tmp_path):
+    from trottertracks import rpe_hexz
+
+    if shutil.which('zstd') is None:
+        pytest.skip('Zstandard CLI is unavailable')
+    data = json.dumps(_big_fraction_proof(), separators=(',', ':')).encode() + b'\n'
+    path = tmp_path/('HCHAIN_RESULT.json'+rpe_hexz.SUFFIX)
+    size = rpe_hexz.write_file(path, data, mode=0o440)
+    assert path.stat().st_size == size < len(gzip.compress(data)) and path.stat().st_mode & 0o777 == 0o440
+    assert rpe_hexz.read_file(path) == data and rpe_hexz.decode(path.read_bytes()) == data
+    with pytest.raises(FileExistsError):
+        rpe_hexz.write_file(path, data)
+    with pytest.raises(ValueError, match='delimiter'):
+        rpe_hexz.encode(b'{"x":"\x01"}')
+    assert rpe_hexz.read_file(path) == data and not list(tmp_path.glob('.hexz-*'))
+
+
+@pytest.fixture
+def running_big_proof(ended_big_proof):
+    """The same accepted proof in a part whose controller still runs on this host."""
+    import subprocess
+    import sys
+    import time
+    part, storage_lock, stage, job, source, completion = ended_big_proof
+    (part/'STOP_REQUESTED.json').unlink()
+    worker = part/'worker'/job.name/stage.name
+    (worker/'ASSIGNMENT.json').write_text(json.dumps({'job_id': job.name, 'attempt_id': stage.name}))
+    (worker/'WORKER_STATE.json').write_text('{"state": "TRANSFERRED"}')
+    old = time.time()-7200
+    os.utime(worker/'WORKER_STATE.json', (old, old))
+    with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+        db.execute('ALTER TABLE jobs ADD COLUMN adopted_epoch')
+        db.execute('UPDATE jobs SET adopted_epoch=1')
+    controller = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', '--run-dir', str(part)])
+    (part/'distributed/ENDPOINT.json').write_text(json.dumps({'pid': controller.pid}))
+    try:
+        yield part, storage_lock, stage, job, source, completion
+    finally:
+        controller.kill()
+        controller.wait()
+
+
+def test_running_part_converts_settled_adopted_proofs_to_hexz(running_big_proof):
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    original = source.read_bytes()
+    with pytest.raises(ValueError):
+        compact(part, storage_lock, zstd=True, live=True)  # Only HEXZ for a running part.
+    stopped = compact(part, storage_lock, zstd=True, hex=True, live=True, stop=lambda: True)
+    assert stopped['archived'] == 0 and stopped['next_job_id'] is None and retained_proofs(stage, job) == {}
+    assert compact(part, storage_lock, zstd=True, hex=True, live=True, after_job_id='0'*20, stop=lambda: True,
+                   )['next_job_id'] == '0'*20   # Resume where the stopped pass left off.
+    stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
+    assert stats['failures'] == 0 and stats['archived'] == 1 and stats['unsettled'] == 0
+    assert stats['next_job_id'] is None   # The last row was examined: the next pass starts over.
+    proof = retained_proofs(stage, job)[source.name]
+    assert proof.encoding == rpe_q3_retention.HEXZ and all(not path.exists() for path in proof.paths)
+    with proof.open() as stream:
+        assert stream.read() == original
+    assert verified_staged_result(stage, job, completion)
+    assert (job/'OUTCOME.json').is_file() and (stage/'OUTCOME.json').samefile(job/'OUTCOME.json')
+    assert compact(part, storage_lock, zstd=True, hex=True, live=True)['archived'] == 0
+
+
+@pytest.mark.parametrize('change', ['other_host', 'fresh', 'not_transferred', 'workspace', 'not_adopted',
+                                    'other_attempt', 'unpublished'])
+def test_running_part_keeps_proofs_of_unsettled_attempts(running_big_proof, change):
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    worker = part/'worker'/job.name/stage.name
+    if change == 'other_host':
+        (part/'distributed/ENDPOINT.json').write_text(json.dumps({'pid': os.getpid()}))
+    elif change == 'fresh':
+        os.utime(worker/'WORKER_STATE.json')
+    elif change == 'not_transferred':
+        (worker/'WORKER_STATE.json').write_text('{"state": "COMPLETED_PENDING_TRANSFER"}')
+        os.utime(worker/'WORKER_STATE.json', (1, 1))
+    elif change == 'workspace':
+        (worker/'workspace').mkdir()
+    elif change == 'other_attempt':
+        (worker/'ASSIGNMENT.json').write_text(json.dumps({'job_id': job.name, 'attempt_id': 'c'*32}))
+    elif change == 'unpublished':
+        (job/'PROCESS_RETURN.json').unlink()
+    else:
+        with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+            db.execute('UPDATE jobs SET adopted_epoch=NULL')
+    original = source.read_bytes()
+    stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
+    assert stats['archived'] == 0 and stats['failures'] == 0
+    assert stats.get('not_local') == (1 if change == 'other_host' else None)
+    assert stats['unsettled'] == (1 if change in ('fresh', 'not_transferred', 'workspace', 'other_attempt',
+                                                  'unpublished') else 0)
+    assert retained_proofs(stage, job) == {} and source.read_bytes() == original
+    assert source.stat().st_nlink == 3
+
+
+def test_running_part_rechecks_the_queue_before_publication(running_big_proof, monkeypatch):
+    import compact_rpe_pbs_q3_results as tool
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    reads = []
+    original_rows = tool.live_rows
+
+    def rows(target, job_ids=None):
+        reads.append(job_ids)
+        return original_rows(target, job_ids) if job_ids is None else []  # Requeued meanwhile.
+    monkeypatch.setattr(tool, 'live_rows', rows)
+    stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
+    assert stats['archived'] == 0 and stats['failures'] == 1 and reads == [None, [job.name]]
+    assert retained_proofs(stage, job) == {} and source.stat().st_nlink == 3

@@ -66,8 +66,11 @@ from trottertracks import rpe_run_seal as seal
 
 SCHEMA = 'RPE_RUN_LIFECYCLE_V1'
 GUARD = 'STORAGE_RUN_LIFECYCLE.lock'
-STEPS = ('q3-zstd', 'superseded-proofs', 'attempt-records-pack', 'pf-workspace-pack', 'reports', 'readiness-pack',
-         'publication-checks-pack')
+STEPS = ('q3-zstd', 'q3-hex', 'superseded-proofs', 'attempt-records-pack', 'pf-workspace-pack', 'reports',
+         'readiness-pack', 'publication-checks-pack')
+# Steps added after RUNs were sealed reopen such a RUN when they may run
+# (rpe_q3_retention HEXZ, 2026-12-10); the RUN is then sealed again.
+LATER_STEPS = ('q3-hex',)
 RECORD_BASES = {'readiness-pack': 'distributed/q3-readiness',
                 'publication-checks-pack': 'distributed/publication_checks'}
 RUN_NAME = re.compile(r'[a-f0-9]{20}')
@@ -161,7 +164,12 @@ def _accumulate(entry, base, values, keys):
     entry['totals'] = {key: base.get(key, 0)+values.get(key, 0) for key in keys}
 
 
-def step_q3(part, entry, context):
+def step_q3(part, entry, context, *, upgrade=False):
+    """Re-encode gzip proofs and archives with Zstandard (upgrade: retired Zstandard archives as HEXZ).
+
+    Hexadecimal digit runs (HEXZ) are written only when every live reader of
+    the RUN knows the HEXZ schemas, i.e. when 'q3-hex' is allowed.
+    """
     from compact_rpe_pbs_q3_results import run as compact_q3
 
     base = dict(entry.get('totals', {}))
@@ -174,7 +182,7 @@ def step_q3(part, entry, context):
 
     compact_q3(part, context.lock, zstd=True, zstd_scope='all', workers=context.workers,
                after_job_id=entry.get('after_job_id'), before_batch=context.before_batch,
-               samplers=context.samplers, progress=progress)
+               samplers=context.samplers, progress=progress, hex=upgrade or 'q3-hex' in context.steps)
 
 
 def step_file_pack(operation):
@@ -289,7 +297,8 @@ def step_superseded_proofs(part, entry, context, *, attempts_per_batch=256):
     entry['totals'] = dict(totals)
 
 
-STEP_ACTIONS = {'q3-zstd': step_q3, 'superseded-proofs': step_superseded_proofs,
+STEP_ACTIONS = {'q3-zstd': step_q3, 'q3-hex': lambda part, entry, context: step_q3(part, entry, context, upgrade=True),
+                'superseded-proofs': step_superseded_proofs,
                 'attempt-records-pack': step_file_pack('attempt-records-pack'),
                 'pf-workspace-pack': step_file_pack('pf-workspace-pack'), 'reports': step_reports,
                 'readiness-pack': step_settled_records(RECORD_BASES['readiness-pack']),
@@ -306,11 +315,23 @@ def allowed_steps(readers):
     the lifecycle's other changes, so those wait until no session names it.
     """
     from sweep_rpe_pbs_ended_storage import operation_schemas, reads_schemas
+    from trottertracks.rpe_q3_retention import HEX_ENCODINGS
 
     if not readers:
         return STEPS
     schemas = operation_schemas('q3-zstd', 'all')
-    return ('q3-zstd',) if all(reads_schemas(allocation, schemas) for _, allocation in readers) else ()
+    if not all(reads_schemas(allocation, schemas) for _, allocation in readers):
+        return ()
+    hex_schemas = sorted(HEX_ENCODINGS)
+    return ('q3-zstd', 'q3-hex') if all(reads_schemas(allocation, hex_schemas) for _, allocation in readers) else (
+        'q3-zstd',)
+
+
+def missing_steps(run, progress):
+    """Steps of STEPS not yet done for some part of the RUN."""
+    parts = progress.get('parts') or {}
+    return [name for name in STEPS if any(not parts.get(part.name, {}).get(name, {}).get('done')
+                                          for part in lifecycle.run_parts(run))]
 
 
 def measure_run(run):
@@ -439,6 +460,7 @@ def seal_run(context):
         reduction_bytes=before-measured['bytes'] if type(before) is int else None,
         measure_seconds=measured['seconds'], counts=state['counts'], manifest=state['manifest'],
         hashed_bytes=state.get('hashed_bytes', 0), reused_files=state.get('reused_files', 0),
+        linked_files=state.get('linked_files', 0), unreadable_files=state.get('unreadable_files', 0),
         list_restarts=state.get('restarts', 0), breaks=len(state.get('breaks', [])),
         list_started_epoch=state['started_epoch'],
         step_errors=sum(1 for steps in progress['parts'].values() for entry in steps.values() if entry.get('error')),
@@ -481,7 +503,9 @@ def maintain_run(context):
     run, progress = context.run, context.progress
     try:
         if progress.get('complete'):
-            return seal_run(context)
+            if not set(missing_steps(run, progress)) & set(context.steps):
+                return seal_run(context)
+            progress['complete'] = False  # A later step reopens the RUN; it is sealed again after it.
         if 'bytes_before' not in progress:
             started = any(entry.get('done') for steps in progress['parts'].values() for entry in steps.values())
             progress['bytes_before'] = dict(error='STEPS_ALREADY_STARTED') if started else measure_run(run)
@@ -503,7 +527,7 @@ def maintain_run(context):
                     entry['error'] = f'{type(error).__name__}: {str(error)[:300]}'
                 entry.update(done=True, finished_epoch=time.time())
                 context.flush()
-        if context.steps != STEPS:
+        if missing_steps(run, progress):
             context.flush()
             return dict(status='PARTIAL', steps=list(context.steps))
         progress['complete'] = True
@@ -579,7 +603,12 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
             return dict(summary, status='STOPPED', reason=type(error).__name__)
         if summary['recorded']:
             summary['status'] = 'RECORDED'
+        def readers(run, rows=None):
+            return [(session, allocation) for session, allocation, text in
+                    (live_settings(molecule.parent) if rows is None else rows) if run.name in text]
+
         candidates, sealed = [], []
+        live = None
         for run, state in closed:
             generation = lifecycle.maintainable_generation(run, now=now)
             if generation is None:
@@ -587,6 +616,12 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
                 continue
             progress = read_progress(run, generation)
             found = current_seal(run, generation) if progress.get('complete') else None
+            if found is not None and set(missing_steps(run, progress)) & set(LATER_STEPS):
+                # Reopen a sealed RUN for a later step only when its readers allow that step.
+                if live is None:
+                    live = live_settings(molecule.parent)
+                if set(missing_steps(run, progress)) & set(allowed_steps(readers(run, live))):
+                    found = None
             if found is None:
                 ended = state['ended_epoch'] if state['ended_epoch'] is not None else 0
                 candidates.append((ended, run.name, run, progress))
@@ -595,14 +630,11 @@ def lifecycle_pass(molecule, storage_lock, *, active_namespace=None, stop=None, 
                 sealed.append((verified if isinstance(verified, (int, float)) else 0, run.name, run, found))
         if stop():
             return summary
-        live = live_settings(molecule.parent) if candidates else []
-
-        def readers(run, rows=None):
-            return [(session, allocation) for session, allocation, text in
-                    (live_settings(molecule.parent) if rows is None else rows) if run.name in text]
+        if live is None:
+            live = live_settings(molecule.parent) if candidates else []
 
         for _, _, run, progress in sorted(candidates, key=lambda row: row[:2]):
-            if progress.get('complete'):
+            if progress.get('complete') and not set(missing_steps(run, progress)) & set(LATER_STEPS):
                 steps = ()  # Sealing only reads the RUN and writes RUN_SEAL/, also while it is read.
             else:
                 steps = allowed_steps(readers(run, live))

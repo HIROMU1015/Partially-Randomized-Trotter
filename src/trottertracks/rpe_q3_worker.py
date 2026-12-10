@@ -47,6 +47,8 @@ if hasattr(sys, 'set_int_max_str_digits'):
 STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED', 'SUPERSEDED'}
 TERMINAL_RESOURCE_VERSION = 3
 Q3_READINESS_CACHE_ENV = 'RPE_Q3_READINESS_CACHE_DIRECTORY'
+# Dry-check headroom uses node CPU averaged over this window (seconds).
+READINESS_CPU_AVERAGE_SECONDS = 60.
 
 
 def pbs_backfill_tuning_path(work, job):
@@ -243,17 +245,41 @@ def resource_state(attempt, state):
     return 'EXITED' if supervisor_session_ended(attempt) else state
 
 
-def q3_resource_state(attempt, state, assignment):
+def saved_pbs_exit_proof(attempt, assignment, detail=None):
+    """The persisted attempt-exit proof that already excluded tagged descendants.
+
+    PBSAttempt.exit_evidence returns a proof only after the supervisor session
+    ended and either a completed /proc scan found no process carrying the
+    attempt tag, or the old reservation/keeper recorded its end after reaping
+    its descendants. The worker then saves it with resource_released=True.
+    """
+    if detail is None:
+        try:
+            detail = (read(attempt/'WORKER_STATE.json') or {}).get('detail') or {}
+        except (OSError, ValueError, AttributeError):
+            return False
+    proof = detail.get('pbs_attempt_exit') or {}
+    return (detail.get('resource_released') is True and proof.get('session_ended') is True
+            and all(proof.get(key) == assignment.get(key) for key in PBSAttempt.IDENTITY))
+
+
+def q3_resource_state(attempt, state, assignment, detail=None):
     """Capacity observation, not proof of scientific attempt termination.
 
     An UNKNOWN Q3 without observed live processes need not occupy a slot
     forever. Existing process accounting and preparation rules remain intact.
+    A saved attempt-exit proof is not re-scanned for tagged descendants: the
+    capacity poll's asynchronous scan decides one tag per call and expires
+    after 2 s, so on 2026-12-09 (H8-006) 62 stopped attempts with this proof
+    kept 62 of 96 slots for hours.
     """
     if state!='UNKNOWN' or Preparation.is_preparation(assignment):
         return resource_state(attempt,state)
     for pid in launch_pids(attempt, include_adapter=True):
         if pid is None or process_alive(pid, attempt):
             return 'UNKNOWN'
+    if saved_pbs_exit_proof(attempt, assignment, detail):
+        return 'EXITED'
     owner=PBSAttempt.read(attempt/PBSAttempt.OWNER)
     if owner and PBSAttempt.detached_child_remains(owner, wait=False):
         return 'UNKNOWN'
@@ -1187,7 +1213,8 @@ class Worker:
                           'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations')
                           if key in headroom},
                       'live_q3_wait_seconds': self._live_q3_wait_seconds.copy()
-                      if hasattr(self, '_live_q3_wait_seconds') else {}} if headroom else {}),
+                      if hasattr(self, '_live_q3_wait_seconds') else {},
+                      'live_cpu_accounting': self._live_cpu_accounting_summary()} if headroom else {}),
                   **({'audit_prefetch_ready': feedback['audit_prefetch_ready'],
                       'audit_prefetch_target': len(feedback['audit_prefetch_jobs'])}
                      if 'audit_prefetch_ready' in feedback else {}),
@@ -1196,6 +1223,36 @@ class Worker:
             pass  # An unavailable advisory log does not interrupt the worker.
         if hasattr(self, '_live_q3_wait_seconds'):
             self._live_q3_wait_seconds.clear()
+        self._live_cpu_accounting = None
+
+    LIVE_CPU_ACCOUNTING_FIELDS = ('allowed_cpu', 'observed_cpu', 'unseen_start_cpu', 'own_observed_cpu',
+                                  'initial_available_cpu', 'available_cpu')
+
+    def _note_live_cpu_accounting(self, headroom):
+        """Accumulate the live offer's CPU terms between usage events."""
+        accounting = headroom.get('cpu_accounting') or {}
+        total = getattr(self, '_live_cpu_accounting', None)
+        if total is None:
+            total = self._live_cpu_accounting = dict(offers=0, cpu_wait_offers=0)
+        total['offers'] += 1
+        total['cpu_wait_offers'] += int(headroom.get('wait') == 'CPU_CAPACITY_WAIT'
+                                        or (headroom.get('offer_limit') or {}).get('skipped', {}).get('CPU', 0) > 0)
+        for key in self.LIVE_CPU_ACCOUNTING_FIELDS:
+            value = accounting.get(key)
+            if type(value) in (int, float) and math.isfinite(value):
+                total[key] = total.get(key, 0.) + value
+                total[key+'_n'] = total.get(key+'_n', 0) + 1
+        if 'shared_node_cpus' in accounting:
+            total['shared_node_cpus'] = accounting['shared_node_cpus']
+
+    def _live_cpu_accounting_summary(self):
+        """Mean CPU terms of the live offers since the previous usage event."""
+        total = getattr(self, '_live_cpu_accounting', None) or {}
+        summary = {key: total[key] for key in ('offers', 'cpu_wait_offers', 'shared_node_cpus') if key in total}
+        for key in self.LIVE_CPU_ACCOUNTING_FIELDS:
+            if total.get(key+'_n'):
+                summary['mean_'+key] = round(total[key]/total[key+'_n'], 2)
+        return summary
 
     def _storage_offer(self, report):
         background = getattr(self, '_background_storage', None)
@@ -1457,7 +1514,8 @@ class Worker:
                     continue
                 if state == 'UNKNOWN':
                     state = ('EXITED' if saved.get('detail', {}).get('resource_released') is True
-                             and Preparation.is_preparation(self.records[path]) else q3_resource_state(path,state,self.records[path]))
+                             and Preparation.is_preparation(self.records[path])
+                             else q3_resource_state(path,state,self.records[path],saved.get('detail') or {}))
                 jobs.append(dict(state=state))
             _, report = Resources.decide_slots(self.profile, {}, {}, jobs)
             self.slots = report['capacity']
@@ -1516,7 +1574,7 @@ class Worker:
             peak = max(peak, q3_peak)
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
             resource = ('EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True
-                        and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment))
+                        and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment,persisted['detail']))
             kind = Resources.measured_resource_class(assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
                                                      workload=assignment.get('preparation_workload'))
             # Previously assigned attempts may predate evaluator metadata. Their
@@ -1646,7 +1704,7 @@ class Worker:
                     if 'pbs_overlap_pilot' in report else {}))
         else:
             state.pop('pbs_backfill_tuning', None)
-        self._update_readiness_headroom(report)
+        self._update_readiness_headroom(report, jobs)
         if preparation_observations:report['preparation_observations'] = preparation_observations
         report['preparation_class_version'] = 3
         if AuditPilot.audit_prefetch_enabled(self.profile):
@@ -1669,6 +1727,7 @@ class Worker:
             permits = AuditPilot.unified_offer(self.profile, report, jobs, resources, self._live_headroom_history,
                                               state.get('task_resource_peaks', {}), pending_poll=pending_poll)
             headroom = report['pbs_live_headroom']
+            self._note_live_cpu_accounting(headroom)
             now = time.monotonic()
             previous_wait = getattr(self, '_live_q3_wait_sample', None)
             if not hasattr(self, '_live_q3_wait_seconds'):
@@ -1716,6 +1775,7 @@ class Worker:
                         'free_bytes', 'guard_bytes', 'launch_window', 'pending_launches', 'extra_compile_launches',
                         'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations',
                         'launch_guard_bytes', 'launch_unit_bytes', 'preflight_pending', 'offer_bounds', 'offer_limit',
+                        'early_observed_launches', 'cpu_accounting',
                     ) if key in headroom}
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
                       reasons=report['reasons'], limits=report['limits'],
@@ -1757,21 +1817,52 @@ class Worker:
             if error.errno not in (errno.ENOSPC, errno.EDQUOT):
                 raise
 
-    def _update_readiness_headroom(self, report):
+    def _readiness_cpu_baseline(self, cpu, now=None):
+        """Return the CPU sample that averages node use over the recent window.
+
+        Short Q3 waves move the instantaneous node CPU between a few and most
+        cores within seconds. Sizing dry-checks on the last poll interval then
+        alternately starves and floods the next wave. The node-wide average
+        over ``readiness_cpu_average_seconds`` (60 s by default) smooths that
+        cycle; each dry-check is still charged one CPU at launch selection.
+        """
+        now = time.monotonic() if now is None else now
+        window = self.profile.get('readiness_cpu_average_seconds', READINESS_CPU_AVERAGE_SECONDS)
+        if type(window) not in (int, float) or not 0 <= window <= 3600:
+            window = READINESS_CPU_AVERAGE_SECONDS
+        samples = getattr(self, '_readiness_cpu_samples', None)
+        if samples is None:
+            samples = self._readiness_cpu_samples = deque()
+        # Keep the newest sample at least one window old as the baseline.
+        while len(samples) > 1 and now - samples[1][0] >= window:
+            samples.popleft()
+        baseline = samples[0][1] if samples else None
+        if cpu is None:
+            samples.clear()
+        else:
+            samples.append((now, cpu))
+        return baseline
+
+    def _update_readiness_headroom(self, report, jobs=()):
         workers = getattr(self, '_native_readiness_workers', None)
         if (workers is None or self.profile.get('parallel_hchain_readiness') is not True
                 or self.host_id != 'local' or not os.environ.get('PBS_JOBID')
                 or os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') != '1'):
             return
-        previous_cpu = getattr(self, '_previous_readiness_cpu', None)
-        self._previous_readiness_cpu = cpu = Resources.node_cpu_ticks()
+        cpu = Resources.node_cpu_ticks()
+        previous_cpu = self._readiness_cpu_baseline(cpu)
         resources = report.get('resources') or {}
         if binding := AuditPilot.unified_binding(self.profile):
             # Keep metadata headroom inside the same PBS grant as execution,
             # even if the node reports more physical memory as available.
             resources = dict(resources, remaining_group_memory_bytes=AuditPilot.pbs_headroom(binding, resources) or 0)
+        node_cpus = Resources.shared_node_cpus(self.profile)
+        # A package lane's static share is compared with its own tasks; the
+        # node-wide CPU also contains the sibling lanes' work.
+        own = (sum(Resources.seen_cpu_cores(job) for job in jobs if job['state'] in Resources.OCCUPIED)
+               if node_cpus is not None else None)
         report['readiness_headroom_limit'] = min(workers, Resources.pbs_readiness_headroom(
-            resources, Resources.node_cpu_percent(previous_cpu, cpu)))
+            resources, Resources.node_cpu_percent(previous_cpu, cpu), own_cpu_cores=own, node_cpus=node_cpus))
 
     def _http(self, endpoint, payload):
         data = json.dumps(payload, allow_nan=False).encode()
@@ -2447,6 +2538,20 @@ class Worker:
         report = self._resource_offer(pending_poll=pending[1]) if pending is not None else self._resource_offer()
         offered_at = time.monotonic()
         active = report['occupied']
+        reconciled = False
+        if pending is not None and pending[0].done():
+            # The reply arrived while this offer was measured. Reconcile it
+            # now instead of one loop later: its CPU stays reserved until then.
+            # This offer still charged the whole reservation, so it remains a
+            # conservative offer. Send it only if it still offers slots;
+            # otherwise the next tick measures without the reservation.
+            request, payload, timing, short_offer = pending
+            self._native_poll_request = pending = None
+            reconciled = True
+            try:
+                self._finish_assignment_poll(*request.result(), payload, timing, short_offer)
+            except (OSError, ValueError, urllib.error.URLError) as error:
+                event(self.profile, 'POLL_OFFLINE', reason=str(error))
         if (pending is not None and acquire and getattr(self, '_native_prefetch', None) is not None
                 and not self.stop.is_set()):
             storage_accepting = report.get('storage', {}).get('accepting_new_jobs', True)
@@ -2455,7 +2560,7 @@ class Worker:
                 self._prefetch_before_poll(report, readiness, poll_wait=started-pending[2][2])
             else:
                 self._cancel_native_prefetch()
-        if pending is None and acquire and not self.stop.is_set():
+        if pending is None and acquire and not self.stop.is_set() and (not reconciled or report['slots']):
             cached = self._cached_prefixes()
             try:
                 storage_accepting = report.get('storage', {}).get('accepting_new_jobs', True)
@@ -2505,6 +2610,9 @@ class Worker:
                 if lane is not None:
                     request = lane.submit(self._request_assignments, payload)
                     self._native_poll_request = (request, payload, timing, short_offer)
+                    wakeup = getattr(self, '_native_poll_wakeup', None)
+                    if wakeup is not None:
+                        request.add_done_callback(lambda _: wakeup.set())
                 else:
                     self._finish_assignment_poll(*self._request_assignments(payload), payload, timing, short_offer)
             except (OSError, ValueError, urllib.error.URLError) as error:
@@ -2663,6 +2771,8 @@ class Worker:
                       or any(pid is None or process_alive(pid, attempt)
                              for pid in launch_pids(attempt, include_adapter=True))):
                     return True
+                elif saved_pbs_exit_proof(attempt, assignment, state['detail']):
+                    continue
                 elif owner := PBSAttempt.read(attempt/PBSAttempt.OWNER):
                     owners.append(owner)
         # As in q3_resource_state(), but decided in one bounded scan. The
@@ -2700,6 +2810,7 @@ class Worker:
         if AuditPilot.unified_binding(self.profile) is not None:
             # Keep node measurements and permits moving while one durable claim is in flight.
             self._native_assignment_poll = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-local-assignment')
+            self._native_poll_wakeup = threading.Event()
             if self.profile.get('prefetch_before_poll') is True:
                 self._native_q3_completion_times = deque(maxlen=bound*int(NATIVE_READINESS_SECONDS))
             if (self.profile.get('slot_policy') or {}).get('pss_memory_accounting') is True:
@@ -2871,6 +2982,9 @@ class Worker:
                     stop.set()
                 acquire = not drain and not self.stop.is_set() and not (once and polled)
                 started = time.monotonic()
+                wakeup = getattr(self, '_native_poll_wakeup', None)
+                if wakeup is not None:
+                    wakeup.clear()
                 self.tick(acquire=acquire)
                 if first_tick and rollover_part is not None:
                     event(self.profile, 'PBS_WORKER_FIRST_TICK', seconds=time.monotonic()-started,
@@ -2880,7 +2994,15 @@ class Worker:
                     polled = True
                 if (drain or once or self.stop.is_set()) and not self.pending():
                     break
-                self.stop.wait(self.poll_seconds) if not self.stop.is_set() else time.sleep(self.poll_seconds)
+                if self.stop.is_set():
+                    time.sleep(self.poll_seconds)
+                elif wakeup is not None and getattr(self, '_native_poll_request', None) is not None:
+                    # A poll reply holds an offer's CPU reservation until it is
+                    # reconciled. Resume as soon as it arrives, not a full
+                    # interval later. The interval still bounds the wait.
+                    wakeup.wait(self.poll_seconds)
+                else:
+                    self.stop.wait(self.poll_seconds)
         finally:
             # Stopping polling never signals the detached scientific process.
             event(self.profile, 'WORKER_STOP', pending=self.pending())

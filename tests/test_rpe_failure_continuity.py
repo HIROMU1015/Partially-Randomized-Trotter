@@ -492,3 +492,31 @@ def test_saved_exact_bounds_keep_their_decimal_text_with_the_fast_conversion():
     encoded = O.jsonable(dict(MSE_lower=big, MSE_upper=big))
     assert encoded['MSE_lower'] == dict(numerator=str(big.numerator), denominator=str(big.denominator),
                                         display=O.display(big))
+
+
+def test_new_pbs_run_reports_save_large_exact_integers_in_hexadecimal():
+    # New PBS RUNs only; existing RUNs keep decimal text (2026-12-10).
+    import random
+    from trottertracks import saved_rpe_cost_catalog as catalog, rpe_search_view as view
+    from trottertracks.rpe_kappa_schedule import _frac, approximate_ratio, exact_int
+    rng = random.Random(1210)
+    big = Fraction(rng.getrandbits(40000) | 1, rng.getrandbits(41000) | 1)
+    small = Fraction(3, 7)
+    record = O.enc(big)
+    document = dict(MSE_lower=big, MSE_upper=small, record=record, count=12, flag=True)
+    decimal = O.jsonable(document)
+    saved = O.jsonable(document, hex_integers=True)
+    assert saved['MSE_lower'] == dict(numerator=hex(big.numerator), denominator=hex(big.denominator), display=O.display(big))
+    assert saved['MSE_upper'] == decimal['MSE_upper'] and saved['count'] == 12 and saved['flag'] is True
+    assert saved['record'] == dict(numerator=hex(big.numerator), denominator=hex(big.denominator))
+    assert decimal['record'] == record and decimal['MSE_lower']['numerator'] == str(big.numerator)
+    text = json.loads(json.dumps(saved))
+    for value in (text['MSE_lower'], text['record']):
+        assert _frac(value) == catalog.frac(value) == O.frac(value) == big
+        assert catalog.display(value) == O.display(big)
+    for value in (-big.numerator, 0, 5, big.numerator):
+        assert exact_int(hex(value)) == exact_int(str(value)) == exact_int(value) == value
+    assert view.display(text['MSE_lower']) == O.display(big)
+    shown = view.detail_bound(text['MSE_lower'], 'lower')
+    assert shown == view.detail_bound(decimal['MSE_lower'], 'lower')
+    assert approximate_ratio(hex(-7), '0x2') == -3.5

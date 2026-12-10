@@ -53,6 +53,58 @@ def test_restore_missing_host_evidence_preserves_exact_unowned_reservations(tmp_
     assert not s.claim('local',1,host_fingerprints={'legacy':facts})
     assert s.claim('local',1,host_fingerprints={'legacy':current})[0]['job_id']=='legacy'
 
+def test_adopted_scaled_results_rereads_only_newly_adopted_rows(tmp_path, monkeypatch):
+    from trottertracks import rpe_q3_store as Store
+    s = JobStore(tmp_path/'QUEUE.sqlite3')
+
+    def add(job, method='PR_DF', status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD', kind='RPE_SCALED_SHOTS_V1'):
+        req = dict(request_id=job, method=method, configuration_id='c-'+job, origin=dict(kind=kind))
+        with s._connection(write=True) as db:
+            db.execute("""INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,host_id,attempt_id,
+                enqueued_epoch,completed_epoch,updated_epoch,detail,completion_sha256)
+                VALUES(?,?,?,?,'"FIXED"','ACCEPTED','local',?,1,1,1,?,?)""",
+                (job, method, Store.canonical(req), digest(req), 'attempt-'+job,
+                 Store.canonical(dict(outcome_status=status)), 'f'*64))
+
+    original = JobStore._adopted_scaled_rows
+
+    def full(method, **options):  # the former single query
+        with s._connection() as db:
+            return {r['job_id']: JobStore._adopted_scaled_entry(r)[1]
+                    for r in original(db, method, **options)}
+
+    for job in ('a', 'b', 'late', 'boundary', 'early'):
+        add(job)
+    add('other', method='FULL_PF'); add('unknown', status='UNKNOWN'); add('foreign', kind='OTHER')
+    for job in ('a', 'b', 'other', 'unknown', 'foreign'):
+        assert s.adopt(job)
+    first = s.adopted_scaled_results('PR_DF')
+    assert first == full('PR_DF') and list(first) == ['a', 'b']
+    assert s.adopted_scaled_results('FULL_PF') == full('FULL_PF')
+
+    calls = []
+
+    def spy(db, method, **options):
+        calls.append(options.get('job_ids'))
+        return original(db, method, **options)
+
+    monkeypatch.setattr(JobStore, '_adopted_scaled_rows', staticmethod(spy))
+    assert s.adopted_scaled_results('PR_DF') == first and calls == []  # nothing newly adopted
+    assert s.adopt('late') and s.adopt('boundary', scaled_cycle_boundary=True)
+    second = s.adopted_scaled_results('PR_DF')
+    assert calls == [['late', 'boundary']]
+    assert second == full('PR_DF') and list(second) == list(full('PR_DF'))
+    assert second['boundary']['scaled_cycle_boundary'] == 1
+    assert s.adopted_scaled_results('PR_DF', cycle_boundary_only=True) == full('PR_DF', cycle_boundary_only=True)
+    # A row adopted with an earlier clock reading keeps the full query order.
+    monkeypatch.setattr(Store.time, 'time', lambda: 0.5)
+    assert s.adopt('early')
+    monkeypatch.undo()
+    third = s.adopted_scaled_results('PR_DF')
+    assert third == full('PR_DF') and list(third) == list(full('PR_DF')) and list(third)[0] == 'early'
+    # A new store (process) starts with one full read.
+    assert JobStore(tmp_path/'QUEUE.sqlite3').adopted_scaled_results('PR_DF') == third
+
 def test_unclaimed_speculative_cancellation_records_explicit_reason(tmp_path):
     store=JobStore(tmp_path/'queue.sqlite3')
     assert store.reserve('PR_DF','fixture',{'request_id':'fixture','method':'PR_DF','route':{'kind':'artificial'}},1,True)
@@ -969,3 +1021,57 @@ def test_change_journal_refuses_to_vouch_after_an_untracked_transaction(tmp_path
         db.close()
     assert not store.unchanged_since('job', store.change_revision())
     assert not store.unchanged_since('job', revision)
+
+
+def test_an_unbounded_write_outwaits_one_connection_timeout_but_a_bounded_one_does_not(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+    import time as clock
+    import pytest
+    import trottertracks.rpe_q3_store as store_module
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    _artificial(store, 'kept')
+    monkeypatch.setattr(store_module, '_CONNECTION_TIMEOUT_SECONDS', .05)
+    holder = sqlite3.connect(tmp_path/'QUEUE.sqlite3', isolation_level=None, check_same_thread=False)
+    holder.execute('BEGIN IMMEDIATE')
+    with pytest.raises(sqlite3.OperationalError, match='locked'):
+        with store.bounded_busy_timeout(50):
+            store.cancel('M', 'kept')
+    release = threading.Timer(.4, holder.rollback)
+    began = clock.monotonic()
+    release.start()
+    try:
+        assert store.cancel('M', 'kept')  # several connection timeouts later
+    finally:
+        release.join()
+    assert clock.monotonic() - began >= .35
+    assert store.row('kept')['state'] == 'CANCELLED'
+    holder.execute('BEGIN IMMEDIATE')
+    monkeypatch.setattr(store_module, '_WRITE_BEGIN_SECONDS', .2)
+    with pytest.raises(sqlite3.OperationalError, match='locked'):
+        _artificial(store, 'late')
+    holder.rollback()
+    holder.close()
+    assert store.row('late') is None
+
+
+def test_queue_store_profile_charges_time_and_reads_to_the_outer_caller(tmp_path):
+    from trottertracks.rpe_q3_store import JobStore, QueueStoreProfile
+    import trottertracks.rpe_q3_store as S
+    profile = QueueStoreProfile()
+    previous, S.QUEUE_STORE_PROFILE = S.QUEUE_STORE_PROFILE, profile
+    try:
+        store = JobStore(tmp_path/'QUEUE.sqlite3')
+        assert store.row('missing') is None
+        with store._connection() as db:
+            db.execute('SELECT 1').fetchall()
+        summary = profile.drain()
+    finally:
+        S.QUEUE_STORE_PROFILE = previous
+    assert summary['transactions'] >= 2 and summary['seconds'] >= 0
+    sites = [site['site'] for site in summary['sites']]
+    assert any(site.startswith('row<-test_rpe_q3_store.py:') for site in sites), sites
+    assert any(site.startswith('test_rpe_q3_store.py:test_queue_store_profile') for site in sites), sites
+    assert profile.drain() is None
+    if QueueStoreProfile.thread_rchar() is not None:
+        assert summary['read_bytes'] >= 0

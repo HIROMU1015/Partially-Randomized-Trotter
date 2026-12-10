@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import zlib
 
+from .rpe_hexz import LEVEL as HEXZ_LEVEL, decimal_digits, hex_digits
 from .rpe_q3_evidence import SIDECARS
 
 LEGACY_RESULTS = frozenset(('RESULT.json', 'HCHAIN_RESULT.json'))
@@ -25,11 +26,32 @@ SINGLE = 'RPE_Q3_PROOF_GZIP_V1'
 MULTIPLE = 'RPE_Q3_PROOF_GZIP_V2'
 ZSTD = 'RPE_Q3_PROOF_ZSTD_V1'
 ZSTD_LEGACY_GZIP = 'RPE_Q3_PROOF_ZSTD_LEGACY_GZIP_V1'
-ZSTD_ENCODINGS = (ZSTD, ZSTD_LEGACY_GZIP)
 # Raw-JSON members of an older gzip envelope, each as one Zstandard frame.
 ZSTD_FILES = 'RPE_Q3_PROOF_ZSTD_FILES_V1'
 ZSTD_FILES_LEVEL = 19
+# The same three layouts with every long decimal digit run written in
+# hexadecimal before Zstandard (hex_digits). Exact fractions in H-chain proofs
+# mostly have power-of-two denominators, which hexadecimal exposes: measured
+# on 40 H6 proofs (2026-12-10), 21.7 MB gzip -> 9.4 MB Zstandard -> 5.4 MB here.
+HEXZ = 'RPE_Q3_PROOF_HEXZ_V1'
+HEXZ_LEGACY_GZIP = 'RPE_Q3_PROOF_HEXZ_LEGACY_GZIP_V1'
+HEXZ_FILES = 'RPE_Q3_PROOF_HEXZ_FILES_V1'
+HEX_ENCODINGS = frozenset((HEXZ, HEXZ_LEGACY_GZIP, HEXZ_FILES))
+HEX_OF = {ZSTD: HEXZ, ZSTD_LEGACY_GZIP: HEXZ_LEGACY_GZIP, ZSTD_FILES: HEXZ_FILES}
+HEX_LEVEL = HEXZ_LEVEL
+ZSTD_ENCODINGS = (ZSTD, ZSTD_LEGACY_GZIP, HEXZ, HEXZ_LEGACY_GZIP)
+FILES_ENCODINGS = (ZSTD_FILES, HEXZ_FILES)
 GZIP_RESULTS = frozenset(name + '.gz' for name in RESULTS)
+
+
+def _decoded_frame(blob, encoding):
+    """The payload of one Zstandard frame, with hexadecimal runs restored for a hex encoding."""
+    try:
+        data = subprocess.run(['zstd', '-qdc', '--', str(blob)], stdout=subprocess.PIPE,
+                              check=True, timeout=120).stdout
+    except subprocess.SubprocessError as error:
+        raise OSError(f'Cannot decode retained Q3 proof {blob}') from error
+    return decimal_digits(data) if encoding in HEX_ENCODINGS else data
 
 
 @dataclass(frozen=True)
@@ -47,6 +69,26 @@ class RetainedProof:
     @contextmanager
     def open(self):
         """Report truncated or invalid compressed data as a proof read error."""
+        if self.encoding in HEX_ENCODINGS:
+            with tempfile.TemporaryFile() as decoded:
+                decoded.write(_decoded_frame(self.blob, self.encoding))
+                decoded.seek(0)
+                if self.encoding == HEXZ_FILES:
+                    yield decoded
+                    return
+                with tempfile.SpooledTemporaryFile(max_size=8 * 1024**2) as original:
+                    # The same gzip recipes as ZSTD and ZSTD_LEGACY_GZIP below.
+                    with gzip.GzipFile(fileobj=original, filename='', mode='wb',
+                                       mtime=0, compresslevel=3) as packed:
+                        shutil.copyfileobj(decoded, packed, length=1024**2)
+                        if self.encoding == HEXZ:
+                            packed.flush()
+                    if self.gzip_header is not None:
+                        original.seek(0)
+                        original.write(self.gzip_header)
+                    original.seek(0)
+                    yield original
+            return
         if self.encoding == ZSTD_FILES:
             with tempfile.TemporaryFile() as decoded:
                 try:
@@ -115,6 +157,10 @@ def _regular(path):
     return info
 
 
+def _zstd_suffix(encoding):
+    return '.hex.zst' if encoding in HEX_ENCODINGS else '.zst'
+
+
 def _blob_path(marker, name, suffix='.gz'):
     basename = Path(name).name
     return marker.with_suffix(suffix if basename in RESULTS else '.' + basename + suffix)
@@ -142,7 +188,7 @@ def retained_proofs(stage, job):
     schema = data.get('schema')
     zstd = schema in ZSTD_ENCODINGS
     entries = ([data] if schema == SINGLE or zstd else
-               data.get('files') if schema in (MULTIPLE, ZSTD_FILES) else None)
+               data.get('files') if schema in (MULTIPLE, *FILES_ENCODINGS) else None)
     if not isinstance(entries, list) or not entries:
         raise ValueError('Invalid retained Q3 proof record')
     proofs = {}
@@ -156,10 +202,10 @@ def retained_proofs(stage, job):
             raise ValueError('Invalid retained Q3 proof member')
         name = entry['name']
         paths = _proof_paths(stage, job, layout, name, zstd=zstd)
-        blob = (marker.with_suffix('.zst') if zstd else
-                _blob_path(marker, name, '.zst' if schema == ZSTD_FILES else '.gz'))
+        blob = (marker.with_suffix(_zstd_suffix(schema)) if zstd else
+                _blob_path(marker, name, _zstd_suffix(schema) if schema in FILES_ENCODINGS else '.gz'))
         header = None
-        if schema == ZSTD_LEGACY_GZIP:
+        if schema in (ZSTD_LEGACY_GZIP, HEXZ_LEGACY_GZIP):
             encoded = entry.get('gzip_header')
             if not isinstance(encoded, str) or not re.fullmatch(r'[a-f0-9]{20}', encoded):
                 raise ValueError('Invalid retained legacy gzip header')
@@ -172,7 +218,7 @@ def retained_proofs(stage, job):
         _regular(blob)
         blobs.add(blob)
         proofs[name] = RetainedProof(marker, blob, name, entry['size'], entry['sha256'], entry['mode'], paths,
-                                     encoding=schema if zstd or schema == ZSTD_FILES else SINGLE,
+                                     encoding=schema if zstd or schema in FILES_ENCODINGS else SINGLE,
                                      gzip_header=header)
     return proofs
 
@@ -341,8 +387,12 @@ def archive_accepted_proof(stage, job, completion):
     return sum(_retire_raw(proof, compressed_identities.get(name)) for name, proof in proofs.items())
 
 
-def prepare_zstd_proof(stage, job, completion, temporary):
-    """Build and verify one independently readable frame in compute-local scratch."""
+def prepare_zstd_proof(stage, job, completion, temporary, *, hex=False):
+    """Build and verify one independently readable frame in compute-local scratch.
+
+    With `hex`, long decimal runs are written in hexadecimal (HEXZ) when the
+    proof allows it; readers must then know the HEXZ schemas.
+    """
     from .rpe_q3_coordinator import verified_staged_result
 
     layout = _layout(stage, job)
@@ -385,18 +435,25 @@ def prepare_zstd_proof(stage, job, completion, temporary):
         except (EOFError, zlib.error) as error:
             raise ValueError('Cannot decode the original Q3 gzip proof') from error
         decoded.seek(0)
+        payload = hex_digits(decoded.read()) if hex else None
+        decoded.seek(0)
         with temporary.open('xb') as packed:
-            subprocess.run(['zstd', '-q6c', '--check'], stdin=decoded, stdout=packed,
-                           check=True, timeout=120)
+            if payload is not None:
+                subprocess.run(['zstd', '-q', f'-{HEX_LEVEL}', '--check', '-c'], input=payload, stdout=packed,
+                               check=True, timeout=600)
+            else:
+                subprocess.run(['zstd', '-q6c', '--check'], stdin=decoded, stdout=packed,
+                               check=True, timeout=120)
     if temporary.stat().st_size >= info.st_blocks*512:
         return None
+    streaming, legacy = (HEXZ, HEXZ_LEGACY_GZIP) if payload is not None else (ZSTD, ZSTD_LEGACY_GZIP)
     proof = RetainedProof(marker, temporary, name, info.st_size,
-                         _digest(lambda: source.open('rb')), stat.S_IMODE(info.st_mode), paths, ZSTD)
+                         _digest(lambda: source.open('rb')), stat.S_IMODE(info.st_mode), paths, streaming)
     # Try the existing streaming recipe first, then the fixed older PF
     # recipe. Only the exact original transfer bytes authorize retirement.
     candidates = [proof]
     if _legacy_gzip_header(header):
-        candidates.append(replace(proof, encoding=ZSTD_LEGACY_GZIP, gzip_header=header))
+        candidates.append(replace(proof, encoding=legacy, gzip_header=header))
     for proof in candidates:
         try:
             valid = verified_staged_result(stage, job, completion, use_archive=True, provisional={name: proof})
@@ -425,7 +482,7 @@ def publish_zstd_proof(prepared, method):
     info = _regular(proof.paths[0])
     if _identity(info) != source_identity:
         raise ValueError('Q3 proof changed before archive publication')
-    blob = marker.with_suffix('.zst')
+    blob = marker.with_suffix(_zstd_suffix(proof.encoding))
     with tempfile.NamedTemporaryFile(dir=marker.parent, prefix='.q3-zstd-') as packed:
         with proof.blob.open('rb') as local:
             shutil.copyfileobj(local, packed, length=1024**2)
@@ -455,11 +512,13 @@ def publish_zstd_proof(prepared, method):
                     sha256=proof.sha256, mode=proof.mode, zlib_version=zlib.ZLIB_RUNTIME_VERSION)
     if proof.gzip_header is not None:
         metadata['gzip_header'] = proof.gzip_header.hex()
+    if proof.encoding in HEX_ENCODINGS:
+        metadata['zstd_level'] = HEX_LEVEL
     atomic_json(marker, metadata)
     return _retire_raw(proof, source_identity)
 
 
-def prepare_zstd_files(stage, job, completion, scratch):
+def prepare_zstd_files(stage, job, completion, scratch, *, hex=False):
     """Recode an older gzip archive as verified Zstandard frames in compute-local scratch.
 
     Each raw member becomes one frame, so readers still stream one member
@@ -476,7 +535,7 @@ def prepare_zstd_files(stage, job, completion, scratch):
     if not proofs:
         return None
     encodings = {proof.encoding for proof in proofs.values()}
-    if encodings == {ZSTD_FILES}:
+    if len(encodings) == 1 and encodings <= set(FILES_ENCODINGS):
         # Finish an interrupted retirement of superseded gzip frames.
         leftovers = {name: path for name in proofs
                      if (path := _blob_path(marker, name)).exists() or path.is_symlink()}
@@ -501,24 +560,26 @@ def prepare_zstd_files(stage, job, completion, scratch):
         allocated += info.st_blocks*512
     marker_identity = _identity(_regular(marker))
     scratch.mkdir()
+    members = {}
+    for name, proof in proofs.items():
+        with proof.open() as stream:
+            data = stream.read()
+        if (len(data), hashlib.sha256(data).hexdigest()) != (proof.raw_size, proof.sha256):
+            raise ValueError('Retained Q3 proof digest differs')
+        members[name] = data
+    if hex:
+        # One schema per marker: every member must allow the hexadecimal runs.
+        hexed = {name: hex_digits(data) for name, data in members.items()}
+        hex = all(data is not None for data in hexed.values())
+        if hex:
+            members = hexed
     packed = {}
     for index, (name, proof) in enumerate(sorted(proofs.items())):
-        frame = scratch/f'{index}.zst'
-        with tempfile.TemporaryFile(dir=scratch) as decoded:
-            checksum = hashlib.sha256()
-            size = 0
-            with proof.open() as stream:
-                for chunk in iter(lambda: stream.read(1024**2), b''):
-                    checksum.update(chunk)
-                    size += len(chunk)
-                    decoded.write(chunk)
-            if (size, checksum.hexdigest()) != (proof.raw_size, proof.sha256):
-                raise ValueError('Retained Q3 proof digest differs')
-            decoded.seek(0)
-            with frame.open('xb') as output:
-                subprocess.run(['zstd', '-q', f'-{ZSTD_FILES_LEVEL}', '--check', '-c'],
-                               stdin=decoded, stdout=output, check=True, timeout=600)
-        packed[name] = replace(proof, blob=frame, encoding=ZSTD_FILES)
+        frame = scratch/(f'{index}.hex.zst' if hex else f'{index}.zst')
+        with frame.open('xb') as output:
+            subprocess.run(['zstd', '-q', f'-{HEX_LEVEL if hex else ZSTD_FILES_LEVEL}', '--check', '-c'],
+                           input=members[name], stdout=output, check=True, timeout=600)
+        packed[name] = replace(proof, blob=frame, encoding=HEXZ_FILES if hex else ZSTD_FILES)
     # Include one block per frame for allocation rounding.
     if sum(math.ceil(p.blob.stat().st_size/4096)*4096 for p in packed.values()) >= allocated:
         return None
@@ -542,7 +603,7 @@ def publish_zstd_files(prepared, method):
             raise ValueError('Q3 archive changed before publication')
         published = {}
         for name, proof in sorted(packed.items()):
-            target = _blob_path(marker, name, '.zst')
+            target = _blob_path(marker, name, _zstd_suffix(proof.encoding))
             with tempfile.NamedTemporaryFile(dir=marker.parent, prefix='.q3-zstd-') as output:
                 with proof.blob.open('rb') as local:
                     shutil.copyfileobj(local, output, length=1024**2)
@@ -557,12 +618,125 @@ def publish_zstd_files(prepared, method):
         for proof in published.values():
             if _digest(proof.open) != proof.sha256:
                 raise ValueError('Published Zstandard Q3 proof differs')
-        atomic_json(marker, dict(schema=ZSTD_FILES, method=method, files=[
+        encoding = next(iter(published.values())).encoding
+        atomic_json(marker, dict(schema=encoding, method=method, files=[
             dict(name=proof.name, size=proof.raw_size, sha256=proof.sha256, mode=proof.mode)
-            for proof in published.values()], zstd_level=ZSTD_FILES_LEVEL))
+            for proof in published.values()], zstd_level=HEX_LEVEL if encoding == HEXZ_FILES else ZSTD_FILES_LEVEL))
     reclaimed = 0
     for name, identity in old.items():
         path = _blob_path(marker, name)
+        info = _regular(path)
+        if _identity(info) != identity:
+            raise ValueError('Q3 archive changed before retirement')
+        reclaimed += info.st_blocks*512
+        path.unlink()
+    _sync_directory(marker.parent)
+    return reclaimed
+
+
+def _replaced_blobs(marker, proofs, encoding):
+    """The Zstandard blobs that a hexadecimal archive of `proofs` replaced."""
+    if encoding == HEXZ_FILES:
+        return [_blob_path(marker, name, '.zst') for name in proofs]
+    return [marker.with_suffix('.zst')]
+
+
+def prepare_hex_upgrade(stage, job, completion, scratch):
+    """Re-encode a retired Zstandard archive (ZSTD, ZSTD_LEGACY_GZIP, ZSTD_FILES) as its HEXZ form.
+
+    Built and verified in compute-local scratch: every member must reproduce
+    its recorded digest and the accepted transfer digest from the new frames.
+    An already hexadecimal archive only returns the Zstandard blobs left by an
+    interrupted upgrade, after verifying the archive that replaced them.
+    """
+    from .rpe_q3_coordinator import verified_staged_result
+
+    layout = _layout(stage, job)
+    if layout is None:
+        raise ValueError('Unexpected accepted Q3 stage')
+    marker = layout[3]
+    proofs = retained_proofs(stage, job)
+    encodings = {proof.encoding for proof in proofs.values()}
+    if len(encodings) != 1:
+        return None
+    encoding, = encodings
+    if encoding in HEX_ENCODINGS:
+        leftovers = [path for path in _replaced_blobs(marker, proofs, encoding) if path.exists() or path.is_symlink()]
+        if not leftovers:
+            return None
+        if not verified_staged_result(stage, job, completion, use_archive=True):
+            raise ValueError('Archived Q3 proof does not match the accepted transfer')
+        return proofs, {path: _identity(_regular(path)) for path in leftovers}, None
+    if encoding not in HEX_OF or any(path.exists() or path.is_symlink()
+                                     for proof in proofs.values() for path in proof.paths):
+        return None  # A gzip archive, or ordinary names still in service.
+    old, allocated = {}, 0
+    for proof in proofs.values():
+        info = _regular(proof.blob)
+        if info.st_nlink != 1:
+            return None  # Another name would keep the old blocks allocated.
+        old[proof.blob] = _identity(info)
+        allocated += info.st_blocks*512
+    marker_identity = _identity(_regular(marker))
+    scratch.mkdir()
+    packed = {}
+    for index, (name, proof) in enumerate(sorted(proofs.items())):
+        payload = hex_digits(_decoded_frame(proof.blob, proof.encoding))
+        if payload is None:
+            return None
+        frame = scratch/f'{index}.hex.zst'
+        with frame.open('xb') as output:
+            subprocess.run(['zstd', '-q', f'-{HEX_LEVEL}', '--check', '-c'], input=payload, stdout=output,
+                           check=True, timeout=600)
+        packed[name] = replace(proof, blob=frame, encoding=HEX_OF[proof.encoding])
+    # Include one block per frame and one for the rewritten marker.
+    if sum(math.ceil(p.blob.stat().st_size/4096)*4096 for p in packed.values())+4096 >= allocated:
+        return None
+    for proof in packed.values():
+        if _digest(proof.open) != proof.sha256:
+            raise ValueError('Hexadecimal Q3 proof differs from the retained proof')
+    if not verified_staged_result(stage, job, completion, use_archive=True, provisional=packed):
+        raise ValueError('Hexadecimal Q3 proof does not match the accepted transfer')
+    if (_identity(_regular(marker)) != marker_identity
+            or any(_identity(_regular(path)) != identity for path, identity in old.items())):
+        raise ValueError('Retained Q3 proof changed during compression')
+    return packed, old, marker_identity
+
+
+def publish_hex_upgrade(prepared, method):
+    """Publish under the ended part locks; retire the Zstandard blobs only after the new marker."""
+    from .rpe_q3_coordinator import _sync_directory, atomic_json
+
+    packed, old, marker_identity = prepared
+    marker = next(iter(packed.values())).marker
+    if marker_identity is not None:
+        if (_identity(_regular(marker)) != marker_identity
+                or any(_identity(_regular(path)) != identity for path, identity in old.items())):
+            raise ValueError('Q3 archive changed before publication')
+        metadata = json.loads(marker.read_bytes())
+        if metadata.get('method') != method:
+            raise ValueError('Invalid retained Q3 proof record')
+        published = {}
+        for name, proof in sorted(packed.items()):
+            target = (_blob_path(marker, name, '.hex.zst') if proof.encoding == HEXZ_FILES
+                      else marker.with_suffix('.hex.zst'))
+            with tempfile.NamedTemporaryFile(dir=marker.parent, prefix='.q3-zstd-') as output:
+                with proof.blob.open('rb') as local:
+                    shutil.copyfileobj(local, output, length=1024**2)
+                output.flush()
+                os.fsync(output.fileno())
+                # The current marker does not name this path. An existing file
+                # is an unpublished leftover of an interrupted attempt.
+                target.unlink(missing_ok=True)
+                os.link(output.name, target)
+            published[name] = replace(proof, blob=target)
+        _sync_directory(marker.parent)
+        for proof in published.values():
+            if _digest(proof.open) != proof.sha256:
+                raise ValueError('Published hexadecimal Q3 proof differs')
+        atomic_json(marker, dict(metadata, schema=next(iter(published.values())).encoding, zstd_level=HEX_LEVEL))
+    reclaimed = 0
+    for path, identity in old.items():
         info = _regular(path)
         if _identity(info) != identity:
             raise ValueError('Q3 archive changed before retirement')
@@ -637,7 +811,7 @@ def restore_proofs(proofs):
     from .rpe_q3_coordinator import _sync_directory
 
     restored = sum(restore_proof(proof) for proof in proofs.values())
-    shared = [proof for proof in proofs.values() if proof.encoding == ZSTD_FILES]
+    shared = [proof for proof in proofs.values() if proof.encoding in FILES_ENCODINGS]
     if shared:
         if len(shared) != len(proofs) or len({proof.marker for proof in shared}) != 1:
             raise ValueError('Unexpected members in retained Q3 proof record')

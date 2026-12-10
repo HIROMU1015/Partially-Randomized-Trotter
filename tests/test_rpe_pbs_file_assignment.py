@@ -1070,8 +1070,7 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
         put(directory/'PILOT.json', {'managed_host':host,'token':str(i)*32})
         put(directory/'SESSION_START.json', {'job_id':f'{i}.fixture'})
         put(directory/'SESSION_END.json', {'reason':'WORKER_EXIT','returncode':0})
-        put(directory/'CONTROL.json', dict(stop=True,transport_release_update=
-             dict(worker_source='b'*40,worker_root='/fixture/release')))
+        put(directory/'CONTROL.json', dict(stop=True))
     plan_path = Path(spec['profile']['pbs']['offline_plan']['path'])
     put(plan_path, plan)
     unit = plan['packages'][0]
@@ -1101,8 +1100,8 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     assert rpe_pbs.settled_package_inventory(held, plan)
     assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=[]), plan)
     assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=held['technical_q3_holds']*2), plan)
-    # Both passes inspect the queue and hold the package owner lock; only
-    # the already validated immutable charge history is reused.
+    # A same-RUN release resumes these queues: it still inspects the queue
+    # and holds the package owner lock, but never reads the charge history.
     import rpe_hchain_pbs_history as history
     calls = []
     original = history.charge_inventory
@@ -1110,8 +1109,25 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
         calls.append(args[0])
         return original(*args, **kwargs)
     monkeypatch.setattr(history,'charge_inventory',counted)
-    assert assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)==held_inventory
-    assert calls == []
+    controls = [root/'allocations'/spec['token']/'CONTROL.json' for _, _, _, spec, root in packets]
+    for control in controls:
+        put(control, dict(stop=True,transport_release_update=dict(worker_source='b'*40,worker_root='/fixture/release')))
+    release = assignment.ended_inventory(plan_path,prepared_run['sessions'])
+    released = release['packages'][part.name]
+    assert calls == [] and release['same_run_release'] is True and release['status'] == 'PASS'
+    assert 'q3_charges' not in released and not released['unresolved']
+    assert released['technical_q3_holds'] == held['technical_q3_holds']
+    assignment.check_interrupted_inventory(release,plan,root,prepared_run['sessions'],release_update=True)
+    launch = dict(sessions=prepared_run['sessions'])
+    allocations = {token:dict(spec=spec) for _, _, _, spec, _ in packets for token in [spec['token']]}
+    with pytest.raises(ValueError,match='no settled final fleet inventory'):
+        rpe_pbs.settled_file_assignment_inventory(launch,release,plan,allocations,root.name)
+    # A shared RUN STOP selects the complete inventory for a new RUN.
+    put(root/'independent-search/STOP_REQUESTED.json', {'reason':'fixture'})
+    stopped = assignment.ended_inventory(plan_path,prepared_run['sessions'])
+    assert 'same_run_release' not in stopped and stopped['packages'] == held_inventory['packages'] and calls == [part]
+    (root/'independent-search/STOP_REQUESTED.json').unlink()
+    calls.clear()
     ownership=assignment.ended_inventory(plan_path,prepared_run['sessions'],ownership_only=True)
     assert ownership['ownership_only'] is True and ownership['status']=='PASS'
     assert 'q3_charges' not in ownership['packages'][part.name] and calls==[]
@@ -1121,12 +1137,14 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     with (part/'OWNER.lock').open('rb') as owner:
         fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):
-            assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)
+            assignment.ended_inventory(plan_path,prepared_run['sessions'])
     assert calls == []
+    for control in controls:
+        put(control, dict(stop=True))
     age(store)
     assert store.requeue_technical_q3('job', row['attempt_id'], cap, job)
-    inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'], reuse_release_charges=True)
-    assert calls == [part]  # Changed queue must perform full validation.
+    inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'])
+    assert calls == [part]
     saved = inventory['packages'][part.name]
     assert inventory['status'] == 'PASS' and saved['q3_charges'] == {cid:1}
     assert recover(fixed, [(saved,part,seeds,None)], {cid:{}}, {}, {}, []) == ([],[],{'PR_DF':1})
@@ -2219,6 +2237,8 @@ def test_live_release_request_preserves_running_fleet_sessions(tmp_path, monkeyp
     monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
     checks = []
     monkeypatch.setattr(assignment, 'verify_assignment_runtime', lambda *a, **kw: checks.append(kw))
+    monkeypatch.setattr(assignment, 'release_launcher_staleness',
+                        lambda target, rolling: ['trottertracks/rpe_pbs_offline.py'] if rolling else [])
     for index, (_, _, _, spec, root) in enumerate(packets):
         host, token = spec['profile']['host_id'], spec['token']
         sessions[host] = token
@@ -2252,13 +2272,49 @@ def test_live_release_request_preserves_running_fleet_sessions(tmp_path, monkeyp
         assignment.drain_and_inventory(path,sessions,update,wait_seconds=0)
     for _ in range(2):
         assert assignment.request_release_drain(path,sessions,update) == dict(
-            status='CONTROLLER_RELEASE_REQUESTED',sessions=sessions)
+            status='CONTROLLER_RELEASE_REQUESTED',sessions=sessions,
+            worker_modules_pending={host: ['trottertracks/rpe_pbs_offline.py'] for host in sessions})
         for file in controls.values():
             assert assignment.read(file) == dict(controller_release_update=update)
             assert not (file.parent/'SESSION_END.json').exists()
     assert all(check == dict(controller_rollover=True) for check in checks)
     with pytest.raises(ValueError, match='changes only the controller'):
         assignment.validate_release_update(dict(update,q3_drain_grace_seconds=5))
+
+
+def test_release_requires_a_launcher_that_bundles_its_own_worker_modules(tmp_path):
+    # 2026-12-10: a launcher's bundled rpe_pbs_offline shadowed the release
+    # checkout, so the 7a98 package lanes and the 5798 report reader never ran.
+    import zipfile
+    import build_rpe_pbs_combined_worker as build
+    root = tmp_path/'release'
+    sources = build.bundled_sources(root)
+    # The launcher runs _pipeline_pbs_worker as its PBS transport; the 7a98
+    # lanes were only in rpe_pbs_worker and never ran (2026-12-10 H8).
+    assert sources['trottertracks/_collection_pbs_worker.py'] == root/'src/trottertracks/_pipeline_pbs_worker.py'
+    # The standalone HEXZ codec is bundled for HCHAIN_RESULT.json.hexz (2026-12-10).
+    assert sources['trottertracks/rpe_hexz.py'] == root/'src/trottertracks/rpe_hexz.py'
+    for path in sources.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('current '+path.name)
+    launcher = tmp_path/'pilot-worker.pyz'
+    with zipfile.ZipFile(launcher, 'w') as bundle:
+        for member, path in sources.items():
+            bundle.writestr(member, path.read_text())
+        bundle.writestr('trottertracks/_unmapped_extra.py', 'pinned extra')
+    target = dict(python=str(launcher), transport_root=str(root))
+    assert build.stale_bundled_modules(launcher, root) == []
+    assert assignment.release_launcher_staleness(target, rolling=False) == []
+    (root/'src/trottertracks/rpe_pbs_offline.py').write_text('newer worker')
+    (root/'scripts/run_rpe_pbs_storage_worker.py').write_text('newer storage worker')
+    (root/'src/trottertracks/_pipeline_pbs_worker.py').write_text('newer transport')
+    stale = ['__main__.py', 'trottertracks/_collection_pbs_worker.py', 'trottertracks/rpe_pbs_offline.py']
+    assert build.stale_bundled_modules(launcher, root) == stale
+    with pytest.raises(ValueError, match='Rebuild the worker launcher.*rpe_pbs_offline'):
+        assignment.release_launcher_staleness(target, rolling=False)
+    # A live controller update keeps the worker; it reports what waits.
+    assert assignment.release_launcher_staleness(target, rolling=True) == stale
+    assert assignment.release_launcher_staleness(dict(target, python='/fixed/python3'), rolling=False) == []
 
 
 def test_live_rollout_uses_original_packets_and_checks_each_controller(tmp_path, monkeypatch):
@@ -2866,6 +2922,51 @@ def test_rollout_probe_checks_actual_heartbeat_freshness(tmp_path,age,matching_j
     assert report['fresh_heartbeat'] is expected
 
 
+@pytest.mark.parametrize('order,receipt_token,stop,superseded', [
+    ('hold-then-applied', 'session', False, True),
+    ('applied-then-hold', 'session', False, False),
+    ('hold-then-applied', 'other', False, False),
+    ('hold-only', 'session', False, False),
+    ('hold-then-applied', 'session', True, True),
+])
+def test_rollout_probe_treats_a_later_apply_receipt_as_superseding_hold(
+        tmp_path, order, receipt_token, stop, superseded):
+    import os
+    import socket
+    import time
+    import rpe_pbs_rollout as rollout
+    root=tmp_path/'root';token='a'*32;job='123.fixture';node=socket.gethostname()
+    session=root/'allocations'/token;session.mkdir(parents=True)
+    update=dict(worker_source='b'*40)
+    if stop:
+        update['keep_running_attempts']=True
+        put(session/'CONTROL.json',dict(stop=True))
+    put(session/'SESSION_START.json',dict(job_id=job,epoch=time.time()-300))
+    put(session/'STATE.json',dict(state='READY',ready=True,independent_active=True,
+        source_sha=update['worker_source'],epoch=time.time(),hostname=node,job_id=job))
+    # An older keeper held the inbox copy before the attached apply ran.
+    packet=tmp_path/'packet';old_hold=dict(reason='Interrupted recovery session set differs')
+    put(packet/'HOLD.json',old_hold)
+    if order!='hold-only':
+        put(packet/'APPLIED.json',dict(token=token if receipt_token=='session' else 'c'*32,pilot='d'*32,
+                                       stopped_before_registration=False))
+        now=time.time_ns()
+        first,second=('HOLD.json','APPLIED.json') if order=='hold-then-applied' else ('APPLIED.json','HOLD.json')
+        os.utime(packet/first,ns=(now-38*10**9,now-38*10**9))
+        os.utime(packet/second,ns=(now,now))
+    nodefile=tmp_path/'nodes';nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID=job,PBS_NODEFILE=str(nodefile))
+    report=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,
+        str(root),token,'',json.dumps(update),job,node,str(packet),
+        '--wait-attach','5','--wait-task','0'],env=env,timeout=30))
+    assert report.get('superseded_hold')==(old_hold if superseded else None)
+    if stop:
+        # A session stop still holds the rollout after the receipt.
+        assert report['hold']=={'reason':'PBS_SESSION_STOP'}
+    else:
+        assert report['hold']==(None if superseded else old_hold)
+
+
 @pytest.mark.parametrize('rolling', [False, True])
 def test_rollout_probe_observes_only_new_controller_task_on_its_clock(tmp_path, rolling):
     import os, socket, sqlite3, time
@@ -3396,3 +3497,247 @@ def test_release_runtime_probe_overlaps_inventory_and_both_must_pass(monkeypatch
 def test_release_cannot_change_storage_roots_or_use_invalid_watermarks(quota):
     with pytest.raises(ValueError,match='Storage update requires'):
         assignment.validate_release_update(dict(worker_source='b'*40,worker_root='/fixed',storage_limit=quota))
+
+
+@pytest.mark.parametrize('end,accepted', [
+    (dict(reason='WORKER_EXIT', returncode=0), True),
+    (dict(reason='WORKER_ERROR', returncode=1), True),
+    (dict(reason='WORKER_ERROR', returncode=0), False),
+    (dict(reason='WORKER_EXIT', returncode=1), False),
+    (dict(reason='WORKER_ERROR', returncode=True), False),
+    (dict(reason='WORKER_ERROR'), False),
+    (dict(reason='ALLOCATION_END', returncode=1), False),
+])
+def test_release_drain_end_accepts_exact_normal_or_technical_worker_exit(end, accepted):
+    assert assignment.release_drain_end(end) is accepted
+
+
+def test_release_drain_after_one_technical_worker_error_waits_for_the_other_and_inventories(tmp_path, monkeypatch):
+    sessions = {'pbs-a':'a'*32, 'pbs-b':'b'*32}
+    root = tmp_path/'run'
+    plan = root/'offline-plans'/'plan.json'
+    update = dict(worker_source='c'*40, worker_root=str(tmp_path/'new'))
+    put(root/'allocations'/sessions['pbs-b']/'SESSION_END.json', dict(reason='WORKER_ERROR', returncode=1))
+    calls = []
+    def drain(*args):
+        calls.append('drain')
+        put(root/'allocations'/sessions['pbs-a']/'CONTROL.json', dict(stop=True, transport_release_update=update))
+    def inventory(*args):
+        calls.append('inventory')
+        return dict(status='PASS')
+    def sleep(seconds):
+        calls.append('sleep')
+        put(root/'allocations'/sessions['pbs-a']/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0))
+    monkeypatch.setattr(assignment, 'request_release_drain', drain)
+    monkeypatch.setattr(assignment, 'ended_inventory', inventory)
+    monkeypatch.setattr(assignment.time, 'sleep', sleep)
+    assert assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60) == dict(status='PASS')
+    assert calls == ['drain', 'sleep', 'inventory']
+    for end in (dict(reason='WORKER_ERROR', returncode=0), dict(reason='SIGNALLED', returncode=1)):
+        put(root/'allocations'/sessions['pbs-b']/'SESSION_END.json', end)
+        with pytest.raises(ValueError, match='abnormal session end'):
+            assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60)
+
+
+def test_release_inventory_accepts_a_technical_worker_error_and_only_its_open_attempts():
+    import hashlib
+    root = Path('/fixture/run')
+    plan = dict(packages=[dict(id='p')])
+    previous = {'pbs-a':'a'*32, 'pbs-b':'b'*32}
+    def inventory(status='PASS', unresolved=False, b_end=dict(reason='WORKER_ERROR', returncode=1), proof=None):
+        rows = {'pbs-a': dict(session='a'*32, session_end=dict(reason='WORKER_EXIT', returncode=0)),
+                'pbs-b': dict(session='b'*32, session_end=b_end, allocation_end=proof)}
+        return dict(namespace=root.name, plan_sha256=hashlib.sha256(assignment.encode(plan)).hexdigest(),
+                    sessions=rows, packages={'p': dict(unresolved=unresolved)}, status=status)
+    assignment.check_interrupted_inventory(inventory(), plan, root, previous, release_update=True)
+    open_row = [dict(job_id='j', attempt_id='a', method='PR_DF', state='RUNNING')]
+    def held(owners, **kwargs):
+        value = inventory('HOLD', unresolved=open_row, **kwargs)
+        if owners is not None:
+            value['packages']['p']['unresolved_owner_sessions'] = owners
+        return value
+    # Completed but uncollected attempts of the crashed session wait for its
+    # same-reservation successor, as in interrupted resume.
+    assignment.check_interrupted_inventory(held(['b'*32]), plan, root, previous, release_update=True)
+    for owners in (None, ['a'*32], [None], [], ['b'*32, 'b'*32]):
+        with pytest.raises(ValueError, match='settled ownership'):
+            assignment.check_interrupted_inventory(held(owners), plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='settled ownership'):
+        assignment.check_interrupted_inventory(held(['b'*32], b_end=dict(reason='WORKER_EXIT', returncode=0)),
+                                               plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='worker exit differs'):
+        assignment.check_interrupted_inventory(inventory(b_end=dict(reason='WORKER_ERROR', returncode=0)),
+                                               plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='ended physical reservation'):
+        assignment.check_interrupted_inventory(inventory(b_end={}, proof=dict(job_state='F')),
+                                               plan, root, previous, release_update=True)
+
+
+def test_release_update_may_retire_a_lost_host_and_run_packages_concurrently():
+    base = dict(worker_source='c'*40, worker_root='/fixed/new')
+    assignment.validate_release_update(dict(base, concurrent_packages=2, retired_hosts=['pbs-b']))
+    for bad in (dict(concurrent_packages=0), dict(concurrent_packages=True), dict(retired_hosts=[]),
+                dict(retired_hosts=['pbs-b','pbs-a']), dict(retired_hosts='pbs-b'),
+                dict(keep_running_attempts=True, retired_hosts=['pbs-b'])):
+        with pytest.raises(ValueError):
+            assignment.validate_release_update(dict(base, **bad))
+    plan = dict(round=dict(executor=dict(distributed=dict(pbs=dict(workers=[dict(host_id='pbs-a'), dict(host_id='pbs-b')])))))
+    assert assignment.retired_hosts(dict(base, retired_hosts=['pbs-b']), plan) == {'pbs-b'}
+    with pytest.raises(ValueError, match='proper subset'):
+        assignment.retired_hosts(dict(base, retired_hosts=['pbs-a', 'pbs-b']), plan)
+    assert assignment.check_session_hosts(plan, {'pbs-a': 'a'*32}, {'pbs-b'})
+    assert not assignment.check_session_hosts(plan, {'pbs-a': 'a'*32}, ())
+    assert not assignment.check_session_hosts(plan, {'pbs-b': 'b'*32}, {'pbs-b'})
+    before = dict(token='a'*32, reason={}, profile=dict(pbs=dict(offline_common_controller=True)))
+    spec = assignment.updated_worker_spec(before, 'd'*32, dict(base, concurrent_packages=2))
+    assert spec['profile']['pbs']['offline_concurrent_packages'] == 2
+
+
+def test_retired_host_requires_exact_end_and_its_crashed_attempts_wait_for_a_remaining_host(tmp_path):
+    import hashlib
+    root = tmp_path/'run'
+    plan = dict(packages=[dict(id='p')],
+                round=dict(executor=dict(distributed=dict(pbs=dict(workers=[dict(host_id='pbs-a'), dict(host_id='pbs-b')])))))
+    previous = {'pbs-a': 'a'*32, 'pbs-b': 'b'*32}
+    crashed = 'e'*32  # the retired host's earlier session, lost with its node
+    put(root/'allocations'/crashed/'SESSION_END.json', dict(reason='WORKER_ERROR', returncode=1))
+    put(root/'allocations'/crashed/'SESSION_START.json', dict(job_id='9.pbs'))
+    put(root/'allocations'/crashed/'SPEC.json', dict(token=crashed, profile=dict(host_id='pbs-b')))
+    detached = dict(session='b'*32, session_start=None, session_end=dict(reason='DETACHED_BEFORE_START'),
+                    pilot=None, detached_before_start=True)
+    def inventory(b_row, owners=None):
+        rows = {'pbs-a': dict(session='a'*32, session_end=dict(reason='WORKER_EXIT', returncode=0),
+                              pilot=dict(managed_host='pbs-a', token='f'*32), session_start=dict(job_id='1.pbs'),
+                              control=dict(stop=True)),
+                'pbs-b': b_row}
+        package = dict(unresolved=[dict(job_id='j', attempt_id='x', method='PR_DF', state='RUNNING')] if owners else [])
+        if owners:
+            package['unresolved_owner_sessions'] = owners
+        return dict(namespace=root.name, plan_sha256=hashlib.sha256(assignment.encode(plan)).hexdigest(),
+                    sessions=rows, packages={'p': package}, status='HOLD' if owners else 'PASS')
+    check = assignment.check_interrupted_inventory
+    check(inventory(detached, [crashed]), plan, root, previous, release_update=True, retired={'pbs-b'})
+    # Without retirement the never-attached session is not an ended worker.
+    with pytest.raises(ValueError, match='Missing ended worker'):
+        check(inventory(detached), plan, root, previous, release_update=True)
+    with pytest.raises(ValueError, match='Only a release update'):
+        check(inventory(detached), plan, root, previous, retired={'pbs-b'})
+    # Open attempts of a normally ended, unknown or remaining-host session still block.
+    other = 'd'*32  # an older crashed session of the remaining host
+    put(root/'allocations'/other/'SESSION_END.json', dict(reason='WORKER_ERROR', returncode=1))
+    put(root/'allocations'/other/'SESSION_START.json', dict(job_id='8.pbs'))
+    put(root/'allocations'/other/'SPEC.json', dict(token=other, profile=dict(host_id='pbs-a')))
+    for owners in (['a'*32], [None], ['d'*32]):
+        with pytest.raises(ValueError, match='settled ownership'):
+            check(inventory(detached, owners), plan, root, previous, release_update=True, retired={'pbs-b'})
+    started = dict(session='b'*32, session_start=dict(job_id='2.pbs'), session_end=None, pilot=None)
+    with pytest.raises(ValueError, match='no exact session end'):
+        check(inventory(started), plan, root, previous, release_update=True, retired={'pbs-b'})
+    # Off the compute site the session files cannot be read. The prior
+    # packets name the retired host's replaced session (2026-12-10 H8).
+    remote = tmp_path/'unreadable'/root.name
+    with pytest.raises(ValueError, match='settled ownership'):
+        check(inventory(detached, [crashed]), plan, remote, previous, release_update=True, retired={'pbs-b'})
+    check(inventory(detached, [crashed]), plan, remote, previous, release_update=True, retired={'pbs-b'},
+          predecessors={crashed})
+    for owners, named in ((['b'*32], {'b'*32}), ([crashed], set())):
+        with pytest.raises(ValueError, match='settled ownership'):
+            check(inventory(detached, owners), plan, remote, previous, release_update=True, retired={'pbs-b'},
+                  predecessors=named)
+    with pytest.raises(ValueError):  # retirement is still required
+        check(inventory(detached, [crashed]), plan, remote, previous, release_update=True, predecessors={crashed})
+
+
+def test_crashed_sessions_of_retired_hosts_come_from_earlier_inventories_of_the_run(tmp_path):
+    # 2026-12-10 H8: 041's crashed session was replaced by a never-attached
+    # one; the next release's prior packets name only the latter.
+    rows = {'a': dict(session='a'*32, session_end=dict(reason='WORKER_ERROR', returncode=1)),
+            'b': dict(session='b'*32, session_end=dict(reason='WORKER_ERROR', returncode=1)),
+            'c': dict(session='c'*32, session_end=dict(reason='WORKER_EXIT', returncode=0))}
+    later = {'b': dict(session='d'*32, session_end=dict(reason='DETACHED_BEFORE_START', returncode=None)),
+             'c': dict(session='e'*32, session_end=dict(reason='WORKER_ERROR', returncode=0))}
+    for name, sessions in (('one', rows), ('two', later)):
+        (tmp_path/'invocations'/name).mkdir(parents=True)
+        (tmp_path/'invocations'/name/'INTERRUPTED_INVENTORY.json').write_text(json.dumps(dict(sessions=sessions)))
+    assert assignment.crashed_retired_sessions(tmp_path, {'b', 'c'}) == {'b'*32}
+    assert assignment.crashed_retired_sessions(tmp_path, set()) == set()
+
+
+def test_retiring_a_never_attached_session_fences_a_late_keeper(tmp_path):
+    root = tmp_path/'run'
+    update = dict(worker_source='c'*40, worker_root='/fixed/new', retired_hosts=['pbs-b'])
+    directory = root/'allocations'/('b'*32)
+    assignment.retire_session(root, 'pbs-b', directory, update)
+    assert assignment.read(directory/'SESSION_END.json')['reason'] == 'DETACHED_BEFORE_START'
+    control = assignment.read(directory/'CONTROL.json')
+    assert control['stop'] is True and control['transport_release_update'] == update
+    assignment.retire_session(root, 'pbs-b', directory, update)  # an ended session stays as it is
+    running = root/'allocations'/('d'*32)
+    put(running/'SESSION_START.json', dict(job_id='1.pbs'))
+    with pytest.raises(ValueError, match='never-attached'):
+        assignment.retire_session(root, 'pbs-b', running, update)
+
+
+def test_release_update_retires_a_crashed_host_and_resumes_every_package_on_one_node(tmp_path, monkeypatch):
+    run, old, _ = prepare(tmp_path, monkeypatch, hosts=HOSTS)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, multi, packets = assignment.selected_packets(old)
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    monkeypatch.setattr(assignment, 'verify_assignment_runtime', lambda *args: None)
+    previous, controls, physical = {}, {}, {}
+    for i, (_, _, _, spec, root) in enumerate(packets):
+        host, token = spec['profile']['host_id'], spec['token']
+        previous[host] = token
+        directory = root/'allocations'/token
+        start = {'job_id':str(i)+'.test','epoch':1}
+        pilot_token = str(i)*32
+        slot = spec['managed_reservation']['slot']
+        pool = pilot.reserved_node_pool(root,slot)
+        generation = pool/'allocations'/pilot_token
+        put(pool/'CURRENT.json',dict(token=pilot_token))
+        put(generation/'SPEC.json',dict(resources=spec['resources'],run_managed=True))
+        put(pool/'OWNER.json',dict(namespace=root.name,session=token,reservation=slot,logical_host=host))
+        pilot.record_managed_origin(pilot.managed_pool(root,host),pool)
+        put(generation/'sessions'/(token+'.json'),dict(directory=str(directory)))
+        put(directory/'SPEC.json',spec)
+        put(directory/'PILOT.json',pilot.managed_binding(root,host,pool,pilot_token))
+        put(directory/'SESSION_START.json',start)
+        controls[host] = directory/'CONTROL.json'
+        physical[host] = dict(slot=slot,token=pilot_token,job_id=start['job_id'])
+    path = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(path,plan)
+    lost = HOSTS[1]
+    # The lost node's worker ended with an exact technical error.
+    put(controls[lost].parent/'SESSION_END.json', dict(reason='WORKER_ERROR', returncode=1, epoch=2))
+    update = dict(worker_source='b'*40, worker_root='/new/fixed-release', concurrent_packages=2, retired_hosts=[lost])
+    pending = assignment.drain_and_inventory(path, previous, update, wait_seconds=0)
+    assert pending == dict(status='RELEASE_DRAIN_PENDING', sessions=previous, pending=[HOSTS[0]])
+    assert not controls[lost].exists()  # an ended retired session is left as it is
+    put(controls[HOSTS[0]].parent/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0, epoch=2))
+    inventory = assignment.drain_and_inventory(path, previous, update, wait_seconds=0)
+    assert inventory['status'] == 'PASS'
+    unretired = {k: v for k, v in update.items() if k != 'retired_hosts'}
+    result = assignment.prepare_interrupted_resume(old, tmp_path/'new', inventory, None, ['/tmp/new-inbox'],
+                                                   '/new/fixed-gateway', release_update=update)
+    assert result['phase'] == 'RELEASE_UPDATE_PREPARED'
+    assert result['release_bindings'] == {HOSTS[0]: physical[HOSTS[0]]}
+    assert set(result['sessions']) == {HOSTS[0]}
+    _, multi, new = assignment.selected_packets(tmp_path/'new')
+    (_, packet, _, spec, root), = new
+    assert multi and spec['profile']['host_id'] == HOSTS[0]
+    assert spec['profile']['pbs']['offline_concurrent_packages'] == 2
+    recovery = assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume']
+    assert recovery['previous'] == previous and set(recovery['selected']) == {HOSTS[0]}
+    assignment.verify_interrupted_attachment(root, spec, plan, recovery)
+    def live_physical(pool, token, **kw):
+        receipt = next(row for row in physical.values() if row['token']==token)
+        return dict(status='R',job_id=receipt['job_id'],
+                    scheduler=dict(Job_Name='RPE'+token[:12],
+                        Resource_List=spec['resources'],resources_used=dict(walltime='00:01:00')))
+    monkeypatch.setattr(pilot,'physical',live_physical)
+    monkeypatch.setattr(pilot.gateway,'submit_async',lambda *args:pytest.fail('new physical reservation'))
+    assert assignment.apply(packet)['pilot'] == physical[HOSTS[0]]['token']
+    # Later releases keep the host retired; omitting it is a different fleet.
+    successor = {HOSTS[0]: spec['token']}
+    with pytest.raises(ValueError, match='every selected host'):
+        assignment.request_release_drain(path, successor, unretired)

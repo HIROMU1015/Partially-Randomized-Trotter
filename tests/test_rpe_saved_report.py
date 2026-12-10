@@ -10,7 +10,7 @@ from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_saved_report import (
     PREVIOUS_LOG, archive_path, compact_report, previous_archive_path, read_saved_report, report_sha256,
     read_method_checkpoint, restore_report, retire_previous_archive, saved_report_path,
-    write_method_checkpoint, write_report_archive,
+    write_methods_sidecar, write_report_archive,
 )
 
 
@@ -62,7 +62,7 @@ def test_resume_checkpoint_matches_the_published_report_revision(tmp_path, monke
     write(path, {'methods': replacement})
     assert read_method_checkpoint(path) == replacement
     assert read(path)['methods'] == replacement
-    assert write_method_checkpoint(path, replacement) == replacement
+    assert write_methods_sidecar(path, replacement) == replacement
 
 
 def test_resume_checkpoint_rechecks_report_replaced_during_sidecar_read(tmp_path, monkeypatch):
@@ -73,7 +73,7 @@ def test_resume_checkpoint_rechecks_report_replaced_during_sidecar_read(tmp_path
     previous = {'PR_DF': dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'old'}])}
     current = {'PR_DF': dict(stop_reason='UNRESOLVED_SCALED_SCOPE', execution_holds=[])}
     write(path, {'methods': previous})
-    write_method_checkpoint(path, previous)
+    write_methods_sidecar(path, previous)
     sidecar = reports.methods_sidecar_path(path)
     read_bytes = Path.read_bytes
     replaced = False

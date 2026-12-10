@@ -30,7 +30,9 @@ def test_independent_queue_horizon_order_preserves_preparation_and_backfill(with
     assert [t.job.name for t in queue] == (
         ["short", "signal", "far", "long"] if balance and not finish_small else ["long", "signal", "short", "far"])
     ledger = {t.job.name: dict(state="QUEUED", method="FULL_PF", eligibility=None, request=t.proposal) for t in tasks}
-    waiting = {"far"} if balance else {"short", "far"}
+    # The fixed-grid search (finish_small) ranks all methods in one strict
+    # order and no longer holds a later point behind a per-method front.
+    waiting = set() if finish_small else {"far"} if balance else {"short", "far"}
     assert DistributedExecutor._upper_grid_backfill(dst, "local", queue, ledger) == (waiting, waiting)
 
 
@@ -176,6 +178,39 @@ def test_independent_methods_share_the_small_point_admission_order(tmp_path, mon
     assert started == [(0, 12), (8, 8)]
 
 
+def test_arrival_adoption_waits_for_every_other_selector_input_registration(tmp_path, monkeypatch):
+    checked, registered = Event(), Event()
+    seen = {}
+    options = dict(rule=shots.RULE, scaled_shots=dict(M=[8, 12]))
+
+    def select(root, problem, *, methods, selector_registration, inputs_registering_elsewhere, **kwargs):
+        method, = methods
+        if method == 'PR_DF':
+            # A submitted selector counts as registering before it starts.
+            assert checked.wait(2)
+            selector_registration(True)
+            # Its own registration never blocks itself.
+            seen['own'] = inputs_registering_elsewhere()
+            selector_registration(False)
+            registered.set()
+        else:
+            selector_registration(False)
+            seen['before'] = inputs_registering_elsewhere()
+            checked.set()
+            assert registered.wait(2)
+            seen['after'] = inputs_registering_elsewhere()
+        return {method: dict(new_calls=0, budget={})}
+
+    monkeypatch.setattr(optimizer, 'optimize', select)
+    executor = SimpleNamespace(local_pbs_horizon=True, distributed={'finish_small_scaled_points': True},
+                               state=SimpleNamespace(cv=Condition()), finish=lambda: None,
+                               for_method=lambda _: SimpleNamespace(detach_standby_view=lambda: None),
+                               metrics=lambda: {'by_method': {}})
+    optimize_concurrent(tmp_path, dict(search=options), executor=executor,
+                        methods=['FULL_PF', 'PR_DF'], context={})
+    assert seen == {'own': False, 'before': True, 'after': False}
+
+
 def test_independent_methods_allow_only_next_same_horizon_point(tmp_path, monkeypatch):
     higher_reported, lower_active, checked = Event(), Event(), Event()
     options = dict(rule=shots.RULE, scaled_shots=dict(M=[12, 13]))
@@ -222,5 +257,9 @@ def test_independent_backfill_prefers_next_allowed_grid_point(finish_small, pref
                                _fits_host_walltime=lambda *_: True)
     upper, deferred = DistributedExecutor._upper_grid_backfill(
         executor, 'local', pending, rows, [candidate('running', -5).proposal])
+    if finish_small:
+        # The strict cross-method order replaces the per-method bands.
+        assert (upper, deferred) == (set(), set())
+        return
     assert upper == {'next', 'later'}
     assert upper - deferred == {preferred}

@@ -1108,7 +1108,9 @@ def settled_file_assignment_inventory(launch, recovery, plan, allocations, names
     rows = recovery.get('sessions', {})
     packages = recovery.get('packages', {})
     plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    if (bool(recovery.get('ownership_only')) != ownership_only
+    # A same-RUN release inventory omits the Q3 charge history and accepted
+    # validation holds that only a predecessor of a new RUN needs.
+    if (bool(recovery.get('ownership_only')) != ownership_only or recovery.get('same_run_release')
             or recovery.get('status') != 'PASS' or recovery.get('namespace') != namespace
             or recovery.get('plan_sha256') != plan_sha or not tokens
             or set(tokens) != set(rows) or set(allocations) != set(tokens.values())

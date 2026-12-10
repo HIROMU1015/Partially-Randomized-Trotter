@@ -188,6 +188,38 @@ def test_release_interruption_never_replays_ambiguous_or_scientific_stop(tmp_pat
     assert store.technical_retry_charges('PR_DF')==0
 
 
+
+@pytest.mark.parametrize('fault', [None, 'no_outcome', 'unknown_outcome', 'collected', 'transferred', 'job_stop'])
+def test_release_recomputes_a_q3_signalled_just_after_its_verdict(tmp_path,monkeypatch,fault):
+    # 2026-12-10 H8: a PR_DF wrote OUTCOME and HCHAIN_RESULT, then the 30 s
+    # release grace signalled it before exit. The exact verdict is retained
+    # in the old attempt; the job is recomputed rather than holding the RUN.
+    f=fixture(tmp_path,monkeypatch)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    assert len(release.request_interruptions(path,sessions,update))==1
+    inventory=ended(f)
+    put(worker/'HCHAIN_RESULT.json.gz',dict(result=True))
+    status='UNKNOWN' if fault=='unknown_outcome' else 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'
+    if fault!='no_outcome':
+        put(worker/'OUTCOME.json',dict(status=status,MSE_upper=10**5000))
+    if fault=='collected':
+        put(worker/'COLLECTED_OUTCOME.json',dict(status=status))
+    if fault=='transferred':
+        transfer=part/'distributed/transfers'/owner['job_id']/owner['attempt_id']
+        put(transfer/'OUTCOME.json',dict(status=status))
+    if fault=='job_stop':
+        put(job/'STOP.json',dict(reason='SCIENTIFIC_STOP'))
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    assert bool(restored)==(fault is None)
+    if fault is None:
+        assert store.row('job')['state']=='QUEUED' and store.technical_retry_charges('PR_DF')==1
+        retry=store.events()[-1]['detail']['retry']
+        assert retry['signalled_after_verdict']==dict(status=status,attempt_dir=str(worker))
+        # The old attempt and its verdict are kept.
+        assert (worker/'OUTCOME.json').is_file() and (worker/'HCHAIN_RESULT.json.gz').is_file()
+    else:
+        assert store.row('job')['state']=='UNKNOWN' and store.technical_retry_charges('PR_DF')==0
+
 def test_repeated_interruption_counts_already_stopped_unretired_attempt(tmp_path, monkeypatch):
     f=fixture(tmp_path,monkeypatch,budget=3)
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
@@ -446,6 +478,42 @@ def test_ended_technical_preparation_retries_in_same_run(tmp_path,monkeypatch,st
     assert store.events()[-1]['detail']['reason']=='PBS_SAME_RUN_PREPARATION_INTERRUPTED'
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
 
+
+
+@pytest.mark.parametrize('end,accepted',[(dict(reason='WORKER_ERROR',returncode=1),True),
+    (dict(reason='WORKER_ERROR',returncode=0),False),(dict(reason='SIGNALLED',returncode=1),False)])
+def test_release_reconciles_beside_a_peer_session_ended_by_worker_error(tmp_path,monkeypatch,end,accepted):
+    """2026-12-10 H8: one session worker exited on an NFS stale handle.
+
+    The drained session's release-stopped Q3 is requeued as before. The
+    crashed peer received no drain STOP and has only its exact end proof.
+    """
+    f=fixture(tmp_path,monkeypatch)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    assert len(release.request_interruptions(path,sessions,update))==1
+    inventory=ended(f)
+    plan=release.read(path)
+    plan['round']['executor']['distributed']['pbs']['workers'].append(dict(host_id='peer'))
+    path.unlink()
+    path=root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
+    put(path,plan)
+    peer='c'*32
+    put(root/'allocations'/peer/'CONTROL.json',dict(controller_release_update=dict(update,keep_running_attempts=True)))
+    put(root/'allocations'/peer/'SESSION_START.json',dict(job_id='2.fixture'))
+    put(root/'allocations'/peer/'SESSION_END.json',end)
+    sessions=dict(sessions,peer=peer)
+    inventory=dict(inventory,plan_sha256=path.stem,sessions=dict(inventory['sessions'],peer=dict(
+        session=peer,session_start=dict(job_id='2.fixture'),session_end=end)))
+    if not accepted:
+        with pytest.raises(ValueError,match='explicit current version drain'):
+            release.reconcile_interruptions(path,sessions,update,inventory)
+        assert store.row('job')['state']=='UNKNOWN'
+        return
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    assert len(restored)==1 and store.row('job')['state']=='QUEUED'
+    put(root/'allocations'/peer/'CONTROL.json',dict(stop=True))
+    with pytest.raises(ValueError,match='explicit current version drain'):
+        release.reconcile_interruptions(path,sessions,update,inventory)
 
 def timed(f,*,before,waited,kind='q3:A',slot=None):
     """Same-node drain and attempt evidence, in epoch seconds of this clock."""

@@ -53,6 +53,52 @@ def test_rollover_report_reduction_preserves_unresolved_and_terminal_stops():
         scaled_shots=dict(scope_wait_is_replayable=True, technical_recovery=[{'status':'UNKNOWN'}]))})
 
 
+
+def test_hchain_rollover_defers_an_open_scaled_scope_replayed_from_the_ledger():
+    from trottertracks.rpe_pbs_attempt_control import defer_rollover_reports
+
+    groups = [dict(allocations=[dict(status='INCONCLUSIVE'), dict(status='PASS'), dict(status='PENDING')])]
+    # 2026-12-10 H2/H4/H6: an open scope with adopted new calls, INCONCLUSIVE
+    # outcomes and closure candidates forced a multi-GB rewrite at each switch.
+    waiting = dict(stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=718, by_configuration=groups,
+                   scaled_shots=dict(scope_wait_is_replayable=False), execution_holds=[])
+    assert not defer_rollover_reports({'FULL_PF': waiting})
+    assert defer_rollover_reports({'FULL_PF': waiting}, ledger_replayed=True)
+    assert defer_rollover_reports({'PR_DF': dict(stop_reason='WORK_SLICE_YIELDED', new_calls=5),
+                                   'FULL_PF': waiting}, ledger_replayed=True)
+    for technical in ('TECHNICAL_HOLD', 'UNKNOWN'):
+        held = dict(waiting, by_configuration=[dict(allocations=[dict(status=technical)])])
+        assert not defer_rollover_reports({'FULL_PF': held}, ledger_replayed=True)
+    for unresolved in (dict(execution_holds=[{'status': 'HELD'}]), dict(prior_q3_holds=[{'status': 'HELD'}]),
+                       dict(scaled_shots=dict(technical_recovery=[{'status': 'UNKNOWN'}])),
+                       dict(by_configuration=None)):
+        assert not defer_rollover_reports({'FULL_PF': dict(waiting, **unresolved)}, ledger_replayed=True)
+    for decision in ('SCALED_SHOT_GRID_COMPLETE', 'Q3_BUDGET_EXHAUSTED', 'UNKNOWN_RESULT', 'STALE_JOB_NEEDS_REVIEW'):
+        assert not defer_rollover_reports({'FULL_PF': waiting, 'PR_DF': dict(stop_reason=decision, new_calls=0)},
+                                          ledger_replayed=True)
+
+def test_release_handoff_defers_reports_without_the_live_switch_behaviour(tmp_path, monkeypatch):
+    # A same-RUN release resumes from this package's ledger like a live
+    # switch; only report deferral follows from it (2026-12-10 H2/H6 drains).
+    from trottertracks import rpe_pbs_attempt_control as control
+    part = tmp_path/'part'
+    part.mkdir()
+    executor = object.__new__(DistributedExecutor)
+    executor._controller_rollover_part = part
+    monkeypatch.setenv(control.CONTROLLER_ROLLOVER_ENV, str(part))
+    assert not executor._report_handoff_requested() and not control.report_handoff_for_run(part)
+    (part/'STOP_REQUESTED.json').write_text(json.dumps(dict(
+        reason='PBS_BLOCK_HANDOFF', requested_epoch=1., clock_id='c', release_update=dict(source='b'*40))))
+    assert executor._report_handoff_requested() and not executor._controller_rollover_requested()
+    assert control.report_handoff_for_run(part) and not control.controller_rollover_for_run(part)
+    assert not control.report_handoff_for_run(tmp_path/'other')
+    executor._local_controller_rollover = True
+    assert not executor._report_handoff_requested()
+    executor._local_controller_rollover = False
+    (part/'STOP_REQUESTED.json').write_text(json.dumps(dict(reason='PBS_BLOCK_HANDOFF', requested_epoch=1., clock_id='c')))
+    assert not executor._report_handoff_requested() and not control.report_handoff_for_run(part)
+
+
 class ControllerFailures(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -469,6 +515,39 @@ class ControllerFailures(unittest.TestCase):
         self.assertTrue(ex.artifact_cache.path(sha).samefile(old.path(sha)))
         self.assertEqual(ex.store.counts('PR_PAULI'), 0)
 
+    def test_strict_q3_order_ranks_all_methods_by_point_then_M_then_size(self):
+        ex = object.__new__(DistributedExecutor)
+        ex.distributed = dict(finish_small_scaled_points=True, independent_local_search=True,
+                              execution_hosts=['local'], controller_queue_first=True)
+        ex.state = SimpleNamespace(owner_clock={}, cv=threading.Condition())
+        ex.pbs_manager = None
+        ex.pbs_held_methods = set()
+        tasks = []
+
+        def task(name, method, k, M, vector, demand):
+            origin = dict(kind=S.RULE, M=M, balance_horizon_q3=True,
+                          aliases=[dict(kind='GRID', k=k, divisor=4)])
+            item = SimpleNamespace(job=SimpleNamespace(name=name), status='QUEUED', demand=demand,
+                                   rule={'kind': 'hchain_scoped_q3'}, view=SimpleNamespace(method=method),
+                                   owner=(method, name), enqueue=len(tasks),
+                                   proposal=dict(configuration_id=name, vector=vector, cost=Fraction(1), origin=origin))
+            tasks.append(item)
+
+        # A selected (demand) head of one method and per-method fronts used to
+        # pass a smaller waiting point of another method (H8, 2026-12-09).
+        task('tpf-k-5', 'TRUNCATED_PF', -5, 11, (1, 1), True)
+        task('df-k-6-M12', 'PR_DF', -6, 12, (1, 1), False)
+        task('fpf-k-6-large', 'FULL_PF', -6, 11, (40, 40), True)
+        task('df-k-6', 'PR_DF', -6, 11, (1, 1), False)
+        queue = ex._ready_queue(tasks=tasks, include_preparation=False)
+        self.assertEqual([t.job.name for t in queue], ['df-k-6', 'fpf-k-6-large', 'df-k-6-M12', 'tpf-k-5'])
+        rows = {t.job.name: dict(state='QUEUED', method=t.view.method, eligibility=None, request={}) for t in tasks}
+        # Running smaller PR_DF work no longer moves its waiting Q3 behind
+        # another method's front.
+        running = [dict(tasks[3].proposal, method='PR_DF',
+                        origin=dict(tasks[3].proposal['origin'], aliases=[dict(kind='GRID', k=-7, divisor=4)]))]
+        self.assertEqual(ex._upper_grid_backfill('local', queue, rows, running), (set(), set()))
+
     def test_independent_capacity_counts_fresh_and_saved_compatible_classes(self):
         ex=object.__new__(DistributedExecutor)
         ex.distributed={'local_worker':{'host_id':'local','slot_policy':{'separate_task_resources':True}}}
@@ -582,6 +661,39 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(ex._standby_headroom(),188)
         ex.local_pbs_horizon=None
         self.assertEqual(ex._standby_headroom(),44)
+
+    def test_fixed_capacity_run_keeps_ready_waves_queued_beyond_its_slots(self):
+        # H4, 2026-12-10: a saved fixed concurrency of 94 bounded active plus
+        # queued Q3 at 95, so a short-job run had no next wave ready.
+        ex=object.__new__(DistributedExecutor)
+        ex.local_pbs_horizon={'deadline':1}
+        ex.capacity=94
+        ex.distributed={'work_conserving_search':True,'local_worker':{'dp_workers':1,
+            'slot_policy':{'mode':'auto','max_slots':96,'resource_limits':{'cpu_count':96}}}}
+        ex.state=SimpleNamespace(allocation_auto=False,tasks={},active=94)
+        ex.pbs_manager=None
+        ex.ready_queue_waves=2
+        ex.hosts={'local':{'capacity':20,'resource_report':{'resources':{'allowed_cpu_count':96}}}}
+        ex._host_admission_policy=lambda:(None,None)
+        ex._host_admission=lambda *args:dict(accepting=True,max_slots=None)
+        ex._offer_fresh=lambda *_:True
+        ex._host_supports_stage=lambda *_:True
+        # Two waves of the 96-lane pool plus their missing deficit, bounded
+        # by two waves of the saved fixed concurrency.
+        self.assertEqual(ex._standby_headroom(),188)
+        self.assertEqual(ex._standby_capacity(),94)
+        with patch('trottertracks.rpe_optimizer_concurrent.queued_count',return_value=187):
+            self.assertTrue(ex._standby_has_capacity())
+        with patch('trottertracks.rpe_optimizer_concurrent.queued_count',return_value=188):
+            self.assertFalse(ex._standby_has_capacity())
+        ex.hosts['local']['resource_report']['resources']['allowed_cpu_count']=24
+        ex.distributed['local_worker']['slot_policy']['resource_limits']['cpu_count']=24
+        self.assertEqual(ex._standby_headroom(),96)  # 2*(24 lanes)*2, unclamped
+        ex.ready_queue_waves=1
+        self.assertEqual(ex._standby_headroom(),1)  # no lookahead configured
+        ex.ready_queue_waves=2
+        ex.distributed['work_conserving_search']=False
+        self.assertEqual(ex._standby_headroom(),1)
 
     def test_independent_claims_q3_before_preparation_when_no_q3_is_executing(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
@@ -3437,6 +3549,118 @@ class ControllerFailures(unittest.TestCase):
         finally:
             gate.set()
 
+    def test_selector_input_wait_keeps_reserving_dry_checked_standby(self):
+        # H8 part on cpucluster041 (2026-12-09): the selector offered its
+        # deferred backfill once and then waited for a small point's inputs.
+        # One refill pass reserves only one dry-check window, so the rest of
+        # the offered standby stayed unreserved while CPUs were idle.
+        from concurrent.futures import ThreadPoolExecutor
+        ex = self.executor(capacity=16, q3_budget=12, controller_queue_first=True, work_conserving_search=True,
+            live_q3_readiness=True, host_eligibility=dict(schema='RPE_Q3_HOST_ELIGIBILITY_V1', jobs={}))
+        ex.live_readiness_pool.shutdown()
+        ex.live_readiness_pool = ThreadPoolExecutor(2)
+        ex.live_readiness_workers = ex.live_readiness_max_workers = 2
+        view = ex.for_method('PR_PAULI')
+        checked = []
+        def check(executor, request, job, decision, *, publish):
+            checked.append(request['configuration_id'])
+            return dict(decision, eligible_host_ids=['server1'], host_fingerprints={'server1': 'fixture'})
+        proposals = [self.proposal(f'input-wait-{i}') for i in range(12)]
+        with patch('trottertracks.rpe_live_q3_readiness.probe', side_effect=check):
+            view.prefetch_standby(None, proposals)
+            end = time.monotonic() + 3
+            while time.monotonic() < end and len(checked) < 2:
+                time.sleep(.01)
+            time.sleep(.2)
+            # The offer's own pass leaves the remaining standby unreserved.
+            self.assertLess(ex.store.counts('PR_PAULI'), len(proposals))
+            deadline = time.monotonic() + 10
+            ready = lambda: ex.store.counts('PR_PAULI') == len(proposals)
+            stopped = lambda: time.monotonic() > deadline
+            self.assertTrue(view.await_selector_inputs(ready, stopped))
+        self.assertEqual(ex.store.counts('PR_PAULI'), len(proposals))
+        self.assertEqual(len(checked), len(set(checked)))
+        with ex.state.cv:
+            note = dict(ex.state.selector_status['PR_PAULI'])
+        self.assertEqual(note['phase'], 'SELECTING')
+        self.assertEqual(note['refilled_total'], len(proposals))
+
+    def test_selector_input_wait_returns_when_stopped(self):
+        ex = self.executor(capacity=2, controller_queue_first=True, work_conserving_search=True)
+        view = ex.for_method('PR_PAULI')
+        seen = []
+        def stopped():
+            seen.append(getattr(ex.state, 'selector_status', {}).get('PR_PAULI', {}).get('phase'))
+            return len(seen) > 2
+        self.assertFalse(view.await_selector_inputs(lambda: False, stopped))
+        self.assertEqual(seen[1:], ['AWAITING_INPUTS', 'AWAITING_INPUTS'])
+        self.assertEqual(ex.state.selector_status['PR_PAULI']['phase'], 'SELECTING')
+
+    def test_controller_status_file_reports_selectors_queue_and_environment(self):
+        from collections import deque
+        from trottertracks.rpe_optimizer_concurrent import CONTROLLER_STATUS, CONTROLLER_STATUS_SCHEMA
+        ex = self.executor(capacity=2)
+        self.enqueue(ex, 'status-fixture')
+        view = ex.for_method('PR_PAULI')
+        view.note_selector_status(phase='AWAITING_INPUTS', phase_epoch=time.time() - 30,
+                                  small_point_wait=dict(blocking_M=12, blocking_grid_k=-12, reason='INPUT_WAITING'))
+        view.note_search_progress('PR_PAULI', dict(configurations=dict(settled=1, in_progress=1), total=2,
+                                                   settled_fraction=0.5))
+        with ex.state.cv:
+            view.standby = deque([self.proposal('later')])
+            ex.state.standby_views = {'PR_PAULI': view}
+        status = Path(ex.run_dir)/CONTROLLER_STATUS
+        with patch.dict(os.environ, RPE_PBS_INDEPENDENT_PREPARATION='1', RPE_FIXTURE_TOKEN='hidden'):
+            # A worker poll schedules the queue observation, which writes the status.
+            ex.rpc('/v1/poll', dict(host_id='server1', slots=1, capacity=1, source_sha=self.source, observe_only=True))
+            with ex.state.cv:
+                self.assertTrue(ex.state.cv.wait_for(
+                    lambda: not ex.state.queue_observation_active and status.exists(), timeout=5))
+        value = json.loads(status.read_text())
+        self.assertEqual(value['schema'], CONTROLLER_STATUS_SCHEMA)
+        self.assertEqual(value['sequence'], 1)
+        self.assertEqual(value['controller']['pid'], os.getpid())
+        self.assertEqual(value['controller']['environment']['RPE_PBS_INDEPENDENT_PREPARATION'], '1')
+        self.assertNotIn('RPE_FIXTURE_TOKEN', value['controller']['environment'])
+        selector = value['selectors']['PR_PAULI']
+        self.assertEqual(selector['phase'], 'AWAITING_INPUTS')
+        self.assertGreaterEqual(selector['phase_age_seconds'], 30)
+        self.assertEqual(selector['small_point_wait']['blocking_M'], 12)
+        self.assertEqual(selector['standby_remaining'], 1)
+        progress = value['search_progress']['PR_PAULI']
+        self.assertEqual((progress['total'], progress['settled_fraction']), (2, 0.5))
+        self.assertIn('observed_age_seconds', progress)
+        self.assertEqual(selector['queued_speculative'] + selector['queued_demand'], 1)
+        self.assertEqual(value['queue']['active_jobs']['PR_PAULI'], {'QUEUED': 1})
+        self.assertIn('server1', value['queue']['hosts'])
+        self.assertIn('observed_age_seconds', value['queue'])
+        self.assertIn('server1', value['hosts'])
+        # The next observation within the interval does not rewrite the file.
+        ex.state.next_queue_timing = 0
+        ex._timing_queue()
+        with ex.state.cv:
+            self.assertTrue(ex.state.cv.wait_for(lambda: not ex.state.queue_observation_active, timeout=5))
+        self.assertEqual(json.loads(status.read_text())['sequence'], 1)
+
+    def test_controller_status_write_failure_is_logged_once_and_not_raised(self):
+        ex = self.executor(capacity=2)
+        ex.rpc('/v1/poll', dict(host_id='server1', slots=1, capacity=1, source_sha=self.source, observe_only=True))
+        logged = []
+        log = ex.log
+        ex.log = lambda **event: (logged.append(event), log(**event))
+        with patch.object(Q, 'atomic_json', side_effect=OSError('fixture full')):
+            for _ in range(2):
+                ex.state.next_controller_status = 0
+                ex.state.next_queue_timing = 0
+                ex._timing_queue()
+                with ex.state.cv:
+                    self.assertTrue(ex.state.cv.wait_for(
+                        lambda: not ex.state.queue_observation_active
+                        and getattr(ex.state, 'queue_feedback', None) is not None, timeout=5))
+        failures = [event for event in logged if event.get('event') == 'CONTROLLER_STATUS_FAILED']
+        self.assertEqual([event['reason'] for event in failures], ['OSError: fixture full'])
+        self.assertEqual(ex.state.controller_status_sequence, 2)
+
     def test_live_standby_checks_stop_markers_off_the_shared_lock(self):
         ex = self.executor(capacity=4, controller_queue_first=True, work_conserving_search=True,
             live_q3_readiness=True, host_eligibility=dict(schema='RPE_Q3_HOST_ELIGIBILITY_V1', jobs={}))
@@ -3722,6 +3946,42 @@ class ControllerFailures(unittest.TestCase):
         executor.rpc('/v1/complete', receipt)
         view.refresh_scaled_completions({'early'})
         self.assertEqual(list(view.read_scaled_completions(lambda key: proposal)), [])
+
+    def test_adopted_task_keeps_its_entry_but_releases_copied_context(self):
+        executor = self.executor()
+        view = executor.for_method('PR_PAULI')
+        proposal = dict(self.proposal('released'), origin=dict(kind=S.RULE, M=1))
+        task = view._enqueue(proposal, demand=True)
+        self.assertIsNot(task.view, view)  # a per-task copy of the executor
+        assignment, = self.poll(executor)['assignments']
+        executor.rpc('/v1/complete', self.completion(assignment))
+        row = executor.store.row(task.job.name)
+        live_checks = executor.eligibility_policy_cache.setdefault('live_checks', {})
+        live_checks[(task.job.name, row['request_sha256'])] = (0., frozenset(), {})
+        live_checks[('other-job', row['request_sha256'])] = (0., frozenset(), {})
+        task.q3_timing_input = (dict(route=task.rule), None)
+        kind = task.rule['kind']
+        self.assertGreater(len(task.rule), 1)
+
+        accepted, = view.read_scaled_completions(lambda key: proposal)
+        self.assertIsNotNone(executor.store.row(task.job.name)['adopted_epoch'])
+        self.assertIs(executor.state.tasks[task.job], task)
+        self.assertEqual(task.status, 'DONE')
+        self.assertTrue(task.event.is_set())
+        self.assertEqual(task.rule, {'kind': kind})
+        self.assertIs(task.view, view)
+        self.assertFalse(hasattr(task, 'q3_timing_input'))
+        self.assertNotIn((task.job.name, row['request_sha256']), live_checks)
+        self.assertIn(('other-job', row['request_sha256']), live_checks)
+        # Lookups of the adopted owner behave as before the release.
+        self.assertIs(view._enqueue(proposal, demand=True), task)
+        self.assertTrue(view._standby_has_task(proposal))
+        again = view.answer(proposal)
+        self.assertEqual((again['status'], again['MSE_lower'], again['MSE_upper']),
+                         (accepted[1]['status'], accepted[1]['MSE_lower'], accepted[1]['MSE_upper']))
+        self.assertEqual(executor.store.counts('PR_PAULI'), 1)
+        self.assertEqual(executor.metrics()['new_real_route_launches'],
+                         int(kind not in ('artificial', 'preparation')))
 
     def test_resume_adopted_scaled_history_before_standby_and_late_registration(self):
         first=self.executor()
@@ -4211,6 +4471,83 @@ class ControllerFailures(unittest.TestCase):
         self.assertIn(answer['status'], (O.PASS, O.FAIL, 'INCONCLUSIVE'))
         self.assertIsNotNone(resumed.store.row(task.job.name)['adopted_epoch'])
         self.assertEqual(resumed.store.counts('PR_PAULI'), 1)
+
+    def test_arrival_adoption_reads_a_deferred_standby_result(self):
+        executor = self.executor()
+        view = executor.for_method('PR_PAULI')
+        proposal = dict(self.proposal('arrival-standby'), origin=dict(kind=S.RULE, M=1))
+        standby = dict(proposal, origin=dict(proposal['origin'], defer_until_selected=True))
+        task = view._enqueue(standby)
+        assignment, = self.poll(executor)['assignments']
+        executor.rpc('/v1/complete', self.completion(assignment))
+        self.close_one(executor)
+
+        resumed = self.executor()
+        view = resumed.for_method('PR_PAULI')
+        view.enable_arrival_adoption()
+        view.recover_scaled_completions()
+        key = proposal['configuration_id'], proposal['vector']
+        (got, answer), = view.read_scaled_completions(lambda wanted: proposal if wanted == key else None)
+        self.assertEqual(got, key)
+        self.assertIn(answer['status'], (O.PASS, O.FAIL, 'INCONCLUSIVE'))
+        self.assertIsNotNone(resumed.store.row(task.job.name)['adopted_epoch'])
+        self.assertEqual(resumed.store.counts('PR_PAULI'), 1)
+
+    def test_arrival_adoption_reads_a_settled_unadopted_standby_once(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], capacity=4)
+        view = ex.for_method('PR_PAULI')
+        proposal = dict(self.proposal('settled-arrival'), origin=dict(kind=S.RULE, M=1))
+        standby = dict(proposal, origin=dict(proposal['origin'], defer_until_selected=True))
+        task = view._enqueue(standby)
+        assignment, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        ex.rpc('/v1/complete', dict(self.completion(assignment), host_id='local'))
+        with ex.state.cv:
+            # As after a restart: the verdict is settled, unread and unadopted.
+            ex.state.tasks.pop(task.job, None)
+            ex.state.scaled_completions['PR_PAULI'].clear()
+        self.assertIsNone(ex.store.row(task.job.name)['adopted_epoch'])
+        view.enable_arrival_adoption()
+        view.prefetch_standby(None, [standby])
+        self.assertIn(task.job, ex.state.settled_standby_jobs)
+        self.assertTrue(view.scaled_completion_pending())
+        key = proposal['configuration_id'], proposal['vector']
+        self.assertEqual([k for k, _ in view.read_scaled_completions(lambda wanted: proposal)], [key])
+        self.assertIsNotNone(ex.store.row(task.job.name)['adopted_epoch'])
+        # A later re-offer skips the settled row and offers nothing again.
+        view.prefetch_standby(None, [standby])
+        self.assertFalse(view.scaled_completion_pending())
+
+    def test_strict_standby_turn_breaks_equal_backlogs_by_the_smallest_next_point(self):
+        from collections import deque
+        ex = self.executor(capacity=4, finish_small_scaled_points=True, independent_local_search=True,
+                           execution_hosts=['local'])
+        a = ex.for_method('PR_PAULI'); b = ex.for_method('PR_DF')
+
+        def head(k):
+            return dict(configuration_id=f'k{k}', vector=(1, 1), cost=Fraction(2),
+                        origin=dict(kind=S.RULE, M=1, aliases=[dict(kind='GRID', k=k, divisor=4)]))
+
+        def queued(name, view):
+            ex.state.tasks[name] = SimpleNamespace(status='QUEUED', demand=False,
+                                                   rule={'kind': 'artificial'}, view=view)
+
+        a.standby = deque([head(-5)]); b.standby = deque([head(-6)])
+        ex.state.standby_views = {'PR_PAULI': a, 'PR_DF': b}
+        queued('a1', a); queued('b1', b)
+        try:
+            self.assertTrue(a._standby_method_turn())
+            ex.state.active = a._standby_capacity()+a._standby_headroom()-3
+            # Equal backlogs: the smaller next point (PR_DF) takes the last positions.
+            self.assertFalse(a._standby_method_turn())
+            self.assertTrue(b._standby_method_turn())
+            # A larger backlog of waiting work yields the position even with the
+            # smaller point (2026-12-09: FULL_PF filled the window, CPUs idled).
+            queued('b2', b)
+            ex.state.active -= 1
+            self.assertTrue(a._standby_method_turn())
+            self.assertFalse(b._standby_method_turn())
+        finally:
+            ex.state.tasks.clear(); ex.state.standby_views.clear(); ex.state.active = 0
 
     def test_width_boundary_adopts_arrival_and_replays_same_attempt_after_restart(self):
         executor = self.executor()

@@ -13,6 +13,16 @@ PBS_TRANSPORT = 'trottertracks/_collection_pbs_worker.py'
 Q3_TRANSPORT = 'trottertracks/_collection_q3_worker.py'
 PREPARATION = 'trottertracks/_pipeline_pbs_preparation_batch.py'
 COMMON_MODULES = {
+    # Every member has a release source (2026-12-10). Pinned base copies had
+    # kept the 7a98 package lanes, the 63ef finite-support CPU learning and
+    # the 8afc compact result names off the nodes.
+    'trottertracks/_collection_pbs_worker.py': '_pipeline_pbs_worker.py',
+    'trottertracks/_collection_q3_worker.py': '_pipeline_pbs_q3_worker.py',
+    'trottertracks/_pipeline_q3_resources.py': 'rpe_q3_resources.py',
+    'trottertracks/_pipeline_host_profiles.py': 'rpe_host_profiles.py',
+    'trottertracks/_pipeline_q3_coordinator.py': 'rpe_q3_coordinator.py',
+    'trottertracks/_pipeline_release_deployment.py': '_pipeline_release_deployment.py',
+    'trottertracks/rpe_dry_check_recovery.py': 'rpe_dry_check_recovery.py',
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
     'trottertracks/rpe_hchain_mapper.py': 'rpe_hchain_mapper.py',
     'trottertracks/rpe_pbs_attempt_control.py': 'rpe_pbs_attempt_control.py',
@@ -20,7 +30,31 @@ COMMON_MODULES = {
     'trottertracks/rpe_process_tags.py': 'rpe_process_tags.py',
     'trottertracks/_pbs_storage_report.py': 'rpe_worker_storage.py',
     'trottertracks/_pipeline_preparation_artifacts.py': 'rpe_preparation_artifacts.py',
+    # The standalone HEXZ codec (RPE_HEXZ_V1) for HCHAIN_RESULT.json.hexz and HEXZ archives.
+    'trottertracks/rpe_hexz.py': 'rpe_hexz.py',
 }
+
+
+def bundled_sources(root=ROOT):
+    """Launcher members that a build takes from the release checkout, by their source file."""
+    root = Path(root)
+    return {**{member: root/'src/trottertracks'/name for member, name in COMMON_MODULES.items()},
+            '__main__.py': root/'scripts/run_rpe_pbs_storage_worker.py',
+            PREPARATION: root/'src/trottertracks/rpe_pbs_preparation_batch.py'}
+
+
+def stale_bundled_modules(launcher, root):
+    """Members of an existing launcher that differ from the release checkout at ``root``.
+
+    The launcher's own copies take precedence over the transport checkout,
+    so a release that changes them without rebuilding it does not run them
+    (2026-12-10: the 7a98 package lanes and the 5798 report reader).
+    """
+    from zipfile import ZipFile
+    with ZipFile(launcher) as bundle:
+        names = set(bundle.namelist())
+        return sorted(member for member, source in bundled_sources(root).items()
+                      if member in names and bundle.read(member) != Path(source).read_bytes())
 
 
 def build(base, base_sha256, output_directory, python):

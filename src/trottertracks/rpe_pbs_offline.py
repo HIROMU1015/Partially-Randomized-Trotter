@@ -20,7 +20,8 @@ import time
 
 from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
-from .rpe_saved_report import report_sha256, saved_report_path
+from .rpe_saved_report import (read_method_checkpoint, report_revision, report_sha256, saved_report_methods, saved_report_path,
+                                write_methods_sidecar)
 
 
 BLOCK_REPORT_FORMAT = 2
@@ -305,7 +306,8 @@ def local_handoff_scope(plan,receipt):
     local=distributed.get('local_worker')
     if not local:raise ValueError('No fixed RomuTail local worker in the original plan')
     # The local host's Q3 adapter writes the gzip proof format (no zstd tool is required there).
-    for key in ('pbs','pbs_pinned_settings','relay','pbs_offline_plan','legacy_relay_command','hchain_zstd_proof'):
+    for key in ('pbs','pbs_pinned_settings','relay','pbs_offline_plan','legacy_relay_command','hchain_zstd_proof',
+                'hchain_hexz_proof'):
         distributed.pop(key,None)
     distributed['execution_hosts']=[local['host_id']]
     if 'preparation_profiles' in distributed:
@@ -1360,6 +1362,7 @@ def part_documents(plan, part, profile, path):
             # and the gzip proof format.
             distributed.pop('hchain_cas_inputs', None)
             distributed.pop('hchain_zstd_proof', None)
+            distributed.pop('hchain_hexz_proof', None)
             if (not spec.get('hchain') or overlay.get('base_source') != settings['source']
                     or set(adapter) != {'adapter_root', 'adapter_manifest'}):
                 raise ValueError('Q3 adapter selection does not match the fixed H-chain plan')
@@ -1372,6 +1375,7 @@ def part_documents(plan, part, profile, path):
             bind_q3_storage_adapter(selected, storage_adapter)
             # A bound storage adapter has its own fixed proof format.
             distributed.pop('hchain_zstd_proof', None)
+            distributed.pop('hchain_hexz_proof', None)
             if fixed_h68_storage_bridge(storage_adapter):
                 distributed.update(hchain_cas_inputs=True, hchain_compressed_proof=True)
         if storage_policy := selected.get('storage_limit'):
@@ -1570,10 +1574,71 @@ def poller_allocation_ended(allocation, job):
                 and proof.get('job_state') in ('F', 'X') and proof.get('job_name') == 'RPE'+physical[:12])
 
 
+# OWNER.lock files held by any package lane of this worker process. On NFS,
+# flock is emulated with per-process POSIX locks: a second lane of the same
+# process would "acquire" a sibling lane's package, and closing any handle of
+# that file releases the sibling's lock. Never open a sibling lane's lock.
+_PROCESS_CLAIMS = set()
+
+
+def lane_claimed(path):
+    return str(Path(path)/'OWNER.lock') in _PROCESS_CLAIMS
+
+
+def package_lanes(plan, profile, directory, resources):
+    """The worker's package searches: up to ``offline_concurrent_packages`` at once.
+
+    A node may run several fixed packages concurrently, each with a static
+    share of the allocation (one-node H8 after the loss of its second
+    reservation, 2026-12-10).
+    """
+    lanes = profile['pbs'].get('offline_concurrent_packages', 1)
+    if type(lanes) is not int or lanes < 1:
+        raise ValueError('PBS offline_concurrent_packages must be a positive integer')
+    if lanes > 1 and independent_plan(plan):
+        lanes = min(lanes, max(1, len(pbs_units(plan))))
+        share = lane_resources(resources, lanes)
+        return [OfflineSearch(plan, profile, directory, share, lane=lane) for lane in range(lanes)]
+    return [OfflineSearch(plan, profile, directory, resources)]
+
+
+def lane_resources(resources, lanes):
+    """One package lane's static share of the acquired node."""
+    if type(lanes) is not int or lanes < 1:
+        raise ValueError('PBS offline_concurrent_packages must be a positive integer')
+    if lanes == 1:
+        return resources
+    share = deepcopy(resources)
+    share['cpu_count'] = max(1, resources['cpu_count']//lanes)
+    # The lanes' tasks share one node-wide CPU measurement. Keep the whole
+    # node size so each lane can tell its own work from its siblings'.
+    share['shared_node_cpu_count'] = resources['cpu_count']
+    share['memory_bytes'] = resources['memory_bytes']//lanes
+    share['maximum_slots'] = max(1, resources['maximum_slots']//lanes)
+    return share
+
+
+def lane_rollover_name(lane):
+    return 'CONTROLLER_ROLLOVER.json' if not lane else 'CONTROLLER_ROLLOVER.lane%d.json' % lane
+
+
 class OfflineSearch:
     """Run bounded slices of the normal optimizer inside the acquired node."""
 
-    def __init__(self, plan, profile, directory, resources, *, popen=subprocess.Popen):
+    @property
+    def claim(self):
+        return self.__dict__.get('_claim')
+
+    @claim.setter
+    def claim(self, value):
+        old = self.__dict__.get('_claim')
+        if old is not None and old is not value:
+            _PROCESS_CLAIMS.discard(getattr(old, 'name', None))
+        if value is not None and isinstance(getattr(value, 'name', None), str):
+            _PROCESS_CLAIMS.add(value.name)
+        self.__dict__['_claim'] = value
+
+    def __init__(self, plan, profile, directory, resources, *, popen=subprocess.Popen, lane=0):
         from .rpe_pbs_worker import task_cpu_footprint
 
         self.plan, self.profile = plan, deepcopy(profile)
@@ -1594,7 +1659,8 @@ class OfflineSearch:
             self.slots = min(resources['maximum_slots'], cpu_slots, memory//task_memory if task_memory else 0)
         self.profile['slots'] = self.slots
         self.profile['slot_policy'] = dict(mode='fixed', initial_slots=self.slots, max_slots=self.slots,
-            resource_limits={k: resources[k] for k in ('cpu_count', 'memory_bytes')})
+            resource_limits={k: resources[k] for k in ('cpu_count', 'memory_bytes', 'shared_node_cpu_count')
+                             if k in resources})
         if self.independent and self.slots:
             # Start with the known estimate, then let the ordinary local
             # worker's measured resource scheduler use the acquired node.
@@ -1653,13 +1719,17 @@ class OfflineSearch:
         self.next_export_at = 0.
         self.storage_ready = self.independent or not bool(profile.get('storage_limit'))
         self.controller_rollover_path = None
+        # Several lanes of one worker share the allocation; each lane has its
+        # own live controller rollover record.
+        self.lane = lane
+        self.allocation_path = Path(directory)
         if self.independent:
             pointer = Path(directory)/'offline-search'
             pointer.mkdir(parents=True, exist_ok=True)
             atomic(pointer/'INDEPENDENT.json', dict(root=str(self.directory)))
             if (profile['pbs'].get('offline_common_controller') is True
                     and not uses_fixed_h2_shot_grid(plan)):
-                self.controller_rollover_path = Path(directory)/'CONTROLLER_ROLLOVER.json'
+                self.controller_rollover_path = Path(directory)/lane_rollover_name(lane)
                 self._record_controller_rollover('READY')
         self.revision = 0
         if self.independent:
@@ -1773,7 +1843,7 @@ class OfflineSearch:
         atomic(self.controller_rollover_path, record)
         self.controller_rollover_record = record
 
-    def request_stop(self, *, controller_rollover=None):
+    def request_stop(self, *, controller_rollover=None, release_update=None):
         if self.part is not None and not (self.part/'STOP_REQUESTED.json').exists():
             from .rpe_q3_timing import stamp
             clock=stamp()
@@ -1781,16 +1851,24 @@ class OfflineSearch:
                           requested_epoch=clock['epoch'], clock_id=clock['clock_id'])
             if controller_rollover is not None:
                 marker['controller_rollover'] = controller_rollover
+            if self.independent and isinstance(release_update, dict) and release_update.get('worker_source'):
+                # The same RUN continues from this package's ledger after a
+                # same-reservation release; its controller need not rewrite
+                # the full report before it exits (release_handoff_requested).
+                marker['release_update'] = dict(source=release_update['worker_source'])
             try:
                 atomic(self.part/'STOP_REQUESTED.json', marker, publish_once=True)
             except FileExistsError:
                 pass  # Preserve a STOP published by another caller during this write.
 
+    def _allocation(self):
+        return getattr(self, 'allocation_path', None) or self.controller_rollover_path.parent
+
     def _rollover_scope(self, update):
         from .rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
 
         return dict(protocol=CONTROLLER_ROLLOVER_PROTOCOL,
-                    allocation=str(self.controller_rollover_path.parent), source=update['worker_source'])
+                    allocation=str(self._allocation()), source=update['worker_source'])
 
     def _recover_orphaned_poller(self):
         """Ask an ended reservation's poller to release this package cooperatively."""
@@ -1812,7 +1890,7 @@ class OfflineSearch:
             job, clock = owner.get('pbs_job_id'), owner.get('clock_id')
             if not isinstance(job, str) or not job or not clock or job == os.environ.get('PBS_JOBID'):
                 return
-            allocations = self.controller_rollover_path.parent.parent
+            allocations = self._allocation().parent
             token = owner.get('allocation')
             if token is not None and (not isinstance(token, str) or Path(token).name != token
                                       or token in ('', '.', '..')):
@@ -1850,7 +1928,7 @@ class OfflineSearch:
 
         part = self.part
         distributed = part/'distributed'
-        allocation = self.controller_rollover_path.parent.resolve()
+        allocation = self._allocation().resolve()
         try:
             if (allocation/'SESSION_END.json').exists():
                 return False
@@ -2015,7 +2093,10 @@ class OfflineSearch:
             self.recheck_at = 0.
             return
         part = next(item for item in self.parts if item['id'] == self.part.name)
-        if not self._start_part(self.part, part, batch, rollover_marker=marker):
+        started = self._start_part(self.part, part, batch, rollover_marker=marker)
+        if started is None:
+            self.recheck_at = time.monotonic()+5  # the predecessor's report is still being read
+        elif not started:
             self._record_controller_rollover('HOLD', update=update, reason='SUCCESSOR_CONTROLLER_HELD')
 
     def _settled_release_child(self):
@@ -2297,13 +2378,10 @@ class OfflineSearch:
         current = read(path) if path.is_file() else {}
         revision = self._input_revision(part, child_exit=True)
         reasons = []
-        if self.plan['round'].get('hchain'):
-            from .rpe_saved_report import read_method_checkpoint
-            methods = read_method_checkpoint(part/'ROUND_RESULT.json')
-            reasons = sorted({row['stop_reason'] for row in methods.values() if row.get('stop_reason')})
-        elif saved_report_path(part/'ROUND_RESULT.json').is_file():
-            reasons = sorted({row['stop_reason'] for row in read(part/'ROUND_RESULT.json').get('methods',{}).values()
-                              if row.get('stop_reason')})
+        if saved_report_path(part/'ROUND_RESULT.json').is_file():
+            methods = saved_round_methods(part)
+            reasons = (['ROUND_RESULT_SUMMARY_PENDING'] if methods is None else
+                       sorted({row['stop_reason'] for row in methods.values() if row.get('stop_reason')}))
         diagnostic = ''
         if code and (part/'OFFLINE.log').is_file():
             with (part/'OFFLINE.log').open('rb') as log:
@@ -2336,11 +2414,11 @@ class OfflineSearch:
         result = saved_report_path(part/'ROUND_RESULT.json')
         state = part/'KAPPA_STATE.json'
         reasons = set()
-        if self.plan['round'].get('hchain'):
-            from .rpe_saved_report import read_method_checkpoint
-            reasons.update(r.get('stop_reason') for r in read_method_checkpoint(part/'ROUND_RESULT.json').values())
-        elif result.is_file():
-            reasons.update(r.get('stop_reason') for r in read(result).get('methods', {}).values())
+        if result.is_file():
+            methods = saved_round_methods(part)
+            if methods is None:
+                return  # a large report is still being summarized off this thread
+            reasons.update(r.get('stop_reason') for r in methods.values())
         if state.is_file():
             reasons.add((read(state).get('stop') or {}).get('reason'))
         if not reasons.intersection({'WAITING_FOR_INPUTS', 'SCOPE_HELD_INPUTS'}):
@@ -2362,7 +2440,7 @@ class OfflineSearch:
             self.claim, self.part = None, None
         if self.process is not None:
             if stop or (not self.independent and not disconnected):
-                self.request_stop()
+                self.request_stop(release_update=release_update if stop else None)
             code = self.process.poll()
             if code is None:
                 fast=False
@@ -2445,6 +2523,8 @@ class OfflineSearch:
                         self.export(path)
                         self.record_coverage(path)
                 continue
+            if self.independent and lane_claimed(path):
+                continue  # a sibling lane of this process owns it
             self.cursor = (index+1) % len(parts)
             path.mkdir(parents=True, exist_ok=True)
             if self.independent:
@@ -2526,6 +2606,7 @@ class OfflineSearch:
             for block in self.parts:
                 if block['id']==self.part.name or time.monotonic()<getattr(self,'retry_after',{}).get(block['id'],0):continue
                 path=self.parts_dir/block['id']
+                if lane_claimed(path):continue
                 if (path/'SEARCH_TERMINATION.json').exists() or self._input_wait_unchanged(path):continue
                 path.mkdir(parents=True,exist_ok=True)
                 try:
@@ -2640,9 +2721,16 @@ class OfflineSearch:
                     return False
         entry = self._entry()
         held_methods = []
-        if self.plan['round'].get('hchain'):
-            from .rpe_saved_report import read_method_checkpoint
-            outcomes = read_method_checkpoint(path/'ROUND_RESULT.json')
+        if self.plan['round'].get('hchain') and saved_report_path(path/'ROUND_RESULT.json').is_file():
+            outcomes = saved_round_methods(path)
+            if outcomes is None:
+                # A child process is reading a large report. Keep the
+                # heartbeat and the other lanes moving; start it next pass.
+                if rollover_marker is None and self.claim is not None:
+                    self.claim.close()
+                    self.claim = None
+                    self.retry_after[part['id']] = time.monotonic()+5
+                return None
             reasons = {r['stop_reason'] for r in outcomes.values() if r.get('stop_reason')}
             marker = path/'STOP_REQUESTED.json'
             handoff = marker.is_file() and read(marker).get('reason') == 'PBS_BLOCK_HANDOFF'
@@ -3362,7 +3450,17 @@ class OfflineSearch:
             if target.is_file() and target.stat().st_mtime_ns==source_mtime and current_format:
                 continue
             temporary = target.with_suffix('.tmp')
-            if name == 'ROUND_RESULT.json':
+            if name == 'ROUND_RESULT.json' and source.stat().st_size > INLINE_REPORT_BYTES:
+                # Compact a large report in a child; offer it on a later pass.
+                def compacted():
+                    return temporary.is_file() and temporary.stat().st_mtime_ns == source_mtime
+                job = ['compact', str(part/name), str(temporary), '1' if compressed else '0', str(source_mtime)]
+                revision = report_revision(source.stat())
+                if not compacted() and not (report_job(str(source), revision, job) and compacted()):
+                    if not compacted():
+                        report_job(str(source), revision, job)  # a methods-only child may have finished
+                    continue
+            elif name == 'ROUND_RESULT.json':
                 if compressed:
                     temporary.unlink(missing_ok=True)
                     write_compressed_report(temporary,compact_block_report(read(source)))
@@ -3510,11 +3608,27 @@ def width_startup_storage_sample(search, storage):
 
 
 def advance_independent(worker, control):
-    """The node-local search is primary, not a fallback for a broken SSH."""
-    search = worker.offline_search
+    """The node-local search is primary, not a fallback for a broken SSH.
+
+    A worker may run several package lanes at once on one acquired node
+    (``offline_concurrent_packages``); each lane owns one package at a time.
+    """
+    lanes = getattr(worker, 'offline_searches', None) or (worker.offline_search,)
+    results = [_advance_lane(worker, search, control) for search in lanes]
+    busy = any(lane_busy for lane_busy, _ in results)
+    worker.offline_active = busy
+    marker = worker.directory/'INDEPENDENT_ACTIVE'
+    if busy:
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
+    return any(result for _, result in results)
+
+
+def _advance_lane(worker, search, control):
+    """Advance one package lane; return (busy, keep_independent_primary)."""
     if hasattr(worker, 'deadline'):
         search.allocation_deadline = worker.deadline
-    marker = worker.directory/'INDEPENDENT_ACTIVE'
     active = False
     coverage = search.directory/'COVERAGE.json'
     if getattr(search,'_refresh_saved_reports',False) and time.monotonic()>=getattr(search,'_report_refresh_after',0):
@@ -3528,9 +3642,7 @@ def advance_independent(worker, control):
         saved = read(coverage).get('parts', {})
         if (all_parts_finished(search.plan, saved)
                 and all(saved[p['id']].get('export_owner_reconciled') for p in pbs_units(search.plan))):
-            worker.offline_active = False
-            marker.unlink(missing_ok=True)
-            return False
+            return False, False
     if search.process is None:
         # No independent process overlaps previously assigned central work.
         for attempt, assignment in tuple(worker.records.items()):
@@ -3586,17 +3698,12 @@ def advance_independent(worker, control):
         search.recheck_at = time.monotonic()+30
         event(worker.profile, 'PBS_INDEPENDENT_BLOCK_PENDING', reason=str(error))
         busy = search.process is not None
-    worker.offline_active = busy
-    if busy:
-        marker.touch()
-    else:
-        marker.unlink(missing_ok=True)
     if search.process is not None:
-        return True
+        return busy, True
     # Until the first usable storage reading, keep the independent backlog
     # primary. If no block is currently claimable, normal pull is assistance.
-    return busy or (not stopping and not active and search.pending()
-                    and not storage.get('accepting_new_jobs', True))
+    return busy, busy or (not stopping and not active and search.pending()
+                          and not storage.get('accepting_new_jobs', True))
 
 
 def compact_block_report(report):
@@ -3626,6 +3733,93 @@ def compact_block_report(report):
         projected['partition_report_status']='COMPACT_VIEW_EXACT_Q3_RECEIPTS_EXPORTED_SEPARATELY'
         result['methods'][method]=projected
     return result
+
+
+# A saved H-chain report above this size is parsed in a child process. The
+# H8 package report reached 6.4 GB on 2026-12-10: one json.loads held the
+# worker's GIL for minutes at every claim and controller rollover, so the
+# allocation heartbeat went stale and a rollover took up to 40 minutes.
+INLINE_REPORT_BYTES = 64 * 1024**2
+_REPORT_JOBS = {}
+_REPORT_JOBS_LOCK = threading.Lock()
+_REPORT_JOB_RETRY_SECONDS = 60
+_REPORT_JOB_CODE = ('import sys\n'
+                    'from trottertracks.rpe_pbs_offline import run_report_job\n'
+                    'raise SystemExit(run_report_job(sys.argv[1:]))')
+
+
+def report_job(key, revision, argv):
+    """True once a child finished for this report version, None while it runs."""
+    import sys
+
+    with _REPORT_JOBS_LOCK:
+        job = _REPORT_JOBS.get(key)
+        if job is not None and job['revision'] != revision:
+            if job['process'].poll() is None:
+                job['process'].kill()
+                job['process'].wait()
+            job = _REPORT_JOBS.pop(key) and None
+        if job is not None:
+            code = job['process'].poll()
+            if code is None:
+                return None
+            if code == 0:
+                del _REPORT_JOBS[key]
+                return True
+            job.setdefault('retry_at', time.monotonic()+_REPORT_JOB_RETRY_SECONDS)
+            if time.monotonic() < job['retry_at']:
+                return None
+            del _REPORT_JOBS[key]
+        # A PBS launcher loads this module from its zipapp, which does not
+        # carry every module; the fixed transport checkout of the same
+        # release does (RPE_PBS_TRANSPORT_ROOT).
+        transport = os.environ.get('RPE_PBS_TRANSPORT_ROOT')
+        roots = (str(Path(transport)/'src') if transport else None, str(Path(__file__).resolve().parents[1]),
+                 os.environ.get('PYTHONPATH'))
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, roots)))
+        process = subprocess.Popen([sys.executable, '-B', '-c', _REPORT_JOB_CODE, *argv], env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        _REPORT_JOBS[key] = dict(revision=revision, process=process)
+        return None
+
+
+def run_report_job(argv):
+    """Child: record a saved report's resume fields, optionally its compact block view."""
+    kind, report = argv[0], Path(argv[1])
+    saved = saved_report_path(report)
+    before = saved.stat()
+    value = read(report)
+    if report_revision(saved_report_path(report).stat()) != report_revision(before):
+        return 3
+    write_methods_sidecar(report, value.get('methods', {}), stat=before)
+    if kind == 'compact':
+        temporary, compressed, mtime = Path(argv[2]), argv[3] == '1', int(argv[4])
+        if before.st_mtime_ns != mtime:
+            return 3
+        compact = compact_block_report(value)
+        del value
+        temporary.unlink(missing_ok=True)
+        if compressed:
+            write_compressed_report(temporary, compact)
+        else:
+            atomic(temporary, compact)
+        os.utime(temporary, ns=(mtime, mtime))
+    return 0
+
+
+def saved_round_methods(part):
+    """Resume fields; None while a large report is summarized off the worker thread."""
+    report = Path(part)/'ROUND_RESULT.json'
+    methods = saved_report_methods(report)
+    if methods is not None:
+        return methods
+    saved = saved_report_path(report)
+    stat = saved.stat()
+    if stat.st_size <= INLINE_REPORT_BYTES:
+        return read_method_checkpoint(report)
+    if report_job(str(saved), report_revision(stat), ['methods', str(report)]):
+        return saved_report_methods(report)
+    return None
 
 
 def matches_block(part, method, coordinates):

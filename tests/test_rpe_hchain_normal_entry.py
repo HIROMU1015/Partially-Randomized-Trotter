@@ -136,7 +136,9 @@ def test_kappa_work_prioritizes_completion_within_existing_preparation_and_q3_ti
     prep_order = [item.job.name for item in queue if item.rule['kind'] == 'preparation']
     q3_order = [item.job.name for item in queue if item.rule['kind'] != 'preparation']
     assert prep_order == ['earlier', 's', 'c', 'a', 'l', 'small-cost', 'deferred']
-    assert q3_order == ['small-k', 'cheap', 'short', 'slow', 'standby']
+    # In the strict order an unselected standby Q3 ranks with selected Q3 of
+    # the same point; adaptive κ ranks it with its own configuration.
+    assert q3_order == ['small-k', 'cheap', 'standby', 'short', 'slow']
 
 
 def pool(tmp_path, **extra):

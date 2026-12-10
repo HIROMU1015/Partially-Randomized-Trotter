@@ -298,7 +298,7 @@ class LiveSelectionBudget:
                 or any(not is_hchain_signal_class(kind) for kind in signal_classes)
                 or not isinstance(compile_classes, (tuple, list))
                 or (compile_launches and not compile_classes)
-                or any(not is_hchain_compile_class(kind) for kind in compile_classes)):
+                or any(not is_measured_light_launch_class(kind) for kind in compile_classes)):
             return None
         return cls(cpu, launches + signal_launches + compile_launches, preflights, admissions, measured,
                    signal_launches, tuple(signal_classes), compile_launches, tuple(compile_classes),
@@ -356,6 +356,12 @@ def is_hchain_compile_class(kind):
             and kind.count(':') >= 13)
 
 
+def is_measured_light_launch_class(kind):
+    """Classes the class-restricted measured launch channel may carry."""
+    return is_hchain_compile_class(kind) or (isinstance(kind, str) and kind.startswith('q3:')) \
+        or is_hchain_audit_class(kind)
+
+
 def short_signal_samples(jobs, demand):
     """Use the worker's successful local terminal summaries for ready classes."""
     wanted = {row['class'] for row in demand if is_hchain_signal_class(row['class']) and not row.get('retry')}
@@ -409,15 +415,26 @@ MEASURED_LAUNCH_SAMPLES = 20
 MEASURED_LAUNCH_MARGIN = 1.5
 
 
+def is_hchain_audit_class(kind):
+    return isinstance(kind, str) and kind.startswith('preparation:audit:HCHAIN_SCOPED:')
+
+
 def measured_q3_launch_bounds(jobs):
     bounds = {}
     for job in jobs:
         kind = job.get('resource_class') or ''
+        q3 = kind.startswith('q3:')
+        # H-chain audits are short local checks measured like Q3. On H2
+        # (2026-12-10) about 80% of ready work was such audits with about
+        # 1 GB peaks over 350+ samples, yet each kept every launch at the
+        # 27 GB node guard and only about 4 launches were offered at a time.
         if (job['state'] != 'TRANSFERRED' or job.get('terminal_success') is not True
-                or not kind.startswith('q3:') or job.get('terminal_samples', 0) < MEASURED_LAUNCH_SAMPLES):
+                or not (q3 or is_hchain_audit_class(kind))
+                or job.get('terminal_samples', 0) < MEASURED_LAUNCH_SAMPLES):
             continue
         charge = max(job.get('peak_rss_bytes', 0), job.get('peak_pss_charge_bytes', 0))
-        if charge > 0:
+        # An audit keeps the light-class qualification used for compiles.
+        if charge > 0 and (q3 or 3 * charge <= 2 * PBS_MEMORY_FLOOR):
             bounds[kind] = max(bounds.get(kind, 0), math.ceil(MEASURED_LAUNCH_MARGIN*charge))
     return bounds
 
@@ -479,19 +496,36 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                 or (job['state'] == 'RUNNING' and job.get('launch_observed') is False)]
     account = starting + early if measured_cpu is not None else (
         job for job in occupied if job.get(PHASED_Q3) not in ('checking', 'ready'))
-    used_cpu = measured_cpu or 0
+    unseen_cpu = 0
     for job in account:
         kind = job.get('resource_class')
         expected = compile_cpu.get(kind)
         if expected is None:
             expected = Resources._class_cpu_charge(peaks.get(kind) or job, cpus)
         # Charge only the part of a starting task's CPU demand that the
-        # current node observation has not already seen.
-        observed = (job.get('observed_cpu_cores') or 0) if measured_cpu is not None else 0
-        used_cpu += max(0, expected-observed)
+        # current node observation has not already seen. A task's complete
+        # CPU window takes several seconds; its rate since the last baseline
+        # is already part of the node-wide measurement. On H4 (2026-12-10)
+        # waves of about 35 such starts were charged a full core each on top
+        # of the node measurement, and offers stopped at about 60% CPU.
+        observed = Resources.seen_cpu_cores(job) if measured_cpu is not None else 0
+        unseen_cpu += max(0, expected-observed)
+    used_cpu = (measured_cpu or 0) + unseen_cpu
     if measured_cpu is None:
         used_cpu += sum(job[PHASED_Q3] == 'checking' for job in preflight)
     remaining_cpu = cpus-used_cpu
+    cpu_accounting = dict(allowed_cpu=cpus, observed_cpu=measured_cpu, unseen_start_cpu=unseen_cpu)
+    node_cpus = Resources.shared_node_cpus(profile)
+    if measured_cpu is not None and node_cpus is not None and node_cpus > cpus:
+        # A static share of a node shared with other package lanes. The
+        # node-wide measurement includes the siblings' tasks; charging all of
+        # it to this share stopped both H8 lanes at about half of the node
+        # (2026-12-10). Bound the share by this lane's own tasks and the node
+        # by the node-wide measurement.
+        own_cpu = sum(Resources.seen_cpu_cores(job) for job in occupied)
+        remaining_cpu = min(cpus-own_cpu-unseen_cpu, node_cpus-measured_cpu-unseen_cpu)
+        cpu_accounting.update(shared_node_cpus=node_cpus, own_observed_cpu=own_cpu)
+    cpu_accounting['initial_available_cpu'] = remaining_cpu
     memory_window = 0
     launch_guard = launch_unit = None
     measured_launch_sizing = (profile.get('slot_policy') or {}).get('measured_q3_launch_sizing', True) is not False
@@ -514,6 +548,24 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         else:
             launch_unit = launch_guard
         memory_window = max(1, (free-launch_guard)//launch_unit)
+        if measured_launch_sizing and pending_budget is not None:
+            # An outstanding offer may carry such a channel; keep its bounds.
+            for kind in pending_budget.compile_classes:
+                if kind in launch_bounds:
+                    compile_bounds.setdefault(kind, launch_bounds[kind])
+        if measured_launch_sizing and measured_cpu is not None and launch_unit >= launch_guard:
+            # One unmeasured class in play keeps every ordinary launch at the
+            # full guard. Ready rows of measured classes need not wait behind
+            # it: give them the class-restricted measured channel, charged at
+            # their own bound under the full pressure margin. On H2
+            # (2026-12-10) about a fifth of offers stopped at 13-16 launches
+            # with 331 GiB free and 31 measured audits ready.
+            phased = {row['class'] for row in demand if row.get(PHASED_Q3)}
+            for row in demand:
+                kind = row['class']
+                if kind in launch_bounds and kind not in compile_bounds and kind not in phased:
+                    compile_bounds[kind] = launch_bounds[kind]
+                    compile_classes.add(kind)
     observed_wave = sum(1 for job in occupied if job.get('launch_observed') is True
                         and job.get('recent_live_launch') is True and 'startup_rss_growth_bytes' not in job)
     measured_launches = launch_unit is not None and launch_unit < launch_guard
@@ -754,6 +806,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                          poll_reserved_launches=reserved_launches, poll_reserved_cpu=reserved_cpu,
                                          poll_startup_pacing_reservations=pacing_reservations,
                                          observed_cpu_cores=measured_cpu, available_cpu=remaining_cpu,
+                                         cpu_accounting=dict(cpu_accounting, available_cpu=remaining_cpu),
                                          launch_guard_bytes=launch_guard, launch_unit_bytes=launch_unit,
                                          offer_bounds=offer_bounds, offer_limit=offer_limit,
                                          wait=None if chosen else reason,

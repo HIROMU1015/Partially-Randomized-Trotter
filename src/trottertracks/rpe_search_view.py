@@ -7,7 +7,7 @@ from functools import lru_cache
 import json
 import logging
 
-from .rpe_kappa_schedule import _frac
+from .rpe_kappa_schedule import _frac, approximate_ratio, is_hex_text
 from .rpe_saved_report import read_saved_report, saved_report_path
 
 SUMMARY = 'SEARCH_MAP_SUMMARY.json'
@@ -39,6 +39,8 @@ def read_report(path):
 def display(value):
     """Keep exact prices and shot counts safe from JavaScript number conversion."""
     if isinstance(value, dict) and 'numerator' in value and 'denominator' in value:
+        if (is_hex_text(value['numerator']) or is_hex_text(value['denominator'])) and value.get('display'):
+            return value['display']  # new PBS RUNs save large exact integers in hexadecimal
         numerator, denominator = str(value['numerator']), str(value['denominator'])
         return numerator if denominator == '1' else f'{numerator}/{denominator}'
     if isinstance(value, list):
@@ -55,9 +57,12 @@ def fields(document, labels):
 
 def detail_bound(value, direction):
     if isinstance(value, dict) and 'numerator' in value and 'denominator' in value:
-        with localcontext() as context:
-            context.prec = 8
-            number = Decimal(value['numerator']) / Decimal(value['denominator'])
+        if is_hex_text(value['numerator']) or is_hex_text(value['denominator']):
+            number = approximate_ratio(value['numerator'], value['denominator'])
+        else:
+            with localcontext() as context:
+                context.prec = 8
+                number = Decimal(value['numerator']) / Decimal(value['denominator'])
         return f'{number:.7E}' if number else '0'
     if isinstance(value, dict):
         return value.get(direction + '_30') or value.get('display') or display(value)

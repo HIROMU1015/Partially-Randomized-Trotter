@@ -222,6 +222,42 @@ def adaptive_kappa_points(points, *, historical=False):
     return list(choices.items()), 'OPEN' if choices else 'REFINED_TO_TENTHS'
 
 
+KAPPA_FAMILY_CLOSED = frozenset({'REFINED_TO_TENTHS', 'NO_FEASIBLE_OBSERVED', 'KAPPA_LIMIT_REACHED'})
+
+
+def kappa_remaining_estimate(points, status):
+    """Advisory count of κ points a family may still need (progress display only).
+
+    The ordinary refinement bisects each exact-tenth interval beside the
+    cheapest point, so one side with ``n`` unvisited tenths needs at most
+    about ``ceil(log2(n + 1))`` more points. Points without a settled result
+    are counted as remaining. Returns ``None`` while the family still extends
+    upward or has no comparable point, because then no bound is known.
+    """
+    if status in KAPPA_FAMILY_CLOSED:
+        return 0
+    by_kappa = {KS._frac(p['kappa']): p for p in points}
+    ordered = sorted(by_kappa)
+    pending = sum(p['status'] in ('PENDING', 'UNAVAILABLE') for p in points)
+    missing = sum(k not in by_kappa for k in INITIAL_ABSOLUTE_KAPPA)
+    costs = []
+    for k, p in by_kappa.items():
+        cost = p.get('best') if p['status'] in ('FEASIBLE', 'COST_LIMITED') else p.get('closure_screening_cost')
+        if cost is not None:
+            costs.append((KS._frac(cost), k))
+    if not costs:
+        return None
+    best = min(costs)[1]
+    index = ordered.index(best)
+    if index == len(ordered) - 1:
+        return None
+    remaining = 0
+    for lo, hi in _kappa_neighbour_intervals(index, ordered):
+        tenths = max(0, math.ceil(10 * hi) - 1 - math.floor(10 * lo))
+        remaining += math.ceil(math.log2(tenths + 1))
+    return pending + missing + remaining
+
+
 def _adaptive_kappa_steps(index, ordered, by_kappa):
     """One exact winner's ordinary endpoint or neighbour probes."""
     best = ordered[index]

@@ -117,7 +117,7 @@ def pf_workspace_files(base, *, minimum=16384):
 def _proof_like(relative):
     from .rpe_q3_retention import ARCHIVE, NAMES
     parts = relative.split('/')
-    return parts[-1] in NAMES or parts[-1].endswith(('.gz', '.zst')) or ARCHIVE in parts
+    return parts[-1] in NAMES or parts[-1].endswith(('.gz', '.zst', '.hexz')) or ARCHIVE in parts
 
 
 def worker_record_attempts(part, *, exclude=()):

@@ -78,7 +78,9 @@ def accepted_proof(part, jid='a'*20, attempt='b'*32):
     for base in (stage, job, worker):
         base.mkdir(parents=True)
     source = stage/'HCHAIN_RESULT.json.gz'
-    write_compressed_proof(source, {'proof': list(range(3000))*60})
+    # Exact fractions with power-of-two denominators, as in H-chain MSE bounds.
+    bounds = [[(3**(400+index) * 7) | 1, 2**(1500+index)] for index in range(120)]
+    write_compressed_proof(source, {'bounds': bounds*4, 'proof': list(range(3000))*60})
     source.chmod(0o440)
     for base in (job, worker):
         (base/source.name).hardlink_to(source)
@@ -256,7 +258,7 @@ def test_lifecycle_pass_compacts_settled_storage_and_restores_exactly(ended_mole
     assert json.loads((case.run/L.END_RECORD).read_bytes())['state'] == 'ENDED'
 
     proof = retained_proofs(case.stage, case.job)[case.source.name]
-    assert proof.encoding == rpe_q3_retention.ZSTD
+    assert proof.encoding == rpe_q3_retention.HEXZ  # no live reader: hexadecimal digit runs
     assert verified_staged_result(case.stage, case.job, case.completion)
     assert not (case.part/'ROUND_RESULT.json').exists()
     assert read_saved_report(case.part/'ROUND_RESULT.json') == case.report
@@ -345,7 +347,7 @@ def test_lifecycle_pass_resumes_after_its_budget_and_finishes_partial_packs(ende
     monkeypatch.setattr(M, 'STEP_ACTIONS', {name: counted(name) for name in M.STEPS})
     first = M.lifecycle_pass(case.molecule, case.lock, stop=lambda: 'attempt-records-pack' in calls)
     assert first['status'] == 'STOPPED' and first['reason'] == 'PASS_BUDGET'
-    assert calls == ['q3-zstd', 'superseded-proofs', 'attempt-records-pack']
+    assert calls == ['q3-zstd', 'q3-hex', 'superseded-proofs', 'attempt-records-pack']
     progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
     assert progress['parts']['example']['q3-zstd']['after_job_id'] == 'a'*20 and not progress['complete']
 
@@ -391,12 +393,26 @@ def test_lifecycle_pass_skips_read_runs_and_yields_to_other_passes(ended_molecul
     assert case.source.exists() and (case.part/'ROUND_RESULT.json').exists()
     assert not (case.run/L.LIFECYCLE_RECORD).exists() and not (case.run/L.END_RECORD).exists()
 
-    # A reader whose controller code reads the Zstandard archives still allows the Q3 step only.
-    worker_root = Path(rpe_q3_retention.__file__).resolve().parents[2]
-    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(worker_root))))
+    # A reader whose controller code reads the Zstandard archives, but not the
+    # hexadecimal ones, still allows the Q3 step only, without hexadecimal runs.
+    older = case.root/'older-worker'
+    (older/'src/trottertracks').mkdir(parents=True)
+    (older/'src/trottertracks/rpe_q3_retention.py').write_text(repr([
+        rpe_q3_retention.ZSTD, rpe_q3_retention.ZSTD_LEGACY_GZIP, rpe_q3_retention.ZSTD_FILES]))
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(older))))
     partial = M.lifecycle_pass(case.molecule, case.lock)
     assert partial['status'] == 'PARTIAL' and partial['steps'] == ['q3-zstd']
     assert retained_proofs(case.stage, case.job)[case.source.name].encoding == rpe_q3_retention.ZSTD
+    assert (case.part/'ROUND_RESULT.json').exists() and all(path.exists() for path in case.records)
+    assert M.lifecycle_pass(case.molecule, case.lock)['deferred'] == {NAME: 'LIVE_READER'}
+
+    # A reader of the current code also allows the hexadecimal re-encoding.
+    worker_root = Path(rpe_q3_retention.__file__).resolve().parents[2]
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(worker_root))))
+    partial = M.lifecycle_pass(case.molecule, case.lock)
+    assert partial['status'] == 'PARTIAL' and partial['steps'] == ['q3-zstd', 'q3-hex']
+    assert retained_proofs(case.stage, case.job)[case.source.name].encoding == rpe_q3_retention.HEXZ
+    assert verified_staged_result(case.stage, case.job, case.completion)
     assert (case.part/'ROUND_RESULT.json').exists() and all(path.exists() for path in case.records)
     again = M.lifecycle_pass(case.molecule, case.lock)
     assert again['status'] == 'IDLE' and again['deferred'] == {NAME: 'LIVE_READER'}
@@ -423,7 +439,7 @@ def test_interrupted_run_waits_for_its_hold_and_keeps_unsettled_items(tmp_path, 
     assert source.exists()
     held = M.lifecycle_pass(molecule, storage_lock)
     assert held['status'] == 'COMPLETE' and held['state'] == 'INTERRUPTED'
-    assert retained_proofs(stage, job)[source.name].encoding == rpe_q3_retention.ZSTD
+    assert retained_proofs(stage, job)[source.name].encoding == rpe_q3_retention.HEXZ
     assert verified_staged_result(stage, job, completion)
     assert all(path.exists() for path in records if '9'*20 in path.parts)
 
@@ -504,6 +520,62 @@ def test_storage_worker_packs_settled_launch_receipts_of_the_running_run(tmp_pat
     error = W.run_live_record_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
     assert error['status'] == 'ERROR' and error['error'] == 'RuntimeError: broken'
     assert schedule['next'] == 3800+W.LIVE_RECORDS_IDLE_SECONDS
+
+
+def test_storage_worker_converts_settled_proofs_of_the_running_run_when_enabled(tmp_path, monkeypatch):
+    import compact_rpe_pbs_q3_results as compact
+
+    storage = tmp_path/'storage'
+    storage.mkdir()
+    policy = dict(sample_path=str(tmp_path/'SAMPLE.json'), exclusion_file=str(storage/'EXCLUDED.json'),
+                  live_q3_hexz=True)
+    namespace = tmp_path/'run'
+    for name in ('b', 'a', 'c', 'd'):
+        (namespace/'independent-search/parts'/name/'worker').mkdir(parents=True)
+    (namespace/'independent-search/parts/c/worker').rmdir()   # Not a worker part.
+    calls = []
+    results = {'a': [dict(archived=2, reclaimed_bytes=9, retained_bytes=3, failures=0, unsettled=1,
+                          next_job_id='1'*20),
+                     dict(archived=0, reclaimed_bytes=0, retained_bytes=0, failures=0, unsettled=0,
+                          next_job_id=None)],
+               'b': [dict(archived=0, reclaimed_bytes=0, retained_bytes=0, failures=0, unsettled=0,
+                          next_job_id=None)],
+               'd': [dict(archived=0, reclaimed_bytes=0, retained_bytes=0, failures=0, not_local=1)]}
+
+    def run(part, lock, **options):
+        calls.append((part.name, lock.name, options['after_job_id'], options['live'], options['hex'],
+                      options['samplers'], options['limit']))
+        result = results[part.name]
+        if isinstance(result, Exception):
+            raise result
+        return result.pop(0) if len(result) > 1 else result[0]
+
+    monkeypatch.setattr(compact, 'run', run)
+    clock = iter([0, 0, 5, 1900, 1900, 3800, 3800, 3801, 3801, 3802, 3802]).__next__
+    schedule, state = {}, {}
+    # Opt-in only.
+    assert W.run_live_proof_maintenance(dict(policy, live_q3_hexz=None), namespace, lambda: False,
+                                        schedule, state) is None
+    result = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert result['status'] == 'CHECKED' and result['archived'] == 2 and result['reclaimed_bytes'] == 9
+    assert result['parts'] == {'a': dict(archived=2, reclaimed_bytes=9, retained_bytes=3, failures=0, unsettled=1),
+                               'd': dict(not_local=1)}
+    assert [call[:3] for call in calls] == [('a', 'STORAGE_COPY_RECLAIM.lock', None), ('b', 'STORAGE_COPY_RECLAIM.lock', None),
+                                            ('d', 'STORAGE_COPY_RECLAIM.lock', None)]
+    assert all(call[3:6] == (True, True, False) and call[6] == W.LIVE_PROOF_ROWS for call in calls)
+    assert state == {'a': '1'*20, 'b': None} and schedule == dict(next=W.LIVE_PROOF_IDLE_SECONDS)
+    assert W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock) is None
+    result = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert calls[3][:3] == ('a', 'STORAGE_COPY_RECLAIM.lock', '1'*20) and state['a'] is None
+    # The maintenance lock stayed busy: try again at the next maintenance pass.
+    results['a'] = BlockingIOError()
+    busy = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert busy['status'] == 'BUSY' and schedule['next'] == 0
+    stopped = W.run_live_proof_maintenance(policy, namespace, lambda: True, schedule, state, clock=clock)
+    assert stopped['status'] == 'STOPPED' and schedule['next'] == 0
+    results['a'] = RuntimeError('broken')
+    error = W.run_live_proof_maintenance(policy, namespace, lambda: False, schedule, state, clock=clock)
+    assert error['status'] == 'ERROR' and error['error'] == 'RuntimeError: broken'
 
 
 def test_lifecycle_pass_writes_few_ended_runs_per_pass(tmp_path, storage_lock):
@@ -594,6 +666,67 @@ def test_lifecycle_pass_seals_the_compacted_run_with_every_file_digest(ended_mol
     assert row['sealed'] and row['bytes'] == record['bytes'] and row['bytes_before'] == record['bytes_before']
     # Sealed and verified: nothing left to do.
     assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+
+
+def test_seal_list_reads_a_hard_linked_file_once_for_all_its_names(ended_molecule, tmp_path):
+    case = ended_molecule
+    payload = case.run/'extra/a.bin'
+    payload.parent.mkdir()
+    payload.write_bytes(os.urandom(300_000))
+    (case.run/'extra/deeper').mkdir()
+    os.link(payload, case.run/'extra/b.bin')
+    os.link(payload, case.run/'extra/deeper/c.bin')
+    outside = tmp_path/'outside.bin'  # A name outside the RUN: its entry stays but changes nothing.
+    outside.write_bytes(b'kept')
+    os.link(outside, case.run/'extra/kept.bin')
+    reads = []
+    original = seal_module.file_sha256
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(seal_module, 'file_sha256', lambda path, *a, **k: reads.append(Path(path)) or original(path, *a, **k))
+    try:
+        assert M.lifecycle_pass(case.molecule, case.lock)['sealed'] is True
+    finally:
+        monkey.undo()
+    record = sealed_record(case.run)
+    files = {row['p']: row for row in manifest_rows(case.run) if row['t'] == 'f'}
+    for relative, row in files.items():
+        assert row['h'] == original(case.run/relative)
+    inodes = {}
+    for relative in files:
+        info = (case.run/relative).stat()
+        inodes[info.st_ino] = info.st_size
+    hashed = [path for path in reads if case.run in path.parents]
+    # Each non-empty file is read once; empty files need no read.
+    assert len({path.stat().st_ino for path in hashed}) == len(hashed) == sum(1 for size in inodes.values() if size)
+    assert record['hashed_bytes'] == sum(inodes.values())
+    assert record['linked_files'] == len(files)-len(inodes) >= 2
+    assert files['extra/b.bin']['h'] == files['extra/deeper/c.bin']['h'] == files['extra/a.bin']['h']
+
+
+def test_seal_lists_an_unreadable_file_without_its_digest_and_an_empty_one_without_reading(ended_molecule):
+    case = ended_molecule
+    if os.geteuid() == 0:
+        pytest.skip('root reads mode-000 files')
+    locked = case.run/'extra/locked.bin'
+    locked.parent.mkdir()
+    locked.write_bytes(b'not readable')
+    empty = case.run/'extra/empty.tmp'
+    empty.touch()
+    os.chmod(locked, 0)
+    os.chmod(empty, 0)
+    try:
+        assert M.lifecycle_pass(case.molecule, case.lock)['sealed'] is True
+        record = sealed_record(case.run)
+        files = {row['p']: row for row in manifest_rows(case.run) if row['t'] == 'f'}
+        assert files['extra/locked.bin']['h'] is None and files['extra/locked.bin']['e'] == 'EACCES'
+        assert files['extra/empty.tmp']['h'] == seal_module.EMPTY_SHA256 and 'e' not in files['extra/empty.tmp']
+        assert record['unreadable_files'] == 1
+        # The metadata check accepts the listed entry; the sealed RUN stays sealed.
+        assert seal_module.compare(case.run, case.run/'RUN_SEAL'/seal_module.MANIFEST)[0] == []
+        assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+    finally:
+        os.chmod(locked, 0o600)
+        os.chmod(empty, 0o600)
 
 
 def test_storage_measurement_reuses_a_current_seal_until_a_write_or_its_verification_lapses(ended_molecule,
@@ -756,3 +889,76 @@ def test_sealed_runs_are_verified_while_another_run_waits_for_its_reader(ended_m
     result = M.lifecycle_pass(case.molecule, case.lock, now=later)
     assert result['deferred'] == {OTHER: 'LIVE_READER'}
     assert result['verification'] == dict(status='VERIFIED', run=NAME)
+
+
+def test_worker_ended_cleanup_does_not_revisit_a_run_sealed_after_an_idle_visit(ended_molecule):
+    case = ended_molecule
+    active = case.molecule/OTHER
+    (active/'independent-search/parts').mkdir(parents=True)
+    policy = dict(limit_bytes=100*GIB, roots=[str(case.molecule)], sample_path=str(case.lock.with_name('usage.json')),
+                  cleanup_on_completion=True)
+    history_path = case.lock.with_name('STORAGE_ENDED_CLEANUP.json')
+
+    def cleanup():
+        return S.reclaim_from_measurement(policy, {}, periodic=True, pbs_runs=case.molecule, active_namespace=active)
+
+    def make_due(**fields):
+        history = json.loads(history_path.read_bytes())
+        history[str(case.run)].update(maintenance_clock={}, **fields)
+        history_path.write_text(json.dumps(history))
+
+    # The worker's first visit finds nothing; the lifecycle pass then seals the RUN.
+    assert cleanup()['ended_namespace_checked'] == str(case.run)
+    assert json.loads(history_path.read_bytes())[str(case.run)]['made_progress'] is False
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+    # A due revisit is skipped: no mutation marker write, so the seal stays current.
+    make_due()
+    result = cleanup()
+    assert 'ended_namespace_checked' not in result and result['ended_namespaces_sealed_idle'] == 1
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+    # A RUN whose last visit made progress is visited again (and is sealed again afterwards).
+    make_due(made_progress=True)
+    result = cleanup()
+    assert result['ended_namespace_checked'] == str(case.run) and 'ended_namespaces_sealed_idle' not in result
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is None
+
+
+def test_a_run_sealed_before_the_hex_step_reopens_for_it_and_is_sealed_again(ended_molecule, monkeypatch):
+    case = ended_molecule
+    with monkeypatch.context() as before:  # the release before the q3-hex step
+        before.setattr(M, 'STEPS', tuple(name for name in M.STEPS if name != 'q3-hex'))
+        first = M.lifecycle_pass(case.molecule, case.lock)
+        assert first['status'] == 'COMPLETE' and first['sealed']
+        assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+    assert retained_proofs(case.stage, case.job)[case.source.name].encoding == rpe_q3_retention.ZSTD
+    record = sealed_record(case.run)
+
+    # A live reader without the HEXZ schemas keeps the RUN sealed and unchanged.
+    reader = case.root/'H6'/OTHER
+    directory = session(reader, 'r'*8)
+    (directory/'SPEC.json').write_text(json.dumps(dict(predecessor=str(case.run))))
+    older = case.root/'older-worker'
+    (older/'src/trottertracks').mkdir(parents=True)
+    (older/'src/trottertracks/rpe_q3_retention.py').write_text(repr([
+        rpe_q3_retention.ZSTD, rpe_q3_retention.ZSTD_LEGACY_GZIP, rpe_q3_retention.ZSTD_FILES]))
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(worker_root=str(older))))
+    assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'
+    assert M.current_seal(case.run, L.maintainable_generation(case.run)) is not None
+    assert M.status(case.molecule)[0]['sealed'] is True
+
+    # Once its readers know HEXZ, the RUN reopens for the step and is sealed again.
+    (directory/'CONTROLLER_ROLLOVER.json').write_text(json.dumps(dict(
+        worker_root=str(Path(rpe_q3_retention.__file__).resolve().parents[2]))))
+    again = M.lifecycle_pass(case.molecule, case.lock)
+    assert again['status'] == 'COMPLETE' and again['sealed'], again
+    proof = retained_proofs(case.stage, case.job)[case.source.name]
+    assert proof.encoding == rpe_q3_retention.HEXZ
+    assert verified_staged_result(case.stage, case.job, case.completion)
+    progress = json.loads((case.run/L.LIFECYCLE_RECORD).read_bytes())
+    assert progress['parts']['example']['q3-hex']['done'] and progress['complete']
+    assert sealed_record(case.run)['sealed_epoch'] >= record['sealed_epoch']
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+    assert M.lifecycle_pass(case.molecule, case.lock)['status'] == 'IDLE'

@@ -97,7 +97,8 @@ def test_worker_recovery_reuses_ended_sessions_and_never_infers_oom(tmp_path):
         (directory/'WORKER_EXECUTE.log').write_text(diagnostic+'\n')
         assert worker_exit(directory,row,ended=False) is None
         assert worker_exit(directory,row,ended=True)['reason']==reason
-    for name in ('STOP.json','HCHAIN_RESULT.json.gz','HCHAIN_RESULT.json.zst','RESULT.json','COLLECTED_OUTCOME.json'):
+    for name in ('STOP.json','HCHAIN_RESULT.json.gz','HCHAIN_RESULT.json.zst','HCHAIN_RESULT.json.hexz',
+                 'RESULT.json','COLLECTED_OUTCOME.json'):
         marker=directory/name; marker.touch()
         assert worker_exit(directory,row,ended=True) is None
         marker.unlink()
@@ -1230,3 +1231,56 @@ def test_unknown_ownership_scan_does_not_block_other_receipts(tmp_path, monkeypa
     assert worker.q3_resource_state(directory, 'UNKNOWN', row) == 'UNKNOWN'
     assert worker.q3_resource_state(directory, 'COMPLETED_PENDING_TRANSFER', row) == 'COMPLETED_PENDING_TRANSFER'
     assert seen == [(row['attempt_id'], False)]
+
+
+@pytest.mark.parametrize('proof_matches', [True, False])
+def test_saved_attempt_exit_proof_releases_the_slot_without_another_scan(tmp_path, monkeypatch, proof_matches):
+    from types import SimpleNamespace
+    from trottertracks import rpe_q3_worker as worker
+
+    _, row, directory = assignment(tmp_path)
+    owner = dict(token='owner', attempt_id=row['attempt_id'])
+    write(directory/'PBS_ATTEMPT_OWNER.json', owner)
+    exit_proof = dict({k: row[k] for k in worker.PBSAttempt.IDENTITY}, session_ended=True, operator_stop=True)
+    if not proof_matches:
+        exit_proof['attempt_id'] = 'another-attempt'
+    detail = dict(reason='OPERATOR_PBS_ATTEMPT_STOP', automatic_retry=False, resource_released=True,
+                  pbs_attempt_exit=exit_proof)
+    write(directory/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
+    scans = []
+
+    def child_remains(owner, *, wait):
+        scans.append(wait)
+        return True
+
+    def children_remain(owners):
+        scans.append(len(owners))
+        return True
+
+    monkeypatch.setattr(worker.PBSAttempt, 'detached_child_remains', child_remains)
+    monkeypatch.setattr(worker.PBSAttempt, 'detached_children_remain', children_remain)
+    expected = 'EXITED' if proof_matches else 'UNKNOWN'
+    assert worker.q3_resource_state(directory, 'UNKNOWN', row) == expected
+    assert worker.q3_resource_state(directory, 'UNKNOWN', row, detail) == expected
+    pending = worker.Worker.pending(SimpleNamespace(records={directory: row}, _terminal_resources={}))
+    assert pending is (not proof_matches)
+    assert scans == ([] if proof_matches else [False, False, 1])
+    # An observed live supervisor still occupies the slot.
+    write(directory/'WORKER_LAUNCH.json', dict(pid=123))
+    monkeypatch.setattr(worker, 'process_alive', lambda pid, path: pid == 123)
+    assert worker.q3_resource_state(directory, 'UNKNOWN', row, detail) == 'UNKNOWN'
+
+
+def test_full_technical_q3_scan_keeps_to_about_a_tenth_of_the_time(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor as ConcurrentExecutor
+    clock = [1000.]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    owner = SimpleNamespace(state=SimpleNamespace())
+    ConcurrentExecutor._technical_q3_scan_done(owner, 999.9)  # a fast scan keeps the 5 s cadence
+    assert owner.state.technical_q3_scan_after == 1005.
+    ConcurrentExecutor._technical_q3_scan_done(owner, 994.)  # a 6 s scan waits 54 s
+    assert owner.state.technical_q3_scan_after == 1054.
+    ConcurrentExecutor._technical_q3_scan_done(owner, 0.)  # never more than 5 minutes
+    assert owner.state.technical_q3_scan_after == 1300.

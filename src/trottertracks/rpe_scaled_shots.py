@@ -537,6 +537,39 @@ def incumbent_leverage_evidence(name, groups, cutoff, threshold):
     return evidence
 
 
+# Advisory progress in CONTROLLER_STATUS.json; no search decision reads it.
+SEARCH_PROGRESS_SECONDS = 300.
+PROGRESS_UNRESOLVED = frozenset({'PENDING', 'INPUT_WAITING', 'TECHNICAL_HOLD', 'IN_PROGRESS', 'UNKNOWN',
+                                 'INCONCLUSIVE'})
+
+
+def group_progress(group, best, dominated):
+    """Classify one configuration's grid search for progress display only.
+
+    ``settled``: no unresolved grid point can still undercut the cheapest PASS
+    (the same competitor rule as the final summary), or every point is
+    resolved. Points the method incumbent already dominates do not count.
+    The other classes are ``input_waiting`` (inputs or prices pending),
+    ``in_progress`` (some point resolved) and ``not_started``.
+    """
+    if group['candidate'].get('unsupported_horizon'):
+        return 'outside_domain'
+    started = blocked = False
+    for row in group['rows']:
+        status = row['status']
+        if status not in ('PENDING', 'INPUT_WAITING'):
+            started = True
+        k = row['smallest_grid_k']
+        if (status in PROGRESS_UNRESOLVED and k is not None and not dominated(group, row)
+                and (best is None or row['cost'] is None or (row['cost'], k) < (best['cost'], best['smallest_grid_k']))):
+            blocked = True
+    if not blocked and not group.get('adaptive_wait'):
+        return 'settled'
+    if not group['ready']:
+        return 'input_waiting'
+    return 'in_progress' if started else 'not_started'
+
+
 def independent_kappa_grid(allocations):
     """An entire κ grid settled by evidence independent of other candidates."""
     from .rpe_method_optimizer import PASS, FAIL
@@ -561,7 +594,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         input_registration_scope=None, history_catchup=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None,
-        kappa_priorities=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1200,6 +1233,35 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     # A resumed selector can receive thousands of ready configurations at once.
     # Give the existing standby scheduler a chance to refill between metadata batches.
     registration_batch = 64 if defer_standby_adoption and incremental_small else None
+    # In the fixed unlimited exploratory search, a series' next point and its
+    # own pruning depend only on that series' results (no method-cost cutoff,
+    # adaptive bound or incumbent leverage). Its later-point standby results
+    # are then adopted as they arrive, and no selector waits on another
+    # method's smaller point before choosing its own. Each series moves on
+    # as soon as its result is known; the queue keeps the smaller points
+    # first (rpe_optimizer_concurrent strict_q3_order). User decision,
+    # 2026-12-09: production searches use exploratory cost and no Q3 budget.
+    arrival_adoption = (defer_standby_adoption and incremental_small and read_completed is not None
+                        and enable_arrival_adoption is not None)
+    # While another selector still indexes its inputs, this one keeps the
+    # shared small-point gate and leaves deferred results unadopted. Otherwise
+    # it walks its series through earlier unadopted verdicts and launches
+    # later points during that registration, and the shared controller has
+    # less time for it: on 2026-12-09 (H6) FULL_PF launched about 900 Q3 and
+    # read about 3600 results while PR_DF registration took 1611-2613 s
+    # instead of 180-270 s.
+    arrival_open = None
+
+    def refresh_arrival():
+        nonlocal arrival_open
+        active = arrival_adoption and (arrival_blocked is None or not arrival_blocked())
+        if active != arrival_open and enable_arrival_adoption is not None:
+            # The executor view outlives one selector invocation: set it either way.
+            enable_arrival_adoption(active)
+        arrival_open = active
+        return active
+
+    refresh_arrival()
 
     def offer_standby(choice, standby):
         """Keep selection order while offering independent ready work to the queue."""
@@ -1302,10 +1364,29 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     if not pending_initial and (handoff := register_initial(candidates)) is not None:
         return handoff
+    next_progress = 0.
+
+    def report_search_progress():
+        nonlocal next_progress
+        if on_search_progress is None or monotonic() < next_progress:
+            return
+        started = monotonic()
+        next_progress = started + SEARCH_PROGRESS_SECONDS
+        counts = dict.fromkeys(('settled', 'outside_domain', 'in_progress', 'input_waiting', 'not_started'), 0)
+        for group in groups.values():
+            counts[group_progress(group, best_for(group, True), cutoff.dominates)] += 1
+        counts['not_registered'] = len(pending_initial)
+        total = sum(counts.values())
+        on_search_progress(dict(configurations=counts, total=total,
+                                settled_fraction=round((counts['settled'] + counts['outside_domain']) / total, 4)
+                                if total else None,
+                                compute_seconds=round(monotonic() - started, 3)))
+
     last_wait = None
     last_input_wait = None
     last_readiness_probe = None
     while True:
+        report_search_progress()
         # A same-RUN handoff can arrive with all heads awaiting dispatch.
         # Stop before refreshing history or ranking another wave. The normal
         # summary still records a failure, evidence conflict, or reached limit.
@@ -1313,6 +1394,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             requested_stop = ('STEP_LIMIT' if step_limit is not None and steps >= step_limit
                               else 'USER_REQUESTED_STOP')
             break
+        refresh_arrival()
         if refresh_ready is not None:
             if not pending_ready_registrations:
                 added, values = refresh_ready()
@@ -1576,7 +1658,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if not can_continue:
                 requested_stop = 'WORK_SLICE_YIELDED'
                 break
-        if (finish_small and small_point_admission is not None and (flagged_stop is None or not flagged_stop())
+        if (finish_small and small_point_admission is not None and not refresh_arrival()
+                and (flagged_stop is None or not flagged_stop())
                 and not small_point_admission(front, wait=True)):
             if prefetch_readiness is not None and science_approved and budget is None and step_limit is None:
                 now = monotonic()

@@ -20,7 +20,7 @@ if '__file__' in globals():
 
 from rpe_pbs_file_assignment import (read, encode, exact_file, on_compute_node,
     plan_hosts, request_release_drain, ended_inventory, drain_and_inventory,
-    validate_release_update)
+    validate_release_update, release_drain_end)
 from rpe_pbs_gateway import matches_scheduler_end, scheduler_attempt_exit
 from trottertracks import rpe_pbs_attempt_control as attempt_control
 from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interrupted_signal,
@@ -43,8 +43,10 @@ def context(plan_path, sessions, update):
     plan_path = Path(plan_path).resolve()
     plan = read(plan_path)
     root = plan_path.parent.parent
+    from rpe_pbs_file_assignment import check_session_hosts, retired_hosts
     if (plan_path != root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
-            or set(sessions) != set(plan_hosts(plan)) or len(set(sessions.values())) != len(sessions)
+            or not check_session_hosts(plan, sessions, retired_hosts(update, plan))
+            or len(set(sessions.values())) != len(sessions)
             or (root/'independent-search/STOP_REQUESTED.json').exists()):
         raise ValueError('Release interruption requires the same fixed RUN and no permanent STOP')
     for token in sessions.values():
@@ -55,7 +57,9 @@ def context(plan_path, sessions, update):
         if control.get('stop') is True and control.get('transport_release_update')==update:
             continue
         end=optional(directory/'SESSION_END.json') or {}
-        if not control.get('stop') and end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0:
+        # An already ended session needs no drain request; a release may
+        # follow its exact technical WORKER_ERROR (see release_drain_end).
+        if not control.get('stop') and release_drain_end(end):
             continue
         raise ValueError('Not an explicit current version drain')
     return root, plan
@@ -116,6 +120,38 @@ def request_interruptions(plan_path, sessions, update, *, include_compile=False,
     return requested
 
 
+VERDICTS=('MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
+
+
+def signalled_verdict(worker, job, transfer):
+    """(verdict, evidence versions) of a Q3 signalled only after its own complete verdict, else None.
+
+    Only the worker's own attempt directory may hold the result: nothing was
+    transferred or collected, and no STOP of any kind exists anywhere.
+    """
+    import os
+    from trottertracks.rpe_q3_recovery import evidence_version
+    if any(potential_scientific_evidence(p) or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
+           for p in (job,transfer)):
+        return None
+    versions={worker:evidence_version(worker)}
+    for current,dirs,files in os.walk(worker):
+        dirs[:]=[d for d in dirs if d not in ('_dry_check','attempt-history')]
+        if Path(current)!=worker or any(name=='STOP' or name.endswith('STOP.json') for name in files) or any(
+                name in files for name in ('COLLECTED_OUTCOME.json','API_RETURN.json')):
+            return None
+    try:
+        # Read verdict metadata only; exact numbers stay unconverted text.
+        outcome=json.loads((worker/'OUTCOME.json').read_bytes(),parse_int=str)
+    except (OSError,ValueError):
+        return None
+    if not isinstance(outcome,dict) or outcome.get('status') not in VERDICTS:
+        return None
+    for name in ('OUTCOME.json','PROCESS_RETURN.json',*(n for n in os.listdir(worker) if n.startswith('HCHAIN_RESULT'))):
+        versions[worker/name]=evidence_version(worker/name)
+    return dict(status=outcome['status'],attempt_dir=str(worker)),versions
+
+
 def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=False):
     """Build retirement plan solely from exact old receipts, not a new verdict."""
     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
@@ -138,13 +174,21 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
             or retry_blocked_by_detail(detail,historical=True)):
         return None
     # Even a known release signal must not hide a result or a scientific STOP.
-    if any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
+    # One exception (user decision 2026-12-10): a Q3 that finished its exact
+    # deterministic evaluation just as the release signal arrived (H8: PR_DF
+    # wrote OUTCOME at 569 s, then SIGTERM before exit) is recomputed. Its
+    # verdict stays in the retained attempt and is named in the retry record.
+    signalled = None if user_resume else signalled_verdict(worker,job,transfer)
+    if signalled is None and any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
            or any((p/name).exists() for name in ('OUTCOME.json','API_RETURN.json'))
            for p in (worker,job,transfer)):
         return None
     versions={}
-    if retry_blocked_by_saved_evidence((worker,job,transfer),historical=True,versions=versions):
+    if retry_blocked_by_saved_evidence((job,transfer) if signalled else (worker,job,transfer),
+                                       historical=True,versions=versions):
         return None
+    if signalled:
+        versions.update(signalled[1])
     with store._connection() as db:
         count=db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='Q3_TECHNICAL_REQUEUED'",
                          (row['job_id'],)).fetchone()[0]
@@ -152,6 +196,8 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
     # This proof is distinct from automatic technical-failure classification.
     retry=dict(proof,reason=('USER_RESUME_ENDED_OPERATOR_STOP' if user_resume else 'PBS_RELEASE_HANDOFF_INTERRUPTED'),
                scientific_execution_started=True)
+    if signalled:
+        retry['signalled_after_verdict']=signalled[0]
     if not user_resume:retry['release_update']=update
     return row,retry,count,versions
 
@@ -384,12 +430,18 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
             or set(inventory['packages'])!={p['id'] for p in plan['packages']}):
         raise ValueError('Release interruption still has a live session')
     ended_sessions = {}
+    from rpe_pbs_file_assignment import retired_hosts
+    retired = retired_hosts(update, plan) if update is not None else set()
     for host, row in inventory['sessions'].items():
         token = sessions[host]
         directory = root/'allocations'/token
         end = optional(directory/'SESSION_END.json')
+        if (host in retired and row.get('session')==token and end==row.get('session_end')
+                and row.get('detached_before_start') and (end or {}).get('reason')=='DETACHED_BEFORE_START'):
+            continue  # a retired host's successor that never attached
         if row.get('session')==token and end==row.get('session_end'):
-            if end and end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0:
+            if end and (release_drain_end(end) if update is not None
+                        else end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0):
                 continue
             if user_resume and end is None:
                 proof = optional(directory/'ALLOCATION_END.json')

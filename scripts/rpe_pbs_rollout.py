@@ -134,19 +134,38 @@ def observe():
         and isinstance(state.get('hostname'),str) and state['hostname'].split('.')[0].lower()==node.split('.')[0].lower()
         and state.get('ready') is True and state.get('state')!='EXITED')
     rollout=read(directory/'CONTROLLER_ROLLOVER.json') if rolling else None
+    # A worker running several package lanes keeps one record per lane.
+    lanes=[read(path) or {} for path in sorted(directory.glob('CONTROLLER_ROLLOVER.lane*.json'))] if rolling else []
     control=(read(directory/'CONTROL.json') or {}) if rolling else {}
-    hold=read(Path(destination)/'HOLD.json')
+    applied_path,hold_path=Path(destination)/'APPLIED.json',Path(destination)/'HOLD.json'
+    applied,hold=read(applied_path),read(hold_path)
+    superseded=None
+    # A keeper started from an older release can poll the inbox first and
+    # hold an assignment that the attached apply then installs. A later
+    # APPLIED receipt for this session supersedes that HOLD; a HOLD written
+    # after the receipt still stops the rollout.
+    if hold is not None and (applied or {}).get('token')==token:
+        try:
+            if applied_path.stat().st_mtime_ns>=hold_path.stat().st_mtime_ns:
+                superseded,hold=hold,None
+        except OSError:
+            pass
+    held=[lane for lane in [rollout,*lanes] if lane and lane.get('update')==update and lane.get('status')=='HOLD']
     if rolling and control.get('stop') is True:
         hold={'reason':'PBS_SESSION_STOP'}
-    elif rollout and rollout.get('update')==update and rollout.get('status')=='HOLD':
-        hold=rollout
+    elif held:
+        hold=held[0]
     report=dict(start=start,end=read(directory/'SESSION_END.json'),
         state={k:state.get(k) for k in ('state','source_sha','ready','independent_active','clock_id','host_id')},
         fresh_heartbeat=fresh,heartbeat_age_seconds=age,staged_release_ready=staged_ready,
         local_clock_confirmed=bool(clock and state.get('clock_id')==clock),
-        applied=read(Path(destination)/'APPLIED.json'),hold=hold)
+        applied=applied,hold=hold)
+    if superseded is not None:
+        report['superseded_hold']=superseded
     if rolling:
         report['controller_rollover']=rollout
+        if lanes:
+            report['controller_rollover_lanes']=lanes
         report['rollover_warmup_ready']=bool(staged_ready and not hold
             and control.get('controller_release_update')!=update
             and (rollout or {}).get('source')!=update['worker_source']
@@ -155,8 +174,13 @@ def observe():
 def active(report):
     if rolling:
         status=report.get('controller_rollover') or {}
+        # Another lane is either switched or idle (it starts its next
+        # package with the new controller).
+        lanes_switched=all(lane.get('update')==update and lane.get('source')==update['worker_source']
+                           and lane.get('status') in ('ACTIVE','STARTING')
+                           for lane in report.get('controller_rollover_lanes',()))
         return (report['start'] and report['fresh_heartbeat'] and report['state'].get('independent_active') is True
-            and status.get('status')=='ACTIVE'
+            and status.get('status')=='ACTIVE' and lanes_switched
             and status.get('source')==update['worker_source'] and status.get('update')==update)
     return (report.get('applied',{}).get('token')==token if report.get('applied') else False) and (
         report['start'] and report['fresh_heartbeat'] and report['state'].get('independent_active') is True
@@ -578,7 +602,9 @@ def rollout(args):
                     and current.get('source') == update['worker_source'] for row in reports.values()):
                 status = 'INDEPENDENT_ACTIVE'
             return dict(verify_starts(status,reports),sessions=reports,timings_seconds=timings,
-                        **({'warmup': warmed} if warmed else {}))
+                        **({'warmup': warmed} if warmed else {}),
+                        **({'worker_modules_pending': request['worker_modules_pending']}
+                           if request.get('worker_modules_pending') else {}))
         if inventory_path.is_file():
             # Resume a stopped local orchestration without discarding the
             # already verified final inventory. The original start/end

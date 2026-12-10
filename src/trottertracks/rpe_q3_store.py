@@ -13,12 +13,92 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 import zlib
 from .rpe_q3_timing import stamp
 from . import rpe_local_audit_pilot as AuditPilot
+
+
+class QueueStoreProfile:
+    """Per-caller time and file bytes read by queue transactions.
+
+    A live H4 controller read its multi-GB QUEUE.sqlite3 at 100+ MB/s, mostly
+    overflow pages of old rows, and that I/O delayed every claim and adoption.
+    Each ``_connection`` adds its elapsed time and its thread's ``rchar``
+    delta (Linux ``/proc/thread-self/io``) to the first caller outside this
+    module. The controller monitor drains a bounded summary periodically.
+    """
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._sites = {}
+        self._labels = {}
+        self._started = time.monotonic()
+
+    @staticmethod
+    def thread_rchar():
+        try:
+            fd = os.open('/proc/thread-self/io', os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            data = os.read(fd, 512)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        for line in data.split(b'\n'):
+            if line.startswith(b'rchar:'):
+                return int(line[6:])
+        return None
+
+    def site(self, frame):
+        inner = None
+        while frame is not None and (frame.f_code.co_filename == __file__
+                                     or frame.f_code.co_name in ('__enter__', '__exit__', 'helper')):
+            if frame.f_code.co_filename == __file__ and frame.f_code.co_name not in (
+                    '_connection', '__enter__', '__exit__'):
+                inner = frame.f_code.co_name
+            frame = frame.f_back
+        key = (inner, None if frame is None else frame.f_code, None if frame is None else frame.f_lineno)
+        label = self._labels.get(key)
+        if label is None:
+            outer = '?' if frame is None else '%s:%s:%d' % (
+                os.path.basename(frame.f_code.co_filename), frame.f_code.co_name, frame.f_lineno)
+            label = self._labels[key] = outer if inner is None else inner+'<-'+outer
+        return label
+
+    def record(self, site, seconds, read_bytes, write):
+        with self._guard:
+            stats = self._sites.get(site)
+            if stats is None:
+                stats = self._sites[site] = [0, 0., 0., 0, write]
+            stats[0] += 1
+            stats[1] += seconds
+            stats[2] = max(stats[2], seconds)
+            stats[3] += read_bytes or 0
+
+    def drain(self, *, limit=15):
+        now = time.monotonic()
+        with self._guard:
+            sites, self._sites = self._sites, {}
+            started, self._started = self._started, now
+        if not sites:
+            return None
+        rows = sorted(sites.items(), key=lambda item: -(item[1][3] + item[1][1]*1e6))
+        return dict(window_seconds=round(now-started, 3),
+                    transactions=sum(v[0] for v in sites.values()),
+                    seconds=round(sum(v[1] for v in sites.values()), 3),
+                    read_bytes=sum(v[3] for v in sites.values()),
+                    sites=[dict(site=site, transactions=v[0], seconds=round(v[1], 3), max_seconds=round(v[2], 3),
+                                read_bytes=v[3], write=v[4]) for site, v in rows[:limit]],
+                    other_sites=len(rows[limit:]))
+
+
+QUEUE_STORE_PROFILE = None if os.environ.get('RPE_QUEUE_STORE_PROFILE') == '0' else QueueStoreProfile()
 
 
 def canonical(value):
@@ -76,11 +156,32 @@ class QueueConnectionBusy(sqlite3.OperationalError):
 
 
 _CONNECTION_TIMEOUT_SECONDS = 30
+# A durable write without a caller's own bound waits for the lock. On the
+# shared-filesystem queue, a writer can lose SQLite's busy handler to other
+# writers for longer than one connection timeout (live H2 stopped its whole
+# controller on one such BEGIN). A failed BEGIN IMMEDIATE holds no lock and
+# changes nothing, so retry it within this total wait.
+_WRITE_BEGIN_SECONDS = 600
 # Idle handles a PBS controller keeps after concurrent use. Opening a handle
 # loads the schema on the shared filesystem, which takes seconds on busy PBS
 # nodes; live H2 profiles showed over 10 controller threads in the queue at
 # once. The cap only bounds idle file handles, not concurrent transactions.
 _IDLE_CONNECTIONS = 16
+
+
+def _begin_immediate(db, *, patient):
+    deadline = time.monotonic() + _WRITE_BEGIN_SECONDS if patient else None
+    while True:
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            return
+        except sqlite3.OperationalError as error:
+            code = getattr(error, 'sqlite_errorcode', 0) or 0
+            if (deadline is None or db.in_transaction
+                    or code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    or time.monotonic() >= deadline):
+                raise
+        time.sleep(.05)
 
 
 def _open_queue_connection(path, *, reuse, busy):
@@ -228,6 +329,8 @@ class JobStore:
         self._read_jobs='jobs'
         self._owned_lock=threading.Lock()
         self._owned_snapshot=None
+        self._adopted_scaled_lock=threading.Lock()
+        self._adopted_scaled={}
         self._allocation_owner_inputs={}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as db:
@@ -313,6 +416,23 @@ class JobStore:
 
     @contextmanager
     def _connection(self, *, write=False, snapshot=False, claim_timings=None):
+        profile = QUEUE_STORE_PROFILE
+        if profile is None:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings) as db:
+                yield db
+            return
+        site = profile.site(sys._getframe(1))
+        began, before = time.monotonic(), profile.thread_rchar()
+        try:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings) as db:
+                yield db
+        finally:
+            after = profile.thread_rchar()
+            profile.record(site, time.monotonic()-began,
+                           after-before if before is not None and after is not None else 0, write)
+
+    @contextmanager
+    def _profiled_connection(self, *, write=False, snapshot=False, claim_timings=None):
         # An active PBS controller keeps idle connections for reuse. Concurrent
         # and nested transactions always use separate handles and SQLite locking.
         if claim_timings is not None:
@@ -334,7 +454,8 @@ class JobStore:
                 db.execute('PRAGMA busy_timeout='+str(int(busy)))
             if claim_timings is not None:
                 claim_timings['sqlite_connection'] = time.monotonic() - opened
-            with self._transaction(db, write=write, snapshot=snapshot, claim_timings=claim_timings):
+            with self._transaction(db, write=write, snapshot=snapshot, claim_timings=claim_timings,
+                                   patient=busy is None and claim_timings is None):
                 yield db
             clean = not db.in_transaction
         finally:
@@ -358,11 +479,11 @@ class JobStore:
                 self._journal.end(handle)
 
     @contextmanager
-    def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None):
+    def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None, patient=False):
         began = None
         if write:
             if claim_timings is None:
-                db.execute('BEGIN IMMEDIATE')
+                _begin_immediate(db, patient=patient)
             else:
                 beginning = time.monotonic()
                 try:
@@ -1188,23 +1309,76 @@ class JobStore:
                 "SELECT job_id FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NULL "
                 "ORDER BY completed_epoch,job_id", (method,))]
 
-    def adopted_scaled_results(self, method, *, cycle_boundary_only=False):
-        """Already adopted same-RUN Q3; never recreate an owner or charge."""
+    @staticmethod
+    def _adopted_scaled_rows(db, method, *, cycle_boundary_only=False, job_ids=None):
         boundary_filter = ("AND json_extract(detail,'$.scaled_cycle_boundary')=1"
                            if cycle_boundary_only else '')
-        with self._connection() as db:
-            return {row['job_id']:dict(row) for row in db.execute(f"""
+        job_filter = ('AND job_id IN (' + ','.join('?' for _ in job_ids) + ')'
+                      if job_ids is not None else '')
+        return db.execute(f"""
                 SELECT job_id,attempt_id,request_sha256,completion_sha256,
                        json_extract(detail,'$.outcome_status') AS outcome_status,
                        json_extract(detail,'$.scaled_cycle_boundary') AS scaled_cycle_boundary,
-                       json_extract(request,'$.configuration_id') AS configuration_id
+                       json_extract(request,'$.configuration_id') AS configuration_id,
+                       adopted_epoch
                 FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
                 AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
                 AND json_extract(request,'$.origin.kind')='RPE_SCALED_SHOTS_V1'
                 AND json_extract(detail,'$.outcome_status') IN (
                     'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD','INCONCLUSIVE')
-                {boundary_filter}
-                ORDER BY adopted_epoch,job_id""",(method,))}
+                {boundary_filter} {job_filter}
+                ORDER BY adopted_epoch,job_id""", (method, *(job_ids or ())))
+
+    @staticmethod
+    def _adopted_scaled_entry(row):
+        value = dict(row)
+        return (value.pop('adopted_epoch'), value['job_id']), value
+
+    def adopted_scaled_results(self, method, *, cycle_boundary_only=False):
+        """Already adopted same-RUN Q3; never recreate an owner or charge.
+
+        Each selector boundary of a multi-horizon search asks for every
+        adopted result of its method.  An adopted scientific verdict never
+        changes (technical retries reset only UNKNOWN outcomes), so after one
+        full read this process reads only the rows named by later ADOPT
+        events.  It no longer extracts the request JSON of every adopted row
+        (a shared-filesystem overflow read per row) at each boundary.
+        Rows are shared with the cache: callers must not modify them.
+        """
+        if cycle_boundary_only:
+            with self._connection() as db:
+                return {row['job_id']: self._adopted_scaled_entry(row)[1]
+                        for row in self._adopted_scaled_rows(db, method, cycle_boundary_only=True)}
+        with self._adopted_scaled_lock:
+            cached = self._adopted_scaled.get(method)
+            with self._connection(snapshot=True) as db:
+                sequence = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+                if cached is None:
+                    entries = {}
+                    for row in self._adopted_scaled_rows(db, method):
+                        key, value = self._adopted_scaled_entry(row)
+                        entries[value['job_id']] = (key, value)
+                    added = []
+                else:
+                    seen, entries = cached
+                    jobs = list(dict.fromkeys(job for (job,) in db.execute(
+                        "SELECT job_id FROM events WHERE sequence>? AND sequence<=? AND event='ADOPT' "
+                        "ORDER BY sequence", (seen, sequence))))
+                    added = []
+                    for start in range(0, len(jobs), 500):
+                        added.extend(self._adopted_scaled_entry(row) for row in self._adopted_scaled_rows(
+                            db, method, job_ids=jobs[start:start+500]))
+            if added:
+                keys = [key for key, _ in added]
+                last = next(reversed(entries.values()))[0] if entries else None
+                in_order = (keys == sorted(keys) and (last is None or keys[0] > last)
+                            and not any(row['job_id'] in entries for _, row in added))
+                entries = dict(entries)
+                entries.update((row['job_id'], (key, row)) for key, row in added)
+                if not in_order:
+                    entries = dict(sorted(entries.items(), key=lambda item: item[1][0]))
+            self._adopted_scaled[method] = (sequence, entries)
+            return {job: row for job, (_, row) in entries.items()}
 
     def unadopted_preparation_successes(self):
         """Compact, durable inbox of successful preparation receipts."""

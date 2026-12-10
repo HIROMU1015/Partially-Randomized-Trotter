@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Archive or restore accepted Q3 proof files from one ended PBS part."""
+"""Archive or restore accepted Q3 proof files from one ended PBS part, or convert a running part's settled proofs."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -136,11 +136,76 @@ def archive_bytes(proofs):
 
 ZSTD_SCOPES = ('transfers', 'archives', 'all')
 
+# A running part's attempt is settled for proof conversion only this long after
+# its worker recorded the transfer, as for its packed launch receipts.
+LIVE_PROOF_AGE_SECONDS = 1800
+
+
+def live_rows(part, job_ids=None):
+    """Accepted, adopted Q3 rows of a running part, or None unless this host runs its controller.
+
+    The part's queue is SQLite in WAL mode, read here without blocking its
+    controller and only on the controller's host (`local_live_owner`). Only
+    adopted rows qualify: a controller restart publishes the transfers of
+    accepted rows again unless they are adopted, and adoption read the job's
+    OUTCOME.json already. Preparation jobs are never selected.
+    """
+    import sqlite3
+    from contextlib import closing
+    from trottertracks.rpe_pbs_file_pack import local_live_owner
+
+    if not local_live_owner(part):
+        return None
+    queue = part/'distributed/QUEUE.sqlite3'
+    if not queue.is_file() or queue.is_symlink():
+        return None
+    query = """SELECT method,job_id,attempt_id,completion_sha256,request_sha256 FROM jobs
+               WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL AND attempt_id IS NOT NULL
+               AND completion_sha256 IS NOT NULL AND method NOT LIKE 'PREPARATION:%'"""
+    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
+        if job_ids is None:
+            return db.execute(query+' ORDER BY job_id').fetchall()
+        job_ids = sorted(set(job_ids))
+        return db.execute(query+f" AND job_id IN ({','.join('?'*len(job_ids))}) ORDER BY job_id",
+                          job_ids).fetchall() if job_ids else []
+
+
+def settled_live_attempt(part, jid, attempt, job, *, now=None, min_age=LIVE_PROOF_AGE_SECONDS):
+    """True when a running part's accepted attempt is finished on every side.
+
+    Its worker recorded TRANSFERRED at least `min_age` ago for exactly this
+    job and attempt, no source-sharing workspace remains, and the controller
+    published the job's OUTCOME.json and PROCESS_RETURN.json.
+    """
+    worker = part/'worker'/jid/attempt
+    now = time.time() if now is None else now
+    try:
+        workspace = worker/'workspace'
+        if workspace.exists() or workspace.is_symlink():
+            return False
+        marker = worker/'WORKER_STATE.json'
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or now-info.st_mtime < min_age:
+            return False
+        if json.loads(marker.read_bytes()).get('state') != 'TRANSFERRED':
+            return False
+        assignment = json.loads((worker/'ASSIGNMENT.json').read_bytes())
+        published = all(stat.S_ISREG((job/name).lstat().st_mode) for name in ('OUTCOME.json', 'PROCESS_RETURN.json'))
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (published and isinstance(assignment, dict)
+            and (assignment.get('job_id'), assignment.get('attempt_id')) == (jid, attempt))
+
 
 def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         job_id=None, after_job_id=None, selected_jobs=None, before_batch=None, zstd_scope='transfers',
-        batch_size=None, samplers=True, progress=None):
+        batch_size=None, samplers=True, progress=None, hex=False, live=False, min_age=LIVE_PROOF_AGE_SECONDS,
+        stop=None, now=None):
     """With zstd, scope selects gzipped transfer proofs, older gzip archives or both.
+
+    With `hex` (needs `zstd`), new archives use the HEXZ encodings and, under
+    scope 'all', retired Zstandard archives are re-encoded the same way.
+    Use it only when every reader of the part knows the HEXZ schemas.
 
     A Zstandard batch is prepared before `before_batch` is consulted: preparation
     only reads the ended part and writes node-local scratch, so a live gate that
@@ -148,6 +213,15 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
     `samplers` is passed to `hold_maintenance`. Each DEFERRED and PROGRESS
     event goes to `progress` (default: a JSON line on stdout); PROGRESS carries
     the batch's `last_job_id`, a resume cursor for `after_job_id`.
+
+    With `live` (needs `zstd` and `hex`), the part is still running: only the
+    gzipped transfer proofs of settled, adopted attempts (`live_rows`,
+    `settled_live_attempt`) become HEXZ archives, and only on the host of the
+    part's controller. Its OWNER.lock stays with the controller; every
+    publication re-reads the attempt's queue row under the maintenance lock.
+    A pass then returns `not_local` (another host runs the part), the
+    `unsettled` count and `next_job_id`, the cursor for the next pass (None
+    after the last row). `stop()` ends a pass between batches.
     """
     if progress is None:
         def progress(event):
@@ -156,8 +230,21 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         raise ValueError('Select either Zstandard compaction or restoration')
     if zstd_scope not in ZSTD_SCOPES:
         raise ValueError('Unknown Zstandard scope')
-    require_ended(part)
-    queue, generation, rows = accepted(part)
+    if hex and not zstd:
+        raise ValueError('Hexadecimal digits need Zstandard compaction')
+    stop = stop or (lambda: False)
+    totals = dict(archived=0, reclaimed_bytes=0, retained_bytes=0, restored_paths=0, failures=0)
+    if live:
+        if not (zstd and hex) or restore or zstd_scope != 'transfers':
+            raise ValueError('A running part only converts settled transfer proofs to HEXZ')
+        queue = generation = None
+        rows = live_rows(part)
+        totals['unsettled'] = 0
+        if rows is None:
+            return dict(totals, not_local=1)
+    else:
+        require_ended(part)
+        queue, generation, rows = accepted(part)
 
     def process(row, scratch=None):
         method, jid, attempt, completion, request_hash = row
@@ -166,6 +253,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
             return dict(job=jid, error='INVALID_ACCEPTED_OWNER')
         job = part/'jobs'/method/jid
         stage = part/'distributed/transfers'/jid/attempt
+        if live and not settled_live_attempt(part, jid, attempt, job, now=now, min_age=min_age):
+            return dict(unsettled=1)
         try:
             archive = retained_proofs(stage, job)
             if restore and not archive:
@@ -176,21 +265,24 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                 raise ValueError('Published Q3 request differs from accepted owner')
             if scratch is not None:
                 from rpe_hchain_pbs_history import TransferValidationCache
-                from trottertracks.rpe_q3_retention import prepare_zstd_files, prepare_zstd_proof
+                from trottertracks.rpe_q3_retention import prepare_hex_upgrade, prepare_zstd_files, prepare_zstd_proof
 
                 before = TransferValidationCache._signature(stage, job)
                 if before is None:
                     raise ValueError('Cannot verify the ended Q3 transfer identity')
                 prepared = kind = None
                 if zstd_scope != 'transfers':
-                    prepared, kind = prepare_zstd_files(stage, job, completion, scratch/(jid+'.files')), 'files'
+                    prepared, kind = prepare_zstd_files(stage, job, completion, scratch/(jid+'.files'),
+                                                        hex=hex), 'files'
                 if prepared is None and zstd_scope != 'archives':
-                    prepared, kind = prepare_zstd_proof(stage, job, completion, scratch/jid), 'transfer'
+                    prepared, kind = prepare_zstd_proof(stage, job, completion, scratch/jid, hex=hex), 'transfer'
+                if prepared is None and hex and zstd_scope == 'all':
+                    prepared, kind = prepare_hex_upgrade(stage, job, completion, scratch/(jid+'.hex')), 'upgrade'
                 if prepared is None:
                     return {}
                 if TransferValidationCache._signature(stage, job) != before:
                     raise ValueError('Ended Q3 transfer changed during compression')
-                return dict(publication=(stage, job, before, prepared, kind))
+                return dict(publication=(stage, job, before, prepared, kind), row=row)
             if restore:
                 from trottertracks.rpe_q3_coordinator import verified_staged_result
                 if not verified_staged_result(stage, job, completion, use_archive=True):
@@ -208,16 +300,16 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
 
     def publish(row):
         from rpe_hchain_pbs_history import TransferValidationCache
-        from trottertracks.rpe_q3_retention import publish_zstd_files, publish_zstd_proof
+        from trottertracks.rpe_q3_retention import publish_hex_upgrade, publish_zstd_files, publish_zstd_proof
 
         stage, job, before, prepared, kind = row['publication']
         try:
             if TransferValidationCache._signature(stage, job) != before:
                 raise ValueError('Ended Q3 transfer changed before archive publication')
             previous_bytes = archive_bytes(retained_proofs(stage, job))
-            if kind == 'files':
-                # The superseded gzip frames were part of the previous archive.
-                reclaimed = publish_zstd_files(prepared, job.parent.name)
+            if kind in ('files', 'upgrade'):
+                # The superseded frames were part of the previous archive.
+                reclaimed = (publish_zstd_files if kind == 'files' else publish_hex_upgrade)(prepared, job.parent.name)
                 previous_bytes -= reclaimed
             else:
                 reclaimed = publish_zstd_proof(prepared, job.parent.name)
@@ -234,7 +326,7 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         rows = [row for row in rows if row[1] > after_job_id]
     if selected_jobs is not None:
         rows = [row for row in rows if row[1] in selected_jobs]
-    totals = dict(archived=0, reclaimed_bytes=0, retained_bytes=0, restored_paths=0, failures=0)
+    more = limit is not None and len(rows) > limit
     if limit is not None:
         rows = rows[:limit]
     if batch_size is None:
@@ -243,6 +335,9 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         raise ValueError('Batch size must be positive')
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for offset in range(0, len(rows), batch_size):
+            if stop():
+                more = True
+                break
             if before_batch is not None and not zstd:
                 before_batch()
             selection = rows[offset:offset+batch_size]
@@ -257,10 +352,17 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                 if not zstd or any('publication' in result for result in batch):
                     with ExitStack() as locks:
                         hold_maintenance(locks, storage_lock, before_batch, samplers=samplers)
-                        hold(locks, part/'OWNER.lock')
-                        require_ended(part)
-                        if settled_queue_identity(queue) != generation:
-                            raise ValueError('Ended Q3 ledger changed before compaction')
+                        if live:
+                            # The controller keeps OWNER.lock; its queue must still name each attempt.
+                            current = set(live_rows(part, [result['row'][1] for result in batch
+                                                           if 'publication' in result]) or ())
+                            batch = [result if 'publication' not in result or result['row'] in current else
+                                     dict(job=result['row'][1], error='LIVE_OWNER_CHANGED') for result in batch]
+                        else:
+                            hold(locks, part/'OWNER.lock')
+                            require_ended(part)
+                            if settled_queue_identity(queue) != generation:
+                                raise ValueError('Ended Q3 ledger changed before compaction')
                         with historical_storage_mutation(part):
                             if zstd:
                                 # Each publication writes and syncs only its own attempt's paths;
@@ -276,10 +378,16 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                     continue
                 if row.get('reclaimed_bytes'):
                     totals['archived'] += 1
-                for key in ('reclaimed_bytes', 'retained_bytes', 'restored_paths'):
-                    totals[key] += row.get(key, 0)
+                for key in ('reclaimed_bytes', 'retained_bytes', 'restored_paths', 'unsettled'):
+                    if key in totals:
+                        totals[key] += row.get(key, 0)
             progress(dict(event='PROGRESS', scanned=offset+len(selection),
                           last_job_id=selection[-1][1], **totals))
+            if live:
+                totals['last_job_id'] = selection[-1][1]
+    if live:
+        # A resume cursor for after_job_id while rows remain; None once the last row was examined.
+        totals['next_job_id'] = totals.pop('last_job_id', after_job_id) if more else None
     return totals
 
 
@@ -293,6 +401,13 @@ def main():
     parser.add_argument('--zstd', action='store_true', help='Repack completed gzip proofs with Zstandard')
     parser.add_argument('--zstd-scope', choices=ZSTD_SCOPES, default='transfers',
                         help='transfers: gzipped transfer proofs; archives: older gzip archives; all: both')
+    parser.add_argument('--hex', action='store_true',
+                        help='Write long decimal runs in hexadecimal (HEXZ); readers must know the HEXZ schemas')
+    parser.add_argument('--live', action='store_true',
+                        help='The part still runs: convert settled, adopted transfer proofs (needs --zstd --hex); '
+                             'run on the host of its controller')
+    parser.add_argument('--min-age', type=int, default=LIVE_PROOF_AGE_SECONDS,
+                        help='With --live: seconds since the worker recorded the transfer')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--job-id')
     selection.add_argument('--after-job-id')
@@ -304,8 +419,10 @@ def main():
         parser.error('Use the molecule storage maintenance lock and a positive limit')
     if args.zstd and not args.apply:
         parser.error('--zstd requires --apply')
-    if args.zstd_scope != 'transfers' and not args.zstd:
-        parser.error('--zstd-scope requires --zstd')
+    if (args.zstd_scope != 'transfers' or args.hex) and not args.zstd:
+        parser.error('--zstd-scope and --hex require --zstd')
+    if args.live and not (args.hex and args.zstd_scope == 'transfers') or args.min_age < 0:
+        parser.error('--live converts transfer proofs with --zstd --hex and a non-negative --min-age')
     if any(value is not None and not re.fullmatch(r'[a-f0-9]{20}', value)
            for value in (args.job_id, args.after_job_id)):
         parser.error('Expected a 20-digit hexadecimal job ID')
@@ -313,7 +430,8 @@ def main():
     on_compute_node()
     os.nice(10)
     totals = run(args.part, args.storage_lock, restore=args.restore, limit=args.limit, zstd=args.zstd,
-                 job_id=args.job_id, after_job_id=args.after_job_id, zstd_scope=args.zstd_scope)
+                 job_id=args.job_id, after_job_id=args.after_job_id, zstd_scope=args.zstd_scope, hex=args.hex,
+                 live=args.live, min_age=args.min_age)
     print(json.dumps(dict(event='FINISHED', part=str(args.part), **totals)), flush=True)
     return bool(totals['failures'])
 

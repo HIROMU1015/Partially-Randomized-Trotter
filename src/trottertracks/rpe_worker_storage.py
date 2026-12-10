@@ -1216,6 +1216,15 @@ def sealed_run_bytes(run, key, *, now=None):
     return size+extra
 
 
+def _sealed_since_idle_visit(run):
+    """Whether the ended RUN has a current seal (its end evidence and marker unchanged since sealing)."""
+    try:
+        key = [None, None, _ended_namespace_generation(run, measurement=True), _historical_mutation_identity(run)]
+    except (OSError, ValueError):
+        return False
+    return key[2] is not None and sealed_run_bytes(run, key) is not None
+
+
 def _read_ended_storage_subtotals(cache, identity, binding):
     records = {}
     for run, key in binding.items():
@@ -3613,6 +3622,8 @@ def _compact_ended_controller_packs(namespace, scratch_root, excluded):
                         or stop_path.is_symlink()
                         or json.loads(stop_path.read_bytes()).get('reason')!='PBS_BLOCK_HANDOFF'):
                     return 0
+                if _process_owns_part(part):
+                    return 0
                 lock=owners.enter_context((part/'OWNER.lock').open('r+b'))
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             def still_ended():
@@ -3623,6 +3634,15 @@ def _compact_ended_controller_packs(namespace, scratch_root, excluded):
             return _compact_unkept_controller_packs(directory,scratch_root,local_root,before_publish=still_ended)
     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
         return 0
+
+
+def _process_owns_part(part):
+    """This process holds the package (NFS flock is per process; see rpe_pbs_offline)."""
+    try:
+        from .rpe_pbs_offline import lane_claimed
+    except ImportError:
+        return False
+    return lane_claimed(part)
 
 
 def _ended_provider_protected_paths(part, queue, workspaces):
@@ -3727,7 +3747,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
             continue
         try:
             lock = part/'OWNER.lock'
-            if not stat.S_ISREG(lock.lstat().st_mode):
+            if not stat.S_ISREG(lock.lstat().st_mode) or _process_owns_part(part):
                 continue
             with lock.open('r+b') as owner:
                 fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3866,6 +3886,7 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                 atomic_json(history_marker,history)
 
         selected_ended = None
+        sealed_idle = 0
         ended_cleanup_needs_joint_sample = False
         active_reconcile_checked = False
         if scoped:
@@ -3951,6 +3972,12 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
                     previous = history.get(name,{})
                     if not isinstance(previous,dict) or previous.get('generation')!=generation:
                         previous = dict(generation=generation,epoch=0,complete=False)
+                    if previous.get('made_progress') is False and _sealed_since_idle_visit(run):
+                        # The last visit of this generation found nothing and
+                        # the RUN was sealed after it. Another visit would only
+                        # write the mutation marker and so break the seal.
+                        sealed_idle += 1
+                        continue
                     previous_clock=previous.get('maintenance_clock') or {}
                     comparable=(isinstance(previous_clock,dict) and previous_clock.get('clock_id')==clock['clock_id']
                                 and type(previous_clock.get('monotonic')) in (int,float)
@@ -4050,6 +4077,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             if not target_bytes or storage_stopping():
                 result = dict(reconciled or dict(status='CHECKED',copied_files=0,shared_files=0,shared_bytes=0),
                               active_reconcile_checked=active_reconcile_checked,**extra)
+                if sealed_idle:
+                    result['ended_namespaces_sealed_idle'] = sealed_idle
                 if periodic_history and selected_ended is not None and not storage_stopping():
                     result['ended_namespace_checked'] = str(selected_ended)
                     shared = share_independent_q3_copies(
@@ -4122,6 +4151,8 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             result['active_reconcile_checked'] = active_reconcile_checked
             if periodic_history and selected_ended is not None:
                 result['ended_namespace_checked'] = str(selected_ended)
+        if sealed_idle:
+            result['ended_namespaces_sealed_idle'] = sealed_idle
         if ended_cleanup_needs_joint_sample:
             result['ended_cleanup_needs_joint_sample'] = True
         if storage_stopping():

@@ -48,6 +48,8 @@ def show(value):
     if value is None:
         return '—'
     if isinstance(value, dict) and {'numerator', 'denominator'} <= value.keys():
+        if value.get('display') and any(str(value[k]).removeprefix('-').startswith('0x') for k in ('numerator', 'denominator')):
+            return value['display']
         if str(value['denominator']) == '1':
             return str(value['numerator'])
         return f"{value['numerator']}/{value['denominator']}"
@@ -58,9 +60,13 @@ def show(value):
 
 def bound(value):
     if isinstance(value, dict) and {'numerator', 'denominator'} <= value.keys():
-        with localcontext() as context:
-            context.prec = 8
-            number = Decimal(value['numerator']) / Decimal(value['denominator'])
+        from trottertracks.rpe_kappa_schedule import approximate_ratio, is_hex_text
+        if is_hex_text(value['numerator']) or is_hex_text(value['denominator']):
+            number = approximate_ratio(value['numerator'], value['denominator'])
+        else:
+            with localcontext() as context:
+                context.prec = 8
+                number = Decimal(value['numerator']) / Decimal(value['denominator'])
         return f'{number:.7E}' if number else '0'
     return show(value)
 

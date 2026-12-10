@@ -1960,9 +1960,16 @@ def own_price_comparison(candidates, vectors):
     return rows
 
 
-def jsonable(value, *, fraction_cache=None):
+def jsonable(value, *, fraction_cache=None, hex_integers=False):
+    """JSON form of a search document; ``hex_integers`` only for new PBS RUN reports.
+
+    With ``hex_integers`` integers above 3322 bits (1000 digits) are saved
+    as ``0x`` text, read back by ``rpe_kappa_schedule.exact_int``. Decimal
+    conversion is superlinear; the 2026-12-10 H6 report was 86% such digits.
+    """
     previous = {} if fraction_cache is None else fraction_cache
     current = {}
+    text = hex if hex_integers else _outcome_text
 
     def convert(item):
         if isinstance(item, Fraction):
@@ -1975,9 +1982,11 @@ def jsonable(value, *, fraction_cache=None):
             key = n, d
             encoded = current.get(key) or previous.get(key)
             if encoded is None:
-                encoded = _outcome_text(n), _outcome_text(d), display(item)
+                encoded = text(n), text(d), display(item)
             current[key] = encoded
             return dict(numerator=encoded[0], denominator=encoded[1], display=encoded[2])
+        if hex_integers and type(item) is int and item.bit_length() > 3322:
+            return hex(item)
         if isinstance(item, dict):
             return {str(k): convert(v) for k, v in item.items() if k != 'generated_configuration'
                     and (k not in ('prices', 'candidate') or not isinstance(v, (list, dict)))}
@@ -2089,6 +2098,17 @@ def scope_absolute_kappa(context, problem, *, recovery_ids=()):
     return context
 
 
+# Search settings recorded per selector in CONTROLLER_STATUS.json.
+SELECTOR_STATUS_POLICY = ('rule', 'finish_small_scaled_points', 'q3_execute_during_input_wait',
+                          'work_conserving_search', 'controller_parallel', 'ready_work_at_slice')
+
+
+def report_small_point_wait(ex, detail):
+    ex.log(event='Q3_SMALL_POINT_WAIT', **detail)
+    if hasattr(ex, 'note_selector_status'):
+        ex.note_selector_status(small_point_wait=dict(detail), small_point_wait_epoch=time.time())
+
+
 def execution_search_policy(search, executor):
     """Use the same search policy for standalone local and PBS independent runs."""
     independent_host = getattr(executor, '_independent_local_host', None)
@@ -2110,7 +2130,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
              close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None,
              small_point_admission=None, on_preparation_progress=None, defer_rollover_report=False,
-             on_preparation_input_wait=None):
+             on_preparation_input_wait=None, selector_registration=None, inputs_registering_elsewhere=None):
     """Run the per-method search.
 
     initial: 'all' saved results, 'none', or {method: [saved labels]} (replay from seeds).
@@ -2143,7 +2163,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if hold:
                         c['execution_hold']=hold;c['execution_needs'].append('SAVED_JOB_REVIEW_REQUIRED')
                     else:c.pop('execution_hold',None)
-        rollover_requested = (getattr(ex, '_controller_rollover_requested', None)
+        rollover_requested = (getattr(ex, '_report_handoff_requested', None)
                               if executor is not None and getattr(ex, '_controller_rollover_part', None) else None)
         prior_q3_holds = [item for item in getattr(executor, 'prior_q3_holds', ()) if item['method'] == name]
         base_candidates = cands
@@ -2166,6 +2186,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                           and (budget is None or search.get('controller_parallel') is True)
                           and bool(ex.prior_run_dirs))
         finish_small = search.get('finish_small_scaled_points') is True
+        if executor is not None and hasattr(ex, 'note_selector_status'):
+            ex.note_selector_status(phase='STARTING', phase_epoch=time.time(),
+                                    search_policy={key: search.get(key) for key in SELECTOR_STATUS_POLICY})
         fixed_small_order = (finish_small and budget is None and search.get('max_steps_per_method') is None
                              and search.get('rule') == 'RPE_SCALED_SHOTS_V1'
                              and search.get('exploratory_cost') is True
@@ -2389,14 +2412,27 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     ready_history_configurations[lane] = versions.keys()
                     future.add_done_callback(wake_selector)
 
+                def await_stopped():
+                    return ((price_work_pending is not None and price_work_pending())
+                            or (not ready_history and not registrations_pending())
+                            or ex.state.closed or ex.state.failure is not None
+                            or (rollover_requested is not None and rollover_requested())
+                            or (ex.run_dir/'STOP_REQUESTED.json').exists())
+
                 def await_ready():
+                    # The executor keeps reserving the offered standby while
+                    # the selector waits (rpe_optimizer_concurrent). A selector
+                    # that adopts standby results on arrival also wakes for a
+                    # new result, so the series can offer its next point.
+                    ready = ready_pending
+                    if getattr(ex, 'adopt_deferred_on_arrival', False):
+                        ready = lambda: ready_pending() or ex.scaled_completion_pending()
+                    await_inputs = getattr(ex, 'await_selector_inputs', None)
+                    if await_inputs is not None:
+                        return await_inputs(ready, await_stopped)
                     with ex.state.cv:
-                        while not ready_pending():
-                            if ((price_work_pending is not None and price_work_pending())
-                                    or (not ready_history and not registrations_pending())
-                                    or ex.state.closed or ex.state.failure is not None
-                                    or (rollover_requested is not None and rollover_requested())
-                                    or (ex.run_dir/'STOP_REQUESTED.json').exists()):
+                        while not ready():
+                            if await_stopped():
                                 return False
                             ex.state.cv.wait(.5)
                         return True
@@ -2677,42 +2713,63 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             empty_prior = {c['configuration_id'] for c in selector_candidates if c['ready']}
                         if empty_prior and ex.empty_current_selection_history():
                             empty_initial_history = empty_prior.difference(cid for cid, _ in table)
-                    result = scaled.run(name, selector_candidates, knowledge, answer, search, threshold, budget,
-                                        spent=spent, free=free, science_approved=science_approved,
-                                        reservation_free=reservation_free, reservation_free_many=reservation_free_many,
-                                        prefetch_readiness=prefetch_readiness,
-                                        method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
-                                        await_ready=await_ready if parallel_history or (finish_small and ready_source is not None) else None,
-                                        answer_now=answer_now, await_dispatch=await_dispatch,
-                                        answer_accepted=getattr(ex, 'answer_accepted', None) if executor is not None else None,
-                                        on_feasible=on_feasible, price_work_pending=price_work_pending,
-                                        on_method_cost_limit=on_method_cost_limit,
-                                        retire_allocations=getattr(ex, 'retire_queued_allocations', None) if executor is not None else None,
-                                        ready_wave_queued=getattr(ex, 'has_queued_q3', None) if executor is not None else None,
-                                        external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
-                                        read_completed=read_completed, refresh_completions=refresh_completions,
-                                        on_boundary_result=log_boundary_result if width_boundary_adoption else None,
-                                        after_drain=after_drain if scaled_finalizers is not None else None,
-                                        proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,
-                                        leverage_evidence_sink=leverage_sink,
-                                        held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
-                                        flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
-                                        rollover_requested=rollover_requested, small_point_admission=small_point_admission,
-                                        on_input_registration=(lambda count: ex.log(event='Q3_SELECTOR_INPUT_REGISTRATION',
-                                            candidates=count, seconds=time.monotonic()-selector_inputs_started))
-                                        if history_io is not None or allocation_owners is not None else None,
-                                        allocation_owners=allocation_owners, empty_initial_history=empty_initial_history,
-                                        on_small_point_wait=(lambda detail: ex.log(event='Q3_SMALL_POINT_WAIT', **detail))
-                                        if executor is not None and finish_small else None,
-                                        input_registrations_pending=input_registrations_pending,
-                                        input_registration_scope=input_registration_scope,
-                                        history_catchup=history_catchup,
-                                        on_preparation_progress=on_preparation_progress,
-                                        on_preparation_input_wait=on_preparation_input_wait,
-                                        kappa_priorities=(lambda: getattr(getattr(ex, 'state', None),
-                                            'hchain_kappa_priorities', ({}, {}))[0])
-                                        if executor is not None and name == 'PR_DF' else None,
-                                        defer_rollover_report=report_can_wait if defer_rollover_report else None)
+                    log_registration = history_io is not None or allocation_owners is not None
+
+                    def inputs_registered(count):
+                        if log_registration:
+                            ex.log(event='Q3_SELECTOR_INPUT_REGISTRATION',
+                                   candidates=count, seconds=time.monotonic()-selector_inputs_started)
+                        if selector_registration is not None:
+                            selector_registration(False)
+
+                    if selector_registration is not None:
+                        # Until this selector has indexed its inputs, the others
+                        # keep their deferred standby results unadopted.
+                        selector_registration(True)
+                    try:
+                        result = scaled.run(name, selector_candidates, knowledge, answer, search, threshold, budget,
+                                            spent=spent, free=free, science_approved=science_approved,
+                                            reservation_free=reservation_free, reservation_free_many=reservation_free_many,
+                                            prefetch_readiness=prefetch_readiness,
+                                            method_scope=method_scope, refresh_ready=refresh_ready, submit_standby=submit_standby,
+                                            await_ready=await_ready if parallel_history or (finish_small and ready_source is not None) else None,
+                                            answer_now=answer_now, await_dispatch=await_dispatch,
+                                            answer_accepted=getattr(ex, 'answer_accepted', None) if executor is not None else None,
+                                            on_feasible=on_feasible, price_work_pending=price_work_pending,
+                                            on_method_cost_limit=on_method_cost_limit,
+                                            retire_allocations=getattr(ex, 'retire_queued_allocations', None) if executor is not None else None,
+                                            ready_wave_queued=getattr(ex, 'has_queued_q3', None) if executor is not None else None,
+                                            external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
+                                            read_completed=read_completed, refresh_completions=refresh_completions,
+                                            enable_arrival_adoption=(getattr(ex, 'enable_arrival_adoption', None)
+                                                                     if read_completed is not None else None),
+                                            on_boundary_result=log_boundary_result if width_boundary_adoption else None,
+                                            after_drain=after_drain if scaled_finalizers is not None else None,
+                                            proposal_estimator=getattr(ex, 'q3_proposal_estimator', None) if executor is not None else None,
+                                            leverage_evidence_sink=leverage_sink,
+                                            held=prior_q3_holds, reconcile=recovery_result_check(ex if executor is not None else None, prior_q3_holds),
+                                            flagged_stop=(lambda: (ex.run_dir/'STOP_REQUESTED.json').exists()) if executor is not None else None,
+                                            rollover_requested=rollover_requested, small_point_admission=small_point_admission,
+                                            on_input_registration=inputs_registered
+                                            if log_registration or selector_registration is not None else None,
+                                            arrival_blocked=inputs_registering_elsewhere,
+                                            allocation_owners=allocation_owners, empty_initial_history=empty_initial_history,
+                                            on_small_point_wait=(lambda detail: report_small_point_wait(ex, detail))
+                                            if executor is not None and finish_small else None,
+                                            on_search_progress=(lambda summary: ex.note_search_progress(name, summary))
+                                            if executor is not None and hasattr(ex, 'note_search_progress') else None,
+                                            input_registrations_pending=input_registrations_pending,
+                                            input_registration_scope=input_registration_scope,
+                                            history_catchup=history_catchup,
+                                            on_preparation_progress=on_preparation_progress,
+                                            on_preparation_input_wait=on_preparation_input_wait,
+                                            kappa_priorities=(lambda: getattr(getattr(ex, 'state', None),
+                                                'hchain_kappa_priorities', ({}, {}))[0])
+                                            if executor is not None and name == 'PR_DF' else None,
+                                            defer_rollover_report=report_can_wait if defer_rollover_report else None)
+                    finally:
+                        if selector_registration is not None:
+                            selector_registration(False)
                     if leverage_sink is not None:
                         leverage_sink({})
                     report_deferred = result.get('rollover_report_deferred')

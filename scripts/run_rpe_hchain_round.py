@@ -30,7 +30,7 @@ from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_preparation_round import ReadySnapshotSource as HChainReadySource
-from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports
+from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports, report_handoff_for_run
 from trottertracks.rpe_search_view import publish_search_view
 
 
@@ -1036,7 +1036,7 @@ class ScopedSignalReadiness:
 
 
 def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, *, final,
-                         publish=None, signal_published=None, log=None, readiness=None):
+                         publish=None, signal_published=None, log=None, readiness=None, ready_marks=None):
     began = time.monotonic()
     changed = set()
     publication_delays = []
@@ -1075,10 +1075,16 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
             expected[cid] = dict(M=row['M'], signal_source=row['signal_source'])
             routes[method].append(route)
             changed.add(method)
+            delay = None
             if signal_published:
                 latest = max((signal_published.get(cell['id'], 0.) for cell in case['rounds']), default=0.)
                 if latest:
-                    publication_delays.append(time.monotonic()-latest)
+                    delay = time.monotonic()-latest
+                    publication_delays.append(delay)
+            if ready_marks is not None:
+                # The controller reports each candidate's first Q3 launch
+                # against this mark (signal -> ready -> Q3 start).
+                ready_marks.setdefault(cid, (time.monotonic(), delay))
             if stream and cid not in price_cases:
                 published[cid] = row
                 ready_routes.setdefault(method, []).append(route)
@@ -1157,9 +1163,17 @@ def exploratory_price_candidates(results, *, adaptive):
     return eligible
 
 
+def candidate_ready_marks(executor):
+    """The executor's per-candidate signal-ready marks, created on first use."""
+    marks = getattr(executor, 'hchain_candidate_ready', None)
+    if marks is None:
+        marks = executor.hchain_candidate_ready = {}
+    return marks
+
+
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
                   publish_signals=None, signal_published=None, log=None, signal_readiness=None,
-                  nonpositive=None, matched_recovery=None):
+                  ready_marks=None, nonpositive=None, matched_recovery=None):
     methods = spec["methods"]
     installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
     caps = spec["max_new_q3_per_method"]
@@ -1169,7 +1183,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     if price_cases is not None:
         changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, final=final,
                                        publish=publish_signals, signal_published=signal_published, log=log,
-                                       readiness=signal_readiness)
+                                       readiness=signal_readiness, ready_marks=ready_marks)
         installed = {cid for cid in price_cases if rows[cid]['prices'] is not None or not rows[cid]['ready']} | set(excluded)
         plan = provider.select_cases(plan, [case for case in plan['cases'] if case['id'] in price_cases])
         finite = []  # Signal admission, above, already owns finite-method ordering.
@@ -1543,6 +1557,8 @@ def wait_partition(run, executor):
 
 
 HCHAIN_LIMIT_STOPS = {"Q3_BUDGET_EXHAUSTED", "STEP_LIMIT"}
+# Advisory PR_DF κ-family progress refresh for CONTROLLER_STATUS.json.
+KAPPA_PROGRESS_SECONDS = 30.
 
 
 def termination_reason(methods, *, exhausted=False):
@@ -2108,7 +2124,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             from rpe_hchain_reporting import intermediate_report
             document=intermediate_report(document)
         document['methods'] = {**document['methods'], **held_results}
-        saved_document = optimizer.jsonable(document)
+        saved_document = optimizer.jsonable(document, hex_integers=settings.get('hex_report_integers') is True)
         if final and partition is None and settings.get("compressed_round_reports") is True:
             # New PBS RUNs keep only the archive form of a part's final report.
             # Intermediate reports stay ordinary JSON so the search is not slowed.
@@ -2116,12 +2132,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             write_report_archive(result_path, saved_document)
         else:
             write(result_path, saved_document, compact=True, only_changed=True)
+        try:
+            # Both the controller and workers use the same revision-bound
+            # stop reasons and execution holds on claim and resume.
+            from trottertracks.rpe_saved_report import write_methods_sidecar
+            write_methods_sidecar(result_path, saved_document['methods'])
+        except OSError:
+            pass  # The complete report remains the resume fallback.
         if independent_round:
-            from trottertracks.rpe_saved_report import write_method_checkpoint
-            try:
-                write_method_checkpoint(result_path, saved_document['methods'])
-            except OSError:
-                pass  # The complete report remains the resume fallback.
             progress_path.unlink(missing_ok=True)
         if partition is None:
             publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
@@ -2252,10 +2270,24 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 published_ranks = updated
                 published_kappa = kappa
 
+        kappa_progress = dict(revision=None, next=0.)
+
+        def publish_kappa_progress():
+            # Advisory CONTROLLER_STATUS.json progress of the PR_DF κ families.
+            if adaptive is None or not hasattr(executor, 'note_search_progress'):
+                return
+            revision = getattr(adaptive, 'progress_revision', 0)
+            now = time.monotonic()
+            if revision == kappa_progress['revision'] or now < kappa_progress['next']:
+                return
+            kappa_progress.update(revision=revision, next=now + KAPPA_PROGRESS_SECONDS)
+            executor.note_search_progress('PR_DF_KAPPA_FAMILIES', adaptive.progress())
+
         def advance_adaptive(outcomes, *, updated_ids=None):
             nonlocal cases, initial_price_plan, plan
             start_wave = len(adaptive.waves)
             added = adaptive.advance(outcomes, updated_ids=updated_ids)
+            publish_kappa_progress()
             if not added:
                 return False
             cases = adaptive.physical_cases
@@ -2284,6 +2316,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_ready_install = float("-inf")
             refresh = True
             last_owned_watch = float('-inf')
+            owned_watch_interval = 2.
             last_live_signal_watch = float('-inf')
             live_signals_seen = {}
             matched_work_dirty = True
@@ -2398,7 +2431,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                              publish_signals=publish_early if startup_timing and live_unlimited else None,
                                              signal_published=signal_published, log=executor.log if startup_timing else None,
                                              signal_readiness=signal_readiness, nonpositive=nonpositive_prices,
-                                             matched_recovery=matched_recovery)
+                                             matched_recovery=matched_recovery, ready_marks=candidate_ready_marks(executor))
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise
@@ -2424,10 +2457,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if rewatch_preparations(executor.store, withheld, pending):
                     signal_order_dirty |= bool(input_waits or published_kappa[1])
                 now = time.monotonic()
-                if now-last_owned_watch >= 2:
+                if now-last_owned_watch >= owned_watch_interval:
                     last_owned_watch = now
-                    if rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
-                                                  seen_audits, seen_adaptive_signals, withheld):
+                    rewatched = rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
+                                                           seen_audits, seen_adaptive_signals, withheld)
+                    # The scan reads every preparation record of a large
+                    # shared-filesystem queue; spend at most ~10% of the time.
+                    owned_watch_interval = min(60., max(2., 9*(time.monotonic()-now)))
+                    if rewatched:
                         refresh = priority_dirty = True
                         signal_order_dirty |= bool(input_waits or published_kappa[1])
                 if (startup_timing and live_unlimited and exploratory and distributed.get('local_worker')
@@ -2551,6 +2588,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             signal_order_dirty = True
                 if signal_order_dirty:
                     publish_preparation_priorities()
+                publish_kappa_progress()
                 if (observations is not None and not observations.empty()
                         and not executor.state.failure and not executor._user_stop_requested()
                         and not controller_rollover_for_run(run)):
@@ -2709,7 +2747,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                             signal_published=signal_published,
                                                             log=executor.log if startup_timing else None,
                                                             nonpositive=nonpositive_prices,
-                                                            matched_recovery=matched_recovery)
+                                                            matched_recovery=matched_recovery,
+                                                            ready_marks=candidate_ready_marks(executor))
                     price_recovered = recover_price_holds()
                     if price_recovered:
                         refresh = True
@@ -2760,12 +2799,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 # when another method has a decision that must be published.
                 results.update((method, value) for method, value in observed.items()
                                if not value.get('rollover_report_deferred'))
-        if (controller_rollover_for_run(run)
-                and not executor.state.failure and defer_rollover_reports(results)):
+        if (report_handoff_for_run(run)
+                and not executor.state.failure and defer_rollover_reports(results, ledger_replayed=True)):
             # Preparation receipts and Q3 owners are in the original ledger.
             # Keep the last published report until the new controller can
             # summarize both that history and the still-running attempts.
-            executor.log(event='PBS_ROLLOVER_FINAL_REPORT_DEFERRED')
+            # A same-RUN release update resumes from the same ledger; its
+            # multi-GB rewrite kept H2/H6 drains open 40+ min (2026-12-10).
+            executor.log(event='PBS_ROLLOVER_FINAL_REPORT_DEFERRED' if controller_rollover_for_run(run)
+                         else 'PBS_RELEASE_FINAL_REPORT_DEFERRED')
             return
         for method, result in results.items():
             if result["stop_reason"] not in HCHAIN_LIMIT_STOPS | {"UNKNOWN_RESULT"} and any(

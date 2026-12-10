@@ -33,6 +33,12 @@ def read(path):
 # Keyed by the exact current validator so later rule changes cannot inherit
 # the exception. Old signatures cannot match files whose archive was replaced.
 COMPATIBLE_TRANSFER_VALIDATORS = {
+    # Adds the hexadecimal-digit Zstandard archives (HEXZ); older archives read unchanged.
+    'd6fe57609da0eb4208ec211c39a7b8ba542cdb8d768dba37fe3480e5e8c76ce9': (
+        'dd80a1a81bb86ca1155db383140a98b2dbb5187b9c0664874d51b2552307f42d',
+        '088ee355aca32a7122848639308b86ab09d00db7aeefb35795f671aeb856b294',
+        '2c155f7335db4fd14460d6beaa40198879f32ed6f1cf6a2befbe9b9eddc45018',
+        '100ea34b3069927f320ff6bf831c694b7c246d720be6a31b4b033572ae58d788',),
     # Adds the per-member Zstandard archive; older archives read unchanged.
     'dd80a1a81bb86ca1155db383140a98b2dbb5187b9c0664874d51b2552307f42d': (
         '088ee355aca32a7122848639308b86ab09d00db7aeefb35795f671aeb856b294',
@@ -595,9 +601,11 @@ class AdoptedReceiptMemo:
 
 # Raise whenever the accepted-history rules elided by a sealed import change.
 # tests/test_rpe_hchain_q3_route.py pins the sources this version vouches for.
-# The optional Zstandard tiers (gzipped transfers and per-member archives)
-# preserve the exact existing completion bytes, so they do not change the
-# acceptance rules or stale an existing seal.
+# The optional Zstandard tiers (gzipped transfers and per-member archives,
+# and their hexadecimal-digit HEXZ forms) preserve the exact existing
+# completion bytes, so they do not change the acceptance rules or stale an
+# existing seal. Likewise the 0x integers of new PBS RUN reports (a42657):
+# _same_bound_pair reads decimal text unchanged and only also accepts 0x text.
 HISTORY_SEAL_VERSION = 'hchain-pbs-history-seal-v11'
 
 
@@ -681,7 +689,8 @@ def _same_bound_pair(first, second):
         if type(value) is int:
             return value
         if isinstance(value, str):
-            return optimizer._outcome_int(value)
+            from trottertracks.rpe_kappa_schedule import exact_int
+            return exact_int(value)
         raise ValueError('Not an exact integer')
 
     def pair(value):

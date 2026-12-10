@@ -295,7 +295,13 @@ class AllocationWorker(Worker):
                 raw = Path(reference['path']).read_bytes()
                 if hashlib.sha256(raw).hexdigest() != reference['sha256']:
                     raise ValueError('PBS continuation plan digest differs')
-                self.offline_search = OfflineSearch(json.loads(raw), self.profile, self.directory, self.pbs_resources)
+                # This is the worker the PBS launcher runs. Package lanes were
+                # added to rpe_pbs_worker alone and never started (2026-12-10).
+                from .rpe_pbs_offline import package_lanes
+                searches = package_lanes(json.loads(raw), self.profile, self.directory, self.pbs_resources)
+                if len(searches) > 1:
+                    self.offline_searches = searches
+                self.offline_search = searches[0]
             except (OSError, KeyError, ValueError) as error:
                 event(self.profile, 'PBS_OFFLINE_SEARCH_UNAVAILABLE', reason=str(error))
         transport.service_during_poll = self._pump_collection
@@ -951,7 +957,11 @@ class AllocationWorker(Worker):
         if getattr(self, 'offline_search', None) is not None:
             value['offline_revision'] = self.offline_search.shared_revision()
             if self.offline_search.independent:
-                value['independent_active'] = bool(self.offline_search.process is not None)
+                lanes = getattr(self, 'offline_searches', None) or (self.offline_search,)
+                value['independent_active'] = any(search.process is not None for search in lanes)
+                if len(lanes) > 1:
+                    value['independent_lanes'] = [None if search.part is None else search.part.name
+                                                  for search in lanes]
         atomic(self.directory / 'STATE.json', value)
 
     def _post(self, endpoint, payload):
@@ -1040,8 +1050,9 @@ class AllocationWorker(Worker):
             self.draining = True
             if (stop := getattr(self, 'readiness_stop', None)) is not None:
                 stop.set()
-            if getattr(self, 'offline_search', None) is not None:
-                self.offline_search.request_stop()
+            for search in (getattr(self, 'offline_searches', None)
+                           or ([self.offline_search] if getattr(self, 'offline_search', None) is not None else [])):
+                search.request_stop()
             self._close_collection()
             self._close_readiness()
             self.heartbeat(state='EXITED', force=True)

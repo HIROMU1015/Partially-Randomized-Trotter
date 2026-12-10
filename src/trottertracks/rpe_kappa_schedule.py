@@ -8,12 +8,69 @@ next distinct schedule above (below) kappa0 therefore starts right after (at) an
 schedule lies between two kappas with equal R vectors.  Generated configurations are still checked against the mapper.
 """
 from fractions import Fraction
+from functools import lru_cache
 import math
+
+
+@lru_cache(maxsize=32)
+def _ten_to(digits):
+    return 10 ** digits
+
+
+def _decimal_int(text):
+    if len(text) <= 3072:
+        return int(text)
+    if text.startswith('-'):
+        return -_decimal_int(text[1:])
+    middle = len(text) // 2
+    return _decimal_int(text[:middle]) * _ten_to(len(text) - middle) + _decimal_int(text[middle:])
+
+
+def exact_int(value):
+    """A saved exact integer: a JSON integer, decimal text, or (new PBS RUNs) ``0x`` text.
+
+    New PBS RUNs write report integers above 3322 bits in hexadecimal,
+    which converts in linear time (``hex_report_integers``, 2026-12-10).
+    """
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        negative = value.startswith('-')
+        body = value[1:] if negative else value
+        if body.startswith('0x'):
+            number = int(body[2:], 16)
+            return -number if negative else number
+        return _decimal_int(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    raise TypeError('Not an exact integer')
+
+
+def is_hex_text(value):
+    return isinstance(value, str) and value.removeprefix('-').startswith('0x')
+
+
+def approximate_ratio(numerator, denominator, digits=8):
+    """A rounded Decimal of a saved exact ratio for display, without converting the whole integers."""
+    import decimal
+
+    n, d = exact_int(numerator), exact_int(denominator)
+    if d < 0:
+        n, d = -n, -d
+    # Scale to an integer quotient of about digits+20 digits; only the
+    # final Decimal operation rounds (ties beyond 20 guard digits aside).
+    shift = math.ceil((d.bit_length() - abs(n).bit_length()) * math.log10(2)) + digits + 20
+    quotient = (n * 10 ** shift) // d if shift >= 0 else n // (d * 10 ** -shift)
+    if n < 0 and quotient * d != n * 10 ** max(shift, 0) and shift >= 0:
+        quotient += 1  # floor division rounded a negative quotient away from zero
+    with decimal.localcontext() as context:
+        context.prec, context.Emax, context.Emin = digits, decimal.MAX_EMAX, decimal.MIN_EMIN
+        return decimal.Decimal(quotient).scaleb(-shift)
 
 
 def _frac(v):
     if isinstance(v, dict):
-        return Fraction(int(v['numerator']), int(v['denominator']))
+        return Fraction(exact_int(v['numerator']), exact_int(v['denominator']))
     return Fraction(v) if not isinstance(v, str) else Fraction(v)
 
 

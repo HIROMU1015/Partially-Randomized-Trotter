@@ -73,6 +73,20 @@ def progressive_q3_order(proposal):
     return (level is None, level, *short_q3_order(proposal))
 
 
+def strict_q3_order(proposal):
+    """One order for every method: shot-multiplier point, then M, then table size.
+
+    The independent fixed-grid search fills free CPUs in this order across
+    methods and configurations. It only orders ready work; it decides no
+    result, price or pruning.
+    """
+    level = q3_grid_level(proposal)
+    M = (proposal.get('origin') or {}).get('M')
+    cost = proposal.get('cost')
+    return (level is None, level if level is not None else 0, M if type(M) is int else math.inf,
+            q3_workload_bucket(tuple(proposal.get('vector') or ())), cost is None, cost if cost is not None else 0)
+
+
 def q3_horizon_lane(proposal):
     origin = proposal.get('origin') or {}
     horizon = origin.get('M')
@@ -257,9 +271,27 @@ def _q3_forecast_profile(eligibility, host):
     return profile if evaluator != 'RPE_FINITE_SUPPORT_MSE_V1' else None
 
 
-def _q3_forecast_observations(db, history, wanted=None):
+def _q3_forecast_sample(raw, eligibility, host, completed, measured_key, cpus, seconds, wanted=None):
+    """One accepted job's timing sample, keyed by (family, CPU width), or None."""
     from .rpe_host_profiles import q3_cpu_measurement_key
 
+    profile = _q3_forecast_profile(json.loads(eligibility or '{}'), host)
+    if profile is None or cpus != (profile.get('task_cpu_count') or profile.get('dp_workers')):
+        return None
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+        return None
+    request = json.loads(raw)
+    family = q3_cpu_measurement_key(request, profile, timing_family=True)
+    if (wanted is not None and (family, cpus) not in wanted
+            or measured_key != q3_cpu_measurement_key(request, profile, timing_class=True)):
+        return None
+    work = _count_table_workload(request)
+    if not work:
+        return None
+    return (family, cpus), (work['count_table_cells'], seconds, completed)
+
+
+def _q3_forecast_observations(db, history, wanted=None):
     samples = defaultdict(list)
     db.execute('ATTACH DATABASE ? AS timings', (history.resolve().as_uri() + '?mode=ro',))
     try:
@@ -268,23 +300,71 @@ def _q3_forecast_observations(db, history, wanted=None):
         rows = db.execute("""SELECT j.request,j.eligibility,j.host_id,j.completed_epoch,h.workload,h.cpu,h.seconds
             FROM timings.q3_performance h JOIN jobs j ON j.job_id=h.job
             WHERE j.state='ACCEPTED' AND j.completed_epoch IS NOT NULL AND h.serial=0""")
-        for raw, eligibility, host, completed, measured_key, cpus, seconds in rows:
-            profile = _q3_forecast_profile(json.loads(eligibility or '{}'), host)
-            if profile is None or cpus != (profile.get('task_cpu_count') or profile.get('dp_workers')):
-                continue
-            if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
-                continue
-            request = json.loads(raw)
-            family = q3_cpu_measurement_key(request, profile, timing_family=True)
-            if (wanted is not None and (family, cpus) not in wanted
-                    or measured_key != q3_cpu_measurement_key(request, profile, timing_class=True)):
-                continue
-            work = _count_table_workload(request)
-            if work:
-                samples[family, cpus].append((work['count_table_cells'], seconds, completed))
+        for row in rows:
+            if (found := _q3_forecast_sample(*row, wanted=wanted)) is not None:
+                key, sample = found
+                samples[key].append(sample)
         return samples
     finally:
         db.execute('DETACH DATABASE timings')
+
+
+class _ForecastObservationIndex:
+    """`_q3_forecast_observations` of one queue, decoding each request once.
+
+    The node timing history is append-only (``INSERT OR IGNORE``) and an
+    ACCEPTED queue row never changes, so a timing row is settled once its
+    job is accepted (or the job belongs to another queue on the node).  Each
+    refresh scans the small timing table and reads only the queue rows of
+    unsettled timings by primary key.  Before, every 30 s refresh decoded the
+    request and eligibility of every accepted job of the RUN.  The samples
+    equal a full rebuild; their order within a key does not matter to the
+    median/range estimates.  A changed history file starts over.  One
+    advisory difference remains: a timing row recorded by another queue on
+    the node is not revisited if this queue later enqueues the same
+    (content-derived) job id; this process then lacks that one sample.
+    """
+
+    def __init__(self):
+        self.identity = None
+        self.settled = set()
+        self.samples = {}
+
+    def update(self, db, history):
+        history = Path(history)
+        stat = history.stat()
+        if (stat.st_dev, stat.st_ino) != self.identity:
+            self.identity, self.settled, self.samples = (stat.st_dev, stat.st_ino), set(), {}
+        settled, added = [], defaultdict(list)
+        db.execute('ATTACH DATABASE ? AS timings', (history.resolve().as_uri() + '?mode=ro',))
+        try:
+            if not db.execute("SELECT 1 FROM timings.sqlite_master WHERE name='q3_performance'").fetchone():
+                return self.samples
+            for workload, overhead, cpus, job, seconds in db.execute(
+                    'SELECT workload,overhead,cpu,job,seconds FROM timings.q3_performance WHERE serial=0'):
+                key = (workload, overhead, cpus, job)
+                if key in self.settled:
+                    continue
+                row = db.execute("""SELECT state,completed_epoch,request,eligibility,host_id
+                    FROM jobs WHERE job_id=?""", (job,)).fetchone()
+                if row is not None and (row[0] != 'ACCEPTED' or row[1] is None):
+                    continue  # read again once this queue accepts it
+                settled.append(key)
+                if row is None:
+                    continue  # a job of another queue that shares this node's history
+                state, completed, raw, eligibility, host = row
+                if (found := _q3_forecast_sample(raw, eligibility, host, completed, workload,
+                                                 cpus, seconds)) is not None:
+                    added[found[0]].append(found[1])
+        finally:
+            db.execute('DETACH DATABASE timings')
+        self.settled.update(settled)
+        if added:
+            samples = {key: list(values) for key, values in self.samples.items()}
+            for key, values in added.items():
+                samples.setdefault(key, []).extend(values)
+            self.samples = samples  # a new object: the estimator snapshot rebuilds
+        return self.samples
 
 
 class Q3PriorityTimings:
@@ -299,6 +379,7 @@ class Q3PriorityTimings:
         self.refreshing = False
         self.observations = {}
         self._snapshot = None
+        self._index = _ForecastObservationIndex()
 
     def refresh(self, *, background=False):
         with self.lock:
@@ -331,7 +412,7 @@ class Q3PriorityTimings:
                     samples = q3_timing_seconds(self.history)
                 else:
                     with closing(sqlite3.connect(self.queue.as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
-                        samples = _q3_forecast_observations(db, self.history)
+                        samples = self._index.update(db, self.history)
             except (OSError, sqlite3.Error, ValueError):
                 pass
         finally:

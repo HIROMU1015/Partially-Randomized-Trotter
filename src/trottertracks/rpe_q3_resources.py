@@ -295,8 +295,13 @@ def node_cpu_percent(previous_cpu, cpu):
     return None
 
 
-def pbs_readiness_headroom(resources, cpu_percent):
-    """Size the next metadata wave using observed CPU and available RAM."""
+def pbs_readiness_headroom(resources, cpu_percent, *, own_cpu_cores=None, node_cpus=None):
+    """Size the next metadata wave using observed CPU and available RAM.
+
+    With a static share of a node shared by other package lanes, the share
+    is compared with this worker's own tasks and the node with the node-wide
+    measurement; the sibling lanes' work is not charged to this share.
+    """
     machine_cpus = _positive(resources.get('machine_cpu_count'))
     allowed_cpus = _positive(resources.get('allowed_cpu_count'))
     if (cpu_percent is None or machine_cpus is None or allowed_cpus is None
@@ -306,7 +311,11 @@ def pbs_readiness_headroom(resources, cpu_percent):
                for key in ('machine_mem_available_bytes', 'remaining_group_memory_bytes')):
         return 1
     busy_cores = machine_cpus * cpu_percent / 100
-    spare = max(1, int(min(machine_cpus, allowed_cpus) - busy_cores))
+    if (own_cpu_cores is not None and type(node_cpus) is int and node_cpus > allowed_cpus
+            and node_cpus <= machine_cpus):
+        spare = max(1, int(min(allowed_cpus - own_cpu_cores, node_cpus - busy_cores)))
+    else:
+        spare = max(1, int(min(machine_cpus, allowed_cpus) - busy_cores))
     return min(spare, controller_metadata_workers(snapshot=resources))
 
 
@@ -518,8 +527,18 @@ def _allocation_memory_view(sample, *, active=False, clock=None):
     return result
 
 
+# A rate over a shorter span than the peak window still shows how much of a
+# newly started task's CPU the node-wide measurement has already counted.
+RECENT_CPU_MIN_SECONDS = 1.
+
+
 def owned_cpu_observation(sample,previous,observed,*,window_seconds=0):
-    """Keep a last valid cumulative CPU baseline across unstable samples."""
+    """Keep a last valid cumulative CPU baseline across unstable samples.
+
+    ``observed_cpu_cores`` is the high-water rate over complete windows.
+    ``recent_cpu_cores`` is the rate since the current baseline, reported
+    once it spans RECENT_CPU_MIN_SECONDS even if the window is incomplete.
+    """
     old=previous.get('cpu_baseline') or {}
     peak=previous.get('observed_cpu_cores',0)
     if sample.get('cpu_sample_consistent') is not True:
@@ -529,9 +548,27 @@ def owned_cpu_observation(sample,previous,observed,*,window_seconds=0):
         elapsed=now['monotonic']-old['monotonic']
         delta=now['seconds']-old['seconds']
         if elapsed>0 and delta>=0:
-            if elapsed>=window_seconds:peak=max(peak,delta/elapsed)
-            else:return dict(cpu_seconds=now['seconds'],cpu_baseline=old,observed_cpu_cores=peak)
+            recent={'recent_cpu_cores':delta/elapsed} if elapsed>=RECENT_CPU_MIN_SECONDS else {}
+            if elapsed>=window_seconds:
+                return dict(cpu_seconds=now['seconds'],cpu_baseline=now,observed_cpu_cores=max(peak,delta/elapsed),**recent)
+            return dict(cpu_seconds=now['seconds'],cpu_baseline=old,observed_cpu_cores=peak,**recent)
     return dict(cpu_seconds=now['seconds'],cpu_baseline=now,observed_cpu_cores=peak)
+
+
+def seen_cpu_cores(job):
+    """CPU of an owned task that a current node-wide measurement already contains."""
+    values = [job.get(key) for key in ('observed_cpu_cores', 'recent_cpu_cores')]
+    return max([0, *(value for value in values if type(value) in (int, float) and math.isfinite(value))])
+
+
+def shared_node_cpus(profile):
+    """Whole-node CPUs when this worker holds only a static share of the node.
+
+    Several package lanes can share one acquired node, each with a fixed CPU
+    share. The node-wide CPU measurement then includes the sibling lanes.
+    """
+    value = (((profile or {}).get('slot_policy') or {}).get('resource_limits') or {}).get('shared_node_cpu_count')
+    return value if type(value) is int and value > 0 else None
 
 
 
@@ -539,7 +576,7 @@ def owned_sample_changed(previous, job):
     # Current instantaneous RSS/cumulative CPU are reported in memory. The
     # durable sample needs the high-water marks, state and CPU-window anchor.
     return any(previous.get(key)!=value for key,value in job.items()
-               if key not in ('current_rss_bytes','cpu_seconds'))
+               if key not in ('current_rss_bytes','cpu_seconds','recent_cpu_cores'))
 
 
 def child_cpu_seconds():
@@ -1284,12 +1321,20 @@ def _class_cpu_charge(sample, cpu):
 
 def _measured_count_dp_cpu(kind, sample, measured):
     fields = kind.split(':')
-    if len(fields) != 8 or fields[:2] != ['q3', 'count_dp'] or not fields[5].isdigit():
+    # Finite-support classes carry the same DP worker field. Their serial
+    # evaluator is otherwise recognized only by pinned adapter file hashes;
+    # on 2026-12-09 (H2) every finite-support class was charged 2 CPUs
+    # while its completed jobs used about 1.0-1.2, so CPU accounting showed
+    # about 100 of 96 cores at 48% node CPU and ready Q3 waited.
+    if (len(fields) != 8 or fields[0] != 'q3' or fields[1] not in ('count_dp', 'finite_support')
+            or not fields[5].isdigit()):
         return False
     # Only the same exact class's completed observations may lower ordinary
     # DP+controller reservations. Do not lower explicit wider reservations,
     # preparation footprints, or provisional/cross-source samples.
     workers = int(fields[5])
+    if fields[1] == 'finite_support' and max(sample.get('declared_cpu', 0), sample.get('dp_workers', 0)) < 2:
+        return False  # a recognized serial runtime already reserves one CPU
     observed = _positive(measured.get('average_cpu_cores')) or measured.get('observed_cpu_cores', 0)
     return (workers > 0 and measured.get('peak_rss_bytes', 0) > 0
             and 0 < observed < float('inf')

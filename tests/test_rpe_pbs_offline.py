@@ -2595,6 +2595,49 @@ def test_rollover_cannot_replace_concurrent_operator_stop(tmp_path, monkeypatch)
     assert read(marker) == stop
 
 
+def test_release_drain_marks_its_handoff_for_the_controller(tmp_path):
+    # 2026-12-10: at a release drain the H2/H6 controllers spent 40+ min
+    # rewriting multi-GB reports that the same-RUN successor does not read.
+    from trottertracks.rpe_pbs_attempt_control import release_handoff_requested, report_handoff_requested
+    search = object.__new__(OfflineSearch)
+    search.part, search.independent = tmp_path, True
+    marker = tmp_path/'STOP_REQUESTED.json'
+    search.request_stop(release_update=dict(worker_source='b'*40, worker_root='/fixed/new'))
+    assert read(marker)['release_update'] == dict(source='b'*40)
+    assert release_handoff_requested(tmp_path) and report_handoff_requested(tmp_path)
+    marker.unlink()
+    search.request_stop()
+    assert 'release_update' not in read(marker)
+    assert not release_handoff_requested(tmp_path) and not report_handoff_requested(tmp_path)
+    marker.unlink()
+    search.request_stop(controller_rollover={'protocol': 1})
+    assert not release_handoff_requested(tmp_path) and report_handoff_requested(tmp_path)
+    atomic(marker, dict(reason='USER_REQUESTED_STOP', release_update=dict(source='b'*40)))
+    assert not release_handoff_requested(tmp_path)
+    shared = object.__new__(OfflineSearch)
+    shared.part, shared.independent = tmp_path/'shared', False
+    shared.part.mkdir()
+    shared.request_stop(release_update=dict(worker_source='b'*40))
+    assert 'release_update' not in read(shared.part/'STOP_REQUESTED.json')
+
+
+def test_input_wait_hold_does_not_read_a_large_report_on_the_worker_thread(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_offline as offline
+    search = object.__new__(OfflineSearch)
+    search.input_holds = {}
+    part = tmp_path/'part'
+    part.mkdir()
+    atomic(part/'ROUND_RESULT.json', dict(methods=dict(FULL_PF=dict(stop_reason='WAITING_FOR_INPUTS'))))
+    monkeypatch.setattr(offline, 'saved_round_methods', lambda path: None)
+    monkeypatch.setattr(offline, 'read', lambda path: pytest.fail('full report read on the worker thread'))
+    search._hold_input_wait(part)
+    assert not (part/'BLOCK_STATUS.json').exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(OfflineSearch, '_input_revision', lambda self, part: 7)
+    search._hold_input_wait(part)
+    assert read(part/'BLOCK_STATUS.json')['status'] == 'WAITING_FOR_INPUTS' and search.input_holds == {'part': 7}
+
+
 def test_independent_fixed_validation_view_is_added_without_plan_change(tmp_path):
     from trottertracks.rpe_pbs_offline import fixed_validation_repositories, input_environment
 
@@ -2796,7 +2839,7 @@ def test_fast_release_defers_repeated_export_but_keeps_final_export(tmp_path,mon
         code=None
         def poll(self):return self.code
     child=s.process=Child()
-    s.request_stop=lambda:None
+    s.request_stop=lambda **kw:None
     s._fast_release_interruptions=lambda now,update:True
     s._interrupt_idle_release_child=lambda now,**kw:None
     s.export=lambda path:calls.append(('export',path)) or 0
@@ -3108,6 +3151,7 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
         plan['settings']['node_q3_cpu_learning'] = False
         fixed['executor']['distributed']['hchain_compressed_proof'] = True
         fixed['executor']['distributed']['hchain_zstd_proof'] = True
+        fixed['executor']['distributed']['hchain_hexz_proof'] = True
         monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
 
     part = tmp_path/'part'
@@ -3174,6 +3218,8 @@ def test_q3_storage_release_only_rebinds_the_selected_adapter(tmp_path, monkeypa
     # A pinned or storage-bound adapter keeps its own (gzip) proof format.
     assert 'hchain_zstd_proof' not in before['executor']['distributed']
     assert 'hchain_zstd_proof' not in after['executor']['distributed']
+    assert 'hchain_hexz_proof' not in before['executor']['distributed']
+    assert 'hchain_hexz_proof' not in after['executor']['distributed']
 
 
 def test_independent_signal_resume_publishes_current_and_predecessor_adapters(tmp_path, monkeypatch):
@@ -3378,6 +3424,89 @@ def test_compressed_block_report_replaces_the_plain_copy_and_back(tmp_path):
     assert again['report_revision'] > plain['report_revision'] and not (reports/'ROUND_RESULT.json').exists()
 
 
+def _finish_report_jobs(offline, timeout=60):
+    import time as clock
+    deadline = clock.monotonic()+timeout
+    while any(job['process'].poll() is None for job in list(offline._REPORT_JOBS.values())):
+        assert clock.monotonic() < deadline
+        clock.sleep(.05)
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_large_block_reports_are_read_in_a_child_off_the_worker_thread(tmp_path, monkeypatch, compressed):
+    from trottertracks import rpe_saved_report as saved_reports
+    from trottertracks.rpe_saved_report import methods_sidecar_path, saved_report_methods, read_method_checkpoint
+    offline, search, part, expected = _compressed_report_block(tmp_path, compressed)
+    monkeypatch.setattr(offline, 'INLINE_REPORT_BYTES', 0)
+    reports = search.directory/'reports/block'
+    target = reports/(offline.COMPRESSED_BLOCK_REPORT if compressed else 'ROUND_RESULT.json')
+    loads = []
+    monkeypatch.setattr(offline, 'read', lambda path: loads.append(path) or read(path))
+    real_read = saved_reports.read_saved_report
+    monkeypatch.setattr(saved_reports, 'read_saved_report', lambda path, **options:
+                        loads.append(path) or real_read(path, **options))
+    first = search._block_reports(part, {})
+    assert set(first['reports']) == {'SCOPE_MAP.json'} and not target.exists()  # offered on a later pass
+    assert offline.saved_round_methods(part) is None  # the same child also records the stop reasons
+    _finish_report_jobs(offline)
+    observed = search._block_reports(part, first)
+    assert target.is_file() and target.stat().st_mtime_ns == (part/'ROUND_RESULT.json').stat().st_mtime_ns
+    content = (subprocess.run(['zstd', '-qdc', str(target)], capture_output=True, check=True).stdout
+               if compressed else target.read_bytes())
+    assert content == expected and observed['report_revision'] > first['report_revision']
+    assert not list(reports.glob('*.tmp')) and not loads  # the worker itself never parsed the report
+    stops = dict(FULL_PF=dict(stop_reason='EXPLORATORY_GRID_COMPLETE', execution_holds=[]))
+    assert offline.saved_round_methods(part) == saved_report_methods(part/'ROUND_RESULT.json') == stops
+    # A new report version invalidates the recorded stop reasons.
+    current = dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'held'}]))
+    atomic(part/'ROUND_RESULT.json', dict(methods=current))
+    assert saved_report_methods(part/'ROUND_RESULT.json') is None
+    report = part/'ROUND_RESULT.json'
+    # A previous release can have written a valid revision with only stop reasons.
+    atomic(methods_sidecar_path(report), dict(revision=saved_reports.report_revision(report.stat()),
+                                             methods=dict(PR_DF=dict(stop_reason='UNKNOWN_RESULT'))))
+    assert offline.saved_round_methods(part) is None
+    _finish_report_jobs(offline)
+    assert offline.saved_round_methods(part) == read_method_checkpoint(report) == current
+    assert methods_sidecar_path(part/'ROUND_RESULT.json').name == 'ROUND_RESULT.methods.json' and not loads
+    # Small reports are still read in place.
+    monkeypatch.setattr(offline, 'INLINE_REPORT_BYTES', 1 << 30)
+    methods_sidecar_path(part/'ROUND_RESULT.json').unlink()
+    assert offline.saved_round_methods(part) == current and loads
+
+
+def test_report_writer_records_method_stop_reasons_for_its_exact_version(tmp_path):
+    from trottertracks.rpe_saved_report import write_methods_sidecar, saved_report_methods, write_report_archive
+    path = tmp_path/'ROUND_RESULT.json'
+    atomic(path, dict(methods=dict(FULL_PF=dict(stop_reason='STEP_LIMIT', trace=[1]*10), PR_DF={})))
+    write_methods_sidecar(path, read(path)['methods'])
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT', execution_holds=[]),
+                                             PR_DF=dict(stop_reason=None, execution_holds=[]))
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith('.methods-')] == []
+    write_report_archive(path, dict(methods=dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE'))))
+    assert saved_report_methods(path) is None  # the archive is a different saved version
+    write_methods_sidecar(path, dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE')))
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='HCHAIN_SCOPE_COMPLETE', execution_holds=[]))
+
+
+def test_report_child_imports_from_the_transport_checkout_when_the_module_is_bundled(tmp_path, monkeypatch):
+    # A PBS launcher loads rpe_pbs_offline from its zipapp, which does not
+    # carry rpe_saved_report; the child must still import a complete package.
+    from trottertracks import rpe_pbs_offline as offline
+    from trottertracks.rpe_saved_report import saved_report_methods
+    path = tmp_path/'ROUND_RESULT.json'
+    atomic(path, dict(methods=dict(FULL_PF=dict(stop_reason='STEP_LIMIT'))))
+    monkeypatch.setattr(offline, '__file__', str(tmp_path/'pilot-worker.pyz/trottertracks/rpe_pbs_offline.py'))
+    monkeypatch.setenv('RPE_PBS_TRANSPORT_ROOT', str(Path(__file__).resolve().parents[1]))
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    revision = offline.report_revision(path.stat())
+    assert offline.report_job('bundled', revision, ['methods', str(path)]) is None
+    _finish_report_jobs(offline)
+    assert offline._REPORT_JOBS['bundled']['process'].returncode == 0
+    assert offline.report_job('bundled', revision, ['methods', str(path)]) is True
+    assert saved_report_methods(path) == dict(FULL_PF=dict(stop_reason='STEP_LIMIT', execution_holds=[]))
+
+
 def test_restart_converts_saved_block_reports_to_the_offered_form(tmp_path):
     offline, search, part, expected = _compressed_report_block(tmp_path, False)
     search.parts, search.parts_dir, search.revision = [{'id': 'block'}], search.directory/'parts', 0
@@ -3448,3 +3577,61 @@ def test_allocation_is_told_to_compress_block_reports_only_with_gateway_support(
         profile = {'pbs': {}}
         manager._compressed_block_report_option(profile, intent_only=intent_only)
         assert profile['pbs'].get('compressed_block_reports') is expected
+
+
+def test_package_lanes_of_one_process_never_share_a_package_lock(tmp_path, monkeypatch):
+    """On NFS one process's flock calls never conflict: lanes exclude in-process."""
+    import trottertracks.rpe_pbs_offline as offline
+    plan=independent_fixture(tmp_path/'run')
+    remote=tmp_path/'remote'
+    allocation=remote/'allocations'/'pbs1'; allocation.mkdir(parents=True)
+    profile={'host_id':'pbs1','dp_workers':2,'pbs':{'library_threads':1,'independent_root':str(remote/'independent-search')}}
+    resources={'cpu_count':8,'maximum_slots':8,'memory_bytes':12*rpe_pbs.GIB}
+    share=offline.lane_resources(resources,2)
+    assert (share['cpu_count'],share['maximum_slots'],share['memory_bytes'])==(4,4,6*rpe_pbs.GIB)
+    assert share['shared_node_cpu_count']==8 and 'shared_node_cpu_count' not in resources
+    assert offline.lane_resources(resources,1) is resources
+    with pytest.raises(ValueError):offline.lane_resources(resources,0)
+    monkeypatch.setattr(offline.fcntl,'flock',lambda *args:None)  # per-process POSIX emulation
+    class Child:
+        value=None
+        def poll(self): return self.value
+    lanes=[]
+    for lane in range(2):
+        search=OfflineSearch(plan,profile,allocation,share,popen=lambda command,**kwargs:Child(),lane=lane)
+        search.validated_entry=ROOT/'scripts/run_rpe_schedule_search.py'
+        assert search.profile['slot_policy']['resource_limits']['shared_node_cpu_count']==8
+        lanes.append(search)
+    first,second=lanes
+    assert first.advance(disconnected=False,runnable=True,batch=4)
+    assert second.advance(disconnected=False,runnable=True,batch=4)
+    assert first.part!=second.part
+    assert offline.lane_claimed(first.part) and offline.lane_claimed(second.part)
+    assert first._allocation()==second._allocation()==allocation
+    assert {s.controller_rollover_path for s in lanes} <= {None} or (
+        [s.controller_rollover_path.name for s in lanes]==['CONTROLLER_ROLLOVER.json','CONTROLLER_ROLLOVER.lane1.json'])
+    released=first.part
+    first.claim.close();first.claim=None
+    assert not offline.lane_claimed(released) and offline.lane_claimed(second.part)
+    second.claim.close();second.claim=None
+
+
+def test_the_launcher_worker_opens_one_search_per_package_lane(tmp_path, monkeypatch):
+    # 2026-12-10 H8: concurrent_packages=2 never claimed the second package,
+    # because the PBS launcher's worker (_pipeline_pbs_worker) had no lanes.
+    import trottertracks.rpe_pbs_offline as offline
+    plan=independent_fixture(tmp_path/'run')
+    allocation=tmp_path/'remote'/'allocations'/'pbs1'; allocation.mkdir(parents=True)
+    resources={'cpu_count':8,'maximum_slots':8,'memory_bytes':12*rpe_pbs.GIB}
+    def profile(**pbs):
+        return {'host_id':'pbs1','dp_workers':2,
+                'pbs':{'library_threads':1,'independent_root':str(tmp_path/'remote'/'independent-search'),**pbs}}
+    lanes=offline.package_lanes(plan,profile(offline_concurrent_packages=2),allocation,resources)
+    whole,=offline.package_lanes(plan,profile(),allocation,resources)
+    assert [s.lane for s in lanes]==[0,1] and whole.lane==0
+    assert all(s.slots<=4 for s in lanes) and whole.slots>lanes[0].slots
+    many=offline.package_lanes(plan,profile(offline_concurrent_packages=9),allocation,resources)
+    assert len(many)==len(offline.pbs_units(plan))
+    with pytest.raises(ValueError):offline.package_lanes(plan,profile(offline_concurrent_packages=0),allocation,resources)
+    source=(ROOT/'src/trottertracks/_pipeline_pbs_worker.py').read_text()
+    assert 'package_lanes(' in source and 'offline_searches' in source

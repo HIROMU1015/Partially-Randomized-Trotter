@@ -51,8 +51,28 @@ LIVE_READINESS_RETRY_SECONDS = 10
 # A waiting selector repeats an unchanged standby offer on every wakeup.
 # Within this interval the current queue keeps filling without a rescan.
 STANDBY_REOFFER_SECONDS = 1.
+# A selector waiting for inputs makes no new offer. It still reserves its
+# offered standby one dry-check window at a time, at most this often.
+SELECTOR_WAIT_REFILL_SECONDS = .25
+# CONTROLLER_STATUS.json beside PROGRESS.jsonl: one small advisory snapshot
+# that a login-node reader can open without the node's queue database.
+CONTROLLER_STATUS = 'CONTROLLER_STATUS.json'
+CONTROLLER_STATUS_SCHEMA = 'rpe-controller-status-v1'
+CONTROLLER_STATUS_SECONDS = float(os.environ.get('RPE_CONTROLLER_STATUS_SECONDS', '15'))
 PRELAUNCH_RECOVERY_SECONDS = 5.
 PRELAUNCH_RECOVERY_MAX_SECONDS = 60.
+
+
+def strict_q3_point_order(executor):
+    """The independent fixed-grid search ranks all ready Q3 in strict_q3_order.
+
+    Free CPUs then go to the smallest waiting point of any method, never to a
+    later point because its own method or horizon is further behind.
+    """
+    distributed = getattr(executor, 'distributed', None) or {}
+    independent = getattr(executor, '_independent_local_host', None)
+    return (distributed.get('finish_small_scaled_points') is True
+            and independent is not None and bool(independent('local')))
 
 
 def q3_dispatch_lane(proposal, method):
@@ -119,6 +139,8 @@ def readiness_retry_seconds(decision):
 _CHECK_PENDING = object()
 _PROBE_HOST_PENDING = object()
 _REUSE_HISTORY_LOCK = threading.Lock()
+# Fallback for executors restored without __init__ (one optimizer per process).
+_OBSERVATION_SCHEDULE_LOCK = threading.Lock()
 _NATIVE_POLL_QUEUE_WAIT_SECONDS = .1
 _DIRECT_OFFER_SECONDS = 10.
 _REUSE_HISTORY = {}
@@ -264,6 +286,46 @@ def queue_wait_signature(payload):
             for field in ('used_bytes', 'filesystem_free_bytes'):
                 storage.pop(field, None)
     return json.dumps(stable, sort_keys=True)
+
+
+def queue_status_summary(payload, reasons, rows):
+    """The queue part of CONTROLLER_STATUS.json, from one queue observation.
+
+    ``rows`` are the observed active queue rows. Their ``started_epoch`` and
+    the returned ``observed_epoch`` use the controller node's clock.
+    """
+    now = time.time()
+    jobs = defaultdict(Counter)
+    preparations = []
+    for row in rows:
+        jobs[row['method']][row['state']] += 1
+        started = row.get('started_epoch')
+        if row['method'].startswith('PREPARATION:') and started is not None:
+            preparations.append(dict(job_id=row['job_id'], stage=row['method'].partition(':')[2],
+                                     state=row['state'], host=row['host_id'],
+                                     running_seconds=round(now - started, 1)))
+    preparations.sort(key=lambda row: -row['running_seconds'])
+    summary = dict(observed_epoch=now, active=payload['active'], capacity=payload['capacity'],
+                   active_jobs={method: dict(states) for method, states in sorted(jobs.items())},
+                   queued_task_reasons=dict(Counter(reasons.values())),
+                   hosts={host: dict(observation) for host, observation in payload['hosts'].items()},
+                   longest_running_preparations=preparations[:10])
+    if 'preparation_budget_blocked' in payload:
+        summary['preparation_budget_blocked'] = payload['preparation_budget_blocked']
+    return summary
+
+
+def _status_scalars(mapping):
+    return {key: value for key, value in (mapping or {}).items()
+            if value is None or isinstance(value, (str, int, float, bool))}
+
+
+def _status_ages(entry, now):
+    """Add ``<name>_age_seconds`` beside each ``<name>_epoch`` (same clock)."""
+    ages = {key[:-len('_epoch')] + '_age_seconds': round(now - value, 1)
+            for key, value in entry.items()
+            if key.endswith('_epoch') and isinstance(value, (int, float)) and not isinstance(value, bool)}
+    return dict(entry, **ages)
 
 
 def hchain_q3_probe_window(rows, start, limit):
@@ -1039,7 +1101,10 @@ class ConcurrentExecutor(O.Executor):
             if self.expected_for(proposal['configuration_id'],compact)==req['expected']:
                 req['route']=compact
             req['completion_transport_version']='REFERENCE_ORIGINAL_REQUEST_V1'
-        if rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_zstd_proof') is True:
+        if rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_hexz_proof') is True:
+            # New RUNs from the HEXZ release (2026-12-10): rpe_hexz frame, written once.
+            req['hchain_proof_storage']='HEXZ_JSON_V1'
+        elif rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_zstd_proof') is True:
             # New RUNs whose Q3 adapter is this release: written once, never re-encoded.
             req['hchain_proof_storage']='ZSTD_JSON_V1'
         elif rule['kind']=='hchain_scoped_q3' and getattr(self,'distributed',{}).get('hchain_compressed_proof') is True:
@@ -1274,6 +1339,18 @@ class ConcurrentExecutor(O.Executor):
         if not competing or remaining>len(competing):
             return True
         mine=queued_count(s,'speculative',self.method)
+        if strict_q3_point_order(self) and getattr(self, 'standby', None):
+            # The fewest waiting reservations still decides first; among
+            # methods with equal backlogs the smallest next point goes first.
+            # A point-only turn let one method's slow-to-start work (FULL_PF
+            # behind phased launch and startup observation) take every freed
+            # position while ready PR_DF/TRUNCATED_PF standby stayed outside
+            # the queue: on 2026-12-09 node CPU fell from 92% to 46% (H6)
+            # and from 61% to 28% (H8). The ready queue keeps the strict order.
+            from .rpe_q3_timing import strict_q3_order
+            key = (mine, strict_q3_order(self.standby[0]))
+            return all(key <= (queued_count(s,'speculative',method),
+                               strict_q3_order(s.standby_views[method].standby[0])) for method in competing)
         return all(mine<=queued_count(s,'speculative',method) for method in competing)
 
     def _standby_can_fill(self):
@@ -1313,7 +1390,87 @@ class ConcurrentExecutor(O.Executor):
                         break
         added = self.state.metrics['submitted'] - before
         if added:
-            self.log(event='Q3_STANDBY_REFILL', added=added, remaining=len(self.standby))
+            self._standby_refilled(added)
+
+    def _standby_refilled(self, added):
+        self.log(event='Q3_STANDBY_REFILL', added=added, remaining=len(self.standby))
+        with self.state.cv:
+            entry = self._selector_status_entry()
+            entry.update(last_refill_epoch=time.time(), last_refill_added=added,
+                         refilled_total=entry.get('refilled_total', 0) + added)
+
+    def _selector_status_entry(self):
+        # Caller holds the shared condition.
+        notes = getattr(self.state, 'selector_status', None)
+        if notes is None:
+            notes = self.state.selector_status = {}
+        return notes.setdefault(self.method, {})
+
+    def note_selector_status(self, **fields):
+        """Record this method selector's own state for CONTROLLER_STATUS.json."""
+        with self.state.cv:
+            self._selector_status_entry().update(fields)
+
+    def note_search_progress(self, key, summary):
+        """Record advisory search progress (per method, or κ families) for CONTROLLER_STATUS.json."""
+        with self.state.cv:
+            progress = getattr(self.state, 'search_progress', None)
+            if progress is None:
+                progress = self.state.search_progress = {}
+            progress[key] = dict(summary, observed_epoch=time.time())
+
+    def _selector_status_snapshot(self):
+        """Copy the selector notes and their standby queues (caller holds the shared condition)."""
+        s = self.state
+        notes = {method: dict(note) for method, note in getattr(s, 'selector_status', {}).items()}
+        for method, view in getattr(s, 'standby_views', {}).items():
+            standby = getattr(view, 'standby', None)
+            notes.setdefault(method, {}).update(
+                standby_remaining=len(standby) if standby is not None else 0,
+                awaiting_dry_checks=not view._standby_probe_ready(),
+                queued_speculative=queued_count(s, 'speculative', method),
+                queued_demand=queued_count(s, 'demand', method),
+                budget_reserved=view._budget_reserved())
+        return notes
+
+    def await_selector_inputs(self, ready, stopped):
+        """Wait for selector inputs while reserving the already offered standby.
+
+        A selector that waits for a small point's inputs makes no new offer.
+        Dry-checked standby reservations still advance one check window at a
+        time, so the wait itself must keep refilling. Before this, an input
+        wait stopped the deferred backfill after its first window (H8 part on
+        cpucluster041, 2026-12-09: about 3,600 ready PR_DF proposals stayed
+        unreserved for about 50 minutes with most CPUs idle).
+
+        ``ready`` and ``stopped`` are evaluated under the shared condition.
+        """
+        state = self.state
+        next_fill = 0.
+        waiting = False
+        try:
+            while True:
+                with state.cv:
+                    if ready():
+                        return True
+                    if stopped():
+                        return False
+                    if not waiting:
+                        waiting = True
+                        self._selector_status_entry().update(phase='AWAITING_INPUTS', phase_epoch=time.time())
+                    now = time.monotonic()
+                    if now < next_fill:
+                        state.cv.wait(min(.5, next_fill - now))
+                        continue
+                    if not self._standby_can_fill():
+                        # Some refill conditions (a dry-check retry time) do not notify.
+                        state.cv.wait(.5)
+                        continue
+                next_fill = time.monotonic() + SELECTOR_WAIT_REFILL_SECONDS
+                self._fill_standby()
+        finally:
+            if waiting:
+                self.note_selector_status(phase='SELECTING', phase_epoch=time.time())
 
     def search_profile(self, configuration_id):
         route = self.route(configuration_id) or {}
@@ -1385,6 +1542,18 @@ class ConcurrentExecutor(O.Executor):
                     except OSError:pass  # the queue event is already released
             self.state.cv.notify_all()
 
+    def _candidate_ready_fields(self, configuration):
+        """Signal-ready to first Q3 launch of an H-chain candidate, once."""
+        marks = getattr(self, 'hchain_candidate_ready', None)
+        mark = marks.pop(configuration, None) if marks else None
+        if mark is None:
+            return {}
+        ready, signal = mark
+        fields = dict(candidate_ready_to_launch_seconds=time.monotonic()-ready)
+        if signal is not None:
+            fields['signal_to_candidate_ready_seconds'] = signal
+        return fields
+
     def _start(self,t):
         s=self.state;v=t.view;job=t.job;start=time.time();proc=None
         t.started_monotonic = time.monotonic()
@@ -1401,7 +1570,8 @@ class ConcurrentExecutor(O.Executor):
                 if t.speculative:s.metrics['speculative_launched']+=1
             _write(job/'LAUNCH.json',dict(pid=proc.pid,started=start,kind=t.rule['kind']))
             v.log(event='LAUNCH',job=job.name,configuration=t.proposal['configuration_id'],
-                  pid=proc.pid,queue_wait_seconds=time.monotonic()-t.enqueue,active=s.active,demand=not t.speculative)
+                  pid=proc.pid,queue_wait_seconds=time.monotonic()-t.enqueue,active=s.active,demand=not t.speculative,
+                  **self._candidate_ready_fields(t.proposal['configuration_id']))
         except Exception as exc:
             t.error=repr(exc);self._stop_after_failure(exc)
             O.record_runtime_error(self.run_dir,exc,'Q3_START',job=job.name)
@@ -1444,6 +1614,17 @@ class ConcurrentExecutor(O.Executor):
 
     def scaled_completion_pending(self):
         return bool(self.state.scaled_completions[self.method])
+
+    def enable_arrival_adoption(self, enabled=True):
+        """Adopt this selector's later-point standby results as they arrive.
+
+        Only the fixed unlimited exploratory selector enables this
+        (rpe_scaled_shots.run). There a series' decisions depend only on its
+        own results, so the order of adoption does not change any outcome.
+        The selector advances the series at once instead of leaving it, and
+        the CPU, idle until the result's point is selected.
+        """
+        self.adopt_deferred_on_arrival = bool(enabled)
 
     def refresh_scaled_completions(self, configuration_ids):
         """Reoffer early results only when their candidate becomes visible."""
@@ -1508,7 +1689,8 @@ class ConcurrentExecutor(O.Executor):
                     if between_cycles:
                         continue
                     raise
-            if replay is None and (request.get('origin') or {}).get('defer_until_selected') is True:
+            if (replay is None and (request.get('origin') or {}).get('defer_until_selected') is True
+                    and not getattr(self, 'adopt_deferred_on_arrival', False)):
                 continue  # The ordinary answer path adopts it when selected.
             cid = request['configuration_id']
             key = cid, O.interleave(request['N_X'], request['N_Y'])
@@ -1689,6 +1871,13 @@ class ConcurrentExecutor(O.Executor):
                 self.log(event='SHARED_LOCK_PROFILE', **summary)
             except (OSError, TypeError, ValueError):
                 pass  # Diagnostics never stop the owned-process monitor.
+        from .rpe_q3_store import QUEUE_STORE_PROFILE
+        store = None if QUEUE_STORE_PROFILE is None else QUEUE_STORE_PROFILE.drain()
+        if store is not None:
+            try:
+                self.log(event='QUEUE_STORE_PROFILE', **store)
+            except (OSError, TypeError, ValueError):
+                pass
 
     def has_spare_slot(self, *, allow_queued_speculation=False):
         with self.state.cv:
@@ -1707,6 +1896,17 @@ class ConcurrentExecutor(O.Executor):
         if getattr(self, '_local_controller_rollover', False):
             return local_controller_rollover_requested(part)
         return controller_rollover_requested(part)
+
+    def _report_handoff_requested(self):
+        """Report deferral only: a live switch, or a PBS release whose successor replays the ledger."""
+        if self._controller_rollover_requested():
+            return True
+        part = getattr(self, '_controller_rollover_part', None)
+        if part is None or getattr(self, '_local_controller_rollover', False):
+            return False
+        from .rpe_pbs_attempt_control import release_handoff_requested
+
+        return release_handoff_requested(part)
 
     def _wait_for_task(self, task):
         """Wake for fresh work when a slot is available, or for completed results."""
@@ -1735,12 +1935,20 @@ class ConcurrentExecutor(O.Executor):
                 return None
 
             next_advisory = 0.0
+            next_rollover = 0.0
             while True:
+                if task.event.is_set():
+                    return True
+                if time.monotonic() >= next_rollover:
+                    # The request is a shared-filesystem read; keep it out
+                    # of the controller's shared lock and poll it at the
+                    # same cadence as the plain wait above.
+                    if self._controller_rollover_requested():
+                        return False
+                    next_rollover = time.monotonic()+.25
                 with s.cv:
                     if task.event.is_set():
                         return True
-                    if self._controller_rollover_requested():
-                        return False
                     remaining=next_advisory-time.monotonic()
                     if remaining>0:
                         s.cv.wait(remaining)
@@ -1944,16 +2152,44 @@ def max_width_signal_key(request):
             json.dumps(request.get('original_contract'), sort_keys=True))
 
 
+_SIGNAL_INPUT_INDEX_LOCK = threading.Lock()
+
+
+def _signal_jobs_with_input(store, input_digest):
+    """Signal preparation jobs whose saved request names this input digest.
+
+    A saved request is never rewritten. Parse each signal row once, in rowid
+    order, instead of a substring scan over every saved request: on live
+    queues that scan read the large request records and their overflow pages
+    under the controller's shared lock for every preparation submission.
+    """
+    with _SIGNAL_INPUT_INDEX_LOCK:
+        index = store.__dict__.get('_max_width_signal_inputs')
+        if index is None:
+            index = store.__dict__['_max_width_signal_inputs'] = {'rowid': 0, 'jobs': {}}
+        with store._connection() as db:
+            rows = db.execute("SELECT rowid, job_id, request FROM jobs WHERE method='PREPARATION:signal' "
+                              "AND rowid>? ORDER BY rowid", (index['rowid'],)).fetchall()
+        for rowid, job, saved in rows:
+            index['rowid'] = max(index['rowid'], rowid)
+            try:
+                found = max_width_signal_key(json.loads(saved))
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                found = None
+            if found is not None:
+                index['jobs'].setdefault(found[1], []).append(job)
+        return list(index['jobs'].get(input_digest, ()))
+
+
 def max_width_signal_owner(store, request):
     """Reuse an owned numerical input; an explicit successor may exclude only its old attempt."""
     key = max_width_signal_key(request)
     if key is None:
         return None
     superseded = (request['preparation'].get('supersedes_preparation') or {}).get('job_id')
-    with store._connection() as db:
-        ids = [row[0] for row in db.execute("SELECT job_id FROM jobs WHERE method='PREPARATION:signal' "
-            "AND request LIKE ? AND NOT (state='CANCELLED' AND attempt_id IS NULL)", ('%'+key[1]+'%',))]
+    ids = _signal_jobs_with_input(store, key[1])
     owners = [row for job in ids if job != superseded and (row := store.row(job)) is not None
+              and not (row['state'] == 'CANCELLED' and row.get('attempt_id') is None)
               and max_width_signal_key(row['request']) == key]
     if not owners:
         return None
@@ -2171,6 +2407,9 @@ class DistributedExecutor(ConcurrentExecutor):
         self.native_claim_pending = frozenset()
         self.preparation_observations_path = run/'distributed'/'PREPARATION_RESOURCE_OBSERVATIONS.json'
         self.preparation_observation_lock = threading.Lock()
+        # Hands advisory samples to the single writer without the optimizer
+        # condition; independent polls waited about 1-1.6 s for it per poll.
+        self.preparation_observation_schedule_lock = threading.Lock()
         self.preparation_observations = {item['attempt_id']:item for item in
             self.distributed.get('preparation_resource_observations', ()) if item.get('attempt_id')}
         if self.preparation_observations_path.is_file():
@@ -3122,6 +3361,26 @@ class DistributedExecutor(ConcurrentExecutor):
             for lane in lanes.values():
                 for (index, _, _), (_, _, task) in zip(lane, sorted(lane, key=lambda entry:entry[1])):
                     queue[index] = task
+        if strict_q3_point_order(self):
+            from .rpe_q3_timing import prioritize_kappa_q3, strict_q3_order
+            from .rpe_scaled_shots import RULE
+
+            # One order across methods, configurations and horizons: point k,
+            # then M, then count-table size. Preparation and other lanes keep
+            # their positions; the demand flag no longer moves a Q3 ahead of
+            # a smaller point of another method (2026-12-09, H8: about 39% of
+            # one part's launches passed a waiting smaller PR_DF point).
+            positions = [index for index, task in enumerate(queue)
+                         if task.proposal.get('origin', {}).get('kind') == RULE]
+            ordered = sorted((queue[index] for index in positions), key=lambda task: strict_q3_order(task.proposal))
+            for index, task in zip(positions, ordered):
+                queue[index] = task
+            if kappa_candidates:
+                # Adaptive κ keeps its rank only among PR_DF work at the same k and M.
+                prioritize_kappa_q3(queue, kappa_candidates, lambda task: task.proposal,
+                    lane=lambda task: strict_q3_order(task.proposal)[:3] if task.view.method == 'PR_DF'
+                    and task.proposal.get('origin', {}).get('kind') == RULE else None)
+            return queue
         if self._independent_local_host('local'):
             from .rpe_q3_timing import (balance_q3_horizons, q3_grid_level,
                                         reorder_measured_q3, short_q3_order)
@@ -3650,8 +3909,21 @@ class DistributedExecutor(ConcurrentExecutor):
             lanes = min(lanes, max(1, int(memory // (1.5 * peak))))
         return lanes
 
+    def _fixed_capacity_lookahead(self):
+        """A fixed-concurrency run may still keep ready waves queued.
+
+        Claims remain capped by ``self.capacity``; only QUEUED standby can
+        exceed it. Without this, the shared window ``active + queued`` is
+        bounded by ``capacity + 1`` and a busy fixed run has no next wave.
+        """
+        return (not self.state.allocation_auto and self.ready_queue_waves > 1
+                and bool(self.distributed.get('work_conserving_search')))
+
     def _standby_headroom(self):
-        if not self.state.allocation_auto or not self.distributed.get('work_conserving_search'):
+        if not self.distributed.get('work_conserving_search'):
+            return super()._standby_headroom()
+        fixed = self._fixed_capacity_lookahead()
+        if not self.state.allocation_auto and not fixed:
             return super()._standby_headroom()
         policy, error = self._host_admission_policy()
         targets = {}
@@ -3709,10 +3981,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     deficits[host] = max(deficits[host],
                         (offer['missing_cpu'] + cpu_per_q3 - 1) // cpu_per_q3)
             capacity += sum(deficits.values())
+        if fixed:
+            # Lookahead proportional to the fixed concurrency, never to a
+            # larger authorized pool the saved RUN cannot use.
+            capacity = min(capacity, self.capacity * self.ready_queue_waves)
         return max(1, capacity)
 
     def _can_take_ready_candidates(self):
-        if self.ready_queue_waves > 1 and self.state.allocation_auto and self.distributed.get('work_conserving_search'):
+        if self.ready_queue_waves > 1 and (self.state.allocation_auto or self._fixed_capacity_lookahead()) \
+                and self.distributed.get('work_conserving_search'):
             with self.state.cv:
                 queued = queued_count(self.state,'q3')
                 return not self._budget_reserved() and queued < self._standby_headroom()
@@ -4008,7 +4285,7 @@ class DistributedExecutor(ConcurrentExecutor):
             # Count only new durable reservations, as the base refill does.
             added = self.state.metrics['submitted'] - before
         if added:
-            self.log(event='Q3_STANDBY_REFILL', added=added, remaining=len(self.standby))
+            self._standby_refilled(added)
 
     def has_spare_slot(self, *, allow_queued_speculation=False):
         # Advisory result only: actual claim independently verifies ownership,
@@ -4212,7 +4489,10 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _upper_grid_backfill(self, host, queue, rows, owned_proposals=()):
         """Prefer the front and next stride in each balanced method/horizon before surplus work."""
-        if not self._independent_local_host(host):
+        if not self._independent_local_host(host) or strict_q3_point_order(self):
+            # The strict order already places every later point behind every
+            # smaller one, across methods. A per-method front would pass over
+            # a smaller point whose method has other work running.
             return set(), set()
         from .rpe_q3_timing import q3_grid_coordinate, q3_grid_coordinates
         from .rpe_scaled_shots import PROGRESSIVE_K_STRIDE
@@ -4521,7 +4801,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self._learn_preparation_resources(host,report)
             return
         s=self.state
-        with s.cv:
+        lock=getattr(self,'preparation_observation_schedule_lock',None) or _OBSERVATION_SCHEDULE_LOCK
+        with lock:
             if s.closed or s.failure:
                 return
             s.preparation_observation_pending=(host, samples)
@@ -4534,7 +4815,7 @@ class DistributedExecutor(ConcurrentExecutor):
             s.preparation_observation_writer_active=True
             def persist():
                 while True:
-                    with s.cv:
+                    with lock:
                         pending=s.preparation_observation_pending
                         if pending is None:
                             s.preparation_observation_writer_active=False
@@ -4549,7 +4830,12 @@ class DistributedExecutor(ConcurrentExecutor):
                         # The worker replays any sample without a durable ACK.
                         self.log(event='PREPARATION_RESOURCE_OBSERVATION_FAILED',
                                  host_id=observed_host,reason=str(error))
-            s.preparation_observation_future=pool.submit(persist)
+            try:
+                s.preparation_observation_future=pool.submit(persist)
+            except RuntimeError:
+                # Shutdown won the race with this advisory sample. The worker
+                # replays it until a durable ACK, as after any other failure.
+                s.preparation_observation_writer_active=False
 
     def _finish_preparation_publication(self):
         with self.native_readiness_lock:
@@ -6722,13 +7008,28 @@ class DistributedExecutor(ConcurrentExecutor):
         finally:
             s.cv.release()
 
+    def _technical_q3_scan_done(self, began):
+        """Keep the full technical-candidate scan to about a tenth of the time.
+
+        On a large shared-filesystem queue one scan reads every accepted Q3
+        record (hundreds of MB, several seconds); repeating it every 5 s kept
+        a controller reading its queue continuously (2026-12-10 H2/H4).
+        """
+        elapsed = time.monotonic()-began
+        s = self.state
+        s.technical_q3_scan_after = max(getattr(s, 'technical_q3_scan_after', 0),
+                                        time.monotonic()+min(300., max(5., 9*elapsed)))
+
     def _run_local_technical_q3_recovery(self):
+        began = time.monotonic()
         try:
             self._recover_technical_q3()
         except Exception as error:
             # A scan-level failure is retryable on a later ordinary poll;
             # it neither grants a new owner nor blocks unrelated dispatch.
             self.log(event='Q3_TECHNICAL_RECOVERY_SCAN_FAILED', reason=str(error))
+        finally:
+            self._technical_q3_scan_done(began)
 
     def _local_prelaunch_challenges(self, host, slots):
         # Read only the last completed discovery. Do not wait for a ledger
@@ -6959,7 +7260,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 and not self._user_stop_requested() and self.store.attempt_owner(job_id) is None
                 and self._reuse_partition_preparation(request,method,task_contract)):
             return job_id
-        with self.state.cv:
+        # Write this reservation's progress records after the shared lock
+        # is released: each record may read a launch marker and appends to
+        # the shared-filesystem progress log.
+        with self._defer_progress(), self.state.cv:
             if _readiness_current is not None and not _readiness_current():
                 return job_id
             if self._user_stop_requested():
@@ -7616,6 +7920,11 @@ class DistributedExecutor(ConcurrentExecutor):
                         # reading the ledger again (a resumed selector re-offers
                         # thousands of unadopted verdicts while it catches up).
                         s.settled_standby_jobs.add(job)
+                        if getattr(self, 'adopt_deferred_on_arrival', False):
+                            # An earlier process left this verdict unadopted.
+                            # Read it through the ordinary completion path once.
+                            self._note_scaled_completion(self.method, job, proposal.get('origin') or {})
+                            s.cv.notify_all()
                 return task
             if (s.closed or (row and row['state'] not in ('QUEUED', 'CANCELLED'))
                     or proposal['configuration_id'] in self.execution_holds.get(self.method, {})):
@@ -8129,6 +8438,11 @@ class DistributedExecutor(ConcurrentExecutor):
                                     for task in tasks_with_status(state,status)}
             snapshot.state.owner_clock = dict(state.owner_clock)
             snapshot.state.host_ready_backlog = dict(getattr(state, 'host_ready_backlog', {}))
+            try:
+                snapshot.state.selector_status = self._selector_status_snapshot()
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                # Status is advisory; this runs inside a worker poll.
+                snapshot.state.selector_status = dict(error=dict(reason=f'{type(error).__name__}: {error}'))
             state.queue_observation_active = True
             state.next_queue_timing = now + 2
         finally:
@@ -8158,13 +8472,85 @@ class DistributedExecutor(ConcurrentExecutor):
                     state.last_queue_reasons = getattr(snapshot.state, 'last_queue_reasons', None)
                     state.ready_cpu_supply = getattr(snapshot.state, 'ready_cpu_supply', {})
                     state.host_ready_backlog = snapshot.state.host_ready_backlog
+                    state.last_queue_status = getattr(snapshot.state, 'last_queue_status', None)
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
             if not state.closed:
                 self.log(event='QUEUE_OBSERVATION_FAILED', reason=str(error))
         finally:
+            # A failed queue read still publishes the selectors with the
+            # previous queue observation and its age.
+            self._publish_controller_status(snapshot)
             with state.cv:
                 state.queue_observation_active = False
                 state.cv.notify_all()
+
+    def _publish_controller_status(self, snapshot):
+        """Replace CONTROLLER_STATUS.json beside PROGRESS.jsonl, at most every 15 s.
+
+        On a PBS node the part directory is on the shared filesystem. One
+        ``cat`` on the login node then shows the selectors, the queue and the
+        worker offer without attaching to the node or opening its queue
+        database. The file is advisory: no scheduling decision reads it, and a
+        failed write is logged once per distinct reason and never raised.
+        """
+        state = self.state
+        now = time.monotonic()
+        with state.cv:
+            if (CONTROLLER_STATUS_SECONDS <= 0 or state.closed
+                    or now < getattr(state, 'next_controller_status', 0)):
+                return
+            state.next_controller_status = now + CONTROLLER_STATUS_SECONDS
+            sequence = state.controller_status_sequence = getattr(state, 'controller_status_sequence', 0) + 1
+            metrics = {str(key): value for key, value in state.metrics.items()
+                       if isinstance(value, (int, float)) and not isinstance(value, bool)}
+        from . import rpe_q3_coordinator as Q
+        # Any failure here is reported and dropped: status is not allowed to
+        # stop the controller or the queue observation that called it.
+        try:
+            Q.atomic_json(self.run_dir/CONTROLLER_STATUS, self._controller_status(snapshot, sequence, metrics))
+            error = None
+        except Exception as caught:  # noqa: BLE001
+            error = f'{type(caught).__name__}: {caught}'
+        if error != getattr(state, 'controller_status_error', None):
+            state.controller_status_error = error
+            if error is not None:
+                self.log(event='CONTROLLER_STATUS_FAILED', reason=error)
+
+    def _controller_status(self, snapshot, sequence, metrics):
+        import socket
+        written = stamp()
+        now = written['epoch']
+        s = snapshot.state
+        hosts = {}
+        for host, info in snapshot.hosts.items():
+            report = info.get('resource_report') or {}
+            live = report.get('pbs_live_headroom')
+            feedback = report.get('feedback') or {}
+            hosts[host] = dict(
+                accepting_new_jobs=info.get('accepting_new_jobs', True),
+                offer=dict(_status_scalars(report), reasons=report.get('reasons')),
+                live_headroom=None if live is None else dict(_status_scalars(live), jobs=len(live.get('jobs') or ())),
+                feedback=dict(_status_scalars(feedback), wait_counts=feedback.get('wait_counts', {})))
+        queue = getattr(s, 'last_queue_status', None)
+        hidden = ('TOKEN', 'SECRET', 'PASSWORD', 'KEY', 'AUTH', 'CREDENTIAL')
+        return dict(
+            schema=CONTROLLER_STATUS_SCHEMA, sequence=sequence,
+            written=dict(written, UTC=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))),
+            note=('Epochs use the controller node clock. Each *_age_seconds is measured on that clock '
+                  'at written.epoch; add the time since the file was written.'),
+            controller=dict(pid=os.getpid(), hostname=socket.gethostname(), invocation=self.invocation,
+                            run_dir=str(self.run_dir), controller_source=getattr(self, 'controller_source', None),
+                            environment={key: value for key, value in sorted(os.environ.items())
+                                         if key.startswith('RPE_') and not any(word in key for word in hidden)}),
+            policy={key: self.distributed.get(key) for key in (
+                'work_conserving_search', 'finish_small_scaled_points', 'live_ready_refill',
+                'controller_queue_first', 'controller_parallel')},
+            selectors={method: _status_ages(note, now)
+                       for method, note in sorted(getattr(s, 'selector_status', {}).items(), key=lambda item: str(item[0]))},
+            queue=None if queue is None else _status_ages(queue, now),
+            search_progress={key: _status_ages(value, now)
+                             for key, value in sorted(dict(getattr(s, 'search_progress', None) or {}).items())},
+            hosts=hosts, metrics=metrics)
 
     def _report_queue_snapshot(self):
         """Measure ready work without holding the allocation lock."""
@@ -8178,7 +8564,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # Compact operational columns only: do not deserialize every saved REQUEST.
         with self.store._connection() as db:
             snapshot={r['job_id']:dict(r)for r in db.execute(
-                "SELECT job_id,method,host_id,state,eligibility FROM jobs WHERE state IN "
+                "SELECT job_id,method,host_id,state,eligibility,started_epoch FROM jobs WHERE state IN "
                 "('QUEUED','ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')")}
         # PBS method holds are kept in the durable queue but are not restored
         # as runnable tasks. Explain them without changing admission or ownership.
@@ -8267,7 +8653,11 @@ class DistributedExecutor(ConcurrentExecutor):
                    for h,v in self.hosts.items()})
         if self.distributed.get('live_ready_refill'):
             ready = self._ready_queue(readiness=dependencies_ready)
-            reserved = self.store.preparation_reservations()
+            # This diagnostic needs the charged counts only for a finite
+            # budget; the count reads every preparation record of the queue.
+            reserved = (self.store.preparation_reservations()
+                        if any(record.get('budget') not in (None, 'UNLIMITED')
+                               for record in self.preparation_pending.values()) else {})
             budget_blocked = {}
             checking = False
             pending_states = self.store.preparation_states(self.preparation_pending)
@@ -8328,6 +8718,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     else:
                         observation['idle_reason'] = ('NO_READY_TASK' if not ready else
                             'DISPATCH_READINESS_OR_POLL_WAIT' if compatible else 'NO_ELIGIBLE_READY_TASK')
+        s.last_queue_status = queue_status_summary(payload, reasons, snapshot.values())
         marker=queue_wait_signature(payload)
         now=time.monotonic()
         if marker!=getattr(s,'last_timing_queue',None) or now-getattr(s,'last_timing_queue_at',0)>=30:
@@ -9048,7 +9439,11 @@ class DistributedExecutor(ConcurrentExecutor):
                     if scan:
                         s.technical_q3_scan_after = time.monotonic()+5
                 if scan:
-                    self._recover_technical_q3()
+                    began = time.monotonic()
+                    try:
+                        self._recover_technical_q3()
+                    finally:
+                        self._technical_q3_scan_done(began)
         mark("technical_q3_recovery")
         if not stopping and expired():
             return defer_offer('technical_q3_recovery', reason='OFFER_EXPIRED')
@@ -9426,6 +9821,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     attempt_id=row['attempt_id'],configuration=task.proposal['configuration_id'],
                     queue_wait_seconds=time.monotonic()-task.enqueue,active=s.active,demand=task.demand,
                     phase='ASSIGNED',pbs_standby=standby,
+                    **self._candidate_ready_fields(task.proposal['configuration_id']),
                     provider=(row['request'].get('preparation') or {}).get('provider'),
                     eligible_hosts=(row['eligibility'] or {}).get('eligible_host_ids'),
                     **({'dispatch_scope': claim_timings['queue_snapshot_scope']}
@@ -9920,7 +10316,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     try:self._learn_q3_memory(row,transfer)
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                         self.log(event='Q3_MEMORY_OBSERVATION_FAILED',host_id=host,reason=str(error))
-                with self.state.cv:
+                with self._defer_progress(), self.state.cv:
                     self._finish_received_task(job, row, receipt)
                 return dict(ok=True, duplicate=True)
 
@@ -9969,7 +10365,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     if success and rejection is None and task is not None:
                         validation_key = owner._transfer_validation_key(proposal, row['request'])
             verified = time.monotonic()
-            with self.state.cv:
+            with self._defer_progress(), self.state.cv:
                 lock_acquired = time.monotonic()
                 task = self.state.tasks.get(job)
                 if rejection is not None:
@@ -10039,7 +10435,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 try:self._learn_q3_memory(accepted,transfer)
                 except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                     self.log(event='Q3_MEMORY_OBSERVATION_FAILED',host_id=host,reason=str(error))
-            with self.state.cv:
+            # The EXIT record is written once the shared lock is released.
+            with self._defer_progress(), self.state.cv:
                 if marker is not None and task is not None and task is self.state.tasks.get(job):
                     task.validated_transfer = (marker, validation_key, validation)
                 if observation is not None:
@@ -10345,6 +10742,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if task is not None:
                 task.validated_transfer = None
         super()._adopt_answer(job, proposal, answer)
+        if current and current['state'] == 'ACCEPTED':
+            self._release_adopted_task(job, current['request_sha256'])
         if (current and current['state'] == 'ACCEPTED' and current.get('host_id') == 'local' and current.get('attempt_id')
                 and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
             from .rpe_worker_storage import reclaim_transferred_attempt
@@ -10353,6 +10752,33 @@ class DistributedExecutor(ConcurrentExecutor):
             spool = Path(profile.get('work_dir') or self.run_dir/'worker')
             reclaim_transferred_attempt(profile.get('storage_limit'), spool/job.name/current['attempt_id'])
         return True
+
+    def _release_adopted_task(self, job, request_sha256):
+        """Free what a finished, durably adopted Q3 task no longer uses.
+
+        The task object stays in ``state.tasks`` as DONE, so every lookup
+        (standby re-offers, ``_enqueue``, ``answer``) behaves as before.
+        Only its per-task executor copy (``for_method``), its decoded route
+        and its timing input are dropped; scheduler loops read just
+        ``view.method`` and ``rule['kind']`` of a DONE task.  The readiness
+        decision of the accepted request is not consulted again either.  A
+        restarted controller keeps none of these for accepted rows.
+        """
+        s = self.state
+        with s.cv:
+            cache = self.eligibility_policy_cache.get('live_checks')
+            if cache is not None:
+                cache.pop((job.name, request_sha256), None)
+            task = s.tasks.get(job)
+            if (task is None or task.status != 'DONE' or task.error is not None
+                    or job in s.pids or job in s.external
+                    or getattr(task.view, 'method', None) != self.method):
+                return
+            rule = task.rule
+            if isinstance(rule, dict) and set(rule) != {'kind'}:
+                task.rule = {'kind': rule.get('kind')}
+            task.view = self
+            task.__dict__.pop('q3_timing_input', None)
 
     def scope_unknown(self, job, proposal, answer):
         answer = super().scope_unknown(job, proposal, answer)
@@ -10872,6 +11298,23 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                         'finish_small_scaled_points') is True)
     initial_point = (float('-inf'), min(grid['M'])) if finish_small else None
     active_points = dict.fromkeys(methods, initial_point)
+    # Selectors that have not yet indexed their inputs. Meanwhile no other
+    # selector adopts its deferred standby results on arrival
+    # (rpe_scaled_shots.run arrival_blocked). Like active_points, a method
+    # counts from the start, before its selector is submitted.
+    registering = set(methods) if finish_small else set()
+
+    def mark_registration(selector, pending):
+        with executor.state.cv:
+            if pending:
+                registering.add(selector)
+            elif selector in registering:
+                registering.discard(selector)
+                executor.state.cv.notify_all()
+
+    def registering_elsewhere(selector):
+        with executor.state.cv:
+            return any(other is not selector for other in registering)
 
     def admit_point(selector, point, *, wait):
         with executor.state.cv:
@@ -10915,6 +11358,7 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                     view.detach_standby_view()
                     with executor.state.cv:
                         active_points.pop(selector, None)
+                        registering.discard(selector)
                         executor.state.cv.notify_all()
 
             def submit(method):
@@ -10927,9 +11371,13 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                         # future's done callback. Give it its own entry.
                         active_points.pop(method, None)
                         active_points[selector] = initial_point
+                        registering.discard(method)
+                        registering.add(selector)
                     def admission(point, *, wait):
                         return admit_point(selector, point, wait=wait)
-                    options = dict(options, small_point_admission=admission)
+                    options = dict(options, small_point_admission=admission,
+                                   selector_registration=lambda pending: mark_registration(selector, pending),
+                                   inputs_registering_elsewhere=lambda: registering_elsewhere(selector))
                 future = pool.submit(O.optimize, root, problem, executor=view,
                                      methods=[method], scaled_finalizers=finalizers, **options)
                 future.add_done_callback(lambda done: finished(method, view, selector, done))
@@ -10943,7 +11391,7 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
                 state = executor.state
 
                 def idle_ready():
-                    if defer_rollover_report and executor._controller_rollover_requested():
+                    if defer_rollover_report and executor._report_handoff_requested():
                         return []
                     if not keep_active and not executor.has_spare_slot():
                         return []
@@ -10977,7 +11425,7 @@ def optimize(root,problem,*,executor,methods=None,close_executor=True,defer_roll
         if close_executor:executor.finish()
         elif not keep_active or executor.state.failure or executor._user_stop_requested():
             for method in methods:executor.for_method(method).finish()
-    if defer_rollover_report and executor._controller_rollover_requested() and not executor.state.failure:
+    if defer_rollover_report and executor._report_handoff_requested() and not executor.state.failure:
         from .rpe_pbs_attempt_control import defer_rollover_reports
 
         if defer_rollover_reports(out):

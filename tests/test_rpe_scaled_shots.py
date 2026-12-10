@@ -2044,6 +2044,120 @@ def test_ready_standby_can_run_during_earlier_input_wait_without_adoption():
     assert events == [('offer', 'active'), ('prepared', 'missing'), ('adopt', 'active')]
 
 
+@pytest.mark.parametrize('arrival, blocked', [(False, False), (True, False), (True, True)])
+def test_arrival_adoption_advances_a_series_during_an_earlier_input_wait(arrival, blocked):
+    """Adopting later-point standby results as they arrive changes no outcome.
+
+    Without it the series runs only its next point during the wait. With it
+    the series also runs and adopts its following points, and the selector
+    passes the cross-method point gate without waiting. While another
+    selector still registers its inputs, the selector behaves as without it.
+    """
+    adopting = arrival and not blocked
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=2, divisor=1), compare_paper=False)
+    base = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)])
+    active = dict(base, configuration_id='active', name='active', ready=True, terminal_shot_minimum=12)
+    missing = dict(base, configuration_id='missing', name='missing', ready=False, needs=['SIGNAL'])
+    pending = {'missing'}
+    events, completed = [], []
+    verdicts = {0: O.FAIL, 1: O.FAIL, 2: O.PASS}
+
+    def result(row):
+        status = verdicts[row['smallest_grid_k']]
+        mse = TAU/2 if status == O.PASS else TAU*2
+        return dict(status=status, MSE_lower=mse, MSE_upper=mse, source='ARTIFICIAL', calls=0)
+
+    def standby(choice, proposals):
+        # The queue runs each offered allocation once.
+        for row in proposals:
+            if row['configuration_id'] == 'active' and ('run', row['smallest_grid_k']) not in events:
+                events.append(('run', row['smallest_grid_k']))
+                completed.append(row)
+
+    def read_completed(proposal_for):
+        while completed:
+            row = completed.pop(0)
+            key = row['configuration_id'], row['vector']
+            if proposal_for(key) is not None and (adopting or not row['origin'].get('defer_until_selected')):
+                events.append(('arrive', row['smallest_grid_k']))
+                yield key, result(row)
+
+    def await_ready():
+        if adopting and completed:
+            return True
+        if not pending:
+            return False
+        events.append('prepared')
+        pending.clear()
+        return True
+
+    def answer(row):
+        assert 'defer_until_selected' not in row['origin']
+        events.append(('select', row['smallest_grid_k']))
+        return result(row)
+
+    out = S.run(method, [active, missing], {}, SimpleNamespace(answer=answer),
+                dict(scaled_shots=policy, exploratory_cost=True, finish_small_scaled_points=True,
+                     q3_execute_during_input_wait=True), TAU, None, await_ready=await_ready,
+                input_registrations_pending=lambda: bool(pending), input_registration_scope=lambda: frozenset(pending),
+                submit_standby=standby, read_completed=read_completed,
+                # The gate never admits a waiting selector: only arrival adoption passes it.
+                small_point_admission=lambda point, *, wait: not (wait and adopting),
+                enable_arrival_adoption=(lambda enabled: events.append(('enabled', enabled))) if arrival else None,
+                arrival_blocked=(lambda: blocked) if arrival else None)
+    if adopting:
+        assert events == [('enabled', True), ('run', 1), ('arrive', 1), ('run', 2), ('arrive', 2), 'prepared']
+    else:
+        assert events == [('enabled', False)] * arrival + [('run', 1), 'prepared', ('select', 1), ('select', 2)]
+    best = next(row for row in out['by_configuration'] if row['configuration_id'] == 'active')['best']
+    assert (best['smallest_grid_k'], best['vector']) == (2, (44, 44))
+
+
+@pytest.mark.parametrize('search, budget', [
+    (dict(exploratory_cost=True), 5),          # a finite Q3 budget
+    (dict(), None),                            # fixed prices: method-cost cutoff can depend on order
+])
+def test_arrival_adoption_stays_off_where_adoption_order_can_matter(search, budget):
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False)
+    candidate = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)], configuration_id='only',
+                     name='only', ready=True, terminal_shot_minimum=1)
+    enabled = []
+
+    def answer(row):
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    S.run(method, [candidate], {}, SimpleNamespace(answer=answer),
+          dict(search, scaled_shots=policy, finish_small_scaled_points=True, q3_execute_during_input_wait=True),
+          TAU, budget, submit_standby=lambda choice, proposals: None, read_completed=lambda proposal_for: iter(()),
+          small_point_admission=lambda point, *, wait: True, enable_arrival_adoption=enabled.append)
+    assert enabled == [False]
+
+
+def test_arrival_adoption_resumes_once_other_selectors_have_registered_inputs():
+    method = 'FULL_PF'
+    policy = dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False)
+    candidate = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)], configuration_id='only',
+                     name='only', ready=True, terminal_shot_minimum=1)
+    enabled, registering = [], [True]
+
+    def answer(row):
+        return dict(status=O.PASS, MSE_lower=TAU/2, MSE_upper=TAU/2, source='ARTIFICIAL', calls=1)
+
+    def blocked():
+        # The other selector finishes its registration after the first check.
+        return registering.pop() if registering else False
+
+    S.run(method, [candidate], {}, SimpleNamespace(answer=answer),
+          dict(exploratory_cost=True, scaled_shots=policy, finish_small_scaled_points=True,
+               q3_execute_during_input_wait=True),
+          TAU, None, submit_standby=lambda choice, proposals: None, read_completed=lambda proposal_for: iter(()),
+          small_point_admission=lambda point, *, wait: True, enable_arrival_adoption=enabled.append,
+          arrival_blocked=blocked)
+    assert enabled == [False, True]
+
+
 def test_accepted_head_is_adopted_before_refilling_standby_at_the_next_point():
     method = 'FULL_PF'
     base = dict(method=method, M=0, key={}, needs=[], prices=[F(1), F(1)])
