@@ -128,6 +128,12 @@
   - zstdのレベルは19。ファイル名は `.hex.zst`。
   - 変換は、元のバイト列を完全に再現できること（記録したSHA-256と、採用時の完了digest）を、計算ノードの作業領域で確かめてから公開する。古いzstdの塊は、新しい記録を書いた後にだけ消す。途中で止まった場合は次の回に続きを行う。
   - 大きな整数の10進・16進の変換は、Python 3.11の桁数制限と2乗の時間を避けるため、半分ずつ分けて行う（10進への変換はCPython 3.12と同じ方法。`rpe_method_optimizer._outcome_text` と同じ）。
+- 変換の本体は `trottertracks/rpe_hexz.py`（プロジェクト内の他のモジュールを読み込まないので、単独でpyzに入れられる）。新しいRUNの書き出し（チャット12）にも使う。
+  - `encode(data)`：HEXZの塊（zstdの1フレーム）を返す。元に戻ることを確かめてから返す。区切りの制御文字を含むデータは `ValueError`。
+  - `decode(frame)`：元のバイト列を返す。
+  - `write_file(path, data, mode=None)`：`path` を新しく作って書く（既存のファイルは置き換えない）。`read_file(path)`：元のバイト列を返す。
+  - 拡張子は `.hexz`。読み取り能力の確認用の文字列は `SCHEMA = 'RPE_HEXZ_V1'`。
+  - 転送ファイルとして書いた場合、完了digestは保存したバイト列（`.hexz` の中身）に対して取る（`.zst` と同じ。前述）。
 - 読む側：`retained_proofs` と `RetainedProof.open` が新しい形式を読む。転送の検証キャッシュは、前の検証器のものを引き続き使う（`COMPATIBLE_TRANSFER_VALIDATORS`）。履歴の封印（`HISTORY_SEAL_VERSION`）も、元のバイト列を変えないので版を上げない。
 - 寿命管理
   - 新しく整理するRUNでは、`q3-zstd` が直接16進で書く。

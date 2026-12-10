@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -16,6 +15,7 @@ import subprocess
 import tempfile
 import zlib
 
+from .rpe_hexz import LEVEL as HEXZ_LEVEL, decimal_digits, hex_digits
 from .rpe_q3_evidence import SIDECARS
 
 LEGACY_RESULTS = frozenset(('RESULT.json', 'HCHAIN_RESULT.json'))
@@ -38,78 +38,10 @@ HEXZ_LEGACY_GZIP = 'RPE_Q3_PROOF_HEXZ_LEGACY_GZIP_V1'
 HEXZ_FILES = 'RPE_Q3_PROOF_HEXZ_FILES_V1'
 HEX_ENCODINGS = frozenset((HEXZ, HEXZ_LEGACY_GZIP, HEXZ_FILES))
 HEX_OF = {ZSTD: HEXZ, ZSTD_LEGACY_GZIP: HEXZ_LEGACY_GZIP, ZSTD_FILES: HEXZ_FILES}
-HEX_LEVEL = 19
-HEX_DIGITS = 20
+HEX_LEVEL = HEXZ_LEVEL
 ZSTD_ENCODINGS = (ZSTD, ZSTD_LEGACY_GZIP, HEXZ, HEXZ_LEGACY_GZIP)
 FILES_ENCODINGS = (ZSTD_FILES, HEXZ_FILES)
 GZIP_RESULTS = frozenset(name + '.gz' for name in RESULTS)
-
-
-# A maximal decimal digit run without a leading zero. JSON text never holds
-# the raw control bytes that delimit a hexadecimal run; input that does is
-# not re-encoded, so decoding is exact.
-_DECIMAL_RUN = re.compile(rb'(?<![0-9])[1-9][0-9]{%d,}(?![0-9])' % (HEX_DIGITS-1))
-_HEX_RUN = re.compile(rb'\x01([0-9a-f]+)\x02')
-_SMALL_DIGITS = 3000  # below the default int/str digit limit of Python 3.11
-
-
-@lru_cache(maxsize=256)
-def _power_of_ten(digits):
-    return 10**digits
-
-
-def _decimal_int(text):
-    """int(text) for an unsigned decimal, by halves (Python 3.11 is quadratic and digit-limited)."""
-    if len(text) <= _SMALL_DIGITS:
-        return int(text)
-    middle = len(text)//2
-    return _decimal_int(text[:middle])*_power_of_ten(len(text)-middle) + _decimal_int(text[middle:])
-
-
-def _decimal_text(value):
-    """str(value) of a non-negative int: CPython 3.12's conversion through decimal (as rpe_method_optimizer)."""
-    if value.bit_length() <= 9000:
-        return str(value)
-    import decimal
-
-    powers = {}
-
-    def power(width):
-        result = powers.get(width)
-        if result is None:
-            if width <= 128:
-                result = decimal.Decimal(2)**width
-            elif width-1 in powers:
-                result = powers[width-1]*2
-            else:
-                half = width >> 1
-                result = power(half)*power(width-half)
-            powers[width] = result
-        return result
-
-    def inner(number, width):
-        if width <= 128:
-            return decimal.Decimal(number)
-        half = width >> 1
-        high = number >> half
-        return inner(number-(high << half), half) + inner(high, width-half)*power(half)
-
-    with decimal.localcontext() as context:
-        context.prec, context.Emax, context.Emin = decimal.MAX_PREC, decimal.MAX_EMAX, decimal.MIN_EMIN
-        context.traps[decimal.Inexact] = True
-        return str(inner(value, value.bit_length()))
-
-
-def hex_digits(data):
-    """Write each decimal run of HEX_DIGITS or more digits as hexadecimal; None if `data` cannot be."""
-    if b'\x01' in data or b'\x02' in data:
-        return None
-    return _DECIMAL_RUN.sub(lambda match: b'\x01'+format(_decimal_int(match.group()), 'x').encode()+b'\x02', data)
-
-
-def decimal_digits(data):
-    """Invert hex_digits exactly."""
-    return _HEX_RUN.sub(lambda match: _decimal_text(int(match.group(1), 16)).encode(), data)
 
 
 def _decoded_frame(blob, encoding):
