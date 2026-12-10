@@ -236,14 +236,16 @@ def prepared_route(entry, price_path, *, owner, target, binding, interpreter, vi
     return route
 
 
-def prepared_case(provider, directory, plan, case, models, *, interpreter, view=None, common_prices=False):
+def prepared_case(provider, directory, plan, case, models, *, interpreter, view=None,
+                  common_prices=False, nonpositive=None, matched_recovery=None):
     """Build a shared Q3 route from the scoped provider's accepted prices/signals."""
     if 'M' in case and case['M'] != plan['scope']['M']:
         plan = dict(plan, scope=dict(plan['scope'], M=case['M']))
     if common_prices:
         from trottertracks.rpe_hchain_prices import price_axes, register_prices
 
-        axes = price_axes(provider, directory, case, models)
+        axes = price_axes(provider, directory, case, models, plan=plan, nonpositive=nonpositive,
+                          matched_recovery=matched_recovery)
         entry = prepared_signal_inputs(provider, directory, plan, case)
         price_path = register_prices(provider, plan, METHOD_LABELS[case['method']], entry, axes)
     else:

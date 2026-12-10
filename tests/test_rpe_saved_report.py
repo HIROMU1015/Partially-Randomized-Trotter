@@ -9,7 +9,8 @@ from trottertracks import rpe_accepted_history, rpe_method_optimizer, rpe_q3_wor
 from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_saved_report import (
     PREVIOUS_LOG, archive_path, compact_report, previous_archive_path, read_saved_report, report_sha256,
-    restore_report, retire_previous_archive, saved_report_path, write_report_archive,
+    read_method_checkpoint, restore_report, retire_previous_archive, saved_report_path,
+    write_method_checkpoint, write_report_archive,
 )
 
 
@@ -38,6 +39,30 @@ def test_closed_report_roundtrip_preserves_raw_json_and_metadata(tmp_path):
     assert report.read_bytes() == raw
     assert report.stat().st_mode & 0o777 == 0o640
     assert report.stat().st_mtime_ns == timestamp_ns
+
+
+def test_resume_checkpoint_matches_the_published_report_revision(tmp_path, monkeypatch):
+    from trottertracks import rpe_saved_report as reports
+
+    path = tmp_path/'ROUND_RESULT.json'
+    row = dict(stop_reason='UNKNOWN_RESULT', execution_holds=[{'configuration_id': 'a'}])
+    original = {'PR_DF': row}
+    write_report_archive(path, {'methods': original})
+    # A previous worker release wrote only stop reasons in this same file.
+    sidecar = reports.methods_sidecar_path(path)
+    sidecar.write_text(json.dumps(dict(revision=reports.report_revision(archive_path(path).stat()),
+                                      methods={'PR_DF': {'stop_reason': row['stop_reason']}})))
+    assert read_method_checkpoint(path) == original  # Migrate an archive from a previous release.
+    read = reports.read_saved_report
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, 'read_saved_report', lambda path: pytest.fail('full report read'))
+        assert read_method_checkpoint(path) == original
+    # A crash after writing a new report leaves the old checkpoint behind.
+    replacement = {'PR_DF': dict(stop_reason='WAITING_FOR_INPUTS', execution_holds=[])}
+    write(path, {'methods': replacement})
+    assert read_method_checkpoint(path) == replacement
+    assert read(path)['methods'] == replacement
+    assert write_method_checkpoint(path, replacement) == replacement
 
 
 def test_existing_archive_of_different_report_is_kept_as_a_previous_version(tmp_path):

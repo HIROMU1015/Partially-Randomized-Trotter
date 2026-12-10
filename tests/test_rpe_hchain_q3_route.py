@@ -413,7 +413,56 @@ def test_price_install_accepts_history_route_and_logs_real_holds(tmp_path, monke
     assert rows['changed']['preparation_hold'] == 'Prepared prices and accepted Q3 use different signals'
     assert logged == [dict(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=2, reasons={
         'Prepared prices and accepted Q3 use different signals': 1,
-        'Nonpositive H-chain price prediction at 1/X': 1})]
+        'Nonpositive H-chain price prediction at 1/X': 1}, changed_holds={
+        'changed': 'Prepared prices and accepted Q3 use different signals',
+        'nonpositive': 'Nonpositive H-chain price prediction at 1/X'})]
+
+
+def test_nonpositive_price_waits_for_complete_exact_receipts_or_changed_model(tmp_path, monkeypatch):
+    from trottertracks import rpe_hchain_prices as prices
+
+    cell = dict(id='fixed', m=12, q=4096, R_outer=1002, actual_step='1/10')
+    group = ('PR', '4th(m5_best)', 1, Fraction(1, 10), 2)
+    estimate = dict(domain=dict(route=dict(actual_step='1/10')),
+                    features=['one'], coefficients={'one': dict(numerator=-1, denominator=1)})
+    models = {(group, axis): dict(estimate=estimate, direct={}) for axis in ('X', 'Y')}
+    case = dict(rounds=[cell])
+    plan = {'owner': 'fixed'}
+    predicted = []
+    predict = prices.linear.predict
+
+    def track(*args):
+        predicted.append(1)
+        return predict(*args)
+
+    def receipt_counts(plan, expected, path, index):
+        assert plan['owner'] == 'fixed' and expected == cell
+        return json.loads(path.read_bytes())
+
+    provider = SimpleNamespace(group_key=lambda cell: group, path_count=lambda plan, cell: 2,
+                               receipt_counts=receipt_counts, enc=str, sha=lambda path: 'verified',
+                               digest=lambda contents: 'estimate')
+    monkeypatch.setattr(prices.linear, 'predict', track)
+    held = {}
+    for _ in range(2):
+        with pytest.raises(ValueError, match='Nonpositive H-chain price prediction at 12/X'):
+            prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=held)
+    assert len(predicted) == 1
+    receipts = tmp_path/'prices'
+    receipts.mkdir()
+    write(receipts/'fixed-0.json', {'X': 10, 'Y': 16})
+    with pytest.raises(ValueError, match='Nonpositive H-chain price prediction at 12/X'):
+        prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=held)
+    write(receipts/'fixed-1.json', {'X': 12, 'Y': 18})
+    recovered = prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=held)
+    assert [row['unit_price_RZ'] for row in recovered] == ['11', '17']
+    assert {row['kind'] for row in recovered} == {'DIRECT_COMPILED_RZ'}
+    assert all(len(row['price_evidence']) == 2 for row in recovered)
+    changed = dict(estimate, coefficients={'one': dict(numerator=3, denominator=1)})
+    models[group, 'X'] = dict(estimate=changed, direct={})
+    updated = prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=held)
+    assert updated[0]['unit_price_RZ'] == '3'
+    assert updated[0]['kind'] == 'CONDITIONAL_COMPILED_PRICE_MODEL'
 
 
 def test_scoped_route_snapshot_preserves_order_and_job_identity(tmp_path):

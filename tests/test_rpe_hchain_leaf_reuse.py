@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from rpe_hchain_preparation_reuse import SIGNAL_ADAPTER_COMPATIBLE_DIGESTS, reuse_prior_leaves
-from rpe_hchain_reporting import intermediate_report
+from rpe_hchain_reporting import intermediate_report, wave_progress
 from run_rpe_hchain_preparation import preparation_request
 from trottertracks.rpe_hchain_preparation_validation import SIGNAL_RANGE_HOLD, bind_plan, legacy_preparation_declarations
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
@@ -484,6 +484,19 @@ def test_intermediate_report_omits_duplicate_exact_arrays_only():
     assert compact['resume_records_exported'] is False and compact['held_tasks']==full['held_tasks']
     assert len(json.dumps(compact))<len(json.dumps(full))/10
     assert len(full['methods']['FULL_PF']['resume_records'])==30
+
+def test_pbs_wave_progress_omits_exact_rows_and_preserves_reports_for_holds():
+    row = dict(stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=9, evaluated_count=40,
+               best=dict(configuration_id='a', cost_display='123', MSE_upper=10**10000),
+               by_configuration=[dict(allocations=[dict(status='INCONCLUSIVE', MSE_upper=10**10000)])])
+    assert wave_progress({'PR_DF': row}) == {'PR_DF': dict(
+        stop_reason='UNRESOLVED_SCALED_SCOPE', new_calls=9, evaluated_count=40,
+        configurations=1, best_configuration_id='a', best_cost='123')}
+    assert wave_progress({'PR_DF': dict(row, execution_holds=[{}])}) is None
+    assert wave_progress({'PR_DF': dict(row, stop_reason='SCALED_SHOT_GRID_COMPLETE')}) is None
+    assert wave_progress({'PR_DF': dict(
+        row, by_configuration=[dict(allocations=[dict(status='UNKNOWN')])])}) is None
+
 
 def test_lossless_compressed_proof_and_collect_match_legacy(tmp_path,monkeypatch):
     import gzip

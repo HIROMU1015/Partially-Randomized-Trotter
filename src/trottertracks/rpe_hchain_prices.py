@@ -86,16 +86,58 @@ def fit_models(provider, plan, run, *, require_holdout=False):
 
 
 
-def price_axes(provider, run, case, models):
+def _saved_direct_price(provider, plan, run, cell, axis):
+    """Read an already compiled physical cell through the normal receipt checks."""
+    if plan is None or not (run / 'prices' / f"{cell['id']}-0.json").is_file():
+        return None
+    try:
+        return observation(provider, plan, cell, run, axis)
+    except FileNotFoundError:
+        return None  # Complete cohorts, including every PR path, are required.
+
+
+def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matched_recovery=None):
+    if nonpositive is None:
+        nonpositive = {}
+    recovered = {}
+    matched_recovery = matched_recovery or {}
+    # A held case can share most of its axes and model files with other cases.
+    # Test its known failed axes first, before reconstructing positive evidence.
+    if nonpositive:
+        for cell in case["rounds"]:
+            for axis in ("X", "Y"):
+                key = cell['id'], axis
+                if key not in nonpositive:
+                    continue
+                model = models.get((provider.group_key(cell), axis))
+                estimate = (model or {}).get('estimate')
+                if (not estimate or (estimate['features'], estimate['coefficients']) != nonpositive[key]
+                        or estimate['domain']['route']['actual_step'] != cell['actual_step']
+                        or cell['id'] in model['direct']):
+                    continue
+                saved = _saved_direct_price(provider, plan, run, cell, axis)
+                if saved is None and cell['id'] not in matched_recovery:
+                    raise ValueError(f"Nonpositive H-chain price prediction at {cell['m']}/{axis}")
+                if saved is not None:
+                    recovered[key] = saved
     axes = []
     for cell in case["rounds"]:
         m = cell["m"]
         for axis in ("X", "Y"):
             model = models[provider.group_key(cell), axis]
-            if cell["id"] in model["direct"]:
+            if (cell['id'], axis) in recovered:
+                price, evidence = recovered[cell['id'], axis]
+                kind = "DIRECT_COMPILED_RZ"
+            elif cell["id"] in model["direct"]:
                 axis_price = model["direct"][cell["id"]]
                 price = provider.exact(axis_price["price"])
                 kind, evidence = "DIRECT_COMPILED_RZ", axis_price["source"]
+            elif cell['id'] in matched_recovery:
+                proof = matched_recovery[cell['id']]
+                price = linear.predict(proof['models'][axis], features(cell))
+                kind = "CONDITIONAL_COMPILED_PRICE_MODEL"
+                evidence = dict(path=proof['path'], sha256=proof['sha256'], direct_observation=False,
+                                calibration_step=cell["actual_step"], target_step=cell["actual_step"])
             else:
                 estimate = model["estimate"]
                 if estimate is None:
@@ -104,11 +146,18 @@ def price_axes(provider, run, case, models):
                 if step != cell["actual_step"]:
                     raise ValueError(f"H-chain price model step differs from the physical step at {m}/{axis}")
                 price = linear.predict(estimate, features(cell))
-                kind = "CONDITIONAL_COMPILED_PRICE_MODEL"
-                proof = run / "price_models" / f"{provider.digest(str((provider.group_key(cell), axis)))}.json"
-                evidence = dict(path=str(proof), sha256=provider.sha(proof), direct_observation=False,
-                                calibration_step=step,
-                                target_step=cell["actual_step"])
+                if price <= 0:
+                    nonpositive[cell['id'], axis] = estimate['features'], estimate['coefficients']
+                    saved = _saved_direct_price(provider, plan, run, cell, axis)
+                    if saved is None:
+                        raise ValueError(f"Nonpositive H-chain price prediction at {m}/{axis}")
+                    price, evidence = saved
+                    kind = "DIRECT_COMPILED_RZ"
+                else:
+                    kind = "CONDITIONAL_COMPILED_PRICE_MODEL"
+                    proof = run / "price_models" / f"{provider.digest(str((provider.group_key(cell), axis)))}.json"
+                    evidence = dict(path=str(proof), sha256=provider.sha(proof), direct_observation=False,
+                                    calibration_step=step, target_step=cell["actual_step"])
             if price <= 0:
                 raise ValueError(f"Nonpositive H-chain price prediction at {m}/{axis}")
             axes.append(dict(m=m, axis=axis, kind=kind, status="ADMITTED", qualified_E_C=False,

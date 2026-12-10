@@ -2259,6 +2259,46 @@ def test_matched_price_work_can_queue_before_selector_finishes(tmp_path, monkeyp
     assert rows == before
 
 
+def test_nonpositive_price_hold_enters_existing_matched_validation(tmp_path, monkeypatch):
+    import run_rpe_hchain_round as runner
+    from trottertracks import rpe_hchain_adaptive_price as pricing, rpe_hchain_matched_price as matched
+    from trottertracks import rpe_hchain_prices as prices
+
+    cell = dict(id='target', m=0, q=64, R_outer=4, actual_step='1')
+    audit = dict(cell, id='audit')
+    case = dict(id='candidate', rounds=[cell])
+    plan = dict(cases=[case], exploratory_price_cases={'candidate'}, matched_pr_all_formulas=True)
+    row = dict(M=0, prices=None, preparation_hold='Nonpositive H-chain price prediction at 0/X')
+    rows = {'candidate': row}
+    negative_model = dict(features=['one'], coefficients={'one': dict(numerator=-1, denominator=1)},
+                          domain=dict(route=dict(actual_step='1')))
+    nonpositive = {('target', 'X'): (negative_model['features'], negative_model['coefficients'])}
+    recovery = {}
+    monkeypatch.setattr(pricing, 'matched_designs', lambda *a, **k: {('circuit', 4):
+                        dict(holdout=audit, matched_R=4)})
+    proof = dict(status='VALIDATED', models={axis: dict(features=['one'], coefficients={
+        'one': dict(numerator=10, denominator=1)}) for axis in ('X', 'Y')},
+        path='matched.json', sha256='checked')
+    decisions = iter([(dict(status='WAITING_FOR_VALIDATION'), [('audit', audit, 0)]), (proof, [])])
+    monkeypatch.setattr(matched, 'progress', lambda *a, **k: next(decisions))
+    monkeypatch.setattr(runner, 'batch_definition', lambda _ex, _plan, batch, _settings, budget:
+                        dict(request={'stage': batch[0][0]}, budget=budget[batch[0][0]], contract={}))
+    executor = SimpleNamespace(_user_stop_requested=lambda: False,
+                               submit_preparation=lambda request, **_: request['stage'])
+    provider = SimpleNamespace(group_key=lambda _: 'circuit', features=prices.features, enc=str)
+    seen, pending, requests, cache = set(), set(), {}, {}
+    for expected in (False, True, False):
+        assert runner.matched_price_wave(executor, plan, plan, tmp_path, provider, provider, {},
+            {'audit': 'UNLIMITED'}, {}, rows, seen, pending, requests, cache,
+            prepare_only=True, nonpositive=nonpositive, matched_recovery=recovery) is expected
+    assert pending == {'audit'} and recovery == {'target': proof}
+    models = {('circuit', axis): dict(estimate=negative_model, direct={}) for axis in ('X', 'Y')}
+    axes = prices.price_axes(provider, tmp_path, case, models, plan=plan,
+                             nonpositive=nonpositive, matched_recovery=recovery)
+    assert [axis['unit_price_RZ'] for axis in axes] == ['10', '10']
+    assert all(axis['price_evidence']['sha256'] == 'checked' for axis in axes)
+
+
 @pytest.mark.parametrize('with_relay', [True, False], ids=['relay', 'native-only'])
 def test_hchain_resume_reuses_live_relay_and_worker_on_original_dynamic_port(tmp_path, with_relay):
     import fcntl

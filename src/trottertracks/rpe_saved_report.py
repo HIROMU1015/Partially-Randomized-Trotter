@@ -43,6 +43,74 @@ def read_saved_report(path, **options):
         return json.loads(source.read(), **options)
 
 
+def methods_sidecar_path(path):
+    path = Path(path)
+    return path.with_name(path.name.removesuffix('.gz').removesuffix('.json') + '.methods.json')
+
+
+def report_revision(stat):
+    return f'{stat.st_ino}-{stat.st_size}-{stat.st_mtime_ns}'
+
+
+def write_method_checkpoint(path, methods, *, revision=None):
+    """Cache only the resume fields of the exact report that was published."""
+    report = saved_report_path(path)
+    revision = report_revision(report.stat()) if revision is None else revision
+    state = {name: dict(stop_reason=row.get('stop_reason'),
+                       execution_holds=row.get('execution_holds', []))
+             for name, row in methods.items()}
+    destination = methods_sidecar_path(path)
+    with tempfile.NamedTemporaryFile('w', dir=destination.parent, prefix='.report-resume-', delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(dict(revision=revision, methods=state), output, separators=(',', ':'))
+            output.flush()
+            os.fsync(output.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return state
+
+
+def read_method_checkpoint(path):
+    """Read the small checkpoint, or reconstruct it once for an older report."""
+    path = Path(path)
+    while True:
+        report = saved_report_path(path)
+        try:
+            revision = report_revision(report.stat())
+        except FileNotFoundError:
+            if saved_report_path(path) != report:
+                continue
+            return {}
+        try:
+            saved = json.loads(methods_sidecar_path(path).read_bytes())
+            if saved['revision'] == revision:
+                methods = saved['methods']
+                if (isinstance(methods, dict) and all(isinstance(row, dict)
+                        and 'stop_reason' in row and isinstance(row.get('execution_holds'), list)
+                        for row in methods.values())):
+                    return methods
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        # Legacy sidecars can contain just the stop reasons. Restore the
+        # missing holds once and bind them to the exact report revision.
+        try:
+            methods = read_saved_report(report).get('methods', {})
+            if report_revision(saved_report_path(path).stat()) != revision:
+                continue
+        except FileNotFoundError:
+            continue
+        try:
+            return write_method_checkpoint(path, methods, revision=revision)
+        except OSError:
+            return methods
+
+
 def report_sha256(path):
     with open_saved_report(path) as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()

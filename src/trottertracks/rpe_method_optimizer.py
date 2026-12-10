@@ -861,9 +861,8 @@ class Executor:
         # READY refreshes consult the same prior jobs with a different candidate subset.
         # Only cache the identity used to skip unrelated requests; validate matching jobs afresh.
         self.prior_request_configurations = {}
-        from .rpe_saved_report import saved_report_path
-        previous=saved_report_path(self.run_dir/'ROUND_RESULT.json')
-        saved=load_json(previous).get('methods',{})if previous.exists()else {}
+        from .rpe_saved_report import read_method_checkpoint
+        saved=read_method_checkpoint(self.run_dir/'ROUND_RESULT.json')
         self.execution_holds={m:{r['configuration_id']:r for r in v.get('execution_holds',[])}for m,v in saved.items()}
 
     def log(self, **event):

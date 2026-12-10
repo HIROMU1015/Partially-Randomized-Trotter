@@ -1,6 +1,27 @@
 """H-chain progress projection, leaving exact results and final exports intact."""
 
 
+def wave_progress(results):
+    """Summarize an open PBS wave whose evaluations can be replayed from the queue."""
+    methods = {}
+    for name, result in results.items():
+        reason = result.get('stop_reason')
+        groups = result.get('by_configuration')
+        if (reason not in ('WORK_SLICE_YIELDED', 'UNRESOLVED_SCALED_SCOPE')
+                or result.get('execution_holds') or result.get('prior_q3_holds')
+                or result.get('scaled_shots', {}).get('technical_recovery')
+                or not isinstance(groups, list)
+                or any(allocation.get('status') in ('TECHNICAL_HOLD', 'UNKNOWN')
+                       for group in groups for allocation in group.get('allocations', ()))):
+            return None
+        best = result.get('best') or {}
+        methods[name] = dict(stop_reason=reason, new_calls=result.get('new_calls', 0),
+                             evaluated_count=result.get('evaluated_count'),
+                             configurations=len(groups), best_configuration_id=best.get('configuration_id'),
+                             best_cost=best.get('cost_display'))
+    return methods
+
+
 def intermediate_report(document):
     """Omit repeated evaluation arrays only while the optimizer is running.
 

@@ -2297,7 +2297,11 @@ class OfflineSearch:
         current = read(path) if path.is_file() else {}
         revision = self._input_revision(part, child_exit=True)
         reasons = []
-        if saved_report_path(part/'ROUND_RESULT.json').is_file():
+        if self.plan['round'].get('hchain'):
+            from .rpe_saved_report import read_method_checkpoint
+            methods = read_method_checkpoint(part/'ROUND_RESULT.json')
+            reasons = sorted({row['stop_reason'] for row in methods.values() if row.get('stop_reason')})
+        elif saved_report_path(part/'ROUND_RESULT.json').is_file():
             reasons = sorted({row['stop_reason'] for row in read(part/'ROUND_RESULT.json').get('methods',{}).values()
                               if row.get('stop_reason')})
         diagnostic = ''
@@ -2332,7 +2336,10 @@ class OfflineSearch:
         result = saved_report_path(part/'ROUND_RESULT.json')
         state = part/'KAPPA_STATE.json'
         reasons = set()
-        if result.is_file():
+        if self.plan['round'].get('hchain'):
+            from .rpe_saved_report import read_method_checkpoint
+            reasons.update(r.get('stop_reason') for r in read_method_checkpoint(part/'ROUND_RESULT.json').values())
+        elif result.is_file():
             reasons.update(r.get('stop_reason') for r in read(result).get('methods', {}).values())
         if state.is_file():
             reasons.add((read(state).get('stop') or {}).get('reason'))
@@ -2633,8 +2640,9 @@ class OfflineSearch:
                     return False
         entry = self._entry()
         held_methods = []
-        if self.plan['round'].get('hchain') and saved_report_path(path/'ROUND_RESULT.json').is_file():
-            outcomes = read(path/'ROUND_RESULT.json').get('methods', {})
+        if self.plan['round'].get('hchain'):
+            from .rpe_saved_report import read_method_checkpoint
+            outcomes = read_method_checkpoint(path/'ROUND_RESULT.json')
             reasons = {r['stop_reason'] for r in outcomes.values() if r.get('stop_reason')}
             marker = path/'STOP_REQUESTED.json'
             handoff = marker.is_file() and read(marker).get('reason') == 'PBS_BLOCK_HANDOFF'
