@@ -1070,8 +1070,7 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
         put(directory/'PILOT.json', {'managed_host':host,'token':str(i)*32})
         put(directory/'SESSION_START.json', {'job_id':f'{i}.fixture'})
         put(directory/'SESSION_END.json', {'reason':'WORKER_EXIT','returncode':0})
-        put(directory/'CONTROL.json', dict(stop=True,transport_release_update=
-             dict(worker_source='b'*40,worker_root='/fixture/release')))
+        put(directory/'CONTROL.json', dict(stop=True))
     plan_path = Path(spec['profile']['pbs']['offline_plan']['path'])
     put(plan_path, plan)
     unit = plan['packages'][0]
@@ -1101,8 +1100,8 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     assert rpe_pbs.settled_package_inventory(held, plan)
     assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=[]), plan)
     assert not rpe_pbs.settled_package_inventory(dict(held, technical_q3_holds=held['technical_q3_holds']*2), plan)
-    # Both passes inspect the queue and hold the package owner lock; only
-    # the already validated immutable charge history is reused.
+    # A same-RUN release resumes these queues: it still inspects the queue
+    # and holds the package owner lock, but never reads the charge history.
     import rpe_hchain_pbs_history as history
     calls = []
     original = history.charge_inventory
@@ -1110,8 +1109,25 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
         calls.append(args[0])
         return original(*args, **kwargs)
     monkeypatch.setattr(history,'charge_inventory',counted)
-    assert assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)==held_inventory
-    assert calls == []
+    controls = [root/'allocations'/spec['token']/'CONTROL.json' for _, _, _, spec, root in packets]
+    for control in controls:
+        put(control, dict(stop=True,transport_release_update=dict(worker_source='b'*40,worker_root='/fixture/release')))
+    release = assignment.ended_inventory(plan_path,prepared_run['sessions'])
+    released = release['packages'][part.name]
+    assert calls == [] and release['same_run_release'] is True and release['status'] == 'PASS'
+    assert 'q3_charges' not in released and not released['unresolved']
+    assert released['technical_q3_holds'] == held['technical_q3_holds']
+    assignment.check_interrupted_inventory(release,plan,root,prepared_run['sessions'],release_update=True)
+    launch = dict(sessions=prepared_run['sessions'])
+    allocations = {token:dict(spec=spec) for _, _, _, spec, _ in packets for token in [spec['token']]}
+    with pytest.raises(ValueError,match='no settled final fleet inventory'):
+        rpe_pbs.settled_file_assignment_inventory(launch,release,plan,allocations,root.name)
+    # A shared RUN STOP selects the complete inventory for a new RUN.
+    put(root/'independent-search/STOP_REQUESTED.json', {'reason':'fixture'})
+    stopped = assignment.ended_inventory(plan_path,prepared_run['sessions'])
+    assert 'same_run_release' not in stopped and stopped['packages'] == held_inventory['packages'] and calls == [part]
+    (root/'independent-search/STOP_REQUESTED.json').unlink()
+    calls.clear()
     ownership=assignment.ended_inventory(plan_path,prepared_run['sessions'],ownership_only=True)
     assert ownership['ownership_only'] is True and ownership['status']=='PASS'
     assert 'q3_charges' not in ownership['packages'][part.name] and calls==[]
@@ -1121,12 +1137,14 @@ def test_ended_inventory_carries_charged_retry_without_a_current_owner(tmp_path,
     with (part/'OWNER.lock').open('rb') as owner:
         fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):
-            assignment.ended_inventory(plan_path,prepared_run['sessions'],reuse_release_charges=True)
+            assignment.ended_inventory(plan_path,prepared_run['sessions'])
     assert calls == []
+    for control in controls:
+        put(control, dict(stop=True))
     age(store)
     assert store.requeue_technical_q3('job', row['attempt_id'], cap, job)
-    inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'], reuse_release_charges=True)
-    assert calls == [part]  # Changed queue must perform full validation.
+    inventory = assignment.ended_inventory(plan_path, prepared_run['sessions'])
+    assert calls == [part]
     saved = inventory['packages'][part.name]
     assert inventory['status'] == 'PASS' and saved['q3_charges'] == {cid:1}
     assert recover(fixed, [(saved,part,seeds,None)], {cid:{}}, {}, {}, []) == ([],[],{'PR_DF':1})

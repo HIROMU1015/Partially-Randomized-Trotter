@@ -1063,22 +1063,7 @@ def peer_cost_jobs(inventory, plan, root, update):
     return result
 
 
-def charge_snapshot_identity(part):
-    """Cheap identity of the settled queue and its fixed history inputs."""
-    paths = ('distributed/QUEUE.sqlite3', 'distributed/QUEUE.sqlite3-wal',
-             'distributed/QUEUE.sqlite3-journal', 'ROUND.json', 'ADAPTIVE_CASES.json')
-    result = {}
-    for name in paths:
-        try:
-            info = (part/name).stat()
-        except FileNotFoundError:
-            result[name] = None
-        else:
-            result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-    return result
-
-
-def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_release_charges=False, ownership_only=False,
+def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), ownership_only=False,
                     retired=()):
     """Explicit compute-node-only final inventory; never marks results imported.
 
@@ -1177,32 +1162,23 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
     coverage_path = root/'independent-search'/'COVERAGE.json'
     coverage = read(coverage_path).get('parts', {}) if coverage_path.is_file() else {}
     packages = {}
-    # A normal release handoff validates the full history once. At attach
-    # we still reacquire every OWNER lock and inspect actual queue ownership,
-    # holds and peer hints. Only immutable charge-history reads may be reused.
-    # The resumed scientific child independently validates its history.
+    # A same-RUN release update resumes the very same queues. Its inventory
+    # reacquires every OWNER lock and inspects queue ownership, unresolved
+    # attempts, technical holds and peer hints, but skips the Q3 charge
+    # history (5 ms per accepted job, 8-16 min on 2026-12-10 H4/H6/H8).
+    # Those charges only size a finite budget for a new RUN's predecessor
+    # refs; production budgets are UNLIMITED (2026-12-09/10) and the resumed
+    # scientific child independently validates its whole history. A shared
+    # RUN STOP selects the full inventory used for a new-RUN handoff.
     # A retired host's never-attached successor has no session to drain.
     drained = {host: row for host, row in records.items()
                if not (host in retired and row.get('detached_before_start'))}
     controls = [row.get('control', {}) for row in drained.values()]
     update = controls[0].get('transport_release_update') if controls else None
-    normal_release = (not ownership_only and update is not None and not retry_stopped_preparation
-                      and not (root/'independent-search/STOP_REQUESTED.json').exists()
-                      and all((row.get('session_end') or {}).get('reason') == 'WORKER_EXIT'
-                              and control.get('stop') is True
-                              and control.get('transport_release_update') == update
-                              for row,control in zip(drained.values(),controls)))
-    cache_path = root/'recovery'/hashlib.sha256(encode(sessions)).hexdigest()/'ENDED_CHARGES.json'
-    cache = {}
-    charge_snapshots = {}
-    if normal_release and reuse_release_charges:
-        try:
-            candidate = read(cache_path)
-            if (candidate.get('plan_sha256') == sha and candidate.get('sessions') == records
-                    and isinstance(candidate.get('packages'),dict)):
-                cache = candidate['packages']
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass  # Missing or unusable cache: validate the full history.
+    same_run_release = (not ownership_only and update is not None
+                        and not (root/'independent-search/STOP_REQUESTED.json').exists()
+                        and all(control.get('stop') is True and control.get('transport_release_update') == update
+                                for control in controls))
     # A zipapp has no sibling source tree. The package's fixed runtime on
     # this compute node supplies the same history reader used by the child.
     if plan.get('round', {}).get('hchain'):
@@ -1272,7 +1248,8 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                         charged_retries = has_events and db.execute(
                             "SELECT 1 FROM events WHERE event='Q3_TECHNICAL_REQUEUED' "
                             "AND json_extract(detail,'$.charged')>0 LIMIT 1").fetchone()
-                    if not ownership_only and plan.get('round',{}).get('hchain') and not record['unresolved']:
+                    if (not ownership_only and not same_run_release and plan.get('round',{}).get('hchain')
+                            and not record['unresolved']):
                         # Expose compact accounting, not a raw import or a
                         # scientific recalculation. The child checks it again.
                         import rpe_hchain_pbs_history as history
@@ -1281,31 +1258,8 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
                         if charged_retries and not (part/'ROUND.json').is_file():
                             raise ValueError('Charged Q3 retries are missing their fixed ROUND: '+package)
                         if (accepted_q3 or charged_retries or record.get('technical_q3_holds')) and (part/'ROUND.json').is_file():
-                            identity = charge_snapshot_identity(part) if normal_release else None
-                            ownership = deepcopy(record)
-                            saved = cache.get(package, {})
-                            if (identity is not None and isinstance(saved,dict) and saved.get('identity') == identity
-                                    and saved.get('ownership') == ownership
-                                    and isinstance(saved.get('charges'),dict)
-                                    and isinstance(saved.get('accepted_holds'),list)):
-                                charges, accepted_holds = saved['charges'], saved['accepted_holds']
-                            else:
-                                accepted_holds = []
-                                # The existing whole-inventory cache only
-                                # survives one exact settled queue. Across
-                                # successive releases retain individually
-                                # byte-verified immutable transfer signatures.
-                                transfer_cache = (history.release_transfer_cache(part,
-                                    [root/'allocations'/token/'SESSION_END.json' for token in sessions.values()])
-                                    if normal_release and hasattr(history,'release_transfer_cache') else None)
-                                options = {'transfer_cache':transfer_cache} if transfer_cache is not None else {}
-                                charges = history.charge_inventory(part, accepted_validation_holds=accepted_holds, **options)
-                                if transfer_cache is not None:
-                                    transfer_cache.save()
-                            if identity is not None and identity == charge_snapshot_identity(part):
-                                charge_snapshots[package] = dict(identity=identity,ownership=ownership,
-                                    charges=charges,accepted_holds=accepted_holds)
-                            record['q3_charges'] = charges
+                            accepted_holds = []
+                            record['q3_charges'] = history.charge_inventory(part, accepted_validation_holds=accepted_holds)
                             if accepted_holds:
                                 record.setdefault('technical_q3_holds', []).extend(accepted_holds)
                         elif not accepted_q3:
@@ -1317,17 +1271,12 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), reuse_
         else:
             record['unstarted'] = True
         packages[package] = record
-    if normal_release and not reuse_release_charges and not any(r['unresolved'] for r in packages.values()):
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            pilot.atomic(cache_path, dict(plan_sha256=sha,sessions=records,packages=charge_snapshots))
-        except OSError:
-            pass  # An optional acceleration cannot prevent the old handoff path.
     # A final inventory is ownership evidence only. Preserve original results
     # and use normal result adoption/collection independently before handoff.
     result=dict(status='HOLD' if any(r['unresolved'] for r in packages.values()) else 'PASS',
                 namespace=root.name, plan_sha256=sha, sessions=records, packages=packages)
     if ownership_only:result['ownership_only']=True
+    if same_run_release:result['same_run_release']=True  # never a new-RUN predecessor
     return result
 
 
@@ -1808,7 +1757,7 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         record = marker/'SESSIONS.json'
         if not record.is_file():
             options = dict(retired=retired) if retired else {}
-            inventory = (ended_inventory(fixed['path'], previous, reuse_release_charges=True, **options)
+            inventory = (ended_inventory(fixed['path'], previous, **options)
                          if update is not None else ended_inventory(fixed['path'], previous))
             if update is None:
                 check_interrupted_inventory(inventory, plan, root, previous)
