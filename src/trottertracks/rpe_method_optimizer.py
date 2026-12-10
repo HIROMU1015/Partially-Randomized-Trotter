@@ -764,6 +764,48 @@ def _outcome_int(text):
     return _outcome_int(text[:middle]) * _ten_to(len(text) - middle) + _outcome_int(text[middle:])
 
 
+def _outcome_text(value):
+    """The exact ``str(value)`` of a saved integer, without quadratic conversion.
+
+    Python 3.11 converts an integer to decimal in time quadratic in its
+    digits; the 2026-12-10 H6 report held ~230k exact MSE bounds of up to
+    235,680 digits and took 40+ min to write. This is CPython 3.12's
+    divide-and-conquer conversion through ``decimal`` (libmpdec).
+    """
+    if value.bit_length() <= 16384:
+        return str(value)
+    import decimal
+
+    powers = {}
+
+    def power(width):
+        result = powers.get(width)
+        if result is None:
+            if width <= 128:
+                result = decimal.Decimal(2) ** width
+            elif width - 1 in powers:
+                result = powers[width - 1] * 2
+            else:
+                half = width >> 1
+                result = power(half) * power(width - half)
+            powers[width] = result
+        return result
+
+    def inner(number, width):
+        if width <= 128:
+            return decimal.Decimal(number)
+        half = width >> 1
+        high = number >> half
+        return inner(number - (high << half), half) + inner(high, width - half) * power(half)
+
+    with decimal.localcontext() as context:
+        context.prec, context.Emax, context.Emin = decimal.MAX_PREC, decimal.MAX_EMAX, decimal.MIN_EMIN
+        context.traps[decimal.Inexact] = True
+        magnitude = abs(value)
+        text = str(inner(magnitude, magnitude.bit_length()))
+    return '-'+text if value < 0 else text
+
+
 _PREDECODED_OUTCOME = threading.local()
 
 
@@ -1934,7 +1976,7 @@ def jsonable(value, *, fraction_cache=None):
             key = n, d
             encoded = current.get(key) or previous.get(key)
             if encoded is None:
-                encoded = str(n), str(d), display(item)
+                encoded = _outcome_text(n), _outcome_text(d), display(item)
             current[key] = encoded
             return dict(numerator=encoded[0], denominator=encoded[1], display=encoded[2])
         if isinstance(item, dict):
