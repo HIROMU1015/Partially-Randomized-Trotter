@@ -349,6 +349,17 @@ def migrated_h2_q3_source(previous, plan):
     return old
 
 
+def same_spectral_setting(previous, current, plan, previous_plan=None):
+    # The legacy preparation CLI selects its spectral engine only for explicit true.
+    old = previous.get('spectral_signals', False)
+    new = current.get('spectral_signals', False)
+    if type(old) is not bool or type(new) is not bool or old is not new:
+        return False
+    if ('spectral_signals' in previous) == ('spectral_signals' in current):
+        return True
+    return 'signal_backend' not in plan and 'signal_backend' not in (previous_plan or plan)
+
+
 def scoped_q3_predecessor(previous, settings, plan, sha256):
     from trottertracks.rpe_hchain_scope import fixed_plan
 
@@ -367,7 +378,7 @@ def scoped_q3_predecessor(previous, settings, plan, sha256):
     # and the complete original schedule of that exact case.
     from trottertracks.rpe_hchain_signal import DEFAULT_SIGNAL_BACKEND
     if (old.get('signal_backend', DEFAULT_SIGNAL_BACKEND) != plan.get('signal_backend', DEFAULT_SIGNAL_BACKEND)
-            or previous.get('spectral_signals') != settings.get('spectral_signals')):
+            or not same_spectral_setting(previous, settings, plan, old)):
         raise ValueError('Previous PBS Q3 package has a different fixed signal policy')
     return old
 
@@ -421,7 +432,8 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
                      else migrated_h2_q3_source(old, plan))
         if migration is None and (any(old.get(k) != settings.get(k) for k in
                        ('provider_source', 'adaptive_kappa', 'adaptive_shots',
-                        'adaptive_price_calibration', 'spectral_signals'))
+                        'adaptive_price_calibration'))
+                or not same_spectral_setting(old, settings, plan)
                 or not compatible_fixed_plan(old, settings, current_plan=plan)):
             raise ValueError('Previous PBS Q3 package has different scientific conditions')
         ids = set(old['case_ids'])

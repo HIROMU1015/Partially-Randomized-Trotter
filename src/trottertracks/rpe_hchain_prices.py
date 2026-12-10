@@ -1,8 +1,83 @@
 """Fit and register fixed H-chain receipts through the provider's evidence readers."""
+from copy import deepcopy
 from fractions import Fraction
+import hashlib
+import json
 from pathlib import Path
 
 from . import price_model_validation as linear
+
+
+class PriceModelHold(ValueError):
+    def __init__(self, kind, detail):
+        super().__init__(detail)
+        self.kind = kind
+
+
+class PriceModels(dict):
+    """Preserve the provider's calibration diagnosis until a case needs that axis."""
+
+    def __init__(self, models, errors):
+        super().__init__(models)
+        self.errors = {key: ('CALIBRATION_UNAVAILABLE', reason)
+                       for key, reason in (errors or {}).items()}
+
+    def __missing__(self, key):
+        error = self.errors.get(str(key))
+        if error is not None:
+            raise PriceModelHold(*error)
+        raise PriceModelHold('MODEL_UNAVAILABLE', f'Price model unavailable for {key}')
+
+
+def same_receipts(previous, current, run, cell):
+    """Verify changed locations against the attested receipt name, bytes and other fields."""
+    if len(previous) != len(current):
+        return False
+    for i, (old, new) in enumerate(zip(previous, current)):
+        if old == new:
+            continue
+        name = f'{cell}-{i}.json'
+        path = run / 'prices' / name
+        if (path.name != name or Path(old['path']).parts[-2:] != ('prices', name)
+                or new['path'] != str(path) or dict(old, path=str(path)) != new):
+            return False
+        with path.open('rb') as file:
+            if hashlib.file_digest(file, 'sha256').hexdigest() != old['sha256']:
+                return False
+    return True
+
+
+def same_relocated_model(saved, current, run):
+    """Only rebase receipt locations attested by the saved and currently verified observations."""
+    def identical(document):
+        # JSON scalar types and signed floating-point zeros are part of fixed inputs.
+        return json.dumps(document, sort_keys=True, allow_nan=False, separators=(',', ':'))
+
+    if saved == current:
+        return identical(saved) == identical(current)
+    if not isinstance(saved, dict):
+        return False
+    rebased = deepcopy(saved)
+    locations = {}
+    for cell, measurement in rebased['direct'].items():
+        fresh = current['direct'].get(cell)
+        if fresh is None or not same_receipts(measurement['source'], fresh['source'], run, cell):
+            return False
+        for old, new in zip(measurement['source'], fresh['source']):
+            locations[old['path'], old['sha256']] = new['path']
+            old['path'] = new['path']
+
+    def relocate_sources(record):
+        for item in record.get('source', ()):
+            key = item['path'], item['sha256']
+            if key in locations:
+                item['path'] = locations[key]
+
+    for anchor in (rebased.get('estimate') or {}).get('calibration', ()):
+        relocate_sources(anchor)
+    if rebased.get('holdout'):
+        relocate_sources(rebased['holdout'])
+    return rebased == current and identical(rebased) == identical(current)
 
 
 def features(cell):
@@ -159,6 +234,11 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                                 calibration_step=cell["actual_step"], target_step=cell["actual_step"])
             else:
                 estimate = model["estimate"]
+                if estimate is None and isinstance(models, PriceModels):
+                    key = provider.group_key(cell), axis
+                    error = models.errors.get(str((*key, cell['id']))) or models.errors.get(str(key))
+                    if error is not None:
+                        raise PriceModelHold(*error)
                 if estimate is None:
                     raise ValueError(f"H-chain price missing at {m}/{axis}: insufficient same-step calibration")
                 step = estimate["domain"]["route"]["actual_step"]
@@ -181,8 +261,15 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                                     calibration_step=step, target_step=cell["actual_step"])
             if price <= 0:
                 raise ValueError(f"Nonpositive H-chain price prediction at {m}/{axis}")
-            axes.append(dict(m=m, axis=axis, kind=kind, status="ADMITTED", qualified_E_C=False,
-                             unit_price_RZ=provider.enc(price), price_evidence=evidence, physical_id=cell["id"]))
+            entry = dict(m=m, axis=axis, kind=kind, status="ADMITTED", qualified_E_C=False,
+                         unit_price_RZ=provider.enc(price), price_evidence=evidence, physical_id=cell["id"])
+            registered = previous.get((m, axis))
+            if (registered and kind == 'DIRECT_COMPILED_RZ' and registered != entry
+                    and dict(registered, price_evidence=evidence) == entry
+                    and same_receipts(registered['price_evidence'], evidence, run, cell['id'])):
+                # Preserve the immutable registration after verifying its relocated receipts.
+                entry = registered
+            axes.append(entry)
     return axes
 
 

@@ -3,7 +3,7 @@
 No optimizer or scientific adapter is implemented here. Saved Q3 acceptance is
 delegated to Executor.prior_records/ingest, including route and identity checks.
 """
-from collections import Counter
+from collections import Counter, deque
 from contextlib import closing, contextmanager, ExitStack
 from copy import deepcopy
 from fractions import Fraction
@@ -37,16 +37,65 @@ def load(path):
     if is_pbs_state(path):return read_pbs_state(path)
     return json.loads(Path(path).read_text())
 
-def write(path, value, *, compact=False, only_changed=False):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+# Only content written by this process can be known from its file identity.
+# External edits, replacement, and a cold start force a fresh atomic publication.
+_recent_writes = deque(maxlen=32)
+
+
+def _write_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _json_chunks(raw):
+    for offset in range(0, len(raw), 262144):
+        yield raw[offset:offset + 262144].encode('utf-8')
+    yield b'\n'
+
+
+def write(path, value, *, compact=False, only_changed=False, timing=None):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     formatting = dict(separators=(',', ':')) if compact else dict(indent=2)
-    raw = json.dumps(value, ensure_ascii=False, allow_nan=False, **formatting) + '\n'
-    if only_changed and path.is_file() and not path.is_symlink():
-        with path.open('r') as saved:
-            if all(saved.read(len(raw[start:start+65536]))==raw[start:start+65536]
-                   for start in range(0,len(raw),65536)) and not saved.read(1):
-                return
-    temp = path.with_name(path.name + '.tmp'); temp.write_text(raw); os.replace(temp, path)
+    started = time.monotonic()
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False, **formatting)
+    if not only_changed:
+        temp = path.with_name(path.name + '.tmp')
+        temp.write_text(raw + '\n')
+        os.replace(temp, path)
+        return
+
+    encoded = time.monotonic()
+    digest = hashlib.sha256()
+    size = 0
+    for chunk in _json_chunks(raw):
+        digest.update(chunk)
+        size += len(chunk)
+    checksum = digest.digest()
+    try:
+        stat = path.lstat()
+    except FileNotFoundError:
+        stat = None
+    unchanged = stat is not None and (_write_identity(stat), checksum) in tuple(_recent_writes)
+    compared = time.monotonic()
+    if not unchanged:
+        # Keep the descriptor open across rename. A competing publisher's
+        # replacement must never be associated with our content digest.
+        temp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+        with temp.open('xb') as file:
+            try:
+                file.writelines(_json_chunks(raw))
+                file.flush()
+                os.replace(temp, path)
+                stat = os.fstat(file.fileno())
+                _recent_writes.append((_write_identity(stat), checksum))
+            finally:
+                temp.unlink(missing_ok=True)
+    if timing is not None:
+        timing.update(serialize_seconds=encoded-started, compare_seconds=compared-encoded,
+                      write_seconds=time.monotonic()-compared, output_bytes=size,
+                      written_bytes=0 if unchanged else size)
+        return stat
+
 
 def immutable(path, value):
     path = Path(path)

@@ -65,6 +65,57 @@ def test_resume_checkpoint_matches_the_published_report_revision(tmp_path, monke
     assert write_method_checkpoint(path, replacement) == replacement
 
 
+def test_missing_checkpoint_recovers_holds_then_serves_optimizer_and_worker(tmp_path, monkeypatch):
+    from trottertracks import rpe_saved_report as reports
+    from trottertracks.rpe_local0_search import write
+
+    path = tmp_path/'ROUND_RESULT.json'
+    row = dict(stop_reason='UNKNOWN_RESULT', execution_holds=[dict(configuration_id='old', job='one')])
+    write(path, dict(methods=dict(PR_DF=row)))
+    assert not reports.methods_sidecar_path(path).exists()
+    assert reports.read_method_checkpoint(path) == {'PR_DF': row}
+    assert reports.saved_report_methods(path) == {'PR_DF': {'stop_reason': 'UNKNOWN_RESULT'}}
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, 'read_saved_report', lambda *a: pytest.fail('full report read'))
+        assert reports.read_method_checkpoint(path)['PR_DF']['execution_holds'] == row['execution_holds']
+    # A full report update without sidecar publication must retire an old hold.
+    write(path, dict(methods={'PR_DF': dict(stop_reason='STEP_LIMIT', execution_holds=[])}))
+    assert reports.read_method_checkpoint(path)['PR_DF'] == dict(stop_reason='STEP_LIMIT', execution_holds=[])
+
+
+def test_change_only_writer_verifies_the_published_revision_without_reading_it(tmp_path, monkeypatch):
+    from pathlib import Path
+    from trottertracks import rpe_local0_search as io
+
+    path = tmp_path/'report.json'
+    payload = {'message': '波' * 300000}
+    timing = {}
+    open_file = Path.open
+    def forbid_read(file, mode='r', *args, **kwargs):
+        if file == path and 'r' in mode:
+            pytest.fail('existing report was reopened for comparison')
+        return open_file(file, mode, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'open', forbid_read)
+        published = io.write(path, payload, only_changed=True, timing=timing)
+        assert timing['written_bytes'] == timing['output_bytes'] == published.st_size
+        assert io.write(path, payload, only_changed=True, timing=timing).st_ino == published.st_ino
+        assert timing['written_bytes'] == 0
+        # Replace the file with another inode of the same size and mtime.
+        other = tmp_path/'other'
+        other.write_bytes(b'x' * published.st_size)
+        os.utime(other, ns=(published.st_atime_ns, published.st_mtime_ns))
+        other.replace(path)
+        io.write(path, payload, only_changed=True, timing=timing)
+        assert timing['written_bytes'] == published.st_size
+        with patch.context() as broken:
+            broken.setattr(io.os, 'replace', lambda *a: (_ for _ in ()).throw(OSError('rename failed')))
+            with pytest.raises(OSError, match='rename failed'):
+                io.write(path, {'different': True}, only_changed=True)
+        assert not list(tmp_path.glob('*.tmp'))
+    assert json.loads(path.read_bytes()) == payload
+
+
 def test_resume_checkpoint_rechecks_report_replaced_during_sidecar_read(tmp_path, monkeypatch):
     from pathlib import Path
     from trottertracks import rpe_saved_report as reports

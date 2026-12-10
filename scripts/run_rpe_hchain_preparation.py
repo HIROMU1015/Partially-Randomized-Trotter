@@ -90,6 +90,8 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
     Target order and batching come from the caller's approved scope and
     preparation policy. The provider does no independent dispatch.
     """
+    if type(spectral_signals) is not bool:
+        raise ValueError('spectral_signals must be a boolean')
     outputs = []
     selected = list(leaves(plan, stage, targets))
     for cell, _, name in selected:

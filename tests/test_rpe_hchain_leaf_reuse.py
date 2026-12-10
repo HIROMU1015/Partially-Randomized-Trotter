@@ -301,6 +301,40 @@ def test_preparation_upgrade_restores_pbs_q3_under_its_original_owner(tmp_path, 
             list(history.predecessors(settings, different, None))
 
 
+def test_only_legacy_boolean_spectral_defaults_share_history(tmp_path, monkeypatch):
+    import run_rpe_hchain_preparation as prep
+    import rpe_hchain_pbs_history as history
+
+    part = tmp_path/'old'
+    part.mkdir()
+    monkeypatch.setattr(history, 'ended_pbs_preparation_part', lambda ref: part)
+    base = dict(plan={'sha256': 'a'*64}, provider_source='fixed', case_ids=['c'])
+    case = dict(method='FULL_PF', id='c', rounds=[dict(id='s', method='PF')])
+    plan = dict(cases=[case], binding='binding', owner='owner', scope={'system': 'H2'})
+    missing = object()
+    for old, new, valid in [(missing, False, True), (False, missing, True), (True, True, True),
+                            (missing, True, False), (None, False, False), (None, None, False),
+                            ('false', False, False), (0, False, False), (1, True, False)]:
+        prior = dict(base) if old is missing else dict(base, spectral_signals=old)
+        current = dict(base) if new is missing else dict(base, spectral_signals=new)
+        (part/'ROUND.json').write_text(json.dumps(dict(hchain=prior)))
+        refs = history.predecessors(dict(current, pbs_q3_predecessors=[{}]), plan, None)
+        if valid:
+            assert len(list(refs)) == 1
+        else:
+            with pytest.raises(ValueError, match='scientific conditions'):
+                list(refs)
+    assert not history.same_spectral_setting(base, dict(base, spectral_signals=False),
+                                             dict(plan, signal_backend='declared'))
+    def command(**options):
+        return prep.preparation_request(plan, 'sha', 'signal', [('s',0)], source='fixed',
+                                        assets={}, **options)['preparation']['command']
+    assert command() == command(spectral_signals=False)
+    assert command(spectral_signals=True) == command() + ['--spectral-signals']
+    with pytest.raises(ValueError, match='boolean'):
+        command(spectral_signals=None)
+
+
 @pytest.mark.parametrize('adapter,expected', [('same',1), ('changed_transport',1), ('changed_source',0)])
 def test_h4_signal_reuse_binds_numerical_adapter_sources(tmp_path, adapter, expected):
     executor, plan, settings, run, _, name, manifest, old, _ = fixture(tmp_path, h4_adapter=adapter)

@@ -26,6 +26,7 @@ from run_rpe_hchain_preparation import (
     planned_inputs, preparation_request, publish_live_signals, publish_preparation, recover_failed_batch,
 )
 from trottertracks import rpe_hchain_scope as scope
+from trottertracks.rpe_hchain_prices import PriceModelHold, PriceModels, same_relocated_model
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
@@ -1171,6 +1172,25 @@ def candidate_ready_marks(executor):
     return marks
 
 
+def price_hold_kind(error):
+    if isinstance(error, PriceModelHold):
+        return error.kind
+    if isinstance(error, OSError):
+        return 'EVIDENCE_IO'
+    if isinstance(error, subprocess.CalledProcessError):
+        return 'PROVIDER_FAILED'
+    if isinstance(error, KeyError):
+        return 'MISSING_INPUT'
+    reason = str(error)
+    if reason.startswith('Nonpositive H-chain price prediction'):
+        return 'NONPOSITIVE_PRICE'
+    if reason == 'Prepared prices and accepted Q3 use different signals':
+        return 'CIRCUIT_MISMATCH'
+    if reason.startswith('H-chain price missing'):
+        return 'CALIBRATION_UNAVAILABLE'
+    return 'INVALID_PRICE_INPUT'
+
+
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
                   publish_signals=None, signal_published=None, log=None, signal_readiness=None,
                   ready_marks=None, nonpositive=None, matched_recovery=None):
@@ -1228,7 +1248,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         if adaptive_price:
             subset = dict(subset, designs=[d for d in subset['designs']
                            if d.get('adaptive_status') in ('DIRECT', 'VALIDATED')])
-        models,_=provider.price_models(subset,run,require_holdout=not final)
+        fitted, errors = provider.price_models(subset, run, require_holdout=not final)
+        models = PriceModels(fitted, errors)
         for key,model in list(models.items()):
             try:
                 if model['estimate'] is not None:
@@ -1241,11 +1262,17 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                     path=model_dir/(provider.digest(str(key))+'.json')
                     if path.exists():
                         saved=provider.read(path)
-                        if adaptive_price and saved != model:
-                            raise ValueError('Saved price model differs from the validated adaptive design')
-                        models[key]=saved
+                        if adaptive_price:
+                            if not same_relocated_model(saved, model, run):
+                                raise PriceModelHold('MODEL_MISMATCH',
+                                    f'Saved price model differs from the validated adaptive design for {key}')
+                            # Newly registered axes must point to accessible, verified receipts.
+                        else:
+                            models[key] = saved
                     else:provider.retain(path,model)
-            except (OSError,ValueError,KeyError,subprocess.CalledProcessError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as error:
+                kind = error.kind if isinstance(error, PriceModelHold) else 'MODEL_EVIDENCE_UNAVAILABLE'
+                models.errors[str(key)] = kind, f'Price model {key}: {error}'
                 models.pop(key)  # never replace a saved model with a new one
         return models
     try:
@@ -1256,6 +1283,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     if ordered_backfill:
         ready_cases = sorted(ready_cases, key=lambda case: priority[case['id']])
     holds = Counter()
+    examples = defaultdict(dict)
     changed_holds = {}
     for case in ready_cases:
         cid, method = case["id"], case["method"]
@@ -1274,10 +1302,13 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                     | {'configuration_id': cid}, N_X=one, N_Y=one, cost=optimizer.enc(sum(prices))))
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
             reason = str(error)
-            if rows[cid].get('preparation_hold') != reason:
-                changed_holds[cid] = reason
+            kind = price_hold_kind(error)
+            holds[kind] += 1
+            if len(examples[kind]) < 3:
+                examples[kind][cid] = reason
+                if rows[cid].get('preparation_hold') != reason:
+                    changed_holds[cid] = reason
             rows[cid]["preparation_hold"] = reason
-            holds[reason[:160]] += 1
             continue
         rows[cid].update(ready=True, needs=[], prices=prices, price_axes=axes,
                          price_status="SOURCE_BOUND_HCHAIN_PRICES")
@@ -1292,7 +1323,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     if holds and log is not None:
         # A held candidate keeps waiting for its price; never leave that silent.
         log(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=sum(holds.values()),
-            reasons=dict(holds), changed_holds=changed_holds)
+            reasons=dict(holds), examples=dict(examples), changed_holds=changed_holds)
     return changed
 
 
@@ -2086,16 +2117,26 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     matched_price_cache = {}
     nonpositive_prices = {}
     matched_recovery = {}
-    def report(*,final=False,wave=False):
+    report_fraction_cache = {}
+
+    def report(*, final=False, wave=False):
+        timing = dict(mode='full', aggregation_seconds=0., frontier_seconds=0.,
+                      projection_seconds=0., jsonable_seconds=0., sidecar_seconds=0., view_seconds=0.)
+        started = time.monotonic()
         if wave and independent_round and settings.get('compact_intermediate_reports') is True:
             from rpe_hchain_reporting import wave_progress
             from trottertracks.rpe_saved_report import read_method_checkpoint
-            progress = wave_progress(results, previous_methods=read_method_checkpoint(result_path))
+            previous = read_method_checkpoint(result_path)
+            timing['sidecar_seconds'] = time.monotonic() - started
+            started = time.monotonic()
+            progress = wave_progress(results, previous_methods=previous)
             if progress and not held_results and not any(getattr(executor, 'execution_holds', {}).values()):
-                write(progress_path, dict(report_phase='INTERMEDIATE', scope_owner=plan['owner'],
-                                           methods=progress, ready=sum(row['ready'] for row in rows.values()),
-                                           held_preparations=len(withheld)), compact=True, only_changed=True)
-                return
+                document = dict(report_phase='INTERMEDIATE', scope_owner=plan['owner'],
+                                methods=progress, ready=sum(row['ready'] for row in rows.values()),
+                                held_preparations=len(withheld))
+                timing.update(mode='progress', aggregation_seconds=time.monotonic()-started)
+                write(progress_path, document, compact=True, only_changed=True, timing=timing)
+                return timing
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
@@ -2106,8 +2147,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                              if 'matched_pr_price' in row}
         if settings.get('adaptive_kappa_planning') is True:
             from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
+            frontier_started = time.monotonic()
             outcomes = {**results, **held_results}
             document['adaptive_kappa_frontier'] = adaptive.frontier(outcomes) if adaptive is not None else kappa_frontier(cases, outcomes)
+            timing['frontier_seconds'] = time.monotonic() - frontier_started
         if adaptive is not None:
             document['adaptive_case_ids'] = [c['id'] for wave in adaptive.waves for c in wave]
             document['adaptive_kappa_aliases'] = dict(adaptive.aliases)
@@ -2120,29 +2163,41 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                      validation_q=None if d['holdout'] is None else d['holdout']['q'],
                      status=d.get('adaptive_status', 'NOT_STARTED'), reason=d.get('adaptive_reason'))
                 for d in designs.values()]
+        projected = time.monotonic()
+        timing['aggregation_seconds'] = projected - started - timing['frontier_seconds']
         if not final and settings.get("compact_intermediate_reports") is True:
             from rpe_hchain_reporting import intermediate_report
             document=intermediate_report(document)
         document['methods'] = {**document['methods'], **held_results}
-        saved_document = optimizer.jsonable(document, hex_integers=settings.get('hex_report_integers') is True)
+        converting = time.monotonic()
+        timing['projection_seconds'] = converting - projected
+        saved_document = optimizer.jsonable(document, fraction_cache=report_fraction_cache,
+                                            hex_integers=settings.get('hex_report_integers') is True)
+        timing['jsonable_seconds'] = time.monotonic() - converting
+        stat = None
         if final and partition is None and settings.get("compressed_round_reports") is True:
             # New PBS RUNs keep only the archive form of a part's final report.
             # Intermediate reports stay ordinary JSON so the search is not slowed.
             from trottertracks.rpe_saved_report import write_report_archive
             write_report_archive(result_path, saved_document)
         else:
-            write(result_path, saved_document, compact=True, only_changed=True)
+            stat = write(result_path, saved_document, compact=True, only_changed=True, timing=timing)
+        checkpointing = time.monotonic()
         try:
             # Workers read only these stop reasons on claim and rollover; a
             # large report would otherwise be parsed in full each time.
             from trottertracks.rpe_saved_report import write_methods_sidecar
-            write_methods_sidecar(result_path, saved_document['methods'])
+            write_methods_sidecar(result_path, saved_document['methods'], stat=stat)
         except OSError:
             pass  # A worker falls back to reading the report itself.
         if independent_round:
             progress_path.unlink(missing_ok=True)
+        viewing = time.monotonic()
+        timing['sidecar_seconds'] += viewing - checkpointing
         if partition is None:
             publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
+        timing['view_seconds'] = time.monotonic() - viewing
+        return timing
     try:
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"
@@ -2567,9 +2622,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if controller_rollover_for_run(run):
                         break  # the ordinary final stop check still publishes real holds
                     before_report = time.monotonic()
-                    report(wave=True)
+                    report_timing = report(wave=True)
                     if startup_timing:
-                        executor.log(event='HCHAIN_WAVE_REPORT_TIMING', seconds=time.monotonic()-before_report)
+                        executor.log(event='HCHAIN_WAVE_REPORT_TIMING',
+                                     seconds=time.monotonic()-before_report, **report_timing)
                     if live_source is not None:
                         if screen is not None:
                             refresh=True  # update screening only after the frozen wave ends

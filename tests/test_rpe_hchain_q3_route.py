@@ -444,10 +444,132 @@ def test_price_install_accepts_history_route_and_logs_real_holds(tmp_path, monke
     assert rows['changed']['prices'] is None and rows['nonpositive']['prices'] is None
     assert rows['changed']['preparation_hold'] == 'Prepared prices and accepted Q3 use different signals'
     assert logged == [dict(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=2, reasons={
-        'Prepared prices and accepted Q3 use different signals': 1,
-        'Nonpositive H-chain price prediction at 1/X': 1}, changed_holds={
+        'CIRCUIT_MISMATCH': 1, 'NONPOSITIVE_PRICE': 1}, examples={
+        'CIRCUIT_MISMATCH': {'changed': 'Prepared prices and accepted Q3 use different signals'},
+        'NONPOSITIVE_PRICE': {'nonpositive': 'Nonpositive H-chain price prediction at 1/X'}}, changed_holds={
         'changed': 'Prepared prices and accepted Q3 use different signals',
         'nonpositive': 'Nonpositive H-chain price prediction at 1/X'})]
+
+
+def test_price_model_move_preserves_evidence_and_explains_each_rejection(tmp_path, monkeypatch):
+    from copy import deepcopy
+    import run_rpe_hchain_round as runner
+    from trottertracks.rpe_hchain_prices import price_axes
+
+    method = 'FULL_PF'
+    key = ('FULL', 'formula', 1, Fraction(1), None)
+    cell = dict(id='cell', m=0, actual_step=1, q=1, R_outer=1)
+    case = dict(id='candidate', method=method, rounds=[cell])
+    plan = dict(cases=[case], adaptive_price_calibration=True, designs=[])
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    prices = tmp_path/'prices'
+    prices.mkdir()
+    receipt = prices/'cell-0.json'
+    raw = b'{"owner":"original","binding":"binding","rz":3}'
+    receipt.write_bytes(raw)
+    checksum = hashlib.sha256(raw).hexdigest()
+
+    def model(path):
+        source = [dict(path=str(path), sha256=checksum)]
+        return dict(direct={'cell': dict(price=3, source=source)},
+                    estimate=dict(design_source={'maximum_direct_q': 32},
+                                  coefficients={'one': 3}, domain=dict(axis='X', binding='binding',
+                                  actual_step=1, source='fixed', compiler='compiler'),
+                                  calibration=[dict(cell_id='cell', source=deepcopy(source))]),
+                    holdout=dict(observed=3, source=deepcopy(source)))
+
+    saved = model(Path('/ended/part/prices/cell-0.json'))
+    current = model(receipt)
+    models = tmp_path/'price_models'
+    models.mkdir()
+    paths = {}
+    for axis in ('X', 'Y'):
+        path = models/(axis+'.json')
+        write(path, saved)
+        paths[axis] = path.read_bytes()
+    diagnoses = {}
+    fitted = {(key, axis): current for axis in ('X', 'Y')}
+    provider = SimpleNamespace(ready_batch=lambda *args, **kwargs: plan, exact=Fraction, enc=str,
+        read=lambda p: json.loads(p.read_text()), digest=lambda k: 'X' if k.endswith("'X')") else 'Y',
+        group_key=lambda cell: key, price_models=lambda *a, **kw: (deepcopy(fitted), diagnoses))
+    admitted = []
+    def prepare(provider, run, plan, case, models, **kwargs):
+        axes = price_axes(provider, run, case, models, plan=plan)
+        admitted.extend(axes)
+        return axes, {'signal_packet': 'signal'}, {}
+    monkeypatch.setattr(runner, 'prepared_case', prepare)
+
+    def install():
+        events = []
+        row = {'ready': False, 'M': 0}
+        changed = runner.install_ready(provider, plan, tmp_path, {case['id']: row},
+                                       {method: []}, {}, spec, final=False, log=lambda **kw: events.append(kw))
+        return changed, row, events
+
+    assert install()[0] == {method}
+    assert all(a['price_evidence'] == [dict(path=str(receipt), sha256=checksum)] for a in admitted)
+    registered = deepcopy(admitted)
+    for entry in registered:
+        entry['price_evidence'] = saved['direct']['cell']['source']
+    assert price_axes(provider, tmp_path, case, fitted, plan=plan, registered_axes=registered) == registered
+    for change in (lambda v: v['estimate']['coefficients'].update(one=4),
+                   lambda v: v['estimate']['domain'].update(actual_step=True),
+                   lambda v: v['estimate']['domain'].update(actual_step=2),
+                   lambda v: v['estimate']['domain'].update(binding='other'),
+                   lambda v: v['estimate']['domain'].update(source='other'),
+                   lambda v: v['estimate']['domain'].update(axis='Y'),
+                   lambda v: v['estimate']['domain'].update(compiler='other'),
+                   lambda v: v['estimate']['calibration'][0].update(cell_id='other'),
+                   lambda v: v['holdout'].update(observed=2),
+                   lambda v: v['direct']['cell']['source'][0].update(sha256='0'*64),
+                   lambda v: v['direct']['cell']['source'][0].update(path=str(prices/'cell-1.json'))):
+        bad = deepcopy(current)
+        change(bad)
+        fitted[key, 'X'] = bad
+        changed, row, events = install()
+        assert not changed and 'differs from the validated' in row['preparation_hold']
+        assert events[0]['reasons'] == {'MODEL_MISMATCH': 1}
+    fitted[key, 'X'] = current
+    receipt.write_bytes(raw.replace(b'original', b'newowner'))
+    assert install()[2][0]['reasons'] == {'MODEL_MISMATCH': 1}
+    receipt.write_bytes(raw)
+    fitted.pop((key, 'X'))
+    diagnoses[str((key, 'X'))] = 'holdout step differs'
+    _, row, events = install()
+    assert row['preparation_hold'] == 'holdout step differs'
+    assert events[0]['reasons'] == {'CALIBRATION_UNAVAILABLE': 1}
+    assert all((models/(axis+'.json')).read_bytes() == original for axis, original in paths.items())
+
+
+def test_price_hold_counts_include_all_kinds_and_bound_examples(tmp_path, monkeypatch):
+    import run_rpe_hchain_round as runner
+    import subprocess
+
+    failures = [OSError('stale'), KeyError('input'), subprocess.CalledProcessError(2, 'provider'),
+                ValueError('Prepared prices and accepted Q3 use different signals'),
+                ValueError('H-chain price missing at 2/X'), ValueError('malformed')]
+    failures.extend(runner.PriceModelHold(kind, 'x'*160 + kind)
+                    for kind in ('MODEL_UNAVAILABLE', 'MODEL_EVIDENCE_UNAVAILABLE', 'MODEL_MISMATCH'))
+    failures.extend(ValueError(f'Nonpositive H-chain price prediction at {i}/X') for i in range(18))
+    method = 'FULL_PF'
+    cases = [dict(id=str(i), method=method) for i in range(len(failures))]
+    plan = dict(cases=cases)
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    def fail(provider, run, plan, case, *args, **kwargs):
+        raise failures[int(case['id'])]
+    monkeypatch.setattr(runner, 'prepared_case', fail)
+    provider = SimpleNamespace(ready_batch=lambda *a, **kw: plan, price_models=lambda *a, **kw: ({}, {}))
+    rows = {c['id']: dict(ready=False) for c in cases}
+    events = []
+    for _ in range(2):
+        assert not runner.install_ready(provider, plan, tmp_path, rows, {method: []}, {}, spec,
+                                        final=False, log=lambda **kw: events.append(kw))
+    for event in events:
+        assert sum(event['reasons'].values()) == event['candidates'] == len(cases)
+        assert len(event['reasons']) == 10 and event['reasons']['NONPOSITIVE_PRICE'] == 18
+        assert set(event['examples']) == set(event['reasons'])
+        assert max(map(len, event['examples'].values())) == 3
+    assert events[1]['changed_holds'] == {}
 
 
 def test_nonpositive_price_waits_for_complete_exact_receipts_or_changed_model(tmp_path, monkeypatch):

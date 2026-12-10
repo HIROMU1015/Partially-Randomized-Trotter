@@ -100,10 +100,16 @@ def write_method_checkpoint(path, methods, *, revision=None):
                        execution_holds=row.get('execution_holds', []))
              for name, row in methods.items()}
     destination = methods_sidecar_path(path)
+    checkpoint = dict(revision=revision, methods=state)
+    try:
+        if json.loads(destination.read_bytes()) == checkpoint:
+            return state
+    except (OSError, ValueError):
+        pass
     with tempfile.NamedTemporaryFile('w', dir=destination.parent, prefix='.report-resume-', delete=False) as output:
         temporary = Path(output.name)
         try:
-            json.dump(dict(revision=revision, methods=state), output, separators=(',', ':'))
+            json.dump(checkpoint, output, separators=(',', ':'))
             output.flush()
             os.fsync(output.fileno())
         except BaseException:
