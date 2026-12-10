@@ -1235,6 +1235,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     ready_cases = ready['cases']
     if ordered_backfill:
         ready_cases = sorted(ready_cases, key=lambda case: priority[case['id']])
+    holds = Counter()
     for case in ready_cases:
         cid, method = case["id"], case["method"]
         try:
@@ -1244,15 +1245,14 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
             prices = [optimizer.frac(axis["unit_price_RZ"]) for axis in axes]
             if price_cases is not None:
                 signal_route = next(rule for rule in routes[method] if cid in rule['configuration_ids'])
-                prepared = signal_route['configurations'][cid]
-                if any(route['configurations'][cid][name]['sha256'] != item['sha256']
-                       for name, item in prepared.items()):
+                if not same_priced_circuits(run, cid, route, signal_route):
                     raise ValueError('Prepared prices and accepted Q3 use different signals')
                 one = [1] * (rows[cid]['M'] + 1)
                 request_inputs(dict(route=route, method=method, configuration_id=cid, expected=expected[cid]
                     | {'configuration_id': cid}, N_X=one, N_Y=one, cost=optimizer.enc(sum(prices))))
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
             rows[cid]["preparation_hold"] = str(error)
+            holds[str(error)[:160]] += 1
             continue
         rows[cid].update(ready=True, needs=[], prices=prices, price_axes=axes,
                          price_status="SOURCE_BOUND_HCHAIN_PRICES")
@@ -1264,7 +1264,55 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
             expected[cid] = dict(M=rows[cid]["M"], signal_source=entry["signal_packet"])
             routes[method].append(route)
         changed.add(method)
+    if holds and log is not None:
+        # A held candidate keeps waiting for its price; never leave that silent.
+        log(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=sum(holds.values()),
+            reasons=dict(holds.most_common(8)))
     return changed
+
+
+SIGNAL_PACKET_OWNER_FIELDS = ('run_id', 'scope_owner')
+
+
+def _prepared_document(run, item):
+    """A prepared Q3 input, inline or in this RUN's content-addressed store."""
+    sha = item['sha256']
+    raw = item['json'].encode('utf-8') if 'json' in item else (
+        Path(run)/'distributed/artifacts'/sha[:2]/sha).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError('Prepared Q3 input bytes differ from their hash')
+    return json.loads(raw)
+
+
+def same_priced_circuits(run, cid, priced, accepted):
+    """Whether prices prepared now apply to the circuits of the accepted Q3 route.
+
+    Normally both routes carry the same prepared bytes. An accepted route can
+    instead come from an earlier owner of the same fixed plan (PBS predecessor
+    history). Its signal packet then differs only in the owner fields and in
+    the last floating-point bits of the recomputed raw means. Prices depend on
+    the physical rounds alone, so require the same configuration document and
+    the same packet apart from those owner fields and raw signal values.
+    """
+    names = ('configuration', 'signal_packet')
+    current, previous = priced['configurations'][cid], accepted['configurations'][cid]
+    if set(previous) - set(names) and any(current.get(name, {}).get('sha256') != item['sha256']
+                                          for name, item in previous.items() if name not in names):
+        return False
+    if all(current[name]['sha256'] == previous[name]['sha256'] for name in names):
+        return True
+    if _prepared_document(run, current['configuration']) != _prepared_document(run, previous['configuration']):
+        return False
+
+    def circuits(packet):
+        fixed = {key: value for key, value in packet.items()
+                 if key not in SIGNAL_PACKET_OWNER_FIELDS and key != 'methods'}
+        rounds = {label: [{key: value for key, value in row.items()
+                           if key not in ('signal', 'signal_diagnostics')} for row in rows]
+                  for label, rows in packet['methods'].items()}
+        return fixed, rounds
+    return circuits(_prepared_document(run, current['signal_packet'])) == circuits(
+        _prepared_document(run, previous['signal_packet']))
 
 
 def price_screen(provider, plan, run, settings, *, full_plan=None):
