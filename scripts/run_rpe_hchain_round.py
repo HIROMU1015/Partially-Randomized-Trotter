@@ -441,7 +441,8 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
 
 
 def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settings, budgets,
-                       results, rows, seen, pending, requests, cache, *, dynamic_ranks=None, prepare_only=False):
+                       results, rows, seen, pending, requests, cache, *, dynamic_ranks=None, prepare_only=False,
+                       nonpositive=None, matched_recovery=None):
     """Check matched PR prices for the evaluated leaders, independently of Q3."""
     from trottertracks import price_model_validation as linear
     from trottertracks import rpe_hchain_matched_price as matched
@@ -453,10 +454,15 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     counts = Counter(M for M, _ in contenders)
     winners = {row['configuration_id'] for row in results.get('PR_DF', {}).get('scaled_shots', {}).get(
         'estimated_order', ()) if row['leads_horizon']}
-    if not winners or executor._user_stop_requested():
+    recovery_ids = set()
+    if nonpositive:
+        recovery_ids = {cid for cid in plan.get('exploratory_price_cases', ())
+                        if rows[cid].get('prices') is None and
+                        rows[cid].get('preparation_hold', '').startswith('Nonpositive H-chain price prediction')}
+    if not (winners or recovery_ids) or executor._user_stop_requested():
         return False
     original_ids = {case['id'] for case in fixed_plan['cases']}
-    selected = [case for case in plan['cases'] if case['id'] in winners]
+    selected = [case for case in plan['cases'] if case['id'] in winners or case['id'] in recovery_ids]
     finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
     if finish_small:
         selected.sort(key=lambda case: rows[case['id']]['M'])
@@ -466,9 +472,10 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     for case in selected:
         cid = case['id']
         row = rows[cid]
-        if row.get('price_axes') is None:
+        recovering = cid in recovery_ids
+        if not recovering and row.get('price_axes') is None:
             continue
-        allow_extra = plan.get('refine_price_uncertainty') is not True or counts[row['M']] > 1
+        allow_extra = recovering or plan.get('refine_price_uncertainty') is not True or counts[row['M']] > 1
         extra = [case] if cid not in original_ids else []
         packet = dict(plan, matched_pr_price=True, adaptive_case_definitions=extra)
         accepted, matches = {}, []
@@ -476,9 +483,15 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                                            all_formulas=plan.get('matched_pr_all_formulas') is True).items():
             # There is no model price to refine if all requested axes at
             # this exact step and R already have compiled prices.
-            if not any(axis['kind'] != 'DIRECT_COMPILED_RZ'
-                       and (worker.group_key(case['rounds'][axis['m']]), case['rounds'][axis['m']]['R_outer']) == key
-                       for axis in row['price_axes']):
+            if recovering:
+                cells = [cell for cell in case['rounds'] if (worker.group_key(cell), cell['R_outer']) == key
+                         and any((cell['id'], axis) in nonpositive for axis in ('X', 'Y'))
+                         and cell['id'] not in matched_recovery]
+                if not cells:
+                    continue
+            elif not any(axis['kind'] != 'DIRECT_COMPILED_RZ'
+                         and (worker.group_key(case['rounds'][axis['m']]), case['rounds'][axis['m']]['R_outer']) == key
+                         for axis in row['price_axes']):
                 continue
             probe = design['holdout']['id']
             try:
@@ -504,11 +517,17 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                 state = {k: v for k, v in result.items() if k in ('status', 'path', 'sha256', 'refinement_deferred')}
                 if result['status'] == 'VALIDATED':
                     accepted[key] = result
+                    if recovering:
+                        for cell in cells:
+                            if all(linear.predict(result['models'][axis], provider.features(cell)) > 0
+                                   for axis in ('X', 'Y')):
+                                matched_recovery[cell['id']] = result
+                                changed = True
             except (OSError, ValueError, KeyError, TypeError) as error:
                 state = dict(status='MATCHED_PRICE_INPUT_HOLD', reason=str(error))
             matches.append(dict(state, R_outer=design['matched_R'],
                                 actual_step=design['holdout']['actual_step']))
-        if prepare_only:
+        if prepare_only or recovering:
             continue  # Keep the current selector's price evidence fixed.
         if matches:
             row['matched_pr_price'] = matches
@@ -1153,7 +1172,8 @@ def candidate_ready_marks(executor):
 
 
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
-                  publish_signals=None, signal_published=None, log=None, signal_readiness=None, ready_marks=None):
+                  publish_signals=None, signal_published=None, log=None, signal_readiness=None,
+                  ready_marks=None, nonpositive=None, matched_recovery=None):
     methods = spec["methods"]
     installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
     caps = spec["max_new_q3_per_method"]
@@ -1236,12 +1256,14 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     if ordered_backfill:
         ready_cases = sorted(ready_cases, key=lambda case: priority[case['id']])
     holds = Counter()
+    changed_holds = {}
     for case in ready_cases:
         cid, method = case["id"], case["method"]
         try:
             models=shared_models if shared_models is not None else models_for(provider.select_cases(ready,[case]))
             axes, entry, route = prepared_case(provider, run, plan, case, models, interpreter=sys.executable,
-                                               common_prices=spec.get('hchain', {}).get('common_price_registration') is True)
+                                              common_prices=spec.get('hchain', {}).get('common_price_registration') is True,
+                                              nonpositive=nonpositive, matched_recovery=matched_recovery)
             prices = [optimizer.frac(axis["unit_price_RZ"]) for axis in axes]
             if price_cases is not None:
                 signal_route = next(rule for rule in routes[method] if cid in rule['configuration_ids'])
@@ -1251,8 +1273,11 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                 request_inputs(dict(route=route, method=method, configuration_id=cid, expected=expected[cid]
                     | {'configuration_id': cid}, N_X=one, N_Y=one, cost=optimizer.enc(sum(prices))))
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-            rows[cid]["preparation_hold"] = str(error)
-            holds[str(error)[:160]] += 1
+            reason = str(error)
+            if rows[cid].get('preparation_hold') != reason:
+                changed_holds[cid] = reason
+            rows[cid]["preparation_hold"] = reason
+            holds[reason[:160]] += 1
             continue
         rows[cid].update(ready=True, needs=[], prices=prices, price_axes=axes,
                          price_status="SOURCE_BOUND_HCHAIN_PRICES")
@@ -1267,7 +1292,7 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     if holds and log is not None:
         # A held candidate keeps waiting for its price; never leave that silent.
         log(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=sum(holds.values()),
-            reasons=dict(holds.most_common(8)))
+            reasons=dict(holds), changed_holds=changed_holds)
     return changed
 
 
@@ -2055,9 +2080,22 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         write(run / "HCHAIN_INHERITED.json", inherited)
     sigint = signal.signal(signal.SIGINT, lambda *_: None) if (run / "CONTROLLER_CONFIG.json").exists() else None
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
+    independent_round = partition is None and 'case_ids' in settings and startup_timing
+    progress_path = run / 'ROUND_PROGRESS.json'
     adaptive_price_cache = {}
     matched_price_cache = {}
-    def report(*,final=False):
+    nonpositive_prices = {}
+    matched_recovery = {}
+    def report(*,final=False,wave=False):
+        if wave and independent_round and settings.get('compact_intermediate_reports') is True:
+            from rpe_hchain_reporting import wave_progress
+            from trottertracks.rpe_saved_report import read_method_checkpoint
+            progress = wave_progress(results, previous_methods=read_method_checkpoint(result_path))
+            if progress and not held_results and not any(getattr(executor, 'execution_holds', {}).values()):
+                write(progress_path, dict(report_phase='INTERMEDIATE', scope_owner=plan['owner'],
+                                           methods=progress, ready=sum(row['ready'] for row in rows.values()),
+                                           held_preparations=len(withheld)), compact=True, only_changed=True)
+                return
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
@@ -2101,6 +2139,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             write_methods_sidecar(result_path, saved_document['methods'])
         except OSError:
             pass  # A worker falls back to reading the report itself.
+        if independent_round:
+            progress_path.unlink(missing_ok=True)
         if partition is None:
             publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"))
     try:
@@ -2362,6 +2402,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                      methods=methods, extra_results=extra,
                                      max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
 
+            def recover_price_holds():
+                if not (exploratory and settings.get('matched_pr_price') is True
+                        and nonpositive_prices):
+                    return False
+                previous = len(dynamic_ranks)
+                changed = matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
+                                             {}, rows, seen_audits, pending, requests, matched_price_cache,
+                                             dynamic_ranks=dynamic_ranks, prepare_only=True,
+                                             nonpositive=nonpositive_prices, matched_recovery=matched_recovery)
+                if len(dynamic_ranks) != previous:
+                    publish_preparation_priorities()
+                return changed
+
             def install_live_ready():
                 nonlocal routes, expected, refresh
                 # The opt-in screened wave uses its original exclusion
@@ -2377,12 +2430,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                              final=not pending, excluded=excluded,
                                              publish_signals=publish_early if startup_timing and live_unlimited else None,
                                              signal_published=signal_published, log=executor.log if startup_timing else None,
-                                             signal_readiness=signal_readiness, ready_marks=candidate_ready_marks(executor))
+                                             signal_readiness=signal_readiness, ready_marks=candidate_ready_marks(executor),
+                                             nonpositive=nonpositive_prices,
+                                             matched_recovery=matched_recovery)
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise
                 initial_ready.update(rows[cid]['method'] for cid in unpriced if rows[cid]['prices'] is not None)
-                refresh = False
+                refresh = recover_price_holds()
                 if changed:
                     routes, expected = updated_routes, updated_expected
                     with executor.state.cv:
@@ -2512,7 +2567,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if controller_rollover_for_run(run):
                         break  # the ordinary final stop check still publishes real holds
                     before_report = time.monotonic()
-                    report()
+                    report(wave=True)
                     if startup_timing:
                         executor.log(event='HCHAIN_WAVE_REPORT_TIMING', seconds=time.monotonic()-before_report)
                     if live_source is not None:
@@ -2692,14 +2747,21 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                             final=not pending, excluded=excluded,
                                                             signal_published=signal_published,
                                                             log=executor.log if startup_timing else None,
-                                                            ready_marks=candidate_ready_marks(executor))
+                                                            ready_marks=candidate_ready_marks(executor),
+                                                            nonpositive=nonpositive_prices,
+                                                            matched_recovery=matched_recovery)
+                    price_recovered = recover_price_holds()
+                    if price_recovered:
+                        refresh = True
                     initial_ready.clear()
                     if changed or not pending:
                         methods = search_methods if streaming and changed else [
                             method for method in search_methods if method in changed or method not in results]
                         if methods:
-                            refresh = bool(pending)  # A coarse wave may have unsubmitted ready successors.
+                            refresh = bool(pending) or price_recovered  # A coarse wave may have unsubmitted ready successors.
                             start_search_wave(methods, streaming)
+                    if price_recovered and future is None:
+                        continue  # Register the now-validated recovery before considering scope exhaustion.
                 if future is None and not pending:
                     with executor.state.cv:
                         restored = rewatch_preparations(executor.store, withheld, pending)
