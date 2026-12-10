@@ -662,6 +662,39 @@ class ControllerFailures(unittest.TestCase):
         ex.local_pbs_horizon=None
         self.assertEqual(ex._standby_headroom(),44)
 
+    def test_fixed_capacity_run_keeps_ready_waves_queued_beyond_its_slots(self):
+        # H4, 2026-12-10: a saved fixed concurrency of 94 bounded active plus
+        # queued Q3 at 95, so a short-job run had no next wave ready.
+        ex=object.__new__(DistributedExecutor)
+        ex.local_pbs_horizon={'deadline':1}
+        ex.capacity=94
+        ex.distributed={'work_conserving_search':True,'local_worker':{'dp_workers':1,
+            'slot_policy':{'mode':'auto','max_slots':96,'resource_limits':{'cpu_count':96}}}}
+        ex.state=SimpleNamespace(allocation_auto=False,tasks={},active=94)
+        ex.pbs_manager=None
+        ex.ready_queue_waves=2
+        ex.hosts={'local':{'capacity':20,'resource_report':{'resources':{'allowed_cpu_count':96}}}}
+        ex._host_admission_policy=lambda:(None,None)
+        ex._host_admission=lambda *args:dict(accepting=True,max_slots=None)
+        ex._offer_fresh=lambda *_:True
+        ex._host_supports_stage=lambda *_:True
+        # Two waves of the 96-lane pool plus their missing deficit, bounded
+        # by two waves of the saved fixed concurrency.
+        self.assertEqual(ex._standby_headroom(),188)
+        self.assertEqual(ex._standby_capacity(),94)
+        with patch('trottertracks.rpe_optimizer_concurrent.queued_count',return_value=187):
+            self.assertTrue(ex._standby_has_capacity())
+        with patch('trottertracks.rpe_optimizer_concurrent.queued_count',return_value=188):
+            self.assertFalse(ex._standby_has_capacity())
+        ex.hosts['local']['resource_report']['resources']['allowed_cpu_count']=24
+        ex.distributed['local_worker']['slot_policy']['resource_limits']['cpu_count']=24
+        self.assertEqual(ex._standby_headroom(),96)  # 2*(24 lanes)*2, unclamped
+        ex.ready_queue_waves=1
+        self.assertEqual(ex._standby_headroom(),1)  # no lookahead configured
+        ex.ready_queue_waves=2
+        ex.distributed['work_conserving_search']=False
+        self.assertEqual(ex._standby_headroom(),1)
+
     def test_independent_claims_q3_before_preparation_when_no_q3_is_executing(self):
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
         ex=self.executor(capacity=2,controller_queue_first=True)

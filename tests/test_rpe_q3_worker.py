@@ -890,6 +890,89 @@ class WorkerTests(unittest.TestCase):
             worker._update_readiness_headroom(report, own)
             assert report['readiness_headroom_limit'] == 1
 
+    def test_readiness_cpu_baseline_averages_the_recent_window(self):
+        # H4, 2026-12-10: the per-poll CPU swung the dry-check headroom
+        # between 11 and 82 within one short-Q3 wave.
+        worker = object.__new__(W.Worker)
+        worker.profile = {}
+        assert worker._readiness_cpu_baseline((0, 0), now=0.) is None
+        assert worker._readiness_cpu_baseline((10, 100), now=20.) == (0, 0)
+        assert worker._readiness_cpu_baseline((90, 200), now=40.) == (0, 0)
+        assert worker._readiness_cpu_baseline((100, 300), now=61.) == (0, 0)
+        # The newest sample at least 60 s old becomes the baseline.
+        assert worker._readiness_cpu_baseline((110, 400), now=81.) == (10, 100)
+        assert worker._readiness_cpu_baseline((120, 500), now=200.) == (110, 400)
+        assert len(worker._readiness_cpu_samples) == 2
+        # A missing tick restarts the window instead of mixing clocks.
+        assert worker._readiness_cpu_baseline(None, now=201.) == (110, 400)
+        assert worker._readiness_cpu_baseline((130, 600), now=202.) is None
+        # A zero window restores the previous per-poll measurement.
+        worker.profile = {'readiness_cpu_average_seconds': 0}
+        assert worker._readiness_cpu_baseline((140, 700), now=203.) == (130, 600)
+        assert worker._readiness_cpu_baseline((150, 800), now=204.) == (140, 700)
+
+    def test_readiness_headroom_uses_averaged_cpu_not_the_last_interval(self):
+        worker = object.__new__(W.Worker)
+        worker.host_id = 'local'
+        worker.profile = {'parallel_hchain_readiness': True}
+        worker._native_readiness_workers = 94
+        report = dict(slots=0, resources=dict(machine_cpu_count=96, allowed_cpu_count=94,
+                      allocation_bounds_complete=True, machine_mem_available_bytes=300*1024**3))
+        clock = iter([0., 30., 60.])
+        # 20% busy for 30 s, then 90% busy for the next 30 s.
+        with patch.dict(os.environ, {'PBS_JOBID':'fixture', 'RPE_PBS_INDEPENDENT_PREPARATION':'1'}), \
+             patch.object(W.Resources, 'node_cpu_ticks', side_effect=[(0, 0), (200, 1000), (1100, 2000)]), \
+             patch.object(W.time, 'monotonic', side_effect=lambda: next(clock)):
+            worker._update_readiness_headroom(report)
+            worker._update_readiness_headroom(report)
+            assert report['readiness_headroom_limit'] == 74  # 94 - 20% of 96
+            worker._update_readiness_headroom(report)
+            # 55% over 60 s rather than the last interval's 90%.
+            assert report['readiness_headroom_limit'] == 41
+
+    def test_assignment_reply_received_during_offer_is_reconciled_in_the_same_tick(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        worker = object.__new__(W.Worker)
+        worker.profile, worker.source_sha, worker.stop = {}, 'fixed', threading.Event()
+        worker.records, worker._terminal_resources, worker.slots = {}, {}, 2
+        worker._cached_prefixes = lambda: []
+        worker._artifact_inventory_payload = lambda: {}
+        worker._poll_readiness = lambda *args, **kwargs: {}
+        submitted, finished = [], []
+        worker._native_assignment_poll = SimpleNamespace(
+            submit=lambda fn, payload: submitted.append(payload) or Future())
+        worker._native_poll_wakeup = threading.Event()
+        worker._finish_assignment_poll = lambda *args: finished.append(args)
+        now = time.monotonic()
+        for slots, polls in ((0, 0), (2, 1)):
+            reply = Future()
+            pending_payload = {'slots': 1}
+            worker._native_poll_request = (reply, pending_payload, (now, now, now), False)
+            report = dict(occupied=1, slots=slots)
+
+            def offer(*, pending_poll=None, reply=reply, report=report):
+                assert pending_poll is pending_payload  # the reservation is still charged
+                reply.set_result(({'assignments': []}, now))
+                return report
+
+            worker._resource_offer = offer
+            submitted.clear(); finished.clear()
+            with patch.object(W.Preparation, 'cached_metadata_bundle_hashes', return_value=[]):
+                worker._poll_assignments(True)
+            assert len(finished) == 1 and finished[0][2] is pending_payload
+            # A conservative offer without slots waits for the next measurement.
+            assert len(submitted) == polls
+            if polls:
+                assert submitted[0]['slots'] == 2
+                request = worker._native_poll_request[0]
+                assert not worker._native_poll_wakeup.is_set()
+                request.set_result(({}, now))
+                assert worker._native_poll_wakeup.is_set()
+            else:
+                assert worker._native_poll_request is None
+
     def test_live_cpu_accounting_is_averaged_between_usage_events(self):
         worker = object.__new__(W.Worker)
         worker._note_live_cpu_accounting(dict(wait='CPU_CAPACITY_WAIT', cpu_accounting=dict(

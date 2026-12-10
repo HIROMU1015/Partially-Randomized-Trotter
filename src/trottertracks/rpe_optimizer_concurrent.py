@@ -3909,8 +3909,21 @@ class DistributedExecutor(ConcurrentExecutor):
             lanes = min(lanes, max(1, int(memory // (1.5 * peak))))
         return lanes
 
+    def _fixed_capacity_lookahead(self):
+        """A fixed-concurrency run may still keep ready waves queued.
+
+        Claims remain capped by ``self.capacity``; only QUEUED standby can
+        exceed it. Without this, the shared window ``active + queued`` is
+        bounded by ``capacity + 1`` and a busy fixed run has no next wave.
+        """
+        return (not self.state.allocation_auto and self.ready_queue_waves > 1
+                and bool(self.distributed.get('work_conserving_search')))
+
     def _standby_headroom(self):
-        if not self.state.allocation_auto or not self.distributed.get('work_conserving_search'):
+        if not self.distributed.get('work_conserving_search'):
+            return super()._standby_headroom()
+        fixed = self._fixed_capacity_lookahead()
+        if not self.state.allocation_auto and not fixed:
             return super()._standby_headroom()
         policy, error = self._host_admission_policy()
         targets = {}
@@ -3968,10 +3981,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     deficits[host] = max(deficits[host],
                         (offer['missing_cpu'] + cpu_per_q3 - 1) // cpu_per_q3)
             capacity += sum(deficits.values())
+        if fixed:
+            # Lookahead proportional to the fixed concurrency, never to a
+            # larger authorized pool the saved RUN cannot use.
+            capacity = min(capacity, self.capacity * self.ready_queue_waves)
         return max(1, capacity)
 
     def _can_take_ready_candidates(self):
-        if self.ready_queue_waves > 1 and self.state.allocation_auto and self.distributed.get('work_conserving_search'):
+        if self.ready_queue_waves > 1 and (self.state.allocation_auto or self._fixed_capacity_lookahead()) \
+                and self.distributed.get('work_conserving_search'):
             with self.state.cv:
                 queued = queued_count(self.state,'q3')
                 return not self._budget_reserved() and queued < self._standby_headroom()
