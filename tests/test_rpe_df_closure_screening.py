@@ -154,7 +154,9 @@ def test_provisional_q3_is_shortlisted_without_becoming_the_best(tmp_path):
     proposal = dict(configuration_id='provisional', vector=(1,)*26)
     rule = dict(kind='prdf_d2_common_entry', configurations={'provisional': dict(signal_packet=signal)},
                 closure_screening_rounds=provisional['closure_screening_rounds'])
-    executor = SimpleNamespace(method='PR_DF', contract='fixture', run_dir=tmp_path, route=lambda _: rule)
+    executor = object.__new__(optimizer.Executor)
+    executor.method, executor.contract, executor.run_dir = 'PR_DF', 'fixture', tmp_path
+    executor.route = lambda _: rule
     first = optimizer.Executor.job_dir(executor, proposal)
     rule.pop('closure_screening_rounds')
     assert optimizer.Executor.job_dir(executor, proposal) != first

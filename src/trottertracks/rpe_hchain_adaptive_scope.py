@@ -29,6 +29,8 @@ def seed_scope(scope, *, width_increment=1):
 
 
 def _kappa_evidence(row):
+    if 'determination_kappa' in row:
+        return dict(row['determination_kappa'], best=None), True
     best = row.get('best')
     complete = not row.get('unresolved_competitors') and not (row.get('adaptive_shots') or {}).get('wait')
     verdict = row.get('minimum_status')
@@ -104,6 +106,8 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None):
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
         if horizon is not None:
             frontier[-1]['M'] = horizon
+        if any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'DOMINATED_KAPPA_POINT') for p in points):
+            frontier[-1]['provisional'] = True
         blocked = [p['blocker'] for p in points if p['blocker']]
         if blocked:
             frontier[-1]['unresolved_points'] = blocked

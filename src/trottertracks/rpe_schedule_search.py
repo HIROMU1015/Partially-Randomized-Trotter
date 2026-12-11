@@ -38,7 +38,7 @@ DEFAULTS = dict(ladder_ratio='4', explore_ratio='2', refine_ratio='33/32', explo
                 upper_stop_steps=2, upper_stop_margin='1/20', max_kappa='65536', per_decision=8)
 TINY = Fraction(1, 10 ** 12)
 INITIAL_ABSOLUTE_KAPPA = tuple(map(Fraction, (1, 2, 4)))
-PROVISIONAL_KAPPA_STATUSES = ('CLOSURE_SCREENING_FEASIBLE', 'PROVISIONAL_FEASIBLE')
+PROVISIONAL_KAPPA_STATUSES = ('CLOSURE_SCREENING_FEASIBLE', 'PROVISIONAL_FEASIBLE', 'PROVISIONAL_INCONCLUSIVE', 'DOMINATED_KAPPA_POINT')
 
 
 def width_ratios_to_two(h, increment=1):
@@ -218,6 +218,8 @@ def adaptive_kappa_points(points, *, historical=False):
         for k, _ in neighbours(provisional[1]):
             choices.setdefault(k, reason)
     if known is None and provisional is None and not choices:
+        if any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'PROVISIONAL_FEASIBLE') for p in points):
+            return [], 'AWAITING_PROVISIONAL_PRICE'
         return [], 'NO_FEASIBLE_OBSERVED'
     return list(choices.items()), 'OPEN' if choices else 'REFINED_TO_TENTHS'
 

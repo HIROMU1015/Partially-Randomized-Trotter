@@ -2209,12 +2209,37 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         from trottertracks.rpe_hchain_price_wave import RevisionWave
         revisions = RevisionWave(plan, run)
 
+    phase_mode = plan.get('phase2_policy', {}).get('mode', 'OFF')
+    if phase_mode not in ('OFF', 'SHADOW', 'APPLY') or (phase_mode != 'OFF' and
+            (revisions is None or revisions.mode != phase_mode)):
+        raise ValueError('Determination requires a matching price revision mode')
+    determination_status = {}
+    determination_rows = {}
+
+    def update_determination():
+        if phase_mode == 'OFF':
+            return
+        from trottertracks.rpe_hchain_determination import phase1_wave, record_wave
+        source = results.get('PR_DF', {}).get('by_configuration', ())
+        groups, updated = phase1_wave({c['id']:c for c in cases if c['method']=='PR_DF'}, source, revisions.current)
+        record_wave(run, revisions.policy.sha256, groups)
+        determination_rows.clear()
+        determination_rows.update((r['configuration_id'], r) for r in updated if 'determination_kappa' in r)
+        determination_status.update(phase2={key:dict(version=g['version'], phase1_complete=g['phase1_complete'],
+            shortlist=len(g['allocations']), dominated_inconclusive=len(g['dominated_inconclusive']),
+            provisional_incumbent=g['provisional_incumbent']) for key,g in groups.items()})
+
     def revised_outcomes(outcomes):
         if revisions is None or revisions.mode != 'APPLY' or 'PR_DF' not in outcomes:
             return outcomes
         source = outcomes['PR_DF']
-        return dict(outcomes, PR_DF=dict(source, by_configuration=revisions.decision_rows(
-            source.get('by_configuration', ()))))
+        updated = revisions.decision_rows(source.get('by_configuration', ()))
+        if phase_mode == 'APPLY':
+            for index, row in enumerate(updated):
+                saved = determination_rows.get(row['configuration_id'])
+                if saved is not None and saved.get('allocations') is source['by_configuration'][index].get('allocations'):
+                    updated[index] = dict(row, determination_kappa=saved['determination_kappa'])
+        return dict(outcomes, PR_DF=dict(source, by_configuration=updated))
 
     nonpositive_prices = {}
     matched_recovery = {}
@@ -2237,14 +2262,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 held_preparations=len(withheld))
                 timing.update(mode='progress', aggregation_seconds=time.monotonic()-started)
                 if revisions is not None:
-                    document['determination'] = dict(prices=revisions.summary)
+                    document['determination'] = dict(prices=revisions.summary, **determination_status)
                 write(progress_path, document, compact=True, only_changed=True, timing=timing)
                 return timing
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
         if revisions is not None:
-            document['determination'] = dict(prices=revisions.summary)
+            document['determination'] = dict(prices=revisions.summary, **determination_status)
         if receipt_pruned:
             document['receipt_price_pruning'] = receipt_pruned
         if settings.get('matched_pr_price') is True:
@@ -2860,8 +2885,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
                                                results, rows, seen_audits, pending, requests, revision_cache,
                                                dynamic_ranks=dynamic_ranks, prepare_only=True, revisions=revisions)
+                            update_determination()
                             if hasattr(executor, 'note_search_progress'):
-                                executor.note_search_progress('determination', dict(prices=revisions.summary))
+                                executor.note_search_progress('determination', dict(prices=revisions.summary, **determination_status))
                         legacy_plan = plan
                         if 'price_policy' in plan:
                             legacy_plan = {k:v for k,v in plan.items() if k!='price_policy'}

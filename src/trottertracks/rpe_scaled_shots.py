@@ -966,7 +966,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         scoped_price_pending = c.get('price_status') == 'WAITING_FOR_SCOPED_EXPLORATORY_PRICE'
         if scoped_price_pending and c.get('ready') and not c.get('execution_needs'):
             points = [r for r in rows if r['smallest_grid_k'] is not None]
-            if points and all(r['status'] in (O.FAIL, TERMINAL_MSE_PRUNED) for r in points):
+            if points and all(r['status'] in (O.FAIL, TERMINAL_MSE_PRUNED, 'INCONCLUSIVE_AT_MAX_PRECISION', 'PHASE2_MSE_FAIL') for r in points):
                 group['adaptive_wait'] = 'SCOPED_UPPER_GRID_PRICE_PENDING'
         if (not c.get('ready') or c.get('execution_needs') or prices is None
                 or len(prices) != 2 * (c['M'] + 1) or any(p < 0 for p in prices) or not any(prices)):
@@ -996,7 +996,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 open_cheaper_tail = O.cost(O.interleave(first_vector, first_vector), prices) >= shared_limit
             if (open_cheaper_tail or best is points[0]) and max(points[0]['vector']) > 1:
                 direction, edge = -1, points[0]
-            elif best is None and all(r['status'] in (O.FAIL, TERMINAL_MSE_PRUNED) for r in points):
+            elif best is None and all(r['status'] in (O.FAIL, TERMINAL_MSE_PRUNED, 'INCONCLUSIVE_AT_MAX_PRECISION', 'PHASE2_MSE_FAIL') for r in points):
                 direction, edge = 1, points[-1]
             else:
                 return None
