@@ -2277,7 +2277,9 @@ def test_live_release_request_preserves_running_fleet_sessions(tmp_path, monkeyp
         for file in controls.values():
             assert assignment.read(file) == dict(controller_release_update=update)
             assert not (file.parent/'SESSION_END.json').exists()
-    assert all(check == dict(controller_rollover=True) for check in checks)
+    assert checks and len(checks) % 2 == 0
+    assert checks[::2] == [dict(controller_rollover=True)] * (len(checks)//2)
+    assert checks[1::2] == [dict(controller_rollover=True, previous=True)] * (len(checks)//2)
     with pytest.raises(ValueError, match='changes only the controller'):
         assignment.validate_release_update(dict(update,q3_drain_grace_seconds=5))
 

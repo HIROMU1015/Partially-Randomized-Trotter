@@ -304,12 +304,11 @@ def verify_startup_contract(settings,plan,distributed):
             {'hchain_assets': dict(path=assets['controller_path'], files=assets['files'])}, verify_file_hash=True)
 
 
-def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *, plan=None):
-    """New capabilities require a matching worker before ordinary Start."""
+def preparation_capabilities(root, settings, budgets, methods, plan):
+    """Capability files used by the enabled stages of this fixed H-chain plan."""
     from .rpe_hchain_mapper import adapter_capability_files
     from .rpe_hchain_price_lowering import selected as price_lowering
     from .rpe_hchain_preparation_validation import enabled as shared_validation
-    root = Path(__file__).resolve().parents[2]
     required = {}
     contract = (plan or {}).get('provider_contract') or {}
     mapper = ('horizons' in (plan or {}).get('scope', {})
@@ -327,10 +326,17 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *,
                                                           signal_policy.get('shared_primitives', False))
     lowering = 'PR_DF' in methods and price_lowering(plan or {}) is not None
     price = settings.get('adaptive_price_calibration') is True
-    if price or lowering or validate:
+    price_mapper = mapper and settings.get('matched_pr_price') is True
+    if price or lowering or validate or price_mapper:
         for stage in ('compile','audit'):
             if budgets.get(stage):
-                required[stage] = adapter_capability_files(root, price=price, lowering=lowering, validate=validate)
+                required[stage] = adapter_capability_files(root, mapper=price_mapper, price=price, lowering=lowering, validate=validate)
+    return required
+
+
+def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *, plan=None):
+    """New capabilities require a matching worker before ordinary Start."""
+    required = preparation_capabilities(Path(__file__).resolve().parents[2], settings, budgets, methods, plan)
     if not required:return
     profiles = distributed.get('preparation_profiles') or {}
     hosts = (distributed.get('preparation_provider_hosts') or {}).get('HCHAIN_SCOPED', profiles)
@@ -352,6 +358,54 @@ def verify_adaptive_adapter_profiles(settings, distributed, budgets, methods, *,
         if not checked:
             raise ValueError(f'No selected preparation profile for adaptive H-chain {stage}')
 
+
+
+def verify_node_preparation(plan, profile):
+    """Read the effective stage profiles on the assigned node before draining or starting."""
+    from . import rpe_pbs_offline as offline
+    from .rpe_host_profiles import validate_adapter_profile
+    from .rpe_preparation_worker import check_required_adapter, select_preparation_profile
+
+    host = profile['host_id']
+    root = offline.common_controller_root(plan, profile)
+    unit = offline.pbs_units(plan)[0]
+    part = Path(profile['pbs']['independent_root'])/'parts'/unit['id']
+    _, spec = offline.part_documents(plan, unit, profile, part)
+    settings = spec['hchain']
+    _, fixed = fixed_plan(settings)
+    distributed = spec['executor']['distributed']
+    local = distributed['local_worker']
+    if profile['pbs'].get('use_common_preparation_adapter'):
+        original = next(rule['profile'] for rule in plan['round']['executor']['distributed']['pbs']['workers']
+                        if rule['host_id'] == host)
+        for key in ('adapter_root', 'adapter_manifest', 'route_profiles'):
+            if profile.get(key) != original.get(key):
+                raise ValueError(f'{host}: preparation update changed fixed Q3 {key}')
+        for binding in [local, *(rule['profile'] for rule in local.get('route_profiles', ()))]:
+            validate_adapter_profile(binding)
+    caps = preparation_capabilities(root, settings, distributed['preparation']['budgets'],
+                                    plan['round']['methods'], fixed)
+    directory = (fixed.get('provider_contract') or {}).get('provider_directory', 'scripts/h6_fixed_run')
+    for stage, files in caps.items():
+        command = ['@PYTHON@', '-B', '@TRANSPORT@/scripts/run_rpe_hchain_preparation.py',
+                   '--provider', '@SOURCE@/'+directory, '--targets', '[[0,0]]']
+        if stage == 'signal' and settings.get('spectral_signals') and 'signal_backend' not in fixed:
+            command.append('--spectral-signals')
+        prep = dict(stage=stage, provider='HCHAIN_SCOPED', source=settings['provider_source'],
+                    required_adapter_files=files, command=command)
+        selected = select_preparation_profile(local, {'preparation': prep})
+        manifest = selected.get('preparation_adapter_manifest') or {}
+        try:
+            check_required_adapter(prep, manifest, local)
+        except ValueError as exc:
+            different = [n for n, sha in files.items() if manifest.get('files', {}).get(n) != sha]
+            raise ValueError(f'{host} {stage}: preparation adapter capability mismatch: {", ".join(different)}') from exc
+        if (profile['pbs'].get('use_common_preparation_adapter') and '--spectral-signals' not in command
+                and (selected.get('preparation_adapter_root') != str(root)
+                     or manifest.get('commit') != offline.offline_controller_release(plan, profile['pbs'])['worker_source'])):
+            raise ValueError(f'{host} {stage}: preparation adapter must use the selected controller release')
+        validate_adapter_profile(dict(adapter_root=selected.get('preparation_adapter_root') or str(root),
+                                      adapter_manifest=manifest))
 
 def exploratory_price_defaults(settings):
     """Apply the same pricing defaults to the two normal exploration entries."""
