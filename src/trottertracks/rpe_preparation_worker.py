@@ -285,7 +285,10 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
             # An unowned request can select any configured historical adapter
             # that supplies its exact required bytes. Fresh request-specific
             # fingerprint validation is still mandatory before assignment.
-            options.extend(option for option in base.get('previous_common_preparation_adapters', ())
+            # Prefer the immediately preceding release if more than one
+            # historical manifest supplies the exact requested capability.
+            history = base.get('previous_common_preparation_adapters', ())
+            options.extend(option for option in reversed(history)
                            if _exact_historical_preparation_option(base, spec, option))
         required = spec.get('required_adapter_files') or {}
         missing_historical = False

@@ -89,6 +89,25 @@ class PreparationFingerprintContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not preserve H-chain signal range holds'):
             P.validate_preparation_fingerprint(task, profile, facts)
 
+    def test_ambiguous_unowned_history_prefers_immediate_predecessor(self):
+        root = str(self.root)
+        expected = '0'*64
+        def adapter(commit, file_sha):
+            return dict(preparation_adapter_root=root,
+                        preparation_adapter_manifest=dict(commit=commit*40, files={'used.py':file_sha}))
+        older, prior, current = adapter('a', expected), adapter('b', expected), adapter('c', '1'*64)
+        profile = dict(self.profile('local'), common_preparation_adapter=current,
+                       previous_common_preparation_adapters=[older, prior])
+        task = self.task('audit','precedence')
+        prep = task['request']['preparation']
+        prep.update(provider='HCHAIN_SCOPED', artificial=True, required_adapter_files={'used.py':expected})
+        self.assertEqual(P.select_preparation_profile(profile, task)['preparation_adapter_manifest'],
+                         prior['preparation_adapter_manifest'])
+        # An explicit historical pin still overrides the unowned order.
+        prep['required_adapter_commit'] = older['preparation_adapter_manifest']['commit']
+        self.assertEqual(P.select_preparation_profile(profile, task)['preparation_adapter_manifest'],
+                         older['preparation_adapter_manifest'])
+
     def test_saved_pass_selects_only_exact_historical_adapter_and_fresh_claim(self):
         from trottertracks.rpe_q3_store import JobStore
         from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
