@@ -699,10 +699,13 @@ class JobStore:
                     result[host][2]=(result[host][2] or 0)+totals[job]
         return {host:tuple(values) for host,values in result.items()}
 
-    def attempt_owners(self, job_ids, *, connection=None):
+    def attempt_owners(self, job_ids, *, connection=None, short=True):
         ids = list(dict.fromkeys(job_ids))
         owners = {}
-        with (self._connection(short=True) if connection is None else nullcontext(connection)) as database:
+        if not ids:
+            return owners
+        with (self._connection(short=short, snapshot=not short) if connection is None
+              else nullcontext(connection)) as database:
             for start in range(0, len(ids), 500):
                 block = ids[start:start+500]
                 placeholders = ','.join('?' for _ in block)
@@ -1453,7 +1456,9 @@ class JobStore:
         ids = list(dict.fromkeys(job_ids))
         entries = []
         if ids:
-            with self._connection(snapshot=True, short=True) as db:
+            # Replay is read-only. A WAL snapshot does not need the slot used
+            # by worker claims, state writes and ownership RPCs.
+            with self._connection(snapshot=True) as db:
                 for start in range(0, len(ids), 500):
                     entries.extend(self._adopted_scaled_entry(row) for row in self._adopted_scaled_rows(
                         db, method, job_ids=ids[start:start+500]))

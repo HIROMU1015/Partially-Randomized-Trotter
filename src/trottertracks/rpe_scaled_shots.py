@@ -3,7 +3,8 @@ from collections import deque
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from hashlib import sha256
-from itertools import chain
+from heapq import heappop, heappush
+from itertools import chain, count
 import json
 from time import monotonic
 
@@ -617,7 +618,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
-        input_registration_scope=None, history_catchup=None,
+        input_registration_scope=None, history_catchup=None, ready_updates_pending=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
         prefetch_readiness=None, on_registration_front=None,
@@ -1363,7 +1364,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     and registration_batch is not None and work_slice is None)
     pending_initial = deque()
     pending_ready_registrations = deque()
-    pending_ready_tiers = deque()
+    pending_ready_tiers = []
+    ready_sequence = count()
     refreshed_initial = set()
     if staged_inputs:
         historical = {cid for cid, _ in known.keys() | held_keys.keys()}
@@ -1428,12 +1430,14 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         # Prefer already validated READY when the tiers tie. Initial slots
         # replaced by that READY are skipped later, with no owner recheck.
         initial = not pending_ready_tiers or pending_ready_tiers[0][0] != point
-        queue = pending_initial if initial else pending_ready_tiers
         batch = []
-        while queue and queue[0][0] == point:
-            batch.append(queue.popleft()[1])
-            if len(batch) == registration_batch:
-                break
+        if initial:
+            while (pending_initial and pending_initial[0][0] == point
+                   and (registration_batch is None or len(batch) < registration_batch)):
+                batch.append(pending_initial.popleft()[1])
+        else:
+            while pending_ready_tiers and pending_ready_tiers[0][0] == point and len(batch) < registration_batch:
+                batch.append(heappop(pending_ready_tiers)[2])
         return register_batch(batch, initial=initial)
 
     if not pending_initial and (handoff := register_batch(candidates, initial=True)) is not None:
@@ -1472,15 +1476,18 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         refresh_arrival()
         if refresh_ready is not None:
             added = []
-            if not pending_ready_registrations and not pending_ready_tiers:
+            if not pending_ready_registrations and (not pending_ready_tiers or (
+                    ready_updates_pending is not None and ready_updates_pending())):
                 added, values = refresh_ready()
                 for key, value in values.items():
                     known.setdefault(key, value)
                 if staged_ready:
                     # A late candidate may already own a below-floor point.
                     # The exact rank follows the owner check.
-                    tiers = (((policy['grid']['min_k'], c['M']), c) for c in added)
-                    pending_ready_tiers.extend(sorted(tiers, key=lambda row: row[0]))
+                    # Install newly validated smaller points before spending
+                    # another cohort on higher points from the old backlog.
+                    for c in added:
+                        heappush(pending_ready_tiers, ((policy['grid']['min_k'], c['M']), next(ready_sequence), c))
                     added = []
                 elif registration_batch is not None:
                     pending_ready_registrations.extend(added)
@@ -1618,19 +1625,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                             waiting_front = point
                             break
         pending_point = pending_registration_point()
-        if pending_point is not None and (front is None or pending_point <= front):
-            # Keep the shared frontier at the earliest unregistered tier.
-            # The existing standby path may execute a verified series head.
-            lower = min(p for p in (front, waiting_front, pending_point) if p is not None)
-            small_point_admission(lower, wait=False)
-            if registration_batch is not None and heads and (flagged_stop is None or not flagged_stop()):
-                offer_waiting_standby(heads, catching_up=True)
-            if (handoff := register_next_point()) is not None:
-                return handoff
-            continue
-        waiting_for_small = (finish_small and waiting_front is not None and (front is None or waiting_front < front)
+        register_first = pending_point is not None and (front is None or pending_point <= front)
+        report_input_wait = on_preparation_input_wait is not None and (staged_ready or not register_first)
+        waiting_for_small = ((not register_first or report_input_wait)
+                             and finish_small and waiting_front is not None and (front is None or waiting_front < front)
                              and await_ready is not None and (flagged_stop is None or not flagged_stop()))
-        if on_preparation_input_wait is not None:
+        if report_input_wait:
             input_point = waiting_front if waiting_for_small else None
             if input_point is None:
                 inputs = ()
@@ -1641,9 +1641,20 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                           and not g['candidate'].get('history_pending'))
             input_ids = frozenset(g['candidate']['configuration_id'] for g in inputs)
             input_wait = (input_point, input_ids) if input_point is not None else None
-            if input_wait != last_input_wait or (input_point is not None and frontier_changed):
+            if input_wait != last_input_wait or (not staged_ready and input_point is not None and frontier_changed):
                 on_preparation_input_wait(name, input_ids)
                 last_input_wait = input_wait
+        if register_first:
+            # Keep the shared frontier at the earliest unregistered tier.
+            # Publish the advisory input focus even while registering other
+            # cohorts, so preparation can release the point in parallel.
+            lower = min(p for p in (front, waiting_front, pending_point) if p is not None)
+            small_point_admission(lower, wait=False)
+            if registration_batch is not None and heads and (flagged_stop is None or not flagged_stop()):
+                offer_waiting_standby(heads, catching_up=True)
+            if (handoff := register_next_point()) is not None:
+                return handoff
+            continue
         if waiting_for_small:
             if on_small_point_wait is not None and last_wait != (front, waiting_front):
                 if incremental_small:

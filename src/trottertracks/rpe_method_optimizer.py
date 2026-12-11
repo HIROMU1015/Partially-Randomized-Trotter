@@ -2799,6 +2799,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             input_registrations_pending=input_registrations_pending,
                                             input_registration_scope=input_registration_scope,
                                             history_catchup=history_catchup,
+                                            ready_updates_pending=ready_pending if batch_registration and ready_source is not None else None,
                                             on_preparation_progress=on_preparation_progress,
                                             on_preparation_input_wait=on_preparation_input_wait,
                                             kappa_priorities=(lambda: getattr(getattr(ex, 'state', None),

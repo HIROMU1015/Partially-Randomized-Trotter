@@ -1008,6 +1008,27 @@ def test_short_connection_respects_advisory_timeout_and_controller_lock_order(tm
     finally:
         store.close_connections()
 
+def test_selector_snapshots_do_not_wait_for_the_claim_slot(tmp_path):
+    import threading
+
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    store.short_operation_condition = threading.Condition()
+    with store._connection(write=True) as db:
+        db.execute("""INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,enqueued_epoch,updated_epoch,
+                       attempt_id,completion_sha256,adopted_epoch,detail)
+                      VALUES ('ready','PR_DF',?,'request','{}','ACCEPTED',0,0,'attempt','receipt',1,?)""",
+                   ('{"origin":{"kind":"RPE_SCALED_SHOTS_V1"},"configuration_id":"fixture"}',
+                    '{"outcome_status":"MODEL_BOUND_MEETS_ADOPTED_THRESHOLD"}'))
+
+    with ThreadPoolExecutor(1) as pool:
+        with store.claim_connection({}) as writer, store._transaction(writer, write=True):
+            writer.execute("UPDATE jobs SET attempt_id='uncommitted' WHERE job_id='ready'")
+            owners = pool.submit(store.attempt_owners, ['ready'], short=False).result(timeout=3)
+            receipts = pool.submit(store.adopted_scaled_results_for_jobs, 'PR_DF', ['ready']).result(timeout=3)
+            assert owners['ready']['attempt_id'] == receipts['ready']['attempt_id'] == 'attempt'
+        assert store.attempt_owner('ready')['attempt_id'] == 'uncommitted'
+
+
 def test_change_journal_names_only_rows_this_process_wrote_after_the_revision(tmp_path):
     store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
     _artificial(store, 'claimed')

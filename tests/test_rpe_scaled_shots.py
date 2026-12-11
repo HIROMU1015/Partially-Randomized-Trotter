@@ -177,6 +177,43 @@ def test_independent_selector_refills_before_a_large_registration_finishes(late_
     assert adopted[0] == ('earlier', len(wave) - 1)
 
 
+def test_new_ready_releases_the_first_point_during_higher_tier_registration():
+    method = 'PR_DF'
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True, q3_execute_during_input_wait=True,
+                  scaled_shots=dict(M=[0, 1], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    first = dict(method=method, configuration_id='first', name='first', M=0, ready=False,
+                 needs=['SIGNAL'], key={}, prices=[F(1)] * 2)
+    higher = [dict(first, M=1, configuration_id=f'higher-{i}', name=f'higher-{i}', ready=True,
+                   needs=[], prices=[F(2)] * 4, terminal_shot_minimum=11) for i in range(130)]
+    released = dict(first, ready=True, needs=[])
+    arrivals = [higher]
+    seen, focus, adopted = [], [], []
+
+    def lookup(needs):
+        if not seen:
+            assert focus == [frozenset({'first'})]
+            arrivals.append([released])
+        seen.extend(cid for cid, _ in needs)
+        return {cid: set() for cid, _ in needs}
+
+    def answer(proposal):
+        if not adopted:
+            assert proposal['configuration_id'] == 'first'
+            assert 0 < len(seen) < len(higher)
+        adopted.append((proposal['configuration_id'], proposal['vector']))
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=1, source='ARTIFICIAL')
+
+    S.run(method, [first], {}, SimpleNamespace(answer=answer), search, TAU, None,
+          small_point_admission=lambda point, *, wait: True, allocation_owners=lambda *_: set(),
+          allocation_owner_batch=lookup, await_ready=lambda: False,
+          submit_standby=lambda choice, rows: None,
+          refresh_ready=lambda: (arrivals.pop(0) if arrivals else [], {}),
+          ready_updates_pending=lambda: bool(arrivals),
+          on_preparation_input_wait=lambda _, ids: focus.append(ids))
+    assert focus[-1] == frozenset()
+    assert len(seen) == len(higher)
+
+
 @pytest.mark.parametrize('throttled', [False, True])
 def test_resumed_registration_bounds_slow_waiting_standby_reoffers(monkeypatch, throttled):
     method = 'FULL_PF'

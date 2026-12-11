@@ -8701,7 +8701,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 cid: (route, jobs_by_candidate[cid]) for cid, _, route in allocations
             }
         jobs = dict.fromkeys(job for mapping in jobs_by_candidate.values() for job in mapping.values())
-        owners = self.store.attempt_owners(job.name for job in jobs) if jobs else {}
+        owners = {}
+        if jobs:
+            job_ids = (job.name for job in jobs)
+            # Registration is advisory. Dispatch still takes the normal claim
+            # transaction and rechecks the live owner and markers.
+            owners = (self.store.attempt_owners(job_ids, short=False) if for_registration
+                      else self.store.attempt_owners(job_ids))
         occupied = {name for name, row in owners.items() if row['state'] != 'CANCELLED'}
         with self.state.cv:
             occupied.update(job.name for job in jobs
