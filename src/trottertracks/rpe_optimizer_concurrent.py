@@ -1709,9 +1709,10 @@ class ConcurrentExecutor(O.Executor):
                         cost=None if request['cost'] is None else O.frac(request['cost']),
                         origin=request.get('origin'))
         if (view._replay_route_key(proposal) != entry['route']
-                or digest(view._transfer_validation_key(proposal, request)) != entry['validation']):
+                or digest(view._transfer_validation_key(proposal, request)) != entry['validation']
+                or entry['cost'] != request.get('cost')):
             return False
-        return view._audit_indexed_replay(job, replay, proposal, decode_answer(entry['answer']))
+        return view._audit_indexed_replay(job, replay, proposal, decode_answer(entry['answer']), request=request)
 
     def verify_selector_replay_index(self):
         if index := getattr(self.state, 'selector_replay_index', None):
@@ -1755,7 +1756,7 @@ class ConcurrentExecutor(O.Executor):
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             pass
 
-    def _index_replay_hit(self, job, replay, entry, proposal_for):
+    def _index_replay_hit(self, job, replay, entry, reference, proposal_for):
         from .rpe_selector_replay_index import decode_answer
         from .rpe_q3_store import digest
         index = self.state.selector_replay_index
@@ -1776,16 +1777,11 @@ class ConcurrentExecutor(O.Executor):
                 return None
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             return None
-        # Capture the route/expected values of the actual selector decision.
-        # The controller can extend its candidate routes during the audit.
-        checker = copy(self)
-        route = self.route(key[0])
-        expected = self.expected_for(key[0], route)
-        checker.route = lambda cid: route
-        checker.expected_for = lambda cid, rule: expected
-        proposal = deepcopy(proposal)
-        if not index.verify_later(self.method, entry,
-                                  lambda: checker._audit_indexed_replay(job, replay, proposal, answer)):
+        # The verified metadata binds the effective route, expected identity
+        # and proposal. The audit reconstructs them from the immutable
+        # REQUEST, as on crash recovery, without retaining giant answers in
+        # queued closures.
+        if not index.verify_later(reference, self._resume_index_audit):
             return None
         nx, ny = O.split(key[1])
         self._remember_replay(job, replay, proposal,
@@ -1795,7 +1791,7 @@ class ConcurrentExecutor(O.Executor):
             result['scaled_cycle_boundary_attempt'] = replay['attempt_id']
         return key, result
 
-    def _audit_indexed_replay(self, job, replay, proposal, answer):
+    def _audit_indexed_replay(self, job, replay, proposal, answer, *, request=None):
         from .rpe_q3_store import digest
         current = self.store.row(job.name)
         if (not current or current['state'] != 'ACCEPTED' or current['adopted_epoch'] is None
@@ -1804,7 +1800,8 @@ class ConcurrentExecutor(O.Executor):
                        ('request_sha256', 'completion_sha256', 'attempt_id'))
                 or current['detail'].get('outcome_status') != replay['outcome_status']):
             return False
-        request = O.load_json(job/'REQUEST.json')
+        if request is None:
+            request = O.load_json(job/'REQUEST.json')
         if (digest(request) != replay['request_sha256']
                 or self.job_dir(proposal) != job
                 or not self.same_route(job, proposal['configuration_id'], request=request)):
@@ -1829,9 +1826,10 @@ class ConcurrentExecutor(O.Executor):
         try:
             raw = (job/'OUTCOME.json').is_file()
             index = self.state.selector_replay_index
-            entry = index.lookup(self.method, job.name, self._replay_identity(replay)) if raw and allow_index else None
-            if entry is not None:
-                return dict(raw=raw, entry=entry)
+            hit = index.lookup(self.method, job.name, self._replay_identity(replay)) if raw and allow_index else None
+            if hit is not None:
+                entry, reference = hit
+                return dict(raw=raw, entry=entry, reference=reference)
         except (OSError, ValueError, KeyError, TypeError):
             return None  # The canonical path determines the metadata error.
         try:
@@ -1916,7 +1914,7 @@ class ConcurrentExecutor(O.Executor):
                 self._after_replay_yield(job, answer, history)
                 continue
             if prepared is not None and prepared.get('entry') is not None:
-                hit = self._index_replay_hit(job, replay, prepared['entry'], proposal_for)
+                hit = self._index_replay_hit(job, replay, prepared['entry'], prepared['reference'], proposal_for)
                 if hit is not None:
                     key, answer = hit
                     restored += 1
