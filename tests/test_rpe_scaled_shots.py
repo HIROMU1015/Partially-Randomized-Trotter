@@ -214,6 +214,43 @@ def test_new_ready_releases_the_first_point_during_higher_tier_registration():
     assert len(seen) == len(higher)
 
 
+def test_independent_selector_offers_verified_ready_before_reading_another_cohort():
+    method = 'PR_DF'
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True, q3_execute_during_input_wait=True,
+                  scaled_shots=dict(M=[0, 1], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    earlier = [dict(method=method, configuration_id=f'input-{i}', name=f'input-{i}', M=0,
+                    ready=False, needs=['SIGNAL'], key={}, prices=None) for i in range(130)]
+    ready = dict(method=method, configuration_id='ready', name='ready', M=1, ready=True,
+                 needs=[], key={}, prices=None)
+    arrivals = [[ready], [dict(earlier[0], ready=True, needs=[])]]
+    offered, selected = [], []
+
+    def refresh():
+        if len(arrivals) == 1:
+            assert offered
+            assert not selected
+        return (arrivals.pop(0) if arrivals else []), {}
+
+    def standby(choice, proposals):
+        for row in proposals:
+            if choice is None and row['configuration_id'] == 'ready':
+                assert row['origin']['defer_until_selected']
+                offered.append(row['vector'])
+
+    def answer(proposal):
+        selected.append((proposal['configuration_id'], proposal['vector']))
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=1, source='ARTIFICIAL')
+
+    S.run(method, earlier, {}, SimpleNamespace(answer=answer), search, TAU, None,
+          small_point_admission=lambda point, *, wait: True, allocation_owners=lambda *_: set(),
+          allocation_owner_batch=lambda needs: {cid: set() for cid, _ in needs},
+          refresh_ready=refresh, ready_updates_pending=lambda: bool(arrivals),
+          await_ready=lambda: bool(arrivals), submit_standby=standby,
+          input_registrations_pending=lambda: bool(arrivals))
+    assert [cid for cid, _ in selected] == ['input-0', 'ready']
+    assert offered[0] == selected[1][1]
+
+
 @pytest.mark.parametrize('throttled', [False, True])
 def test_resumed_registration_bounds_slow_waiting_standby_reoffers(monkeypatch, throttled):
     method = 'FULL_PF'

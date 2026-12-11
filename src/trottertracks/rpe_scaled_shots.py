@@ -1366,6 +1366,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     pending_ready_registrations = deque()
     pending_ready_tiers = []
     ready_sequence = count()
+    ready_registered = False
+    refresh_after_offer = False
     refreshed_initial = set()
     if staged_inputs:
         historical = {cid for cid, _ in known.keys() | held_keys.keys()}
@@ -1425,19 +1427,25 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def pending_registration_point():
         return min((queue[0][0] for queue in (pending_initial, pending_ready_tiers) if queue), default=None)
 
-    def register_next_point():
-        point = pending_registration_point()
-        # Prefer already validated READY when the tiers tie. Initial slots
-        # replaced by that READY are skipped later, with no owner recheck.
-        initial = not pending_ready_tiers or pending_ready_tiers[0][0] != point
+    def register_next_point(*, after_ready=False):
+        nonlocal ready_registered
+        # An unchecked placeholder still fences ordinary selection. Verify and
+        # offer READY work between placeholder batches so an earlier placeholder
+        # cannot delay independent execution. Establish the initial input focus
+        # first, then give the initial queue a turn after each READY batch.
+        initial = bool(pending_initial) and (not pending_ready_tiers or after_ready or (
+            not groups and pending_initial[0][0] < pending_ready_tiers[0][0]))
         batch = []
         if initial:
+            point = pending_initial[0][0]
             while (pending_initial and pending_initial[0][0] == point
                    and (registration_batch is None or len(batch) < registration_batch)):
                 batch.append(pending_initial.popleft()[1])
         else:
+            point = pending_ready_tiers[0][0]
             while pending_ready_tiers and pending_ready_tiers[0][0] == point and len(batch) < registration_batch:
                 batch.append(heappop(pending_ready_tiers)[2])
+        ready_registered = not initial
         return register_batch(batch, initial=initial)
 
     if not pending_initial and (handoff := register_batch(candidates, initial=True)) is not None:
@@ -1474,10 +1482,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                               else 'USER_REQUESTED_STOP')
             break
         refresh_arrival()
-        if refresh_ready is not None:
+        after_ready, ready_registered = ready_registered, False
+        if refresh_ready is not None and not after_ready:
             added = []
-            if not pending_ready_registrations and (not pending_ready_tiers or (
-                    ready_updates_pending is not None and ready_updates_pending())):
+            if not pending_ready_registrations and (not pending_ready_tiers or refresh_after_offer):
+                refresh_after_offer = False
                 added, values = refresh_ready()
                 for key, value in values.items():
                     known.setdefault(key, value)
@@ -1644,16 +1653,20 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if input_wait != last_input_wait or (not staged_ready and input_point is not None and frontier_changed):
                 on_preparation_input_wait(name, input_ids)
                 last_input_wait = input_wait
-        if register_first:
+        refresh_after_offer = (after_ready and ready_updates_pending is not None
+                               and ready_updates_pending() and (flagged_stop is None or not flagged_stop()))
+        if register_first or refresh_after_offer:
             # Keep the shared frontier at the earliest unregistered tier.
-            # Publish the advisory input focus even while registering other
-            # cohorts, so preparation can release the point in parallel.
-            lower = min(p for p in (front, waiting_front, pending_point) if p is not None)
-            small_point_admission(lower, wait=False)
+            # Give verified independent heads a chance to run before reading
+            # another READY delivery, then check it before ordinary selection.
+            lower = min((p for p in (front, waiting_front, pending_point) if p is not None), default=None)
+            if lower is not None:
+                small_point_admission(lower, wait=False)
             if registration_batch is not None and heads and (flagged_stop is None or not flagged_stop()):
                 offer_waiting_standby(heads, catching_up=True)
-            if (handoff := register_next_point()) is not None:
-                return handoff
+            if pending_initial or (register_first and not refresh_after_offer):
+                if (handoff := register_next_point(after_ready=after_ready)) is not None:
+                    return handoff
             continue
         if waiting_for_small:
             if on_small_point_wait is not None and last_wait != (front, waiting_front):
@@ -1679,7 +1692,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 offer_waiting_standby(heads, catching_up=pending_point is not None or (
                     history_catchup is not None and history_catchup()))
             if pending_point is not None:
-                if (handoff := register_next_point()) is not None:
+                if (handoff := register_next_point(after_ready=after_ready)) is not None:
                     return handoff
                 continue
             if await_ready():
@@ -1699,7 +1712,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
         if not proposals and deferred:
             if pending_point is not None:
-                if (handoff := register_next_point()) is not None:
+                if (handoff := register_next_point(after_ready=after_ready)) is not None:
                     return handoff
                 continue
             if defer_standby_adoption:
@@ -1757,7 +1770,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     last_readiness_probe = front, now
             if defer_standby_adoption:
                 offer_waiting_standby(proposals, catching_up=staged_ready and pending_point is not None)
-            if pending_point is not None and (handoff := register_next_point()) is not None:
+            if pending_point is not None and (handoff := register_next_point(after_ready=after_ready)) is not None:
                 return handoff
             continue
         last_readiness_probe = None
