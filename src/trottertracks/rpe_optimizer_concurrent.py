@@ -6506,17 +6506,22 @@ class DistributedExecutor(ConcurrentExecutor):
                    decision=decision, reports={}, failures={}, probe_started_epoch=time.time())
         with self.state.cv:
             if (self.preparation_pending.get(job) is not old or self._user_stop_requested()
-                    or not preparation_adapter_mismatch(old, {local})
-                    or not self.store.replace_held_preparation(job, old, successor, new)):
+                    or not preparation_adapter_mismatch(old, {local})):
                 return None
+            replaced = self.store.replace_held_preparation(job, old, successor, new)
+            if not replaced:
+                return None
+            successor, needs_probe = replaced
             self.preparation_pending.pop(job)
             self.preparation_holds.pop(job, None)
             self.eligibility_holds.pop(job, None)
             self.preparation_compat_reissues[job] = successor
-            self.preparation_pending[successor] = new
+            if needs_probe:
+                self.preparation_pending[successor] = new
             getattr(self, 'independent_hchain_preparations', set()).add(successor)
             self.state.cv.notify_all()
-        self.log(event='HCHAIN_PREPARATION_COMPAT_REISSUED', job=job, successor=successor, stage=spec['stage'])
+        event = 'HCHAIN_PREPARATION_COMPAT_REISSUED' if needs_probe else 'HCHAIN_PREPARATION_ALTERNATIVE'
+        self.log(event=event, job=job, successor=successor, stage=spec['stage'])
         return successor
 
     def _pending_preparation_assignment(self, record, host):

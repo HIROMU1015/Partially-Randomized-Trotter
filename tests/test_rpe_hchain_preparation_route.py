@@ -1939,10 +1939,12 @@ def test_versioned_preparation_accepts_different_transport_with_the_same_science
 
 
 @pytest.mark.parametrize('stage', ['signal', 'compile', 'audit'])
-def test_obsolete_preparation_is_reissued_once_only_when_demanded(tmp_path, stage):
+@pytest.mark.parametrize('existing', [False, True], ids=['rebuild', 'adopt-alternative'])
+def test_obsolete_preparation_is_reissued_once_only_when_demanded(tmp_path, stage, existing):
     from threading import Condition
     from run_rpe_hchain_round import reissue_demanded_preparations
-    from trottertracks.rpe_hchain_science_versions import OUTPUT_VERSIONS, VERSION_SOURCE
+    from copy import deepcopy
+    from trottertracks.rpe_hchain_science_versions import OUTPUT_VERSIONS, VERSION_SOURCE, stage_versions
     from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
     from trottertracks.rpe_q3_store import JobStore
 
@@ -1967,6 +1969,17 @@ def test_obsolete_preparation_is_reissued_once_only_when_demanded(tmp_path, stag
     pending, requests, withheld = set(), {job:request}, {job:original}
     assert reissue_demanded_preparations(executor, [], pending, requests, withheld) == {}
     assert store.preparation_compat_reissues() == {}
+    if existing:
+        candidate = deepcopy(request)
+        candidate.pop('request_id')
+        candidate['preparation'].update(output_versions=stage_versions(OUTPUT_VERSIONS, stage),
+                                        required_adapter_files={'runner.py':'b'*64})
+        candidate = normalize_preparation_request(candidate)
+        candidate_id = candidate['request_id']
+        assert store.reserve('PREPARATION:'+stage,candidate_id,candidate,8,True,
+                             contract={'evaluation':original['contract'],'dependencies':[]})
+        owner, = store.claim('local',1,allowed_jobs=[candidate_id])
+        store.complete_hashed('local',candidate_id,owner['attempt_id'],owner['request_sha256'],'c'*64)
     (new,) = reissue_demanded_preparations(executor, [job], pending, requests, withheld).values()
     assert new != job and pending == {new} and withheld == {}
     assert store.preparation_compat_reissues() == {job:new}
@@ -1976,5 +1989,10 @@ def test_obsolete_preparation_is_reissued_once_only_when_demanded(tmp_path, stag
     for key in ('source', 'command', 'inputs', 'outputs'):
         assert rebuilt['preparation'][key] == request['preparation'][key]
     assert rebuilt['preparation']['required_adapter_files']['runner.py'] == 'b'*64
-    assert rebuilt['preparation']['reissued_preparation'][0]['job_id'] == job
-    assert executor.preparation_pending[new]['budget'] == original['budget']
+    if existing:
+        assert new == candidate_id and new not in executor.preparation_pending
+        assert store.adopt(new) and not store.adopt(new)
+        assert store.row(new)['completion_sha256'] == 'c'*64
+    else:
+        assert rebuilt['preparation']['reissued_preparation'][0]['job_id'] == job
+        assert executor.preparation_pending[new]['budget'] == original['budget']

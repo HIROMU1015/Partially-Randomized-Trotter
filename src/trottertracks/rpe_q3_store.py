@@ -625,15 +625,21 @@ class JobStore:
             if (saved is None or saved[0] is None or json.loads(saved[0])['request'] != old['request']
                     or owner is not None and (owner['state'] != 'CANCELLED' or owner['attempt_id'] is not None)):
                 return False
-            if db.execute("SELECT 1 FROM jobs WHERE job_id=?", (new_job,)).fetchone():
-                return False
-            db.execute("INSERT OR IGNORE INTO preparation_readiness VALUES (?,?)", (new_job,canonical(new)))
+            preparation = new['request']['preparation']
+            contract = dict(evaluation=new['contract'], dependencies=preparation['dependencies'])
+            key = self._preparation_science_key(new['request'], contract)
+            alternative = self._preparation_science_owner(db, key) if key else None
+            if alternative is None:
+                db.execute("INSERT OR IGNORE INTO preparation_readiness VALUES (?,?)", (new_job,canonical(new)))
+            else:
+                new_job = alternative
             if self.path.with_name('PREPARATION_PENDING.json').exists():
                 db.execute("UPDATE preparation_readiness SET record=NULL WHERE job_id=?", (old_job,))
             else:
                 db.execute("DELETE FROM preparation_readiness WHERE job_id=?", (old_job,))
-            self._event(db, old_job, 'PREPARATION_COMPAT_REISSUED', dict(successor=new_job, original=old))
-            return True
+            self._event(db, old_job, 'PREPARATION_COMPAT_REISSUED', dict(successor=new_job, original=old,
+                                                                       existing_owner=alternative is not None))
+            return new_job, alternative is None
 
     def registered_q3_configurations(self, candidates):
         """Protect historical/owned Q3 identities before retiring price leaves."""
