@@ -1271,7 +1271,8 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                                     row['request'] = json.loads(row['request'])
                                     if row['adopted_epoch'] is not None:
                                         raise ValueError('Pending Q3 already adopted')
-                                    proof = verify(part, row, sessions=set(sessions.values()), update=update)
+                                    proof = verify(part, row, sessions={token for host, token in sessions.items()
+                                                                       if host not in retired}, update=update)
                                 except (OSError, ValueError, TypeError, KeyError) as error:
                                     record.setdefault('pending_q3_handoff_holds', []).append(
                                         dict(pending, reason=str(error)))
@@ -1386,7 +1387,7 @@ def validate_release_update(update):
             or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
         raise ValueError('A live controller update changes only the controller and its local poller')
     if 'handoff_completed_q3' in update and (
-            update['handoff_completed_q3'] is not True or update.get('retired_hosts') or update.get('q3_storage_adapter')):
+            update['handoff_completed_q3'] is not True or update.get('q3_storage_adapter')):
         raise ValueError('Completed Q3 handoff requires a same-reservation release with unchanged Q3 storage')
     if 'use_common_preparation_adapter' in update and (
             (update['use_common_preparation_adapter'] is not True
@@ -1578,6 +1579,8 @@ def request_release_drain(plan_path, sessions, update):
         raise ValueError('Release drain must identify the fixed PLAN and every selected host')
     if rolling and retired:
         raise ValueError('A live controller update cannot retire a host')
+    if update.get('handoff_completed_q3') is True and retired.intersection(sessions):
+        raise ValueError('Completed Q3 handoff cannot retire a currently selected host')
     rows = {}
     for host, token in sessions.items():
         if not re.fullmatch(r'[0-9a-f]{32}', token):
