@@ -416,6 +416,45 @@ def verify_node_preparation(plan, profile):
         validate_adapter_profile(dict(adapter_root=selected.get('preparation_adapter_root') or str(root),
                                       adapter_manifest=manifest))
 
+def price_domain_validation(settings, plan):
+    """Select the per-RUN endpoint-price contract, not exploratory defaults.
+
+    Legacy SHADOW attachments were explicitly selected and PLAN-bound; they
+    already used endpoint validation in the running controller. Preserve that
+    opt-in (including H2's existing attachment) without inferring it from the
+    ordinary price/search feature flags or from the molecule name.
+    """
+    key = 'pr_price_domain_validation'
+    choices = [source[key] for source in (settings, plan) if key in source]
+    if any(type(value) is not bool for value in choices):
+        raise ValueError(key + ' must be a boolean')
+    if choices:
+        if any(value != choices[0] for value in choices):
+            raise ValueError(key + ' differs from the fixed PLAN')
+        return choices[0]
+    shadow = settings.get('shadow_determination')
+    if shadow is not None:
+        from .rpe_hchain_live_shadow import validate_shadow_settings
+        try:
+            validate_shadow_settings(shadow)
+            return shadow['plan_sha256'] == settings['plan']['sha256']
+        except (KeyError, TypeError, ValueError):
+            # An invalid optional SHADOW declaration cannot enable a new
+            # legacy campaign; the existing SHADOW guard handles its error.
+            return False
+    return False
+
+
+def effective_price_domain_plan(settings, plan):
+    effective = dict(plan)
+    if price_domain_validation(settings, plan):
+        effective['pr_price_domain_validation'] = True
+    else:
+        # Do not add false to old preparation packets or change their hash.
+        effective.pop('pr_price_domain_validation', None)
+    return effective
+
+
 def exploratory_price_defaults(settings):
     """Apply the same pricing defaults to the two normal exploration entries."""
     if settings.get('exploratory_cost') is True:
@@ -455,7 +494,8 @@ def resolve(config, requested):
     scope = requested["scope"]
     keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
                  "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two",
-                 "q3_evaluation_policy", "exploratory_cost", "matched_pr_price", "price_policy"}, "scope")
+                 "q3_evaluation_policy", "exploratory_cost", "matched_pr_price", "price_policy",
+                 "pr_price_domain_validation"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
         _, plan = fixed_plan(settings)
@@ -498,6 +538,9 @@ def resolve(config, requested):
                 raise ValueError('Adaptive κ requires the common same-step price model for new schedules')
             settings.update(adaptive_price_calibration=True, adaptive_kappa_planning=True)
         exploratory_price_defaults(settings)
+        if 'pr_price_domain_validation' in scope:
+            settings['pr_price_domain_validation'] = scope['pr_price_domain_validation']
+        price_domain_validation(settings, plan)
         if 'price_policy' in scope:
             from dataclasses import asdict
             from .rpe_price_policy import PricePolicy
@@ -687,6 +730,8 @@ def resolve(config, requested):
             canonical['pr_df_price_lowering'] = price_lowering(plan)
         if 'price_policy' in settings:
             canonical['price_policy'] = settings['price_policy']
+        if 'pr_price_domain_validation' in settings or 'pr_price_domain_validation' in plan:
+            canonical['pr_price_domain_validation'] = price_domain_validation(settings, plan)
         if 'exploratory_cost' in settings:
             canonical['exploratory_cost'] = settings['exploratory_cost']
         if settings.get('exploratory_cost') is True:

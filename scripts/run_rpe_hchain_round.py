@@ -491,6 +491,9 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     if revisions is None and 'price_policy' in plan:
         plan = {k:v for k,v in plan.items() if k!='price_policy'}
     policy = revisions.policy if revisions is not None else None
+    # A versioned price policy is separately selected explicitly (SHADOW
+    # or APPLY); its domain campaigns do not revise legacy registration.
+    domain_enabled = revisions is not None or plan.get('pr_price_domain_validation') is True
 
     contenders = {(row['M'], row['configuration_id']) for result in results.values()
                   for field in ('estimated_order', 'unpriced_feasible')
@@ -540,11 +543,13 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         accepted, matches = {}, []
         campaigns = matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra], policy=policy,
                                     all_formulas=(revisions is not None or plan.get('matched_pr_all_formulas') is True),
-                                    domain_validation=(revisions is not None or bool(plan.get('pr_price_domain_validation'))))
+                                    domain_validation=domain_enabled)
         # One endpoint fit can cover every affected R in this case's group.
         # Keep the legacy campaign tied to its exact R.
         covered = set()
-        for key, design in sorted(campaigns.items(), key=lambda item: -item[0][1]):
+        ordered_campaigns = (sorted(campaigns.items(), key=lambda item: -item[0][1])
+                             if domain_enabled else campaigns.items())
+        for key, design in ordered_campaigns:
             group, target = key
             domain = 'domain_checks' in design
             covers_range = domain and design.get('R_domain', [None,None]) != [target,target]
@@ -553,6 +558,9 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
             keys = {k for k in campaigns if k[0] == group and k[1] <= target} if covers_range else {key}
             cells = [cell for cell in case['rounds'] if (worker.group_key(cell), cell['R_outer']) in keys]
             if recovering:
+                if not domain_enabled:
+                    cells = [cell for cell in cells if cell['id'] not in matched_recovery
+                             and any((cell['id'], axis) in nonpositive for axis in ('X', 'Y'))]
                 if not any((cell['id'], axis) in nonpositive and cell['id'] not in matched_recovery
                            for cell in cells for axis in ('X', 'Y')):
                     continue
@@ -561,7 +569,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                 continue
             probe = design['holdout']['id']
             try:
-                result = cache.get(probe) or work_in_flight.get(probe)
+                result = cache.get(probe) or (work_in_flight.get(probe) if domain_enabled else None)
                 if result is None or (result.get('refinement_deferred') and allow_extra):
                     if revisions is not None and domain:
                         result, work = revisions.campaign(provider,plan,design,worker,cells)
@@ -619,7 +627,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                                 actual_step=design['holdout']['actual_step']))
         if revisions is not None:
             continue  # Registration and historical Q3 identity are immutable.
-        if matches and recovering:
+        if domain_enabled and matches and recovering:
             row['matched_pr_price'] = matches
         if prepare_only or recovering:
             continue  # Keep the current selector's price evidence fixed.
@@ -1996,6 +2004,10 @@ class PredecessorQ3Recovery:
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
+    # Absence means the legacy price contract, even when all ordinary
+    # exploratory/registration flags are true. Omit a false field from
+    # preparation packets to preserve their pre-existing request identity.
+    plan = scope.effective_price_domain_plan(settings, plan)
     cost_incumbents = legacy_io.method_cost_incumbents_with_peers(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection
@@ -2134,8 +2146,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if settings.get('adaptive_price_calibration') is True:
         from trottertracks.rpe_hchain_adaptive_price import designs
         plan = dict(plan, adaptive_price_calibration=True, designs=designs(plan['cases'], worker))
-        if all(settings.get(k) is True for k in ('exploratory_cost', 'matched_pr_price', 'common_price_registration')):
-            plan['pr_price_domain_validation'] = True
     seed_plan = provider.select_cases(plan, [c for c in seed_cases if adaptive is None or c['id'] not in adaptive.aliases])
     plan = provider.select_cases(plan, cases)
     if adaptive is not None and plan.get('exploration_priority'):

@@ -203,6 +203,8 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
     recovered = {}
     matched_recovery = matched_recovery or {}
     previous = {(row['m'], row['axis']): row for row in registered_axes}
+    domain_enabled = (bool(getattr(models, 'r_bounds', {}))
+                      or (plan or {}).get('pr_price_domain_validation') is True)
 
     def previous_kind(cell, axis):
         row = previous.get((cell['m'], axis), {})
@@ -243,9 +245,9 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                         or cell['id'] in model['direct']):
                     continue
                 preferred = previous_kind(cell, axis)
-                if preferred in ('MATCHED_MODEL', 'CONDITIONAL_COMPILED_PRICE_MODEL'):
+                if domain_enabled and preferred in ('MATCHED_MODEL', 'CONDITIONAL_COMPILED_PRICE_MODEL'):
                     continue
-                saved = _saved_direct_price(provider, plan, run, cell, axis)
+                saved = None if preferred == 'MATCHED_MODEL' else _saved_direct_price(provider, plan, run, cell, axis)
                 if saved is None and (cell['id'] not in matched_recovery or preferred == 'DIRECT_COMPILED_RZ'):
                     raise hold_reason(cell, axis, outside_domain(cell))
                 if saved is not None:

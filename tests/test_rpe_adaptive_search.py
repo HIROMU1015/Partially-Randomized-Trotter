@@ -501,3 +501,107 @@ def test_endpoint_price_checks_require_both_independent_points_and_replay(tmp_pa
                              registered_axes=recovered) == recovered
     assert matched.precision_check(100, 0, [80, 80])['grade'] == 'FAIL'
     assert matched.precision_check(100, 9, [100, 100])['grade'] == 'HOLD'
+
+
+@pytest.mark.parametrize('activation,enabled', [
+    ('missing', False), ('explicit-off', False), ('explicit-on', True), ('legacy-shadow', True),
+])
+def test_run_bound_price_domain_campaign_requests_and_registration(tmp_path, monkeypatch, activation, enabled):
+    """Use the actual campaign mapper and ordinary request/adoption path, with fake receipts."""
+    import base64
+    import hashlib
+    import json
+    import sys
+    from trottertracks import rpe_hchain_scope as scope, rpe_hchain_matched_price as matched
+    from trottertracks import rpe_hchain_prices as prices
+    import run_rpe_hchain_round as runner
+    from trottertracks import rpe_hchain_schedule as schedule
+
+    def physical(cell):
+        return hashlib.sha256(json.dumps([cell[k] for k in ('method', 'formula', 'prefix', 'q',
+            'R_outer', 'T', 'K')]).encode()).hexdigest()[:20]
+
+    def calibration_design():
+        pass
+
+    def grouped(cases):
+        return {('PR', '2nd', 2, F(1, 8), 2): {c['id']: c for case in cases for c in case['rounds']}}
+
+    mapper = SimpleNamespace(FORMULAS={'2nd': 1}, enc=schedule.enc, physical_id=physical, grouped_rows=grouped)
+    monkeypatch.setitem(sys.modules, 'artificial_domain_mapper', mapper)
+    calibration_design.__module__ = 'artificial_domain_mapper'
+    worker = SimpleNamespace(calibration_design=calibration_design, group_key=lambda _: ('PR','2nd',2,F(1,8),2))
+    cell = dict(id='physical', method='PR', formula='2nd', prefix=2, q=200, R_outer=32,
+                T=25., K=2, actual_step=schedule.enc(F(1, 8)), delta=.125, m=0)
+    case = dict(id='candidate', rounds=[cell])
+    settings = dict(adaptive_price_calibration=True, exploratory_cost=True, matched_pr_price=True,
+                    common_price_registration=True, plan={'sha256': 'a'*64},
+                    provider_source={'commit': 'fixture'}, assets={})
+    if activation.startswith('explicit'):
+        settings['pr_price_domain_validation'] = enabled
+    if activation == 'legacy-shadow':
+        # The already selected H2 configuration uses a PLAN-bound explicit
+        # SHADOW attachment, with no new domain boolean in its fixed PLAN.
+        settings['shadow_determination'] = dict(plan_sha256='a'*64,
+            reference=dict(path='/fixture/reference.json', sha256='b'*64), supplement='/fixture/supplement')
+    fixed = dict(cases=[case], matched_pr_all_formulas=True, owner='fixture',
+                 binding={'system':'fixture'}, target=-1, compiler='fixture', scope={'price_paths': 4})
+    plan = scope.effective_price_domain_plan(settings, fixed)
+    assert ('pr_price_domain_validation' in plan) is enabled
+    assert 'pr_price_domain_validation' not in fixed
+
+    calls = []
+    model = dict(features=['one'], coefficients={'one': schedule.enc(F(15))})
+    result = dict(status='VALIDATED', models={axis: model for axis in ('X','Y')}, path='saved.json', sha256='fixture')
+
+    def progress(_provider, _plan, _run, design, **_):
+        calls.append(design)
+        assert ('domain_checks' in design) is enabled
+        if enabled:
+            assert [c['q'] for c in design['domain_checks'][0]] == [8,16,32]
+            assert [c['q'] for c in design['domain_checks'][-1]] == [16,32,64]
+        else:
+            # Exactly the 3e6 legacy matched R campaign.
+            assert [(c['q'],c['R_outer']) for c in design['adaptive_holdouts']] == [(9,32),(14,32)]
+        return ((dict(status='WAITING_FOR_VALIDATION'), [('audit',design['holdout'],0)])
+                if len(calls)==1 else (result,[]))
+
+    monkeypatch.setattr(matched, 'progress', progress)
+    packets, queued = {}, []
+    def submit(request, **kwargs):
+        queued.append(request)
+        return 'artificial-job'
+
+    ex = SimpleNamespace(_user_stop_requested=lambda:False, artifact_cache=SimpleNamespace(put=packets.update),
+                         submit_preparation=submit)
+    provider = SimpleNamespace(features=lambda _: {'one': 1}, group_key=worker.group_key)
+    axes = [dict(m=0, axis=axis, kind='CONDITIONAL_COMPILED_PRICE_MODEL', unit_price_RZ=schedule.enc(F(7)))
+            for axis in ('X','Y')]
+    rows = {'candidate': dict(M=0, prices=[F(7)]*2, price_axes=axes)}
+    results = {'PR_DF': dict(scaled_shots=dict(estimated_order=[dict(M=0, configuration_id='candidate', leads_horizon=True)]))}
+    seen,pending,requests,cache=set(),set(),{},{}
+    kwargs = dict(dynamic_ranks={})
+    for changed in (False, True, False):
+        assert runner.matched_price_wave(ex,plan,fixed,tmp_path,provider,worker,settings,
+            {'audit':'UNLIMITED'},results,rows,seen,pending,requests,cache,**kwargs) is changed, rows
+    assert len(queued)==1 and len(calls)==2
+    key = queued[0]['preparation']['inputs']['PLAN.json']
+    packet = json.loads(base64.b64decode(packets[key]))
+    assert ('pr_price_domain_validation' in packet) is enabled
+    assert packet['designs'][0]['holdout']['q'] == (16 if enabled else 9)
+    assert [schedule.exact(a['unit_price_RZ']) for a in rows['candidate']['price_axes']] == [F(15)]*2
+    assert all(a['price_evidence']['sha256']=='fixture' for a in rows['candidate']['price_axes'])
+
+
+def test_price_domain_setting_conflict_and_legacy_shadow_binding():
+    from trottertracks import rpe_hchain_scope as scope
+    with pytest.raises(ValueError,match='must be a boolean'):
+        scope.price_domain_validation({'pr_price_domain_validation':'true'}, {})
+    with pytest.raises(ValueError,match='differs from the fixed PLAN'):
+        scope.price_domain_validation({'pr_price_domain_validation':False}, {'pr_price_domain_validation':True})
+    assert scope.price_domain_validation({}, {'pr_price_domain_validation':True})
+    shadow = dict(plan_sha256='a'*64,reference=dict(path='/fixture/ref',sha256='b'*64),supplement='/fixture/s')
+    settings = dict(plan={'sha256':'a'*64},shadow_determination=shadow)
+    assert scope.price_domain_validation(settings,{})
+    assert not scope.price_domain_validation(dict(settings,pr_price_domain_validation=False),{})
+    assert not scope.price_domain_validation(dict(settings,plan={'sha256':'c'*64}),{})
