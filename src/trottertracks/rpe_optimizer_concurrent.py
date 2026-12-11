@@ -2160,7 +2160,8 @@ class ConcurrentExecutor(O.Executor):
 
         if getattr(self, '_local_controller_rollover', False):
             return local_controller_rollover_requested(part)
-        return controller_rollover_requested(part)
+        from .rpe_pbs_pending_q3 import scope
+        return controller_rollover_requested(part) or scope(part) is not None
 
     def _report_handoff_requested(self):
         """Report deferral only: a live switch, or a PBS release whose successor replays the ledger."""
@@ -2888,6 +2889,9 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.q3_memory_learner.update_many(samples, owned.values(), self.distributed['pbs'])
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                         self.log(event='Q3_MEMORY_OBSERVATION_FAILED',reason=str(error),batch_size=len(samples))
+            from .rpe_pbs_pending_q3 import selected_deliveries
+            self._pending_q3_deliveries = (selected_deliveries(run, self.controller_source)
+                                           if self._independent_local_host('local') else {})
             endpoint = run/'distributed/ENDPOINT.json'
             port = distributed.get('port', 8763)
             if (port == 0 and distributed.get('hchain_initialize_priority')
@@ -10618,6 +10622,15 @@ class DistributedExecutor(ConcurrentExecutor):
             transfer = self.run_dir/'distributed'/'transfers'/job_id/attempt
             preparation = self._preparation_request(row['request'])
             local_manifest = value.get('local_files')
+            handoff = None
+            selected = getattr(self, '_pending_q3_deliveries', {}).get(job_id)
+            if selected is not None:
+                from .rpe_pbs_pending_q3 import verify as verify_pending_handoff
+                if host != 'local' or preparation or local_manifest is None or 'files' in value:
+                    raise ValueError('Pending Q3 handoff requires the original local completion')
+                handoff = verify_pending_handoff(self.run_dir, row, successor=self.controller_source)
+                if any(handoff.get(k) != v for k,v in selected.items()):
+                    raise ValueError('Pending Q3 differs from the selected handoff')
             if local_manifest is not None:
                 if preparation or 'files' in value or self.distributed.get('local_result_manifest') is not True:
                     raise ValueError('Local completion transport is not configured for this job')
@@ -10639,6 +10652,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 local_files = result_bundle_paths(directory)
                 local_identities={}
                 completion_sha = Q.local_result_digest(local_files, local_manifest,identities=local_identities)
+                if handoff is not None and completion_sha != handoff['completion_sha256']:
+                    raise ValueError('Pending Q3 completion hash differs')
                 transfer_bytes = sum(item['size'] for item in local_manifest.values())
                 files = None
             else:
@@ -10706,6 +10721,16 @@ class DistributedExecutor(ConcurrentExecutor):
                     validation = owner.ingest(transfer, proposal, calls=0)
                     if success and validation['status'] == 'UNKNOWN':
                         rejection = 'Transferred outcome identity mismatch: '+str(validation.get('reason'))
+                    if handoff is not None and (rejection is not None
+                            or validation['status'] != handoff['outcome_status']):
+                        raise ValueError('Pending Q3 fixed ingest differs')
+                    if handoff is not None:
+                        # Refuse a conflicting immutable publication before
+                        # committing acceptance, as in stopped-Q3 recovery.
+                        for name, source in local_files.items():
+                            target = job/name
+                            if (target.exists() or target.is_symlink()) and not Q._same_artifact(source, target):
+                                raise ValueError('Pending Q3 existing publication differs: '+name)
                     if success and rejection is None and task is not None:
                         validation_key = owner._transfer_validation_key(proposal, row['request'])
             verified = time.monotonic()
@@ -10787,6 +10812,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     self.state.observations[row['method']].append(observation)
                 self._finish_received_task(job, accepted, receipt)
             if not duplicate:
+                if handoff is not None:
+                    view.log(event='Q3_PENDING_TRANSFER_HANDOFF_RECEIVED', job=job_id, attempt_id=attempt,
+                             completion_sha256=completion_sha, predecessor=handoff['token'])
                 view.log(event='TRANSFER_COMPLETE', job=job_id, host_id=host,
                     attempt_id=attempt, stage=preparation['stage'] if preparation else 'q3',
                     transfer_seconds=time.monotonic()-started, validation_seconds=verified-started,
@@ -11587,10 +11615,12 @@ class DistributedExecutor(ConcurrentExecutor):
                                                  *owned_shutdown_children(worker.pid)])
             else:
                 worker.wait()
+            from .rpe_pbs_pending_q3 import scope
+            release = scope(self.run_dir)
             Q.atomic_json(self.run_dir/'distributed'/'LOCAL_WORKER_EXIT.json',
-                          dict(pid=worker.pid, controller_pid=os.getpid(),
-                               returncode=worker.returncode, reason='CONTROLLER_ROLLOVER'))
-            if getattr(self, '_local_controller_rollover', False) and worker.returncode:
+                          dict(pid=worker.pid, controller_pid=os.getpid(), returncode=worker.returncode,
+                               reason='RELEASE_PENDING_Q3_HANDOFF' if release else 'CONTROLLER_ROLLOVER'))
+            if (release or getattr(self, '_local_controller_rollover', False)) and worker.returncode:
                 raise RuntimeError('Local polling worker failed during controller handoff')
             return
         worker.terminate()

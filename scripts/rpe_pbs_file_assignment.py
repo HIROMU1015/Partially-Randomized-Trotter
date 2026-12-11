@@ -1246,6 +1246,27 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                                 keys = {(r['job_id'],r['attempt_id'],r['request_sha256']) for r in preparations}
                                 record['unresolved'] = [r for r in record['unresolved']
                                     if (r['job_id'],r['attempt_id'],r['request_sha256']) not in keys]
+                        if same_run_release and update.get('handoff_completed_q3') is True:
+                            from trottertracks.rpe_pbs_pending_q3 import verify
+                            db.row_factory = sqlite3.Row
+                            for pending in list(record['unresolved']):
+                                if pending['state'] not in ('RUNNING','COMPLETED_PENDING_TRANSFER') or pending['method'].startswith('PREPARATION:'):
+                                    continue
+                                try:
+                                    row = dict(db.execute('SELECT * FROM jobs WHERE job_id=?',
+                                                          (pending['job_id'],)).fetchone())
+                                    row['request'] = json.loads(row['request'])
+                                    if row['adopted_epoch'] is not None:
+                                        raise ValueError('Pending Q3 already adopted')
+                                    proof = verify(part, row, sessions=set(sessions.values()), update=update)
+                                except (OSError, ValueError, TypeError, KeyError) as error:
+                                    record.setdefault('pending_q3_handoff_holds', []).append(
+                                        dict(pending, reason=str(error)))
+                                    continue
+                                record.setdefault('successor_q3_deliveries', []).append(
+                                    {k: proof[k] for k in ('token','job_id','attempt_id','request_sha256','completion_sha256')})
+                                record['unresolved'].remove(pending)
+                            db.row_factory = None
                         if record['unresolved'] and not ownership_only:
                             # Attribute each open attempt to its exact session;
                             # only a crashed session's own attempts may wait for
@@ -1342,7 +1363,8 @@ def validate_release_update(update):
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
-                              'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter'}
+                              'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter',
+                              'handoff_completed_q3'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1350,6 +1372,9 @@ def validate_release_update(update):
             update['keep_running_attempts'] is not True
             or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
         raise ValueError('A live controller update changes only the controller and its local poller')
+    if 'handoff_completed_q3' in update and (
+            update['handoff_completed_q3'] is not True or update.get('retired_hosts') or update.get('q3_storage_adapter')):
+        raise ValueError('Completed Q3 handoff requires a same-reservation release with unchanged Q3 storage')
     if 'use_common_preparation_adapter' in update and (
             (update['use_common_preparation_adapter'] is not True
              and update['use_common_preparation_adapter'] not in ('compile_audit', 'compile_audit_signal_mapper')) or 'q3_storage_adapter' in update):
@@ -1784,7 +1809,8 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
             if update is None:
                 check_interrupted_inventory(inventory, plan, root, previous)
             elif (release_update_bindings(inventory, plan, root, previous, update) != resume.get('release_bindings')
-                  or peer_cost_jobs(inventory, plan, root, update) != resume.get('peer_cost_jobs', {})):
+                  or peer_cost_jobs(inventory, plan, root, update) != resume.get('peer_cost_jobs', {})
+                  or pending_q3_deliveries(inventory) != resume.get('pending_q3_deliveries', {})):
                 raise ValueError('Release update reservation or peer result identities differ')
         host = spec['profile']['host_id']
         before = read(root/'allocations'/previous[host]/'SPEC.json')
@@ -1894,6 +1920,11 @@ def check_interrupted_inventory(inventory, plan, root, previous, *, release_upda
         raise ValueError('Use ordinary handoff for a normally ended RUN')
 
 
+def pending_q3_deliveries(inventory):
+    return {package: record['successor_q3_deliveries']
+            for package, record in inventory['packages'].items() if record.get('successor_q3_deliveries')}
+
+
 def prepare_interrupted_resume(prior, output, inventory, reservations, remote_packet, remote_script, *, release_update=None):
     """Resume the same fixed packages and original ledgers on replacement keepers."""
     from trottertracks.rpe_local0_search import locked, write
@@ -1970,6 +2001,10 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
         recovery = dict(previous=previous, selected=selected)
         if release_update is not None:
             recovery.update(release_update=release_update, release_bindings=bindings, peer_cost_jobs=peers)
+            if deliveries := pending_q3_deliveries(inventory):
+                if release_update.get('handoff_completed_q3') is not True:
+                    raise ValueError('Pending Q3 handoff is not selected')
+                recovery['pending_q3_deliveries'] = deliveries
         selection = dict(output=str(output), reservations=reservations,
                          parents=parents, entry=remote_script, sessions=selected)
         if release_update is not None:

@@ -823,7 +823,7 @@ _TRANSFER_OMIT = {'ASSIGNMENT.json', 'WORKER_PROFILE.json', 'WORKER_STATE.json',
     'SUPERVISOR_STARTED.json', 'SCIENTIFIC_STARTING.json', 'WORKER_LAUNCH.json', 'WORKER_SUPERVISOR.log',
     'SUPERVISOR_LAUNCH.json', 'STARTING.json', 'LAUNCH.json', 'REQUEST.json'}
 _TRANSFER_OMIT.update((PBSAttempt.OWNER, PBSAttempt.REQUEST, PBSAttempt.INTERRUPTED, PBSAttempt.STOP_TIMING,
-                       AuditPilot.MEMORY_FAILURE_STOP))
+                       AuditPilot.MEMORY_FAILURE_STOP, 'PBS_PENDING_Q3_HANDOFF.json'))
 
 
 def result_bundle_paths(attempt):
@@ -2709,13 +2709,18 @@ class Worker:
                 self._service_attempt(attempt, assignment)
         return self._poll_assignments(acquire)
 
-    def pending(self):
+    def pending(self, *, handoff=False):
         owners = []
+        if handoff:
+            from .rpe_pbs_pending_q3 import completed_local
         for attempt in self.records:
             if attempt in self._terminal_resources:
                 continue
             state = read(attempt/'WORKER_STATE.json')
             if state['state'] not in ('TRANSFERRED','SUPERSEDED','UNKNOWN'):
+                if (handoff and state['state'] == 'COMPLETED_PENDING_TRANSFER'
+                        and completed_local(attempt, self.records[attempt])):
+                    continue
                 return True
             if state['state']=='UNKNOWN':
                 assignment=self.records[attempt]
@@ -2945,6 +2950,16 @@ class Worker:
                     polled = True
                 if (drain or once or self.stop.is_set()) and not self.pending():
                     break
+                if (drain and pbs_part is not None and self.host_id == 'local'
+                        and self.profile.get('local_result_manifest') is True):
+                    from .rpe_pbs_pending_q3 import scope
+                    # No more submissions once only clean completed Q3
+                    # receipts remain. close() joins already-started RPCs,
+                    # cancels queued futures and records the remaining bytes.
+                    release = scope(pbs_part)
+                    if release is not None and not self.pending(handoff=True):
+                        self._prepared_q3_handoff = release
+                        break
                 self.stop.wait(self.poll_seconds) if not self.stop.is_set() else time.sleep(self.poll_seconds)
         finally:
             # Stopping polling never signals the detached scientific process.
@@ -2972,6 +2987,14 @@ class Worker:
             self._native_readiness_cache_directory = None
         try:
             self._reap_supervisors()
+            if release := getattr(self, '_prepared_q3_handoff', None):
+                from .rpe_pbs_pending_q3 import publish
+                for attempt, assignment in self.records.items():
+                    if (attempt not in self._terminal_resources and
+                            read(attempt/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER'):
+                        publish(attempt, assignment, release)
+                        event(self.profile, 'Q3_PENDING_TRANSFER_HANDOFF',
+                              job_id=assignment['job_id'], attempt_id=assignment['attempt_id'])
         finally:
             self.lock.close()
 
