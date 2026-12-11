@@ -230,11 +230,13 @@ class ArtifactCache:
                 continue
         return False
 
-    def hashes(self):
+    def hashes(self, *, check_stop=None):
         """Advisory inventory: only rescan shards whose directory entries changed."""
         with self._inventory_lock:
             updated = {}
             for shard in self.root.glob('*'):
+                if check_stop is not None:
+                    check_stop()
                 try:
                     info = shard.stat()
                     if not stat.S_ISDIR(info.st_mode):continue
@@ -244,8 +246,13 @@ class ArtifactCache:
                     # rapid add/remove operations. Reuse only a stable shard.
                     stable = time.time_ns()-max(revision[-2:])>=1_000_000_000
                     if cached is None or cached[0] != revision or not stable:
-                        names = tuple(p.name for p in shard.iterdir() if p.is_file() and len(p.name)==64)
-                        cached = revision,names
+                        names = []
+                        for i, path in enumerate(shard.iterdir()):
+                            if check_stop is not None and i % 128 == 0:
+                                check_stop()
+                            if len(path.name) == 64 and path.is_file():
+                                names.append(path.name)
+                        cached = revision,tuple(names)
                     updated[shard]=cached
                 except FileNotFoundError:
                     continue  # concurrent safe reclamation; inventory is advisory

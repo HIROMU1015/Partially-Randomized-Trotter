@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Start the fixed PBS transport with allocation-local gateway storage samples."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -33,6 +33,63 @@ LIVE_RECORDS_IDLE_SECONDS = 1800
 # Settled Q3 proofs of the running RUN: queue rows examined per part and pass.
 LIVE_PROOF_IDLE_SECONDS = 1800
 LIVE_PROOF_ROWS = 4000
+
+
+class MaintenancePass:
+    def __init__(self, stop, turns):
+        self.stop = stop
+        self.turns = turns
+        self.deadline = time.monotonic() + MAINTENANCE_PASS_SECONDS
+
+    def is_set(self):
+        return (self.stop.is_set() or time.monotonic() >= self.deadline
+                or self.turns is not None and self.turns.requested.is_set())
+
+
+class StorageTurns:
+    """Hand the independent worker's maintenance turn to a due capacity scan."""
+
+    def __init__(self):
+        self.requested = threading.Event()
+        self.maintenance_pending = threading.Event()
+        self.lock = threading.Lock()
+
+    def begin_maintenance(self, stop):
+        self.maintenance_pending.set()
+        while not stop.is_set():
+            if not self.requested.is_set() and self.lock.acquire(timeout=0.2):
+                if not self.requested.is_set():
+                    return True
+                self.lock.release()
+            stop.wait(0.2)
+        self.maintenance_pending.clear()
+        return False
+
+    def end_maintenance(self):
+        self.maintenance_pending.clear()
+        self.lock.release()
+
+    @contextmanager
+    def measure(self, stop, timeout):
+        deadline = time.monotonic() + timeout
+        self.requested.set()
+        try:
+            while not stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if self.lock.acquire(timeout=min(0.2, remaining)):
+                    try:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or stop.is_set():
+                            break
+                        yield remaining
+                        return
+                    finally:
+                        self.lock.release()
+            raise subprocess.TimeoutExpired('storage maintenance handoff', timeout)
+        finally:
+            self.requested.clear()
 
 
 def scan_timeout(seconds, *, failed=False):
@@ -933,6 +990,9 @@ def main():
         rescan_due = threading.Event()
         joint_history_due = threading.Event()
         maintenance_policy = dict(policy, sample_path=str(directory/'STORAGE_USAGE_MAINTENANCE.json'))
+        turns = StorageTurns() if independent_admission and cleanup_on_completion else None
+        if turns is not None:
+            maintenance_policy['admission_without_storage'] = True
 
         stop_maintenance = threading.Event()
         startup_maintenance_until = time.monotonic()+STARTUP_MAINTENANCE_GRACE_SECONDS
@@ -942,13 +1002,6 @@ def main():
                 bind = getattr(module, 'set_storage_stop_event', None)
                 if bind is not None:
                     bind(event)
-
-        class MaintenancePass:
-            def __init__(self):
-                self.deadline = time.monotonic()+MAINTENANCE_PASS_SECONDS
-
-            def is_set(self):
-                return stop_maintenance.is_set() or time.monotonic() >= self.deadline
 
         lifecycle_schedule = {}
         live_records_schedule, live_records_state = {}, {}
@@ -967,9 +1020,11 @@ def main():
                 maintenance_due.clear()
                 if stop_maintenance.is_set():
                     break
+                if turns is not None and not turns.begin_maintenance(stop_maintenance):
+                    break
                 try:
                     pass_started = time.time()
-                    budget = MaintenancePass()
+                    budget = MaintenancePass(stop_maintenance, turns)
                     bind_storage_stop(budget)
                     result = None
                     try:
@@ -979,7 +1034,7 @@ def main():
                     measured = {}
                     if (isinstance(data, dict) and isinstance(data.get('report'), dict)
                             and data.get('policy') == observer.policy_fingerprint(policy)):
-                        if cleanup_interval is None or (
+                        if (cleanup_interval is None and turns is None) or (
                                 (age := implementation.local_storage_sample_age(data)) is not None
                                 and 0 <= age <= observer.max_age):
                             measured = data['report']
@@ -1038,10 +1093,12 @@ def main():
                                      measured.get('used_bytes',0) >= implementation.independent_reserve_boundary(
                                          policy['limit_bytes'],measured))):
                             rescan_due.set()
+                    if turns is not None and turns.requested.is_set():
+                        continue  # Release the turn in finally, resume after the scan.
                     if cleanup_on_completion and not stop_maintenance.is_set():
                         # Ended-RUN compaction runs here, off the optimizer's lanes,
                         # with its own pass budget.
-                        lifecycle_budget = MaintenancePass()
+                        lifecycle_budget = MaintenancePass(stop_maintenance, turns)
                         bind_storage_stop(lifecycle_budget)
                         shutdown_progress.mark('storage-cleanup', 'run-lifecycle')
                         lifecycle = run_lifecycle_maintenance(maintenance_policy, directory.parents[2],
@@ -1052,7 +1109,7 @@ def main():
                                 'STORAGE_RUN_LIFECYCLE.json'), dict(epoch=time.time(), **lifecycle))
                     if cleanup_on_completion and not stop_maintenance.is_set():
                         # Settled attempts of this RUN, also off the optimizer's lanes.
-                        live_budget = MaintenancePass()
+                        live_budget = MaintenancePass(stop_maintenance, turns)
                         bind_storage_stop(live_budget)
                         shutdown_progress.mark('storage-cleanup', 'live-records')
                         live = run_live_record_maintenance(maintenance_policy, directory.parents[1],
@@ -1063,7 +1120,7 @@ def main():
                                 'STORAGE_LIVE_RECORDS.json'), dict(epoch=time.time(), **live))
                     if cleanup_on_completion and not stop_maintenance.is_set():
                         # Settled Q3 proofs of this RUN as HEXZ (opt-in), off the optimizer's lanes.
-                        proof_budget = MaintenancePass()
+                        proof_budget = MaintenancePass(stop_maintenance, turns)
                         bind_storage_stop(proof_budget)
                         shutdown_progress.mark('storage-cleanup', 'live-proofs')
                         proofs = run_live_proof_maintenance(maintenance_policy, directory.parents[1],
@@ -1087,6 +1144,12 @@ def main():
                                             status='CLEANUP_DEFERRED',reason=str(error)))
                     except OSError:
                         pass  # a temporary filesystem error must not end maintenance
+                finally:
+                    if turns is not None:
+                        yielded_to_scan = turns.requested.is_set()
+                        turns.end_maintenance()
+                if turns is not None and yielded_to_scan:
+                    continue
                 # The common central storage service also reclaims verified
                 # copies; avoid repeated expensive reconciliation at poll rate.
                 bind_storage_stop(stop_maintenance)
@@ -1250,12 +1313,21 @@ def main():
                                     started = time.monotonic()
                                     options = {'joint_history': True} if joint_history_due.is_set() else {}
                                     shutdown_progress.mark('storage-sample', 'measuring')
-                                    with storage_child_locks(lock):
-                                        result = sample_report(shared_policy, refresh=True, proactive=True,
-                                                               measurement_only=True, du_timeout=sweep_timeout, **options)
-                                    shutdown_progress.mark('storage-sample', 'measurement_returned')
-                                    if stop_sampling.is_set():
-                                        break
+                                    handoff = turns.measure(stop_sampling, sweep_timeout) if turns else nullcontext(sweep_timeout)
+                                    resume_cleanup = turns is not None and turns.maintenance_pending.is_set()
+                                    with handoff as scan_seconds:
+                                        with storage_child_locks(lock):
+                                            result = sample_report(shared_policy, refresh=True, proactive=True,
+                                                                   measurement_only=True, du_timeout=scan_seconds, **options)
+                                        shutdown_progress.mark('storage-sample', 'measurement_returned')
+                                        if stop_sampling.is_set():
+                                            break
+                                        # The resuming cleanup must see the new receipt.
+                                        prior = published
+                                        publish()
+                                        if published == prior:
+                                            unavailable(result)
+                                        resume_cleanup |= turns is not None and turns.maintenance_pending.is_set()
                                     if result.get('reason') == 'STORAGE_USAGE_UNAVAILABLE':
                                         local_retry_at = time.monotonic()+storage_retry_delay(result)
                                         if (time.monotonic()-started >= sweep_timeout
@@ -1265,10 +1337,13 @@ def main():
                                     else:
                                         local_retry_at = 0
                                         timeout = scan_timeout(result.get('measurement_seconds'))
-                                    prior = published
-                                    publish()
-                                    if published == prior:
-                                        unavailable(result)
+                                    if (published != prior and resume_cleanup and cleanup_interval
+                                            and result.get('accepting_new_jobs') is True
+                                            and type(result.get('used_bytes')) is int and result['used_bytes'] <
+                                            implementation.independent_reserve_boundary(policy['limit_bytes'], result)):
+                                        # On an independent RUN, give interrupted cleanup a normal work
+                                        # interval. No capacity receipt or admission lease is extended.
+                                        local_retry_at = time.monotonic() + cleanup_interval
                                     if result.get('reclaim_pending'):
                                         maintenance_due.set()
                                 finally:

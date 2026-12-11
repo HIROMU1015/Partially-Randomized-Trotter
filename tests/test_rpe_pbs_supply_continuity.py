@@ -599,6 +599,178 @@ def test_optional_ended_cleanup_waits_for_joint_admission_sample(historical_runs
     assert sum(S._historical_mutation_identity(run) is not None for run in runs) == 1
 
 
+@pytest.mark.parametrize('phase', ['active walk', 'destination walk'])
+@pytest.mark.parametrize('destination', ['archives/delivery-cache', 'cache/artifacts'])
+def test_archiving_across_run_boundary_is_counted(historical_runs, monkeypatch, phase, destination):
+    molecule, runs, _, sample, policy, identity, _, scans = historical_runs
+    target = molecule / destination
+    target.mkdir(parents=True)
+    shared = str(molecule / destination.split('/')[0])
+    source = runs[1]/'payload'
+    source.write_bytes(b'x'*131072)
+    walk = S._parallel_used_bytes
+    moved = False
+
+    def scan(roots, **kwargs):
+        nonlocal moved
+        used = walk(roots, **kwargs)
+        active_walk = bool(kwargs['excluded_paths'])
+        if not moved and (active_walk if phase == 'active walk' else tuple(roots) == (shared,)):
+            with S.historical_storage_mutation(source):
+                (target/'compressed').write_bytes(b'y'*65536)
+                source.unlink()
+            moved = True
+        return used
+
+    monkeypatch.setattr(S, '_parallel_used_bytes', scan)
+    measured, _ = S.measure_compute_storage(policy, identity, sample, timeout=10, observations={}, reclaim_start=0)
+    assert moved
+    assert sum(batch == (str(molecule),) for batch, _, _ in scans) == 1
+    assert sum(batch == (shared,) for batch, _, _ in scans) == (2 if phase == 'destination walk' else 1)
+    assert measured == walk([molecule], timeout=10, observations={}, excluded_paths=())
+
+
+def test_new_archive_root_during_active_walk_discards_split_total(historical_runs, monkeypatch):
+    molecule, runs, _, sample, policy, identity, _, scans = historical_runs
+    walk = S._parallel_used_bytes
+
+    def scan(roots, **kwargs):
+        total = walk(roots, **kwargs)
+        if kwargs['excluded_paths']:
+            with S.historical_storage_mutation(runs[0]):
+                destination = molecule/'archives/delivery-cache'
+                destination.mkdir(parents=True)
+                (runs[0]/'payload').rename(destination/'bundle')
+        return total
+
+    monkeypatch.setattr(S, '_parallel_used_bytes', scan)
+    seen = {}
+    used, _ = S.measure_compute_storage(policy, identity, sample, timeout=10, observations=seen, reclaim_start=0)
+    assert scans[-1] == ((str(molecule),), (), False)
+    assert 'historical_mutations' not in seen[str(molecule)]
+    assert used == walk([molecule], timeout=10, excluded_paths=(), observations={})
+
+
+@pytest.mark.parametrize('stale', [False, True])
+def test_independent_cleanup_refreshes_selected_run_without_joint_sweep(historical_runs, monkeypatch, stale):
+    molecule, runs, active, sample, policy, identity, _, scans = historical_runs
+    seen = {}
+    S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
+    measured = dict(seen[str(molecule)], used_bytes=86*GIB, limit_bytes=100*GIB,
+                    reason=None, accepting_new_jobs=True, reclaim_pending=True)
+    targets = []
+    def reclaim(candidates, roots, used, goal, **kwargs):
+        targets.append(used-goal)
+        return used, 0
+    monkeypatch.setattr(S, '_reclaim', reclaim)
+    cache = molecule/'dp-cache'
+    cache.mkdir()
+    monkeypatch.setattr(S, '_used_bytes', lambda *a, **kw: pytest.fail('eviction from split estimate'))
+    if stale:
+        assert S.historical_sample_fresh(measured, 0)
+        with S.historical_storage_mutation(runs[0]):
+            pass
+    result = S.reclaim_from_measurement(dict(policy, admission_without_storage=True), measured,
+                                        pbs_runs=str(molecule), active_namespace=active, cache_directories=[cache])
+    assert not result.get('ended_cleanup_needs_joint_sample')
+    assert targets == ([] if stale else [S.duplicate_reclaim_target(measured)])
+    selected = result['ended_namespace_checked']
+    assert selected in measured['historical_mutations']
+    scans.clear()
+    next_report = S.report(policy, refresh=True, proactive=True, measurement_only=True)
+    assert next_report['accepting_new_jobs'] and next_report['used_bytes_estimate']
+    assert [batch for batch, excluded, _ in scans if not excluded] == [(selected,)]
+    assert next_report['historical_mutations'][selected] != measured['historical_mutations'][selected]
+
+
+def test_capacity_scan_takes_and_returns_turn_from_running_cleanup(historical_runs, monkeypatch):
+    from trottertracks import rpe_pbs_delivery_retention as retention
+
+    molecule, runs, active, sample, policy, identity, _, _ = historical_runs
+    part = runs[0]/'independent-search/parts/old'
+    (part/'distributed/artifacts').mkdir(parents=True)
+    turns = launcher.StorageTurns()
+    stop = threading.Event()
+    writing = threading.Event()
+    order = []
+
+    def compact(target, **kwargs):
+        assert target == part
+        writing.set()
+        assert turns.requested.wait(3)
+        assert S.storage_stopping()
+        return dict(status='INTERRUPTED', net_bytes=0)
+
+    monkeypatch.setattr(retention, 'compact', compact)
+    def maintenance():
+        assert turns.begin_maintenance(stop)
+        try:
+            S.set_storage_stop_event(launcher.MaintenancePass(stop, turns))
+            result = S.reclaim_from_measurement(policy, {}, pbs_runs=str(molecule),
+                                                active_namespace=active, periodic=True)
+            assert result['status'] == 'INTERRUPTED'
+            order.append('released writer')
+        finally:
+            S.set_storage_stop_event(stop)
+            turns.end_maintenance()
+        assert turns.begin_maintenance(stop)
+        try:
+            order.append('resumed cleanup')
+        finally:
+            turns.end_maintenance()
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        worker = threads.submit(maintenance)
+        assert writing.wait(3)
+        with pytest.raises(BlockingIOError):
+            S._historical_mutation_identity(runs[0], check_writer=True)
+        with turns.measure(stop, 3) as remaining:
+            assert 0 < remaining <= 3
+            assert S._historical_mutation_identity(runs[0], check_writer=True)
+            used, _ = S.measure_compute_storage(policy, identity, sample, timeout=remaining,
+                                                observations={}, reclaim_start=0)
+            assert used > 0
+            order.append('measured')
+        worker.result(timeout=3)
+    assert order == ['released writer', 'measured', 'resumed cleanup']
+
+
+def test_handoff_timeout_preserves_writer_and_releases_request():
+    turns = launcher.StorageTurns()
+    stop = threading.Event()
+    assert turns.begin_maintenance(stop)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired), turns.measure(stop, 0.02):
+            pytest.fail('scan started while the writer held its turn')
+        assert not turns.requested.is_set()
+    finally:
+        turns.end_maintenance()
+    with turns.measure(stop, 1) as remaining:
+        assert remaining > 0
+
+
+def test_interrupted_inventory_restarts_with_every_hash(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_delivery_retention as retention
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+
+    hashes = {format(i, '064x') for i in range(256)}
+    index = tmp_path/'index'
+    index.write_text(''.join(json.dumps(dict(sha256=sha))+'\n' for sha in hashes))
+    cache = ArtifactCache(tmp_path/'artifacts')
+    (cache.root/'00').mkdir(parents=True)
+    for sha in hashes:
+        cache.path(sha).touch()
+    inventories = [(lambda: retention._delivery_index_hashes(index, retention._index_version(index)), 1),
+                   (lambda: cache.hashes(check_stop=retention._check_inventory_stop), 2)]
+    for inventory, turns_before_stop in inventories:
+        checks = iter([False] * turns_before_stop + [True])
+        monkeypatch.setattr(S, 'storage_stopping', lambda: next(checks))
+        with pytest.raises(InterruptedError):
+            inventory()
+        monkeypatch.setattr(S, 'storage_stopping', lambda: False)
+        assert set(inventory()) == hashes
+
+
 def test_staggered_renewals_keep_the_oldest_unrenewed_age(historical_runs):
     molecule, runs, active, sample, policy, identity, report, scans = historical_runs
     seen = {}
@@ -672,17 +844,20 @@ def test_split_usage_deduplicates_at_the_hard_reserve_and_after_run_removal(hist
     os.link(source, runs[0]/'local_link')
     os.link(source, runs[1]/'cross_link')
     os.link(source, active/'cross_link')
+    shared = molecule/'archives/delivery-cache'
+    shared.mkdir(parents=True)
+    os.link(source, shared/'archived_link')
     exact = lambda: S._parallel_used_bytes([molecule], timeout=10, excluded_paths=(), observations={})
     seen = {}
     result, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
-    assert result == exact()+2*amount
+    assert result == exact()+3*amount
 
     # Per-RUN entries must remain stand-alone when the inode's first RUN
     # leaves the monitored namespace.
     runs[0].rename(molecule.parents[1]/'removed-run')
     result, _ = S._historical_storage_measure(policy, identity, sample, timeout=10, observations=seen)
     actual = exact()
-    assert result == actual+amount
+    assert result == actual+2*amount
 
     policy['limit_bytes'] = actual*12//10  # Still below the hard limit, inside the reserve.
     identity = S.policy_identity(policy)

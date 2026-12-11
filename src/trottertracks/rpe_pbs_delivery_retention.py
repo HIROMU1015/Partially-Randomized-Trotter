@@ -84,6 +84,13 @@ def _reference_generation(part):
     return tuple(rows)
 
 
+def _check_inventory_stop():
+    from .rpe_worker_storage import storage_stopping
+    if storage_stopping():
+        # Never return or memoize a partial set of protected hashes.
+        raise InterruptedError('Delivery inventory interrupted')
+
+
 @lru_cache(maxsize=64)
 def _cached_references(part, generation):
     refs = referenced_hashes(part)
@@ -110,7 +117,9 @@ def referenced_hashes(part, *, immutable=False):
                 continue
             # Include outcomes, requests, details and readiness, even for
             # terminal rows. Only unreferenced disposable cache index entries qualify.
-            for row in connection.execute('SELECT * FROM '+table):
+            for i, row in enumerate(connection.execute('SELECT * FROM '+table)):
+                if i % 128 == 0:
+                    _check_inventory_stop()
                 for value in row:
                     if isinstance(value, str):
                         refs.update(HASH.findall(value))
@@ -127,7 +136,9 @@ def protected_delivery_hashes(part, *, immutable=False, terminal=None):
     with closing(sqlite3.connect(db.as_uri()+'?mode=ro'+('&immutable=1' if immutable else ''),uri=True,timeout=5)) as connection:
         connection.row_factory=sqlite3.Row
         has_adopted=any(row[1]=='adopted_epoch' for row in connection.execute('PRAGMA table_info(jobs)'))
-        for row in connection.execute('SELECT * FROM jobs'):
+        for i, row in enumerate(connection.execute('SELECT * FROM jobs')):
+            if i % 128 == 0:
+                _check_inventory_stop()
             job_id,method,state,request=(row[k] for k in ('job_id','method','state','request'))
             adopted_epoch=row['adopted_epoch'] if has_adopted else None
             if state not in ('ACCEPTED','CANCELLED') or state=='ACCEPTED' and adopted_epoch is None:
@@ -148,9 +159,12 @@ def protected_delivery_hashes(part, *, immutable=False, terminal=None):
                     refs.update(HASH.findall(request))  # Uncertain receipt; leave its inputs.
         if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preparation_readiness'").fetchone():
             unadopted='j.adopted_epoch IS NULL' if has_adopted else '1'
-            for (raw,) in connection.execute(
+            rows = connection.execute(
                     "SELECT r.record FROM preparation_readiness r JOIN jobs j ON j.job_id=r.job_id "
-                    "WHERE j.state NOT IN ('ACCEPTED','CANCELLED') OR (j.state='ACCEPTED' AND "+unadopted+")"):
+                    "WHERE j.state NOT IN ('ACCEPTED','CANCELLED') OR (j.state='ACCEPTED' AND "+unadopted+")")
+            for i, (raw,) in enumerate(rows):
+                if i % 128 == 0:
+                    _check_inventory_stop()
                 if isinstance(raw,str):
                     refs.update(HASH.findall(raw))
     pending = part/'distributed/PREPARATION_PENDING.json'
@@ -179,7 +193,9 @@ def _index_version(index):
 def _delivery_index_hashes(index, version):
     hashes = set()
     with index.open() as stream:
-        for line in stream:
+        for i, line in enumerate(stream):
+            if i % 128 == 0:
+                _check_inventory_stop()
             if not line.strip():
                 continue
             try:
@@ -242,6 +258,7 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
     if not hashes-refs:return []
     other_terminal=set()
     for database in sorted(part.parents[3].glob('*/independent-search/parts/*/distributed/QUEUE.sqlite3')):
+        _check_inventory_stop()
         other = database.parent.parent
         if other != part:
             all_refs=_cached_references(other,_reference_generation(other))
@@ -330,7 +347,7 @@ def _reconcile_shared_delivery(part, *, active, max_bundles):
     # Ended packages may contain CAS objects copied before delivery-index
     # creation (or retained for other preparation/Q3 inputs). Share their
     # exact live duplicates too, but never archive/delete unindexed objects.
-    hashes = sorted(indexed if active else indexed | set(reader.hashes()))
+    hashes = sorted(indexed if active else indexed | set(reader.hashes(check_stop=_check_inventory_stop)))
     offset = bisect_right(hashes,_SHARED_REPAIR_CURSOR.get(part,''))
     last = None
     complete = True
@@ -485,6 +502,8 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
                 removed = 0
                 for archive,rows in previous.items():
                     for sha,_ in rows:
+                        if storage_stopping():
+                            return dict(status='INTERRUPTED', removed_bytes=removed, net_bytes=removed)
                         restore_cache_bundle(archive,sha)  # Exact previously archived bytes.
                     result = _retire_archived(part,rows,archive,preserve_referenced,active)
                     removed += result['removed_bytes']
@@ -521,6 +540,8 @@ def compact(part, *, max_bundles=24, apply=False, preserve_referenced=False, act
                 if receipt.get('cache_directory') != str(cache) or set(receipt.get('bundles', {})) != set(shas):
                     raise ValueError('Existing archive has a different identity')
                 for sha in shas:
+                    if storage_stopping():
+                        return dict(status='INTERRUPTED')
                     restore_cache_bundle(final,sha)
                 return _retire_archived(part,selected,final,preserve_referenced,active)
             with tempfile.TemporaryDirectory(prefix='.publish-',dir=catalog) as staging:

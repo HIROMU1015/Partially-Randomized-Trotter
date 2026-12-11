@@ -83,10 +83,10 @@ def recent_storage_growth(previous, identity, used):
     return int(max(0, used-old) * min(4, INDEPENDENT_LOW_WATER_SECONDS/elapsed))
 
 
-def historical_sample_fresh(observation, age, sampled_epoch=None):
+def historical_sample_fresh(observation, age, sampled_epoch=None, *, check_writers=False):
     historical=observation.get('historical_subtotal_epoch')
     if historical is None:return True
-    if not _historical_mutations_current(observation):return False
+    if not _historical_mutations_current(observation, check_writers=check_writers):return False
     if type(historical) not in (int,float):return False
     if sampled_epoch is None:  # legacy local callers
         return 0<=time.time()-historical<HISTORICAL_STORAGE_RECHECK
@@ -1096,13 +1096,16 @@ def _observed_history_mutations(runs, tick):
     return {run: _historical_mutation_identity(run) for run in runs}
 
 
-def _historical_mutations_current(observation):
+def _historical_mutations_current(observation, *, check_writers=False):
     stored = observation.get('historical_mutations')
     if stored is None:
         return True  # Older operational receipts have only the bounded lease.
     if not isinstance(stored, dict) or not all(isinstance(run, str) and run_molecule(Path(run)) for run in stored):
         return False
     try:
+        if check_writers:
+            return all(marker == _historical_mutation_identity(run, check_writer=True)
+                       for run, marker in stored.items())
         return stored == _observed_history_mutations(tuple(sorted(stored)), int(time.monotonic()//SAMPLE_SECONDS))
     except (OSError, ValueError):
         return False
@@ -1395,12 +1398,17 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             refreshed.update(saved)
 
         current = {}
+        # Ended delivery cleanup can move bytes across the RUN boundary into
+        # archives/delivery-cache or cache/artifacts. Keep those top-level
+        # directories out of the large active walk and count them after repair.
+        destinations = [molecule/'archives', molecule/'cache']
+        shared = tuple(str(path) for path in destinations if path.exists())
+        if any(path.is_symlink() for path in destinations):
+            return None
         free_before_active = shutil.disk_usage(molecule).free
-        active = _parallel_used_bytes(policy['roots'], timeout=remaining(), excluded_paths=tuple(binding), observations=current)
+        active = _parallel_used_bytes(policy['roots'], timeout=remaining(), excluded_paths=(*binding, *shared), observations=current)
         active_finished = time.monotonic()
-        # The active walk already counted the complement of these paths.
-        # A change in membership requires a joint walk. A managed write
-        # within one of the same paths only invalidates that RUN's subtotal.
+        shared_bytes = None
         repaired_after_active = False
         while True:
             remaining()
@@ -1410,11 +1418,18 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
                 return None
             if after != binding:
                 binding = after
+                shared_bytes = None
                 continue
             missing = [run for run, entry in records.items() if entry is None]
             if not missing:
+                if any(path.is_symlink() or path.exists() != (str(path) in shared) for path in destinations):
+                    return None  # The partition used by the active walk changed.
+                if shared and shared_bytes is None:
+                    shared_bytes = _parallel_used_bytes(shared, timeout=remaining(), excluded_paths=(), observations={})
+                    continue  # Revalidate generations and leases across the destination walk.
                 break
             repaired_after_active = True
+            shared_bytes = None
             ready = [run for run in missing if binding[run] is not None]
             if ready:
                 saved = _refresh_ended_storage_subtotals(molecule, cache, identity, binding, ready, remaining())
@@ -1426,7 +1441,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         oldest_age = max(age for saved, age in records.values())
         free = shutil.disk_usage(molecule).free
         free_reference = max(saved['free_bytes'] for saved, age in records.values())
-        if repaired_after_active:
+        if repaired_after_active or shared:
             # A repair must not restart the freshness clock for the active walk.
             oldest_age = max(oldest_age, time.monotonic()-active_finished)
             if oldest_age >= HISTORICAL_STORAGE_RECHECK:
@@ -1435,6 +1450,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
         loss = max(0, free_reference-free)
         # The cached totals count each hardlink once per RUN. A shared inode
         # can only add to this sum; ask for a joint accurate total near quota.
+        active += shared_bytes or 0
         used = active+sum(saved['bytes'] for saved, age in records.values())+loss
         # Publishing this estimate can itself tighten the reserve because
         # cross-RUN hardlinks make the total look like growth. Keep the
@@ -1443,6 +1459,7 @@ def _historical_storage_measure(policy, identity, sample, *, timeout, observatio
             dict(recent_growth_bytes=recent_storage_growth(previous, identity, used)))
         if used >= min(boundary, next_boundary):
             return None
+        current[str(molecule)]['bytes'] = active
         observations.update(current)
         observations.update({run: dict(bytes=saved['bytes'], reused=run not in refreshed,
                                        **({'sealed': True} if saved.get('sealed') else {}))
@@ -3903,6 +3920,10 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
     if storage_stopping():
         return reconciled or dict(status='NO_PRESSURE',copied_files=0,shared_files=0,shared_bytes=0)
     target_bytes = duplicate_reclaim_target(measured) if 'reason' in measured else 0
+    independent_estimate = (completion and scoped and policy.get('admission_without_storage') is True
+            and bool(measured.get('historical_mutations')) and measured.get('reason') is None
+            and type(measured.get('used_bytes')) is int
+            and measured['used_bytes'] < independent_reserve_boundary(policy['limit_bytes'], measured))
     if not target_bytes and not scoped:
         return reconciled or dict(status='NO_PRESSURE', copied_files=0, shared_bytes=0)
     roots = policy['roots']
@@ -3922,6 +3943,14 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
         except BlockingIOError:
             return dict(status='CLEANUP_ALREADY_RUNNING')
         mutations.enter_context(storage_child_locks(owner))
+        if independent_estimate and target_bytes:
+            # The independent optimizer admits jobs separately. Schedule ordinary
+            # ended-RUN work without demanding a joint admission receipt. Only
+            # use the byte target if the subtotal and all marker reads are fresh.
+            periodic_history = True
+            if measured.get('historical_subtotal_epoch') is None or not historical_sample_fresh(
+                    measured, 0, check_writers=True):
+                target_bytes = 0
         exclusions = _cleanup_exclusions(policy)
         extra = {}
         def publish_progress(stage, **counts):
@@ -4167,8 +4196,10 @@ def reclaim_from_measurement(policy, measured, *, spools=(), pbs_runs=None, cach
             pack_bytes = _share_transferred_git_packs(candidates, roots, estimated-goal, excluded=exclusions)
             estimated = max(0, estimated-pack_bytes)
         evicted = 0
-        caches = list(cache_directories)
-        if pbs_runs:
+        # Split subtotals can count shared inodes several times. Only an
+        # accurate measurement may trigger eviction of reusable checkpoints.
+        caches = [] if independent_estimate else list(cache_directories)
+        if pbs_runs and not independent_estimate:
             if is_molecule_directory(Path(pbs_runs)):
                 caches.append(Path(pbs_runs)/'cache/dp')
             for pattern in ('*/independent-search/parts/dp-cache', '*/independent-search/parts/*/dp-cache'):
