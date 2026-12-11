@@ -1,0 +1,266 @@
+"""Settle named local preparation attempts during an existing PBS release drain."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
+
+from rpe_pbs_file_assignment import on_compute_node, read
+from trottertracks import rpe_local_audit_pilot as pressure
+from trottertracks import rpe_pbs_attempt_control as pbs
+from trottertracks import rpe_q3_coordinator as transfer
+from trottertracks.rpe_completion_acceptance import (
+    keep_staged_transfer_timing, preparation_result_manifest, validate_preparation_result,
+)
+from trottertracks.rpe_preparation_artifacts import ArtifactCache, worker_cache
+from trottertracks.rpe_q3_recovery import evidence_version
+from trottertracks.rpe_q3_store import JobStore
+from trottertracks.rpe_q3_worker import result_bundle, save_state, supervisor_session_ended
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def exact_path(parent, name):
+    target = parent/name
+    require(target.resolve() == target, 'Attempt path is not canonical')
+    return target
+
+
+def drain_scope(part, allocation):
+    session, control = (read(allocation/name) for name in ('STATE.json', 'CONTROL.json'))
+    start = read(allocation/'SESSION_START.json')
+    update = control.get('transport_release_update') or {}
+    stop = read(part/'STOP_REQUESTED.json')
+    require(allocation.parent == part.parents[2]/'allocations'
+            and not (part.parent.parent/'STOP_REQUESTED.json').exists()
+            and session.get('state') in ('DRAINING', 'EXITED')
+            and not (allocation/'SESSION_END.json').exists()
+            and session['job_id'] == start['job_id'] == os.environ['PBS_JOBID']
+            and session['clock_id'] == pbs.stamp()['clock_id']
+            and control.get('stop') is True and control.get('release_when_idle') is True
+            and stop.get('reason') == 'PBS_BLOCK_HANDOFF'
+            and stop['release_update']['source'] == update.get('worker_source')
+            and update.get('handoff_completed_q3') is True,
+            'Not the selected local release drain')
+    return session['job_id'], session['clock_id'], update['worker_source']
+
+
+def accepted_result(row, stage, job, worker, *, execute):
+    require(transfer.verified_staged_result(stage, job, row['completion_sha256']),
+            'Accepted receipt hash differs')
+    if execute:
+        transfer.publish_staged_files(stage, job)
+        if read(worker/'WORKER_STATE.json')['state'] != 'TRANSFERRED':
+            save_state(worker, 'TRANSFERRED', duplicate=True)
+    return 'ALREADY_ACCEPTED'
+
+
+def complete_preparation(store, row, job, worker, stage, profile, cache, *, execute, recheck):
+    receipt = read(worker/'PROCESS_RETURN.json')
+    provider = read(worker/'PREPARATION_RECEIPT.json')
+    outcome = read(worker/'OUTCOME.json')
+    require(receipt.get('returncode') == provider.get('returncode') == 0
+            and receipt.get('signal') is None and provider.get('signal') is None
+            and provider['source'] == row['request']['preparation']['source']
+            and outcome['status'] == 'PREPARATION_COMPLETE'
+            and outcome.get('artifacts') == read(worker/'ARTIFACT_MANIFEST.json'),
+            'Missing or inconsistent terminal preparation receipt')
+    binding = pressure.unified_binding(profile)
+    artifacts = preparation_result_manifest(row, receipt, outcome, legacy_live_binding=binding)
+    if execute:
+        missing = cache.missing(artifacts.values())
+        if missing:
+            local = worker_cache(profile)
+            for sha in missing:
+                source = local.path(sha)
+                if not cache.share_verified_file(source, sha):
+                    cache.put_file(source, sha)
+        validate_preparation_result(row, receipt, outcome, cache, legacy_live_binding=binding)
+    else:
+        for sha in set(artifacts.values()):
+            with cache.path(sha).open('rb') as stream:
+                require(hashlib.file_digest(stream, 'sha256').hexdigest() == sha,
+                        'Preparation artifact hash differs')
+    files = keep_staged_transfer_timing(result_bundle(worker), stage/'TRANSPORT_TIMING.jsonl')
+    if stage.is_dir():
+        for name in files:
+            saved = stage/name
+            if saved.exists():
+                require(not saved.is_symlink() and saved.read_bytes() == base64.b64decode(files[name], validate=True),
+                        'Existing staged receipt differs: ' + name)
+    if not execute:
+        return 'RESULT_VERIFIED'
+    # The old RPC can submit the same attempt. Each staged file is published
+    # immutably and the ordinary queue transaction serializes acceptance.
+    stage.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.preparation-', dir=stage.parent) as temporary:
+        candidate = Path(temporary)
+        transfer.install_files(candidate, files)
+        for name in files:
+            final = job/name
+            if final.exists() or final.is_symlink():
+                require(transfer._same_artifact(candidate/name, final), 'Published receipt differs: ' + name)
+        recheck()
+        transfer.publish_staged_files(candidate, stage)
+    checksum = transfer.digest(files)
+    require(transfer.verified_staged_result(stage, job, checksum), 'Staged receipt hash differs')
+    _, duplicate = store.complete_hashed(row['host_id'], row['job_id'], row['attempt_id'],
+        row['request_sha256'], checksum, outcome_status=outcome['status'])
+    transfer.publish_staged_files(stage, job)
+    require(transfer.verified_staged_result(stage, job, checksum), 'Accepted receipt hash differs')
+    if read(worker/'WORKER_STATE.json')['state'] != 'TRANSFERRED':
+        save_state(worker, 'TRANSFERRED', duplicate=duplicate)
+    return 'ALREADY_ACCEPTED' if duplicate else 'ACCEPTED'
+
+
+def release_pressure_attempt(store, row, job, worker, stage, assignment, profile, owner, budget, *, execute, recheck):
+    proof = row['detail'].get(pressure.ENDED)
+    receipt = read(worker/'PROCESS_RETURN.json')
+    state = read(worker/'WORKER_STATE.json')
+    binding = profile.get(pressure.PBS_POLICY) or {}
+    require(isinstance(proof, dict) and profile['host_id'] == row['host_id'] == 'local'
+            and profile.get(pressure.UNIFIED) is True and assignment.get(pressure.UNIFIED) is True
+            and assignment.get(pressure.ASSIGNED) is True
+            and binding.get('allocation_dir') == owner['allocation_dir']
+            and binding.get('job_id') == owner['pbs_job_id']
+            and type(binding.get('memory_bytes')) is int and binding['memory_bytes'] > 0
+            and pressure.request_allows_pressure_stop(row['request'], row.get('contract'))
+            and row['detail'].get(pressure.ASSIGNED) is True and row['detail'].get(pressure.UNIFIED) is True
+            and state['state'] == 'UNKNOWN' and state['detail'].get('resource_released') is True
+            and proof == receipt.get(pressure.ENDED) == state['detail'].get(pressure.ENDED)
+            and proof['pbs_job_id'] == owner['pbs_job_id'] and proof.get('drained') is True
+            and proof.get('live_headroom') is True and not proof.get('operator_stop')
+            and row['detail'].get('resource_released') is True
+            and all(proof[key] == row[key] for key in pbs.IDENTITY)
+            and receipt.get('signal') in (9, 15) and receipt.get('automatic_retry') is False
+            and row['adopted_epoch'] is None and row['completion_sha256'] is None
+            and budget == 'UNLIMITED',
+            'Memory exit is not a released retryable attempt')
+    no_results = tuple(directory/name for directory in (worker, job, stage)
+                       for name in ('OUTCOME.json', 'PREPARATION_RECEIPT.json', 'COLLECTED_OUTCOME.json'))
+    require(not any(path.exists() or path.is_symlink() for path in no_results),
+            'Memory exit has result or receipt evidence')
+    if not execute:
+        return 'RELEASE_VERIFIED'
+    versions = {path: evidence_version(path) for path in (*no_results, worker/'ASSIGNMENT.json',
+        worker/'PROCESS_RETURN.json', worker/'WORKER_STATE.json', worker/pbs.OWNER)}
+    recheck()
+    require(store.requeue_live_memory_task(row, proof, versions, budget, job, event='PREPARATION_RELEASE_REQUEUED'),
+            'Preparation changed before recovery')
+    retired = store.retired_attempt(row['job_id'], row['host_id'], row['attempt_id'], row['request_sha256'])
+    require(retired and retired.get('event') == 'PREPARATION_RELEASE_REQUEUED',
+            'Attempt retirement was not recorded')
+    save_state(worker, 'SUPERSEDED', retired_attempt=retired)
+    return 'RELEASED_WITHOUT_RESULT'
+
+
+def settle_one(store, row, part, allocation, target, profile, cache, budget, *, execute, recheck):
+    job_id, attempt, sha = target
+    if row and row['state'] == 'QUEUED' and execute:
+        retired = store.retired_attempt(job_id, 'local', attempt, sha)
+        if retired and retired.get('event') == 'PREPARATION_RELEASE_REQUEUED':
+            worker = exact_path(part/'worker'/job_id, attempt)
+            require(read(worker/'WORKER_STATE.json')['state'] in ('UNKNOWN', 'SUPERSEDED'),
+                    'Retired preparation spool differs')
+            recheck()
+            save_state(worker, 'SUPERSEDED', retired_attempt=retired)
+            return 'ALREADY_RELEASED'
+    require(row and row['host_id'] == 'local' and row['method'] == 'PREPARATION:compile'
+            and row['attempt_id'] == attempt and row['request_sha256'] == sha
+            and transfer.digest(row['request']) == sha
+            and row['request']['preparation']['provider'] == 'HCHAIN_SCOPED',
+            'Exact local preparation owner differs')
+    worker = exact_path(part/'worker'/job_id, attempt)
+    job = exact_path(part/'jobs'/row['method'], job_id)
+    stage = exact_path(part/'distributed/transfers'/job_id, attempt)
+    require(supervisor_session_ended(worker), 'Attempt supervisor has not ended')
+    with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        recheck()
+        assignment = read(worker/'ASSIGNMENT.json')
+        owner = read(worker/pbs.OWNER)
+        require(all(assignment[key] == owner[key] == row[key] for key in pbs.IDENTITY)
+                and owner['token'] == allocation.name and owner['allocation_dir'] == str(allocation)
+                and owner['pbs_job_id'] == os.environ['PBS_JOBID'] and owner['clock_id'] == pbs.stamp()['clock_id']
+                and read(job/'REQUEST.json') == assignment['request'] == row['request'],
+                'Preparation assignment or reservation differs')
+        if row['state'] == 'ACCEPTED':
+            return accepted_result(row, stage, job, worker, execute=execute)
+        if row['state'] == 'UNKNOWN':
+            return release_pressure_attempt(store, row, job, worker, stage, assignment,
+                                            read(worker/'WORKER_PROFILE.json'), owner, budget,
+                                            execute=execute, recheck=recheck)
+        require(row['state'] == read(worker/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER'
+                and row['completion_sha256'] is None and row['adopted_epoch'] is None
+                and not (worker/pbs.INTERRUPTED).exists(), 'Preparation is not a complete owned result')
+        return complete_preparation(store, row, job, worker, stage, profile, cache,
+                                    execute=execute, recheck=recheck)
+
+
+def settle(part, allocation, targets, *, execute):
+    on_compute_node()
+    expected = drain_scope(part, allocation)
+    def recheck():
+        require(drain_scope(part, allocation) == expected, 'Release drain changed during settlement')
+
+    require(targets and len({target[0] for target in targets}) == len(targets)
+            and all(len(target) == 3 and re.fullmatch(r'prep-[0-9a-f]{24}', target[0])
+                    and re.fullmatch(r'[0-9a-f]{32}', target[1]) and re.fullmatch(r'[0-9a-f]{64}', target[2])
+                    for target in targets), 'Use explicit job, attempt and request hash targets')
+    part_round = read(part/'ROUND.json')
+    local = part_round['executor']['distributed']['local_worker']
+    profile = read(part/'distributed/LOCAL_WORKER.json')
+    require(profile['work_dir'] == str(part/'worker') and profile['host_id'] == local['host_id'] == 'local'
+            and profile['central_artifact_cache_directory'] == str(part/'distributed/artifacts'),
+            'Unexpected local preparation transport')
+    cache = ArtifactCache(part/'distributed/artifacts')
+    budget = part_round['executor']['distributed']['preparation']['budgets']['compile']
+    path = part/'distributed/QUEUE.sqlite3'
+    with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2) as db:
+        db.execute('PRAGMA query_only=ON')
+        require(not db.execute("SELECT 1 FROM jobs WHERE state IN ('ASSIGNED','STARTING','RUNNING') LIMIT 1").fetchone(),
+                'The old drain still has active attempts')
+    store = JobStore(path) if execute else None
+    with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2) as db:
+        db.execute('PRAGMA query_only=ON')
+        db.row_factory = sqlite3.Row
+        for target in targets:
+            job_id = target[0]
+            try:
+                row = store.row(job_id) if execute else JobStore._decoded(
+                    db.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone())
+                result = settle_one(store, row, part, allocation, target, profile, cache, budget,
+                                    execute=execute, recheck=recheck)
+                yield dict(job=job_id, attempt=target[1], status=result)
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+                yield dict(job=job_id, attempt=target[1], status='HELD', reason=str(error))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--part', type=Path, required=True)
+    parser.add_argument('--session', required=True)
+    parser.add_argument('--targets', type=json.loads, required=True)
+    parser.add_argument('--execute', action='store_true')
+    args = parser.parse_args()
+    if not re.fullmatch(r'[0-9a-f]{32}', args.session):
+        parser.error('Invalid release session')
+    part = args.part.resolve(strict=True)
+    allocation = part.parents[2]/'allocations'/args.session
+    held = False
+    for result in settle(part, allocation, args.targets, execute=args.execute):
+        print(json.dumps(result), flush=True)
+        held |= result['status'] == 'HELD'
+    sys.exit(int(held))
