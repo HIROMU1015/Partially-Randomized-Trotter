@@ -4074,7 +4074,7 @@ class ControllerFailures(unittest.TestCase):
 
     def test_disk_selector_replay_mixed_hits_torn_tail_and_rollover(self):
         proposals, jobs = self._seed_selector_replay_index(('index-one', 'index-two', 'index-three'))
-        path = self.run/'distributed/Q3_SELECTOR_INDEX/PR_PAULI.jsonl'
+        path = self.run/'distributed/Q3_SELECTOR_INDEX/PR_PAULI.v2.jsonl'
         self.assertTrue(path.is_file())
         lines = path.read_bytes().splitlines()
         # Keep the first valid row, corrupt the second identity and tear the third.
@@ -4116,7 +4116,7 @@ class ControllerFailures(unittest.TestCase):
         cold.verify_selector_replay_index()
         self.assertEqual(len(cold.state.selector_replay_index.scheduled), 0)
         self.close_one(cold)
-        with patch('trottertracks.rpe_selector_replay_index.VERSION', 2):
+        with patch('trottertracks.rpe_selector_replay_index.VERSION', 3):
             versioned, view = self._selector_replay_successor()
             self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
             versioned.verify_selector_replay_index()
@@ -4131,6 +4131,29 @@ class ControllerFailures(unittest.TestCase):
                     if 'Q3_ADOPTED_HISTORY_RESTORED' in line]
         self.assertEqual([(r['restored'], r['adopted'], r['offered']) for r in restored[-5:]],
                          [(3, 0, 3)]*5)
+
+    def test_disk_selector_replay_corrupt_payload_is_local_miss_and_rebuilt(self):
+        proposals, jobs = self._seed_selector_replay_index(('payload-one', 'payload-two'))
+        directory = self.run/'distributed/Q3_SELECTOR_INDEX'
+        records = [json.loads(line)['entry'] for line in
+                   (directory/'PR_PAULI.v2.jsonl').read_text().splitlines() if '"entry"' in line]
+        record = next(r for r in records if r['job'] == jobs[0].name)
+        path = directory/'PR_PAULI.v2.answers.zlib'
+        with path.open('r+b') as stream:
+            stream.seek(record['payload']['offset'])
+            byte = stream.read(1)
+            stream.seek(record['payload']['offset'])
+            stream.write(bytes([byte[0] ^ 1]))
+        ex, view = self._selector_replay_successor()
+        actual = list(view.read_scaled_completions(proposals.get))
+        ex.verify_selector_replay_index()
+        self.assertEqual(len(actual), 2)
+        self.assertEqual(len(ex.state.selector_replay_index.scheduled), 1)
+        self.close_one(ex)
+        warm, view = self._selector_replay_successor()
+        self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
+        warm.verify_selector_replay_index()
+        self.assertEqual(len(warm.state.selector_replay_index.scheduled), 2)
 
     def test_disk_selector_replay_restores_pending_audit_after_exit(self):
         proposals, _ = self._seed_selector_replay_index(('pending-audit',))
