@@ -331,6 +331,38 @@ def task_graph(executor, plan, run, worker, settings, budgets):
     return dict(tasks=definitions)
 
 
+def determination_price_estimates(executor, plan, cases, settings):
+    """Look up measured single-path compile costs only for rounds considered by the wave."""
+    from functools import lru_cache
+    from trottertracks.rpe_q3_resources import PreparationForecastIndex, hchain_price_workload_from_cells
+
+    distributed = getattr(executor, 'distributed', {})
+    observations = distributed.get('preparation_resource_observations') or ()
+    if not observations:
+        return {}
+    cached = getattr(executor, '_preparation_forecast_index', None)
+    index = cached[1] if cached and cached[0] is observations else PreparationForecastIndex(observations)
+    source = settings['provider_source']['commit']
+    cells = {cell['id']:cell for case in cases.values() for cell in case['rounds']}
+    host = (distributed.get('local_worker') or {}).get('host_id')
+
+    class Estimates:
+        @lru_cache(maxsize=None)
+        def for_cell(self, physical_id):
+            cell = cells[physical_id]
+            workload = hchain_price_workload_from_cells(plan, 'compile', source, [cell])
+            forecast = index.forecast_workload(workload, host=host, cpu_count=1)
+            paths = plan['scope']['price_paths'] if cell['method']=='PR' else 1
+            seconds = forecast.get('seconds')
+            return dict(estimated_serial_seconds=paths*seconds if seconds else None,
+                        memory_bytes=forecast.get('memory_bytes'))
+
+        def get(self, physical_id, default=None):
+            return self.for_cell(physical_id)
+
+    return Estimates()
+
+
 def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
     """Rank an eligible price wave by observed duration before queue admission.
 
@@ -462,7 +494,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         'estimated_order', ()) if row['leads_horizon']}
     if revisions is not None:
         revisions.register(provider, plan, plan['cases'], rows)
-        selected_groups = revisions.prioritize(results.get('PR_DF', {}).get('by_configuration', ()))
+        handoff = getattr(revisions,'determination_price_candidates',())
+        selected_groups = revisions.prioritize([*results.get('PR_DF', {}).get('by_configuration', ()),*handoff])
         winners = set(selected_groups['candidates'])
     recovery_ids = set()
     if nonpositive:
@@ -2213,32 +2246,117 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if phase_mode not in ('OFF', 'SHADOW', 'APPLY') or (phase_mode != 'OFF' and
             (revisions is None or revisions.mode != phase_mode)):
         raise ValueError('Determination requires a matching price revision mode')
+    decision_wave = determination_backend = None
+    if phase_mode != 'OFF':
+        from trottertracks.rpe_phase2_wave import DecisionWave
+        decision_wave = DecisionWave(run, revisions.policy.sha256, plan['phase2_policy'])
+        if phase_mode == 'APPLY':
+            from rpe_hchain_phase2_backend import Backend
+            determination_backend = Backend(run,executor,settings,decision_wave,revisions)
     determination_status = {}
     determination_rows = {}
+    phase2_grid, phase2_neighbors, phase2_search_changes = {}, {}, set()
 
-    def update_determination():
+    last_determination_wave = {}
+
+    def update_determination(*, phase1_ready=True):
         if phase_mode == 'OFF':
             return
-        from trottertracks.rpe_hchain_determination import phase1_wave, record_wave
-        source = results.get('PR_DF', {}).get('by_configuration', ())
-        groups, updated = phase1_wave({c['id']:c for c in cases if c['method']=='PR_DF'}, source, revisions.current)
-        record_wave(run, revisions.policy.sha256, groups)
+        from trottertracks.rpe_hchain_determination import apply_frontier, grid_geometry, phase1_wave, record_wave
+        method_rows = tuple(result.get('by_configuration', ()) for result in results.values())
+        price_generation = revisions.ledger.db.total_changes
+        old_rows=last_determination_wave.get('sources',())
+        same_wave = (len(old_rows)==len(method_rows) and all(a is b for a,b in zip(old_rows,method_rows)) and
+                     last_determination_wave.get('signature') == (len(cases),price_generation,phase1_ready))
+        changed = determination_backend.collect() if determination_backend is not None else False
+        if same_wave and not changed:
+            return
+        physical = {c['id']:c for c in cases}
+        revisions.register(provider,full_plan,[c for c in cases if c['id'] in rows],rows,all_methods=True)
+        source = [row for group in method_rows for row in group]
+        if determination_backend is not None:
+            determination_backend.update_inputs(full_plan,physical,source)
+        last_determination_wave.update(sources=method_rows, signature=(len(cases),revisions.ledger.db.total_changes,phase1_ready))
+        anchors = {f"{method}/{r['M']}":r['configuration_id'] for method,result in results.items()
+                   for r in result.get('scaled_shots',{}).get('estimated_order',()) if r.get('leads_horizon')}
+        groups, updated = phase1_wave(physical, source, revisions.current,historical_incumbents=anchors)
+        if adaptive is not None:
+            apply_frontier(groups, adaptive.frontier({'PR_DF':dict(by_configuration=updated)}))
+        record_wave(run, decision_wave.policy_id, groups)
         determination_rows.clear()
         determination_rows.update((r['configuration_id'], r) for r in updated if 'determination_kappa' in r)
-        determination_status.update(phase2={key:dict(version=g['version'], phase1_complete=g['phase1_complete'],
-            shortlist=len(g['allocations']), dominated_inconclusive=len(g['dominated_inconclusive']),
-            provisional_incumbent=g['provisional_incumbent']) for key,g in groups.items()})
+        from fractions import Fraction
+        from rpe_hchain_q3 import EPSILON
+        logical = adaptive.cases if adaptive is not None else cases
+        geometry = grid_geometry(logical, source, adaptive.aliases if adaptive is not None else None)
+        estimates = determination_price_estimates(executor, full_plan, physical, settings)
+        decided = decision_wave.plan(groups, physical, revisions.current, estimates=estimates,
+                                     threshold=Fraction(EPSILON)**2,geometry=geometry)
+        if determination_backend is not None and not executor._user_stop_requested():
+            from trottertracks.rpe_hchain_mapper import family_key
+            from trottertracks.rpe_phase2_decision import allocation_id
+            new_grid, new_neighbors = {}, {}
+            price_candidates = []
+            for cohort,item in decided.items():
+                action=item['next']
+                if cohort.startswith('PR_DF/') and action and action['kind']=='PRICE' and action['stage']=='P2':
+                    price_candidates.append(dict(configuration_id=action['configuration_id'],allocations=[
+                        dict(N_X=action['N_X'],N_Y=action['N_Y'],status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD')]))
+                failed = set(item['mse_failed']) | {e['allocation'] for e in item['events']
+                                                if e['kind']=='INCONCLUSIVE_AT_MAX_PRECISION'}
+                for a in groups[cohort]['allocations']:
+                    if a['mse']=='INCONCLUSIVE' and allocation_id(a) in failed:
+                        g = new_grid.setdefault(a['configuration_id'],{})
+                        g.setdefault('phase2_grid_failures',[]).append((tuple(a['N_X']),tuple(a['N_Y'])))
+                returned=item.get('phase1_return') or {}
+                if returned.get('k') is not None or returned.get('kappa'):
+                    cid=item['incumbent']['configuration_id']
+                    if returned.get('k') is not None:
+                        new_grid.setdefault(cid,{})['phase2_lower_k']=returned['k']
+                    if returned.get('kappa'):
+                        new_neighbors[family_key(physical[cid])] = returned['kappa']
+            revisions.determination_price_candidates = price_candidates
+            if new_grid!=phase2_grid or new_neighbors!=phase2_neighbors:
+                phase2_search_changes.update(physical[cid]['method'] for cid in set(new_grid)|set(phase2_grid)
+                                             if cid in physical and new_grid.get(cid)!=phase2_grid.get(cid))
+                if new_neighbors!=phase2_neighbors:
+                    phase2_search_changes.add('PR_DF')
+                phase2_grid.clear()
+                phase2_grid.update(new_grid)
+                phase2_neighbors.clear()
+                phase2_neighbors.update(new_neighbors)
+            # Independent PBS controllers share the reservation's process affinity.
+            slots = len(os.sched_getaffinity(0))
+            decision_wave.dispatch(decided,slots,phase1_ready,submit=determination_backend.submit,
+                                   cancel=determination_backend.cancel)
+            for item in decided.values():
+                if item['next'] and item['next']['id'] in determination_backend.holds:
+                    item['work_wait'] = determination_backend.holds[item['next']['id']]
+        compact = {}
+        for group,decision in decided.items():
+            compact[group] = {k:(len(v) if k in ('eliminated_by_bound','dominated_inconclusive','failed','mse_failed') else v)
+                              for k,v in decision.items()}
+        determination_status.update(phase2=compact)
 
     def revised_outcomes(outcomes):
         if revisions is None or revisions.mode != 'APPLY' or 'PR_DF' not in outcomes:
             return outcomes
         source = outcomes['PR_DF']
-        updated = revisions.decision_rows(source.get('by_configuration', ()))
-        if phase_mode == 'APPLY':
-            for index, row in enumerate(updated):
+        rows_to_project = source.get('by_configuration', ())
+        if phase_mode=='APPLY':
+            updated = []
+            for row in rows_to_project:
                 saved = determination_rows.get(row['configuration_id'])
-                if saved is not None and saved.get('allocations') is source['by_configuration'][index].get('allocations'):
-                    updated[index] = dict(row, determination_kappa=saved['determination_kappa'])
+                if saved is not None and saved.get('allocations') is row.get('allocations'):
+                    updated.append(dict(row, determination_kappa=saved['determination_kappa']))
+                elif row.get('best') or row.get('closure_screening_best') or row.get('unresolved_competitors'):
+                    # A settle notice can arrive before the complete wave. Only its
+                    # bound shot vector can supply a comparable price and status.
+                    updated.append(dict(row,determination_kappa=dict(status='PENDING',closure_screening_cost=None)))
+                else:
+                    updated.append(row)
+        else:
+            updated = revisions.decision_rows(rows_to_project)
         return dict(outcomes, PR_DF=dict(source, by_configuration=updated))
 
     nonpositive_prices = {}
@@ -2471,7 +2589,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         def advance_adaptive(outcomes, *, updated_ids=None):
             nonlocal cases, initial_price_plan, plan
             start_wave = len(adaptive.waves)
-            added = adaptive.advance(revised_outcomes(outcomes), updated_ids=updated_ids)
+            added = adaptive.advance(revised_outcomes(outcomes), updated_ids=updated_ids,
+                                     **({'returned':phase2_neighbors} if phase2_neighbors else {}))
             publish_kappa_progress()
             if not added:
                 return False
@@ -2552,6 +2671,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                tau=optimizer.tau(problem),
                                expected=dict(expected), saved=optimizer.SavedBackend([], prices),
                                catalog={"candidates": []}, generate=None, generation={})
+                if phase2_grid:
+                    for candidate in context['candidates']:
+                        candidate.update(phase2_grid.get(candidate['configuration_id'],{}))
                 if cost_incumbents:
                     context['method_cost_incumbents'] = cost_incumbents
                 options = {}
@@ -2959,6 +3081,22 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if price_recovered and future is None:
                         continue  # Register the now-validated recovery before considering scope exhaustion.
                 if future is None and not pending:
+                    if decision_wave is not None:
+                        update_determination(phase1_ready=False)
+                        if hasattr(executor,'note_search_progress'):
+                            executor.note_search_progress('determination',dict(prices=revisions.summary,**determination_status))
+                        if phase2_search_changes:
+                            methods = sorted(phase2_search_changes)
+                            phase2_search_changes.clear()
+                            start_search_wave(methods,False)
+                            continue
+                        if determination_backend is not None:
+                            with decision_wave.connection() as db:
+                                active=db.execute("SELECT 1 FROM work WHERE status='SUBMITTED' LIMIT 1").fetchone()
+                            if active:
+                                with executor.state.cv:
+                                    executor.state.cv.wait(1.)
+                                continue
                     with executor.state.cv:
                         restored = rewatch_preparations(executor.store, withheld, pending)
                         restored |= rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,

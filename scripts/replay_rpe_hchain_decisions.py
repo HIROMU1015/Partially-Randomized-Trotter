@@ -36,11 +36,41 @@ def main():
             from trottertracks.rpe_hchain_determination import record_wave, replay_phase1
             ledger = PriceLedger(args.ledger_dir)
             try:
-                groups, frontier = replay_phase1(snapshot, prices, ledger.current('SHADOW'))
+                current = ledger.current('SHADOW')
+                groups, frontier = replay_phase1(snapshot, prices, current)
+                if prices.get('supplement') and prices.get('leaders'):
+                    from trottertracks.rpe_price_policy import digest
+                    base = ledger.current('SHADOW',members={digest(r) for r in prices['records']})
+                else:
+                    base = None
             finally:
                 ledger.close()
-            record_wave(args.ledger_dir, report['determination']['prices']['policy'], groups)
-            report['determination']['phase2'] = dict(groups=groups, frontier=frontier)
+            from trottertracks.rpe_phase2_wave import DecisionWave
+            from trottertracks.rpe_phase2_decision import historical_price_actions
+            from fractions import Fraction
+            wave = DecisionWave(args.ledger_dir,report['determination']['prices']['policy'],dict(mode='SHADOW'))
+            record_wave(args.ledger_dir,wave.policy_id,groups)
+            cells = prices['cells']
+            cases = {cid:dict(case,rounds=[cells[p] for p in case['rounds']])
+                     for cid,case in prices['physical_cases'].items()}
+            estimates = {p['physical_id']:p for p in prices.get('price_scope',[])}
+            from trottertracks.rpe_hchain_determination import grid_geometry
+            geometry = grid_geometry(snapshot['cases'],snapshot['rows'],snapshot['aliases'])
+            decisions = wave.plan(groups,cases,current,estimates=estimates,geometry=geometry,
+                                  threshold=Fraction('0.00159360010199040')**2)
+            report['determination']['phase2'] = dict(groups=groups, frontier=frontier, decisions=decisions,
+                                                     policy=wave.policy, policy_sha256=wave.policy_id)
+            if base is not None:
+                from trottertracks.rpe_hchain_determination import phase1_wave
+                from trottertracks.rpe_phase2_decision import decide
+                anchors = {f'PR_DF/{m}':cid for m,cid in prices['leaders'].items()}
+                anchor_groups,_ = phase1_wave(cases,snapshot['rows'],base,historical_incumbents=anchors)
+                phase2 = report['determination']['phase2']
+                phase2['before_supplement'] = {k:decide(anchor_groups[k],cases,base,wave.policy,estimates=estimates)
+                                                for k in anchors}
+            if prices.get('challengers'):
+                report['determination']['phase2']['historical_price_actions'] = historical_price_actions(
+                    prices, groups, current)
     payload = json.dumps(report, default=str, separators=(',', ':'))
     with args.output.open('x', encoding='utf-8') as stream:
         stream.write(payload + '\n')

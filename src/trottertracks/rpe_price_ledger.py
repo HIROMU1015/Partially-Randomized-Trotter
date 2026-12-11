@@ -73,9 +73,11 @@ class PriceLedger:
                                 (key,*stream,json.dumps(row,sort_keys=True)))
         return self.db.total_changes-before
 
-    def current(self, mode, policy=None):
+    def current(self, mode, policy=None, *, members=None):
         latest = {}
-        for payload, in self.db.execute('SELECT payload FROM revisions WHERE mode=? ORDER BY rowid', (mode,)):
+        for ident,payload in self.db.execute('SELECT id,payload FROM revisions WHERE mode=? ORDER BY rowid', (mode,)):
+            if members is not None and ident not in members:
+                continue
             row = json.loads(payload)
             if policy and row.get('root_policy',row['policy']) != policy:
                 continue

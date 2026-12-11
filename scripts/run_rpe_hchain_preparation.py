@@ -818,7 +818,7 @@ class StartupMismatch(ValueError):
 
 
 def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None, signal_primitives=None, cpus=1,
-        check_startup=False, check_full_startup=False, export_adaptive_plan=False):
+        check_startup=False, check_full_startup=False, export_adaptive_plan=False, on_validated=None):
     if check_full_startup and (stage is not None or targets is not None or not check_startup):
         raise ValueError('Full startup check is identity-only and has no individual targets')
     if stage == 'signal' and not check_startup and targets:
@@ -1027,6 +1027,11 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         restored = planned_inputs(restored_plan, stage)
         for cell, _, _ in selected:
             mismatch('schedule:'+cell['id'], cell, restored.get(cell['id']))
+    if on_validated is not None:
+        if not check_startup or stage != 'signal':
+            raise ValueError('Determination requires a verified physical signal scope')
+        provider.STATE = state
+        return on_validated(state)
     if check_startup:
         return dict(status='HCHAIN_STARTUP_IDENTITY_PASS',leaf_calls=0, numerical_startup=True)
     previous_state = getattr(provider, 'STATE', None) if scoped_prices else None

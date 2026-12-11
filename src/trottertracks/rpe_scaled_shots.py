@@ -975,6 +975,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         same_horizon_only = cutoff.native_horizons or scoped_provisional_price
         divisor = policy['grid']['divisor']
         bases = base_shots(c['M'])
+        def expansion_status(r):
+            if r['status']=='INCONCLUSIVE' and c.get('phase2_grid_failures'):
+                if (tuple(r['N_X']),tuple(r['N_Y'])) in c['phase2_grid_failures']:
+                    return 'PHASE2_MSE_FAIL'
+            return r['status']
         while True:
             points = sorted((r for r in rows if r['smallest_grid_k'] is not None),
                             key=lambda r: r['smallest_grid_k'])
@@ -996,7 +1001,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 open_cheaper_tail = O.cost(O.interleave(first_vector, first_vector), prices) >= shared_limit
             if (open_cheaper_tail or best is points[0]) and max(points[0]['vector']) > 1:
                 direction, edge = -1, points[0]
-            elif best is None and all(r['status'] in (O.FAIL, TERMINAL_MSE_PRUNED, 'INCONCLUSIVE_AT_MAX_PRECISION', 'PHASE2_MSE_FAIL') for r in points):
+            elif (c.get('phase2_lower_k') is not None and points[0]['smallest_grid_k']>c['phase2_lower_k']
+                  and max(points[0]['vector'])>1):
+                direction, edge = -1, points[0]
+            elif best is None and all(expansion_status(r) in (O.FAIL, TERMINAL_MSE_PRUNED, 'INCONCLUSIVE_AT_MAX_PRECISION', 'PHASE2_MSE_FAIL') for r in points):
                 direction, edge = 1, points[-1]
             else:
                 return None

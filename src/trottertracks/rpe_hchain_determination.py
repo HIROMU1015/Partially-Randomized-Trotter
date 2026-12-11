@@ -41,7 +41,7 @@ def allocation_summary(case, allocation, intervals, points, closure):
                 point=None if point is None else str(point))
 
 
-def phase1_wave(cases, rows, current):
+def phase1_wave(cases, rows, current, *, historical_incumbents=None):
     intervals, points = price_inputs(current)
     entries, states, upper, projected = defaultdict(list), defaultdict(dict), {}, []
     indexed = {row['configuration_id']:row for row in rows}
@@ -52,8 +52,8 @@ def phase1_wave(cases, rows, current):
         settled = bool(allocations) and not (
             (row.get('adaptive_shots') or {}).get('wait') or row.get('execution_hold')
             or row.get('technical_recovery_only'))
-        closure = confirmation_rounds(case['M'], row.get('signal_closure') or {},
-                                      row.get('closure_screening_rounds') or {})
+        closure = (confirmation_rounds(case['M'], row.get('signal_closure') or {},
+                                       row.get('closure_screening_rounds') or {}) if case['method']=='PR_DF' else {})
         for a in allocations:
             if a['status'] not in TERMINAL:
                 settled = False
@@ -73,7 +73,7 @@ def phase1_wave(cases, rows, current):
     for key, configs in states.items():
         leader = upper.get(key)
         ceiling = leader[0][0] if leader else None
-        shortlist, dominated = [], []
+        shortlist, dominated, excluded = [], [], []
         contenders = defaultdict(list)
         for entry in entries[key]:
             lo = fraction(entry['lower'])
@@ -82,12 +82,16 @@ def phase1_wave(cases, rows, current):
                 continue
             if ceiling is None or lo <= ceiling:
                 shortlist.append(entry)
+            else:
+                excluded.append(entry)
             contenders[entry['configuration_id']].append(entry)
         for cid, status in configs.items():
             if cid not in indexed:
                 continue
             row = indexed[cid]
-            if status == QUIESCENT:
+            if status != QUIESCENT:
+                row = dict(row, determination_kappa=dict(status='PENDING', closure_screening_cost=None))
+            else:
                 eligible = [e for e in contenders[cid] if e['k'] is not None]
                 priced = [fraction(e['point']) for e in eligible if e['point'] is not None]
                 if eligible:
@@ -99,8 +103,12 @@ def phase1_wave(cases, rows, current):
             projected.append(row)
         provisional = min((e for e in entries[key] if e['mse']==PASS and e['upper'] is not None),
                           key=lambda e: (fraction(e['upper']), e['configuration_id'], e['N_X'], e['N_Y']), default=None)
+        incumbent_id = (historical_incumbents or {}).get(key)
+        anchor = min((e for e in entries[key] if e['configuration_id']==incumbent_id and e['mse']==PASS),
+                     key=lambda e:(e['k'] is None,e['k'],e['N_X'],e['N_Y']), default=None)
         payload = dict(incumbent=leader[1] if leader else None, provisional_incumbent=provisional,
-                       allocations=shortlist,
+                       historical_incumbent=anchor,
+                       allocations=shortlist, eliminated_by_bound=excluded,
                        dominated_inconclusive=dominated, phase1_complete=all(s==QUIESCENT for s in configs.values()),
                        configuration_states=dict(Counter(configs.values())))
         groups[key] = dict(payload, version=digest(payload))
@@ -124,6 +132,32 @@ def replay_phase1(snapshot, prices, current):
     from .rpe_hchain_adaptive_scope import kappa_frontier
     cells = prices['cells']
     cases = {cid: dict(c, rounds=[cells[i] for i in c['rounds']]) for cid,c in prices['physical_cases'].items()}
-    groups, rows = phase1_wave(cases, snapshot['rows'], current)
+    anchors = {f'PR_DF/{m}':cid for m,cid in prices.get('leaders',{}).items()}
+    groups, rows = phase1_wave(cases, snapshot['rows'], current,historical_incumbents=anchors)
     frontier = kappa_frontier(snapshot['cases'], {'PR_DF':dict(by_configuration=rows)}, snapshot['aliases'])
+    apply_frontier(groups,frontier)
     return groups, frontier
+
+
+def apply_frontier(groups, frontier):
+    from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
+    open_families = Counter(f'PR_DF/{r["M"]}' for r in frontier
+                            if r.get('M') is not None and r['status'] not in KAPPA_FAMILY_CLOSED)
+    for key,g in groups.items():
+        g['open_kappa_families'] = open_families[key]
+        if open_families[key]:
+            g['phase1_complete'] = False
+        g['version'] = digest({k:v for k,v in g.items() if k!='version'})
+
+
+def grid_geometry(cases, rows, aliases=None):
+    from .rpe_hchain_mapper import family_key
+    aliases=aliases or {}
+    grids=defaultdict(list)
+    for case in cases:
+        if case['method']=='PR_DF':
+            grids[family_key(case)].append(case['kappa'])
+    shots={r['configuration_id']:[a['smallest_grid_k'] for a in r.get('allocations',[])
+                                   if a.get('smallest_grid_k') is not None] for r in rows}
+    return {c['id']:dict(kappa=c['kappa'], family_grid=grids[family_key(c)], shot_grid=shots[c['id']])
+            for c in cases if c['method']=='PR_DF' and c['id'] not in aliases and c['id'] in shots}
