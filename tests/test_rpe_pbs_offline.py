@@ -3782,6 +3782,14 @@ def test_controller_only_keep_preserves_h8_spectral_and_common_preparation_roots
     assert result['use_common_preparation_adapter']=='compile_audit_signal_mapper'
     assert result['worker_root']=='/fixed/next'
     assert 'preparation_common_release' not in before['profile']['pbs']
+    # The explicit signal pin wins; when there was none, the prior common
+    # preparation release is the signal transport, not the new controller.
+    again=dict(profile=dict(pbs={k:v for k,v in result.items() if k!='preparation_signal_release'}))
+    switched=assignment.updated_worker_spec(again,'after',dict(
+        worker_root='/fixed/price',worker_source='d'*40,
+        use_common_preparation_adapter='compile_audit_signal_mapper'))['profile']['pbs']
+    assert switched['preparation_signal_release']==common
+    assert 'preparation_common_release' not in switched
 
 
 def test_spectral_mapper_declares_one_more_file_in_the_same_signal_checkout():

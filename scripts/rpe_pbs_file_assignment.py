@@ -1461,18 +1461,22 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
     if plan is not None and uses_fixed_h2_shot_grid(plan):
         previous = offline_controller_release(plan, pbs)
         pbs['offline_fixed_controller'] = {key: previous[key] for key in ('worker_root', 'worker_source')}
+    price_only = update.get('use_common_preparation_adapter') in ('compile_audit', 'compile_audit_signal_mapper')
+    if update.get('keep_common_preparation_adapter') or price_only:
+        previous_preparation = pbs.get('preparation_common_release') or {k: pbs[k] for k in ('worker_source', 'worker_root')}
     if update.get('keep_common_preparation_adapter'):
         if (pbs.get('use_common_preparation_adapter') is not True
                 and pbs.get('use_common_preparation_adapter') not in ('compile_audit', 'compile_audit_signal_mapper')):
             raise ValueError('Keep preparation requires an existing common preparation adapter')
-        pbs.setdefault('preparation_common_release', {k: pbs[k] for k in ('worker_source', 'worker_root')})
+        pbs.setdefault('preparation_common_release', previous_preparation)
     elif update.get('use_common_preparation_adapter'):
         # An explicit preparation update selects the new release, not a
         # controller-only pin left by a prior handoff.
         pbs.pop('preparation_common_release', None)
-    if update.get('use_common_preparation_adapter') in ('compile_audit', 'compile_audit_signal_mapper'):
-        # Retain the actual spectral transport across a price-only handoff.
-        pbs.setdefault('preparation_signal_release', {k: pbs[k] for k in ('worker_source', 'worker_root')})
+    if price_only:
+        # Retain the actual preparation transport, not an intermediate
+        # controller-only checkout.
+        pbs.setdefault('preparation_signal_release', previous_preparation)
     elif update.get('use_common_preparation_adapter') is True:
         pbs.pop('preparation_signal_release', None)
     pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
