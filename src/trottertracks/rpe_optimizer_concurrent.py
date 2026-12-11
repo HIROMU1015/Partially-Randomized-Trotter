@@ -2482,6 +2482,8 @@ class DistributedExecutor(ConcurrentExecutor):
         self.pbs_manager = None
         self.rpc_server = None
         super().__init__(*args, **kwargs)
+        if self.local_pbs_horizon:
+            self.store.short_operation_condition = self.state.cv
         from .rpe_pbs_attempt_control import controller_rollover_part, local_controller_rollover_run
         from .rpe_publication_checks import PublicationChecks
         from .rpe_readiness_records import ReadinessRecords
@@ -9851,7 +9853,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         wait(task, 'OWNERSHIP_SNAPSHOT_CHANGED')
             return result
 
-        connection = (self.store.claim_connection(claim_timings)
+        connection = (self.store.claim_connection(claim_timings, short=False)
                       if self._independent_local_host(host) and not split_claim else nullcontext())
         with self._advisory_claim_timeout(host, deadline=deadline) as claim_status, connection as db, self._rpc_queue_lock(
                 '/v1/poll', host, claim_timings=claim_timings, phase='claim',

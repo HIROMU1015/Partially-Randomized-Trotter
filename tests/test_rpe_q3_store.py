@@ -886,6 +886,76 @@ def _artificial(store, job):
     assert store.reserve('M', job, dict(request_id=job, route={'kind': 'artificial'}), 'UNLIMITED', True)
 
 
+def test_short_queue_transactions_share_one_handle_during_a_long_read(tmp_path):
+    import threading
+    import pytest
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    store.short_operation_condition = threading.Condition()
+    _artificial(store, 'one')
+    try:
+        with store._connection(snapshot=True) as reader:
+            assert reader.execute("SELECT state FROM jobs").fetchone()[0] == 'QUEUED'
+            start = threading.Barrier(2)
+
+            def claim(host):
+                start.wait(3)
+                with store.claim_connection({}) as db:
+                    return db, store.claim(host, 1, allowed_jobs=['one'], connection=db)
+
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(claim, ('host1', 'host2')))
+            assert results[0][0] is results[1][0] and results[0][0] is not reader
+            owner, = [row for _, rows in results for row in rows]
+            assert reader.execute("SELECT state FROM jobs").fetchone()[0] == 'QUEUED'
+        assert store.attempt_owner('one')['attempt_id'] == owner['attempt_id']
+        assert [r['event'] for r in store.events()].count('ASSIGN') == 1
+        with pytest.raises(RuntimeError, match='interrupted'):
+            with store._connection(short=True, write=True) as failed:
+                assert failed is results[0][0]
+                failed.execute("UPDATE jobs SET attempt_id='not-committed'")
+                raise RuntimeError('interrupted')
+        assert _is_closed(failed)
+        assert store.attempt_owner('one')['attempt_id'] == owner['attempt_id']
+    finally:
+        store.close_connections()
+    assert _is_closed(results[0][0]) and _is_closed(reader)
+
+
+def test_short_connection_respects_advisory_timeout_and_controller_lock_order(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+    import pytest
+    from trottertracks import rpe_q3_store as store_module
+    profile = store_module.QueueStoreProfile()
+    monkeypatch.setattr(store_module, 'QUEUE_STORE_PROFILE', profile)
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    condition = store.short_operation_condition = threading.Condition()
+    _artificial(store, 'one')
+
+    def operations_while_busy():
+        with store.bounded_busy_timeout(20), pytest.raises(sqlite3.OperationalError) as error:
+            with store.claim_connection({}):
+                pytest.fail('A timed-out claim entered the shared connection')
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        # A caller holding the optimizer lock must not queue behind the claim.
+        with condition:
+            return store.attempt_owner('one')
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            with store.claim_connection({}) as normal:
+                response = pool.submit(operations_while_busy).result(timeout=2)
+                assert response['state'] == 'QUEUED'
+            with store.claim_connection({}) as next_claim:
+                assert next_claim is normal
+                assert len(store.claim('local', 1, connection=next_claim)) == 1
+        window = profile.drain()['short_claim']
+        assert window['samples'] == 3 and window['max_seconds'] == window['p95_seconds']
+        assert window['p95_seconds'] >= .01
+        assert profile.drain() is None
+    finally:
+        store.close_connections()
+
 def test_change_journal_names_only_rows_this_process_wrote_after_the_revision(tmp_path):
     store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
     _artificial(store, 'claimed')

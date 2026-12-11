@@ -35,6 +35,7 @@ class QueueStoreProfile:
     def __init__(self):
         self._guard = threading.Lock()
         self._sites = {}
+        self._short_claim_times = []
         self._labels = {}
         self._started = time.monotonic()
 
@@ -81,21 +82,29 @@ class QueueStoreProfile:
             stats[2] = max(stats[2], seconds)
             stats[3] += read_bytes or 0
 
+    def record_short_claim(self, seconds):
+        with self._guard:
+            self._short_claim_times.append(seconds)
+
     def drain(self, *, limit=15):
         now = time.monotonic()
         with self._guard:
             sites, self._sites = self._sites, {}
+            claims, self._short_claim_times = self._short_claim_times, []
             started, self._started = self._started, now
-        if not sites:
+        if not sites and not claims:
             return None
         rows = sorted(sites.items(), key=lambda item: -(item[1][3] + item[1][1]*1e6))
+        claims.sort()
+        claim_window = dict(samples=len(claims), p95_seconds=claims[math.ceil(.95*len(claims))-1],
+                            max_seconds=claims[-1]) if claims else None
         return dict(window_seconds=round(now-started, 3),
                     transactions=sum(v[0] for v in sites.values()),
                     seconds=round(sum(v[1] for v in sites.values()), 3),
                     read_bytes=sum(v[3] for v in sites.values()),
                     sites=[dict(site=site, transactions=v[0], seconds=round(v[1], 3), max_seconds=round(v[2], 3),
                                 read_bytes=v[3], write=v[4]) for site, v in rows[:limit]],
-                    other_sites=len(rows[limit:]))
+                    other_sites=len(rows[limit:]), **({'short_claim': claim_window} if claims else {}))
 
 
 QUEUE_STORE_PROFILE = None if os.environ.get('RPE_QUEUE_STORE_PROFILE') == '0' else QueueStoreProfile()
@@ -324,6 +333,9 @@ class JobStore:
         self._connection_pid = os.getpid() if reuse_connections else None
         self._idle_dbs = []
         self._idle_lock = threading.Lock()
+        self._short_lock = threading.RLock()
+        self._short_idle = []
+        self.short_operation_condition = None
         self._busy_timeout = threading.local()
         self.split_eligibility=False
         self._read_jobs='jobs'
@@ -397,7 +409,9 @@ class JobStore:
     def close_connections(self):
         with self._idle_lock:
             self._connection_pid = None
-            idle, self._idle_dbs = self._idle_dbs, []
+            idle = self._idle_dbs + self._short_idle
+            self._idle_dbs.clear()
+            self._short_idle.clear()
         for db in idle:
             db.close()
 
@@ -413,16 +427,16 @@ class JobStore:
             self._busy_timeout.milliseconds = old
 
     @contextmanager
-    def _connection(self, *, write=False, snapshot=False, claim_timings=None):
+    def _connection(self, *, write=False, snapshot=False, claim_timings=None, short=False):
         profile = QUEUE_STORE_PROFILE
         if profile is None:
-            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings) as db:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings, short=short) as db:
                 yield db
             return
         site = profile.site(sys._getframe(1))
         began, before = time.monotonic(), profile.thread_rchar()
         try:
-            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings) as db:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings, short=short) as db:
                 yield db
         finally:
             after = profile.thread_rchar()
@@ -430,18 +444,46 @@ class JobStore:
                            after-before if before is not None and after is not None else 0, write)
 
     @contextmanager
-    def _profiled_connection(self, *, write=False, snapshot=False, claim_timings=None):
-        # An active PBS controller keeps idle connections for reuse. Concurrent
-        # and nested transactions always use separate handles and SQLite locking.
-        if claim_timings is not None:
-            opened = time.monotonic()
+    def _short_connection_slot(self, busy_ms):
+        # Never queue behind a short operation while holding the controller
+        # condition. Nested calls retain their own independent transaction.
+        if self.short_operation_condition is None or self._short_lock._is_owned():
+            yield self._idle_dbs, busy_ms
+            return
+        started = time.monotonic()
+        if self.short_operation_condition._is_owned():
+            if not self._short_lock.acquire(blocking=False):
+                yield self._idle_dbs, busy_ms
+                return
+        elif not self._short_lock.acquire(timeout=-1 if busy_ms is None else busy_ms / 1000):
+            error = QueueConnectionBusy('Short queue connection is busy')
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        try:
+            if busy_ms is not None:
+                busy_ms = max(0, busy_ms - math.ceil((time.monotonic() - started) * 1000))
+            yield self._short_idle, busy_ms
+        finally:
+            self._short_lock.release()
+
+    @contextmanager
+    def _profiled_connection(self, *, write=False, snapshot=False, claim_timings=None, short=False):
+        opened = time.monotonic() if claim_timings is not None else None
         reuse = self._connection_pid == os.getpid()
-        busy = getattr(getattr(self, '_busy_timeout', None), 'milliseconds', None)
+        busy = getattr(self._busy_timeout, 'milliseconds', None)
+        slot = (self._short_connection_slot(busy) if short and reuse
+                else nullcontext((self._idle_dbs, busy)))
+        with slot as (idle, busy):
+            with self._checkout(idle, reuse, busy, write, snapshot, opened, claim_timings) as db:
+                yield db
+
+    @contextmanager
+    def _checkout(self, idle, reuse, busy, write, snapshot, opened, claim_timings):
         db = None
         if reuse:
             with self._idle_lock:
-                if self._idle_dbs:
-                    db = self._idle_dbs.pop()
+                if idle:
+                    db = idle.pop()
         if db is None:
             db = _open_queue_connection(self.path, reuse=reuse, busy=busy)
         handle = db
@@ -468,8 +510,8 @@ class JobStore:
                 self._journal.end(handle)
             if clean and reuse:
                 with self._idle_lock:
-                    if len(self._idle_dbs) < _IDLE_CONNECTIONS and self._connection_pid == os.getpid():
-                        self._idle_dbs.append(db)
+                    if len(idle) < _IDLE_CONNECTIONS and self._connection_pid == os.getpid():
+                        idle.append(db)
                         db = None
             if db is not None:
                 db.close()
@@ -504,12 +546,17 @@ class JobStore:
                 claim_timings['sqlite_commit'] = time.monotonic() - committing
 
     @contextmanager
-    def claim_connection(self, timings):
+    def claim_connection(self, timings, *, short=True):
         """Prepare the SQLite handle before taking the dispatch condition."""
         started = time.monotonic()
-        with self._connection() as db:
-            timings['sqlite_connection'] = time.monotonic() - started
-            yield db
+        try:
+            with self._connection(short=short) as db:
+                timings['sqlite_connection'] = time.monotonic() - started
+                yield db
+        finally:
+            if short and self.short_operation_condition is not None and QUEUE_STORE_PROFILE is not None:
+                # Include waiting for admission, the commit, and timed-out attempts.
+                QUEUE_STORE_PROFILE.record_short_claim(time.monotonic() - started)
 
     @staticmethod
     def _decoded(row):
@@ -538,7 +585,7 @@ class JobStore:
                    (job_id, event, time.time(), canonical(dict(stamp(), **(detail or {})))))
 
     def row(self, job_id):
-        with self._connection() as db:
+        with self._connection(short=True) as db:
             return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone())
 
     def save_preparation_readiness(self, updates, *, current=None):
@@ -653,7 +700,7 @@ class JobStore:
     def attempt_owners(self, job_ids, *, connection=None):
         ids = list(dict.fromkeys(job_ids))
         owners = {}
-        with (self._connection() if connection is None else nullcontext(connection)) as database:
+        with (self._connection(short=True) if connection is None else nullcontext(connection)) as database:
             for start in range(0, len(ids), 500):
                 block = ids[start:start+500]
                 placeholders = ','.join('?' for _ in block)
@@ -716,7 +763,7 @@ class JobStore:
         transaction; unchanged heartbeat timestamps are not part of the
         snapshot. Consumers receive copies, never mutable cache entries.
         """
-        with self._connection(snapshot=True) as db:
+        with self._connection(short=True, snapshot=True) as db:
             revision=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
             with self._owned_lock:
                 cached=self._owned_snapshot
@@ -826,7 +873,7 @@ class JobStore:
 
     def accepted_host(self, job_id, method):
         """Read the host for reuse telemetry without opening the saved request."""
-        with self._connection() as db:
+        with self._connection(short=True) as db:
             row = db.execute("SELECT host_id FROM jobs WHERE job_id=? AND method=? AND state='ACCEPTED'",
                              (job_id, method)).fetchone()
             return row[0] if row is not None else None
@@ -846,7 +893,7 @@ class JobStore:
 
     def idle_revision(self):
         """Positive idle snapshot for a block handoff, not scientific completion."""
-        with self._connection(snapshot=True) as db:
+        with self._connection(short=True, snapshot=True) as db:
             if db.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','ASSIGNED','STARTING','RUNNING',"
                           "'COMPLETED_PENDING_TRANSFER','UNKNOWN') LIMIT 1").fetchone():
                 return None
@@ -1487,11 +1534,11 @@ class JobStore:
             return reservations
 
     def reserve(self, method, job_id, request, budget, approved, contract=None, eligibility=None):
-        with self._connection(write=True) as db:
+        with self._connection(short=True, write=True) as db:
             return self._reserve(db, method, job_id, request, budget, approved, contract, eligibility)
 
     def reserve_row(self, **reservation):
-        with self._connection(write=True) as db:
+        with self._connection(short=True, write=True) as db:
             return self._reserve_row(db, reservation)
 
     def reserve_many(self, reservations, *, current=None):
@@ -1505,7 +1552,7 @@ class JobStore:
                 return self._reserve_row(db, item)
             return None
 
-        return self._write_many(reservations, reserve)
+        return self._write_many(reservations, reserve, short=current is None)
 
     def _reserve_row(self, db, item):
         if not self._reserve(db, **item):
@@ -1513,12 +1560,12 @@ class JobStore:
         return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?',
                                         (item['job_id'],)).fetchone())
 
-    def _write_many(self, items, operation, *, timings=None):
+    def _write_many(self, items, operation, *, timings=None, short=True):
         # Savepoints keep malformed/stale individual requests from discarding
         # unrelated valid notifications. I/O/transaction failures still fail
         # the whole group, and no success is returned before the commit.
         results = []
-        with self._connection(write=True, claim_timings=timings) as db:
+        with self._connection(write=True, claim_timings=timings, short=short) as db:
             for item in items:
                 db.execute('SAVEPOINT item')
                 try:
@@ -1631,7 +1678,7 @@ class JobStore:
                     if current is None or current(job)}
 
     def cancel(self, method, job_id, *, cancellation=None):
-        with self._connection(write=True) as db:
+        with self._connection(short=True, write=True) as db:
             old = db.execute('SELECT method,state,detail FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if old is None:
                 return False
@@ -1659,7 +1706,7 @@ class JobStore:
             return []
         current_owners = None
         new_owners = []
-        transaction = (self._connection(write=True, claim_timings=timings) if connection is None
+        transaction = (self._connection(write=True, claim_timings=timings, short=before_commit is None) if connection is None
                        else self._transaction(connection, write=True, claim_timings=timings))
         with transaction as db:
             if offer_deadline is not None and time.monotonic() >= offer_deadline:
@@ -1749,13 +1796,13 @@ class JobStore:
     def update(self, host_id, job_id, attempt_id, state, detail=None):
         if state not in _TRANSITIONS:
             raise ValueError('Unsupported worker state: ' + str(state))
-        with self._connection(write=True) as db:
+        with self._connection(short=True, write=True) as db:
             old = self._owned(db, host_id, job_id, attempt_id)
             return self._decoded(self._update_worker_row(db, old, state, detail))
 
     def report_worker_state(self, host_id, report):
         """Validate a worker report and apply the transition in one transaction."""
-        with self._connection(write=True) as db:
+        with self._connection(short=True, write=True) as db:
             return self._report_worker_state(db, host_id, report)
 
     def report_worker_states(self, reports):
@@ -1846,7 +1893,7 @@ class JobStore:
     def complete_hashed(self, host_id, job_id, attempt_id, request_sha256, completion_sha, *, outcome_status=None,
                         failure_phase=None, preparation_retry_reason=None, timings=None):
         """Commit a receipt whose bytes the controller already validated and hashed."""
-        with self._connection(write=True, claim_timings=timings) as db:
+        with self._connection(short=True, write=True, claim_timings=timings) as db:
             return self._complete_hashed(db, host_id, job_id, attempt_id, request_sha256, completion_sha,
                 outcome_status=outcome_status, failure_phase=failure_phase,
                 preparation_retry_reason=preparation_retry_reason)
@@ -1908,7 +1955,7 @@ class JobStore:
             return True
 
     def adopt(self, job_id, *, summary=None, scaled_cycle_boundary=False):
-        with self._connection(write=True) as db:
+        with self._connection(short=True, write=True) as db:
             old = db.execute('SELECT state,adopted_epoch,detail FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if old is None or old['state'] != 'ACCEPTED':
                 raise ValueError('Only an accepted result can be adopted')
