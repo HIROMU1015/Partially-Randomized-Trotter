@@ -195,7 +195,8 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
             adapter = next((option for option in (common_signal, *alternatives)
                             if usable(option) and all(bound.get(key) == value for key, value in option.items())),
                            None)
-    elif (spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') in STAGES
+    elif (spec.get('provider') == 'HCHAIN_SCOPED'
+          and spec.get('stage') in base.get('common_preparation_stages', STAGES)
           and not legacy_spectral and base.get('common_preparation_adapter')):
         # A replay keeps its assigned root and manifest. Historical requests
         # with different required bytes still use their original stage profile.
