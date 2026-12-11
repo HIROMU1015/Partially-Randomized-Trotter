@@ -2017,6 +2017,131 @@ class ControllerFailures(unittest.TestCase):
                          ('CANCELLED', 'USER_STOP_REQUESTED'))
         self.assertEqual(ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments'], [])
 
+    def test_release_pending_q3_resumes_exact_owner_and_adopts_once(self):
+        from trottertracks import rpe_pbs_pending_q3 as H, rpe_q3_worker as W
+        import fcntl
+
+        root = Path(self.tmp.name)/'run'
+        self.run = part = root/'independent-search/parts'/('p'*20)
+        first = self.executor(local_result_manifest=True)
+        task = self.enqueue(first,'finished-at-release')
+        assignment, = first.rpc('/v1/poll',dict(host_id='local',slots=1,source_sha=self.source))['assignments']
+        job, attempt = assignment['job_id'], assignment['attempt_id']
+        first.rpc('/v1/state',dict(host_id='local',job_id=job,attempt_id=attempt,state='RUNNING',detail={}))
+        leaf = part/'worker'/job/attempt
+        leaf.mkdir(parents=True)
+        Q.atomic_json(leaf/'ASSIGNMENT.json', assignment)
+        Q.atomic_json(leaf/'WORKER_PROFILE.json',dict(host_id='local',local_result_manifest=True))
+        Q.atomic_json(leaf/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER',detail={}))
+        for name, raw in self.completion(assignment)['files'].items():
+            (leaf/name).write_bytes(base64.b64decode(raw))
+        old_token, new_token = 'a'*32, 'b'*32
+        allocation = root/'allocations'/old_token
+        allocation.mkdir(parents=True)
+        update = dict(worker_source=self.source,worker_root=str(ROOT),handoff_completed_q3=True)
+        release = dict(allocation=str(allocation),token=old_token,pbs_job_id='synthetic-pbs',
+                       clock_id='synthetic-clock',source='c'*40,successor=self.source)
+        Q.atomic_json(allocation/'CONTROL.json',dict(stop=True,transport_release_update=update))
+        state = dict(source_sha=release['source'],clock_id=release['clock_id'],
+                     job_id=release['pbs_job_id'],state='DRAINING')
+        Q.atomic_json(allocation/'STATE.json',state)
+        Q.atomic_json(allocation/'SESSION_START.json',dict(job_id=release['pbs_job_id']))
+        Q.atomic_json(leaf/'PBS_ATTEMPT_OWNER.json',dict(
+            {k:assignment[k] for k in ('job_id','attempt_id','request_sha256')},
+            allocation_dir=str(allocation),token=old_token,clock_id=release['clock_id'],
+            pbs_job_id=release['pbs_job_id'],supervisor_pid=1234))
+        Q.atomic_json(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF',
+                          release_update=dict(source=self.source)))
+        first._controller_rollover_part = part
+        with patch.dict(os.environ,dict(PBS_JOBID=release['pbs_job_id'],
+                                        RPE_PBS_Q3_ALLOCATION_DIR=str(allocation))):
+            self.assertEqual(H.scope(part),release)
+            with patch.object(W,'supervisor_session_ended',return_value=True):
+                record=H.publish(leaf,assignment,release)
+            # No old receiver and no transfer. The controller can exit with
+            # the original row still RUNNING, with no scientific re-run.
+            first.finish()
+        self.assertEqual(first.store.row(job)['state'],'RUNNING')
+        Q.atomic_json(allocation/'STATE.json',dict(state,state='EXITED',exit_reason='CONTROLLER_STOP_DRAIN'))
+        Q.atomic_json(allocation/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+        Q.atomic_json(part/'distributed/LOCAL_WORKER_EXIT.json',dict(
+            reason='RELEASE_PENDING_Q3_HANDOFF',returncode=0,
+            controller_pid=json.loads((part/'distributed/ENDPOINT.json').read_bytes())['pid']))
+        (part/'worker/WORKER.lock').touch()
+        row = first.store.row(job)
+        self.assertEqual(H.verify(part,row,sessions={old_token},update=update),record)
+        with (part/'worker/WORKER.lock').open('rb') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                H.verify(part,row,sessions={old_token},update=update)
+        with self.assertRaises(ValueError):
+            H.verify(part,row,sessions={new_token},update=update)
+        proof = {k:record[k] for k in ('token','job_id','attempt_id','request_sha256','completion_sha256')}
+        saved = root/'recovery'/'fixture'
+        saved.mkdir(parents=True)
+        Q.atomic_json(saved/'SESSIONS.json',dict(previous={'host':old_token},
+            selected={'host':new_token},release_update=update,pending_q3_deliveries={part.name:[proof]}))
+        (part/'STOP_REQUESTED.json').unlink()
+        with patch.dict(os.environ,dict(PBS_JOBID=release['pbs_job_id'],
+                RPE_PBS_Q3_ALLOCATION_DIR=str(root/'allocations'/new_token))):
+            self.assertEqual(H.selected_deliveries(part,self.source),{job:proof})
+            successor=self.executor(local_result_manifest=True,independent_local_search=True,
+                                    execution_hosts=['local'])
+        # Test the normal receipt handler with the verified successor selection.
+        successor._pending_q3_deliveries={job:proof}
+        successor._controller_rollover_part=part
+        try:
+            Q.atomic_json(part/'distributed/LOCAL_WORKER.json',dict(
+                host_id='local',work_dir=str(part/'worker'),local_result_manifest=True))
+            payload=dict(host_id='local',job_id=job,attempt_id=attempt,request_sha256=row['request_sha256'],
+                         local_files=W.local_result_manifest(leaf))
+            for wrong in (dict(payload,attempt_id='foreign'),dict(payload,request_sha256='wrong')):
+                with self.assertRaises(ValueError):
+                    successor.rpc('/v1/complete',wrong)
+            # A marker disappearing after the inventory must not silently
+            # turn a selected completion into an ordinary unrestricted one.
+            marker=leaf/H.MARKER
+            marker.rename(leaf/'held-marker')
+            try:
+                with self.assertRaises((OSError,ValueError)):
+                    successor.rpc('/v1/complete',payload)
+            finally:
+                (leaf/'held-marker').rename(marker)
+            invalid=dict(payload,local_files=dict(payload['local_files']))
+            invalid['local_files']['OUTCOME.json']=dict(invalid['local_files']['OUTCOME.json'],sha256='0'*64)
+            with self.assertRaises(ValueError):
+                successor.rpc('/v1/complete',invalid)
+            destination=task.job/'OUTCOME.json'
+            destination.write_text('conflicting publication')
+            try:
+                with self.assertRaises(ValueError):
+                    successor.rpc('/v1/complete',payload)
+                self.assertEqual(successor.store.row(job)['state'],'RUNNING')
+            finally:
+                destination.unlink()
+            # The restarted local worker's existing receipt service, not
+            # a manual recovery command, brings the completed attempt in.
+            worker = W.Worker.__new__(W.Worker)
+            worker.profile = dict(host_id='local',work_dir=str(part/'worker'),local_result_manifest=True)
+            worker.host_id = 'local'
+            worker.transport = successor.rpc
+            worker.records = {leaf:assignment}
+            worker.processes = {}
+            worker.reported = {}
+            worker._upload_artifacts = lambda *_: None
+            worker._service_attempt(leaf,assignment)
+            self.assertEqual(json.loads((leaf/'WORKER_STATE.json').read_bytes())['state'],'TRANSFERRED')
+            self.assertEqual(successor.rpc('/v1/complete',payload),dict(ok=True,duplicate=True))
+            self.assertEqual(successor.store.row(job)['completion_sha256'],record['completion_sha256'])
+            self.assertEqual(successor.for_method('PR_PAULI').answer(
+                self.proposal('finished-at-release'))['status'],O.PASS)
+            events=[event['event'] for event in successor.store.events() if event['job_id']==job]
+            self.assertEqual(events.count('ACCEPT'),1)
+            self.assertEqual(events.count('ADOPT'),1)
+        finally:
+            Q.atomic_json(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF',
+                            controller_rollover=dict(protocol=1)))
+
     def test_local_manifest_completion_shares_inode_and_keeps_legacy_digest(self):
         from trottertracks.rpe_q3_worker import local_result_manifest
         executor=self.executor(local_result_manifest=True)

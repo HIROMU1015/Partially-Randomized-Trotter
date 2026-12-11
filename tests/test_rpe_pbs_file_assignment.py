@@ -3793,3 +3793,69 @@ def test_shadow_determination_release_preserves_fixed_plan():
     assert 'offline_shadow_determination' not in before['profile']['pbs']
     with pytest.raises(ValueError,match='another fixed PLAN'):
         assignment.updated_worker_spec(before,'b'*32,dict(update,shadow_determination=dict(settings,plan_sha256='d'*64)),plan=plan)
+
+
+def test_release_inventory_pass_only_for_verified_completed_handoff(tmp_path, monkeypatch):
+    """No Q3 launch: an artificial finished receipt retains its original owner."""
+    from trottertracks.rpe_q3_store import JobStore
+    from trottertracks import rpe_pbs_pending_q3 as H, rpe_q3_worker as W
+
+    run, output, prepared = prepare(tmp_path, monkeypatch)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, packets = assignment.selected_packets(output)
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    update = dict(worker_source='b'*40, worker_root='/fixed/next', handoff_completed_q3=True)
+    first = None
+    for i, (host, _, _, spec, root) in enumerate(packets):
+        alloc = root/'allocations'/spec['token']
+        put(alloc/'SPEC.json', spec)
+        put(alloc/'PILOT.json', {'managed_host':host,'token':str(i)*32})
+        put(alloc/'SESSION_START.json', {'job_id':f'{i}.fixture'})
+        put(alloc/'SESSION_END.json', {'reason':'WORKER_EXIT','returncode':0})
+        put(alloc/'CONTROL.json', dict(stop=True,transport_release_update=update))
+        put(alloc/'STATE.json', dict(state='EXITED',exit_reason='CONTROLLER_STOP_DRAIN',
+                            source_sha='a'*40,clock_id='clock',job_id=f'{i}.fixture'))
+        if first is None: first=alloc
+    plan_path = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(plan_path, plan)
+    part = root/'independent-search'/'parts'/plan['packages'][0]['id']
+    part.mkdir(parents=True)
+    (part/'OWNER.lock').touch()
+    (part/'FAST_DRIVER.lock').touch()
+    put(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF',release_update=dict(source='b'*40)))
+    put(part/'distributed/ENDPOINT.json',dict(pid=123))
+    put(part/'distributed/LOCAL_WORKER_EXIT.json',dict(reason='RELEASE_PENDING_Q3_HANDOFF',returncode=0,controller_pid=123))
+    store=JobStore(part/'distributed/QUEUE.sqlite3')
+    request=dict(request_id='job',method='PR_DF',configuration_id='fixture',
+                 N_X=[1],N_Y=[1],route={'kind':'artificial'})
+    assert store.reserve('PR_DF','job',request,1,True)
+    row,=store.claim('local',1)
+    store.update('local','job',row['attempt_id'],'RUNNING')
+    put(part/'jobs/PR_DF/job/REQUEST.json',request)
+    leaf=part/'worker/job'/row['attempt_id']
+    identity={k:row[k] for k in ('job_id','attempt_id','request_sha256')}
+    worker=dict(identity,request=request)
+    release=dict(allocation=str(first),token=first.name,pbs_job_id='0.fixture',
+                 clock_id='clock',source='a'*40,successor='b'*40)
+    put(leaf/'ASSIGNMENT.json',worker)
+    put(leaf/'WORKER_PROFILE.json',dict(host_id='local',local_result_manifest=True))
+    (part/'worker/WORKER.lock').touch()
+    put(leaf/'PBS_ATTEMPT_OWNER.json',dict(identity,allocation_dir=str(first),
+        token=first.name,pbs_job_id='0.fixture',clock_id='clock'))
+    put(leaf/'PROCESS_RETURN.json',dict(returncode=0,signal=None))
+    put(leaf/'OUTCOME.json',dict(status='INCONCLUSIVE',request_id='job',route='artificial'))
+    put(leaf/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER',detail={}))
+    monkeypatch.setattr(W,'supervisor_session_ended',lambda _:True)
+    saved=H.publish(leaf,worker,release)
+    report=assignment.ended_inventory(plan_path,prepared['sessions'])
+    package=report['packages'][part.name]
+    assert report['status']=='PASS' and not package['unresolved']
+    assert assignment.pending_q3_deliveries(report)[part.name][0]['completion_sha256']==saved['completion_sha256']
+    assert assignment.ended_inventory(plan_path,prepared['sessions'],ownership_only=True)['status']=='HOLD'
+    assert store.row('job')['state']=='RUNNING'  # inventory has not accepted or retried it
+    (leaf/'OUTCOME.json').chmod(0o600)
+    put(leaf/'OUTCOME.json',dict(status='INCONCLUSIVE',request_id='job',route='artificial',changed=True))
+    report=assignment.ended_inventory(plan_path,prepared['sessions'])
+    assert report['status']=='HOLD'
+    assert not report['packages'][part.name].get('successor_q3_deliveries')
+    assert report['packages'][part.name]['unresolved'][0]['job_id']=='job'

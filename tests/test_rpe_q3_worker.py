@@ -3005,3 +3005,65 @@ def test_independent_peer_resource_reader_is_same_run_terminal_and_read_only(tmp
     worker._peer_resource_cache=None
     monkeypatch.setenv('RPE_PBS_PEER_RESOURCE_PARTS',json.dumps(['../peer']))
     assert worker._peer_resource_samples()=={}
+
+
+def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_pending_q3 as H
+    from types import SimpleNamespace
+    import threading
+
+    part=tmp_path/'run/independent-search/parts/fixture'
+    spool=part/'worker'
+    scope=dict(allocation='/fixed/allocation',token='old',pbs_job_id='job',clock_id='clock',
+               source='a'*40,successor='b'*40)
+    records={}
+    for jid in ('inflight','remaining'):
+        path=spool/jid/'attempt'
+        path.mkdir(parents=True)
+        request=dict(request_id=jid,route={'kind':'artificial'})
+        assignment=dict(job_id=jid,attempt_id='attempt',request_sha256=W.digest(request),request=request)
+        W.atomic(path/'ASSIGNMENT.json',assignment)
+        W.atomic(path/'WORKER_PROFILE.json',dict(host_id='local',local_result_manifest=True))
+        W.atomic(path/'PBS_ATTEMPT_OWNER.json',dict(
+            {k:assignment[k] for k in ('job_id','attempt_id','request_sha256')},
+            allocation_dir=scope['allocation'],token=scope['token'],
+            pbs_job_id=scope['pbs_job_id'],clock_id=scope['clock_id']))
+        W.atomic(path/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER',detail={}))
+        W.atomic(path/'PROCESS_RETURN.json',dict(returncode=0,signal=None))
+        W.atomic(path/'OUTCOME.json',dict(status='INCONCLUSIVE',request_id=jid,route='artificial'))
+        records[path]=assignment
+    monkeypatch.setattr(W,'supervisor_session_ended',lambda _:True)
+    monkeypatch.setattr(H,'scope',lambda _:scope)
+    monkeypatch.setattr(W.PBSAttempt,'independent_worker_part',lambda _:part)
+    monkeypatch.setattr(W.PBSAttempt,'controller_rollover_part',lambda:None)
+    monkeypatch.setattr(W.PBSAttempt,'local_controller_rollover_run',lambda:None)
+    monkeypatch.setenv('PBS_JOBID','job')
+    monkeypatch.setattr(W,'event',lambda *a,**k:None)
+    calls=[]
+    class FixtureWorker(W.Worker):
+        def tick(self, acquire=True):
+            calls.append(('tick',acquire))
+        def _reap_supervisors(self):
+            pass
+    worker=FixtureWorker.__new__(FixtureWorker)
+    worker.records=records
+    worker._terminal_resources={}
+    worker.work=spool
+    worker.host_id='local'
+    worker.profile=dict(host_id='local',local_result_manifest=True)
+    worker.stop=threading.Event()
+    worker.poll_seconds=0.001
+    worker.lock=SimpleNamespace(close=lambda:calls.append(('lock_closed',)))
+    class Inflight:
+        def shutdown(self, *, wait, cancel_futures):
+            assert wait and cancel_futures
+            calls.append(('joined',))
+            # The already-started receipt reaches its normal atomic ACK.
+            W.save_state(spool/'inflight/attempt','TRANSFERRED')
+    worker._native_collection=Inflight()
+    assert worker.pending() and not worker.pending(handoff=True)
+    worker.run(drain=True)
+    assert calls==[('tick',False),('joined',),('lock_closed',)]
+    assert not (spool/'inflight/attempt'/H.MARKER).exists()
+    assert (spool/'remaining/attempt'/H.MARKER).is_file()
+    assert W.read(spool/'remaining/attempt/WORKER_STATE.json')['state']=='COMPLETED_PENDING_TRANSFER'

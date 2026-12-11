@@ -2527,3 +2527,27 @@ STOPと残り時間だけを確かめてから起動する。
 - 利用者の通常停止で、計算本体の起動前に止まったQ3（`BEFORE_ADAPTER_LAUNCH`、理由 `RUN_STOP_REQUESTED`）も、版更新の停止と同じ証跡照合で同じキューに戻す。課金はしない。停止済みRUNの再開と、後継RUNへの引継ぎの両方で使う。計算本体の開始、保存結果、個別STOPの記録がある試行は対象外とし、信号で止めた試行は従来の利用者再開の経路で扱う。
 - H-chainで起動時の同一性保留（`HCHAIN_STARTUP_IDENTITY_HOLD`）が出たRUNでは、その後の準備はすべて実行前のdry-checkで拒否される。停止後の台帳では、この拒否を技術的な準備保留 `PBS_HCHAIN_STARTUP_IDENTITY_HOLD_BEFORE_EXECUTION` として扱い、後継RUNが同じ準備を作り直す。条件は、PFの読取り専用キャッシュの保留と同じdry-check拒否の証跡（終了票・状態・監督プロセスの一致）に加え、dry-checkログの末尾が示す保留ファイルが `worker/HCHAIN_STARTUP_HOLDS` に実在することである。計算開始・結果の記録がある試行、同じRUN内の中断だけの試行、旧PFの経路は対象外とする。
 - 停止中のQ3ワーカーは、停止で中断された試行（UNKNOWN）の子孫プロセスが残っていないことを確かめてから終了する。この確認では、全試行のタグを1回の走査（上限2秒）でまとめて照合する。走査があいまい・時間切れ・前回の走査が未回収のときは「残っている」とみなし、次の周期で再確認する。以前は1件ずつ非同期に確認し、結果が2秒で失効していた。このため試行が多いと全件の確認が揃わず、ワーカーが終了できなかった。
+
+### 完了済みQ3の後継セッションへの受領引き継ぎ（2026-12-11）
+
+- 同一PBS予約・同一RUN・固定Q3/保存形式を維持する通常のrelease updateで
+  `handoff_completed_q3: true` を指定した場合だけ利用する。永久STOP、別RUN、
+  予約の退役、Q3保存adapter交換、通常のlive controller rolloverとは分ける。
+- 旧controllerは発行を閉じ、旧pollerは未完了の実行・準備・技術保留の通常drainを
+  維持する。clean exitと完了判定を持ち、元supervisorも終了したlocal Q3だけが
+  未転送で残った時、追加転送を開始せず開始済みのreceipt処理をjoinする。
+  元試行のworker lock内で `PBS_PENDING_Q3_HANDOFF.json` に元所有と完了ハッシュを固定する。
+  終了側で全件の転送ACKを待たない。
+- `ended_inventory` はペアになったsession end、OWNER/FAST_DRIVER/WORKERの排他、
+  元REQUEST・試行・予約・保存結果を照合する。確認した結果を
+  `successor_q3_deliveries` として区分し、未解決所有とは区別する。
+  照合不能なものは従来どおり未解決とする。compute側の通常attachmentで
+  同じリストを照合して後継選択に固定する。このinventoryは新RUNへの引き渡しに使わない。
+- 後継pollerの通常の完了配送を使い、選択された元owner/REQUEST/attempt/完了ハッシュを
+  検査する。通常の `ingest(calls=0)`、受理トランザクションとimmutable publicationを経て
+  選択器が元試行を採用する。結果の異なる再送や公開済み内容の差替えは拒否する。
+- 古い稼働版がこの終了経路を持たない場合、旧keeperは旧pollerのexitを待つため、
+  SESSION_END前の未転送を後継だけでは回収できないことがある。その場合の初回切替には
+  既存の照合付き `scripts/rpe_pbs_receive_stopped_q3.py` を用いる。
+  旧keeper・旧科学プロセスを手動停止して迂回しない。本番の適用は各RUNの配備許可と
+  固定条件・既存要求の互換性照合の後に行う。
