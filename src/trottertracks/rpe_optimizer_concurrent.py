@@ -6492,14 +6492,69 @@ class DistributedExecutor(ConcurrentExecutor):
         prefetched = set()
         batch = max(32, target)
         checked_at = time.time()
-        for offset in range(0, len(rotated), batch):
+        # A recorded fixed compile/audit capability rejection cannot turn
+        # into a PASS while the selected manifest still lacks the requested
+        # bytes. Check the existing predicate once per equivalent requirement
+        # in this wave, before spending worker or SQLite lookup slots. Reload
+        # the configured profile on the next wave; recovery after a release
+        # or profile change still requires an ordinary request-bound probe.
+        from .rpe_preparation_worker import select_preparation_profile, check_required_adapter
+        native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
+                        and self._native_readiness_enabled(host))
+        capability_cache = {}
+        configured = None
+
+        def still_incompatible(record):
+            nonlocal configured
+            if not native_local or not preparation_adapter_mismatch(record, {host}):
+                return False
+            spec = record['request'].get('preparation') or {}
+            required = spec.get('required_adapter_files')
+            if (spec.get('provider') != 'HCHAIN_SCOPED' or spec.get('stage') not in ('compile', 'audit')
+                    or not isinstance(required, dict) or not required):
+                return False
+            if not all(isinstance(k, str) and isinstance(v, str) for k, v in required.items()):
+                return False
+            source_commit = (spec.get('source') or {}).get('commit')
+            required_commit = spec.get('required_adapter_commit')
+            if not isinstance(source_commit, str) or (required_commit is not None and not isinstance(required_commit, str)):
+                return False
+            key = (spec['stage'], source_commit, 'required_adapter_commit' in spec,
+                   required_commit, tuple(sorted(required.items())))
+            if key not in capability_cache:
+                if configured is None:
+                    try:
+                        configured = self._configured_preparation_profile(host)
+                    except (OSError, KeyError, ValueError, TypeError):
+                        return False  # Normal probing handles an unavailable profile.
+                incompatible = False
+                try:
+                    selected = select_preparation_profile(configured, {'request': record['request']})
+                except (OSError, KeyError, ValueError, TypeError):
+                    pass  # Other profile errors retain the normal retry path.
+                else:
+                    try:
+                        check_required_adapter(spec, selected.get('preparation_adapter_manifest'), configured)
+                    except ValueError as error:
+                        incompatible = str(error) == 'Selected preparation adapter does not provide the requested common capability'
+                capability_cache[key] = incompatible
+            return capability_cache[key]
+
+        offset = 0
+        while offset < len(rotated):
             group = rotated[offset:offset+batch]
-            states = self.store.preparation_states([job for job, _ in group])
+            offset += len(group)
+            before = len(challenges)
+            incompatible = {job for job, _ in group if still_incompatible(pending[job])}
+            candidates = [job for job, _ in group if job not in incompatible]
+            states = self.store.preparation_states(candidates) if candidates else {}
             for job_id, priority in group:
                 if not priority:
                     examined += 1
                     if job_id in prefetched:
                         continue
+                if job_id in incompatible:
+                    continue
                 record = pending[job_id]
                 # An identical request under an active worker check should
                 # leave room for the next candidate to be prepared.
@@ -6551,6 +6606,11 @@ class DistributedExecutor(ConcurrentExecutor):
                     break
             if len(challenges) == target:
                 break
+            if native_local and len(challenges) == before:
+                # A large proven/held prefix must not require one SQLite
+                # connection per small wave. Grow only compact state reads,
+                # not the worker's challenge window or dispatch order.
+                batch *= 2
         if changed:
             with self.state.cv:
                 self._save_preparation_pending(changed)
@@ -9292,6 +9352,11 @@ class DistributedExecutor(ConcurrentExecutor):
             self._record_native_readiness({job: dict(request_sha256=fingerprint.get('request_sha256'),
                 checked_at=time.monotonic(), facts=fingerprint)})
 
+    def _native_preparation_request_pending(self, job, proof):
+        record = getattr(self, 'preparation_pending', {}).get(job)
+        return (record is not None
+                and (record.get('decision') or {}).get('request_sha256') == proof['request_sha256'])
+
     def _record_native_readiness(self, observations):
         if not isinstance(observations, dict):
             raise ValueError('Readiness observations must map job IDs to check results')
@@ -9301,7 +9366,8 @@ class DistributedExecutor(ConcurrentExecutor):
             now = time.monotonic()
             cutoff = now - NATIVE_READINESS_SECONDS
             for job, old in list(self.native_readiness.items()):
-                if old['checked_at'] <= cutoff and not old.get('reusable'):
+                if ((old['checked_at'] <= cutoff and not old.get('reusable'))
+                        or (old.get('pending_preparation') and not self._native_preparation_request_pending(job, old))):
                     del self.native_readiness[job]
             for job, proof in observations.items():
                 checked_at = proof['checked_at']
@@ -9317,10 +9383,21 @@ class DistributedExecutor(ConcurrentExecutor):
                     reusable = (reusable_allocation is not None and facts is not None and facts.get('schema') in
                                 ('RPE_Q3_CURRENT_HOST_FINGERPRINT_V1', 'RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'))
                     self.native_readiness.pop(job, None)
-                    self.native_readiness[job] = dict(proof, reusable=reusable)
+                    pending_preparation = (reusable and facts['schema'] == 'RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'
+                                           and self._native_preparation_request_pending(job, proof))
+                    self.native_readiness[job] = dict(proof, reusable=reusable, pending_preparation=pending_preparation)
                     changed |= previous is None or previous['facts'] != facts
-            while len(self.native_readiness) > 4096:
-                del self.native_readiness[next(iter(self.native_readiness))]
+            # An allocation-bound preparation PASS may already be reused
+            # indefinitely on this fixed allocation. Do not evict it simply
+            # because there are more queued preparation requests than the
+            # general observation cache holds. Retention is bounded by exact
+            # pending requests; claims, rejection and request changes still
+            # remove the corresponding proof. Keep the original bound for
+            # transient/other observations (including Q3).
+            if len(self.native_readiness) > 4096:
+                unbound = [job for job, proof in self.native_readiness.items() if not proof.get('pending_preparation')]
+                for job in unbound[:max(0, len(unbound)-4096)]:
+                    del self.native_readiness[job]
         return changed
 
     def _native_worker_facts(self, jobs=None):
@@ -9330,7 +9407,8 @@ class DistributedExecutor(ConcurrentExecutor):
                        else ((job, self.native_readiness.get(job)) for job in jobs))
             return {job: proof['facts'] for job, proof in records
                     if proof is not None and (proof.get('reusable') or proof['checked_at'] > after)
-                    and proof['facts'] is not None}
+                    and proof['facts'] is not None
+                    and (not proof.get('pending_preparation') or self._native_preparation_request_pending(job, proof))}
 
     def _prefetch_candidates(self, host, value):
         """Deliver metadata work before the native worker asks for an allocation."""

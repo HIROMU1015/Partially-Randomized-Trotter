@@ -5229,3 +5229,135 @@ def test_independent_controller_preserves_foreign_telemetry_but_never_offers_its
     for other in (dict(node,cpu_model='Other CPU'),None):
         assert 'peak_rss_bytes' not in executor._runtime_preparation_observation(dict(same,resource_node_type=other))
     assert 'peak_rss_bytes' not in executor._runtime_preparation_observation(dict(same,physical_host=None))
+
+
+def test_fixed_capability_holds_do_not_consume_native_preparation_wave():
+    """Known incompatible compile/audit manifests cannot use a probe slot."""
+    from trottertracks import rpe_preparation_worker as P
+
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = {'local_worker': {'prefetch_before_poll': True}}
+    ex.preparation_probe_offsets = {}
+    ex._native_readiness_enabled = lambda host: host == 'local'
+    ex._preparation_probe_targets = lambda: {'local'}
+    ex._host_supports_stage = lambda *_: True
+    inspected = []
+    ex.store = SimpleNamespace(preparation_states=lambda ids: inspected.extend(ids) or {})
+    mismatch = 'ValueError: Selected preparation adapter does not provide the requested common capability'
+
+    def record(job, sha, error=None):
+        return dict(request=dict(request_id=job, preparation=dict(
+            stage='compile', provider='HCHAIN_SCOPED', source={'commit': 'scientific-source'},
+            required_adapter_files={'runner': sha})),
+            decision=dict(request_sha256=job, eligible_host_ids=[]),
+            failures={'local': error} if error else {}, failure_epochs={'local': 0})
+
+    fixed = dict(host_id='local', preparation_adapter_manifest=dict(commit='fixed', files={'runner': 'valid'}))
+    profile = dict(host_id='local', preparation_profiles=[
+        dict(stage='compile', provider='HCHAIN_SCOPED', profile=fixed)])
+    ex._configured_preparation_profile = lambda host: profile
+    ex._pending_preparation_assignment = lambda row, host: dict(job_id=row['request']['request_id'])
+    ex.preparation_pending = {f'old-{i}': record(f'old-{i}', 'old', mismatch) for i in range(6000)}
+    ex.preparation_pending.update({
+        'recovered': record('recovered', 'valid', mismatch),
+        'transient': record('transient', 'old', 'worker unavailable'),
+        'new': record('new', 'valid')})
+    snapshot = deepcopy(ex.preparation_pending)
+    with patch.object(P, 'check_required_adapter', wraps=P.check_required_adapter) as capability:
+        wave = ex._pending_preparation_challenges('local', 3)
+    assert wave == [{'job_id': job} for job in ('recovered', 'transient', 'new')]
+    assert inspected == ['recovered', 'transient', 'new']
+    assert capability.call_count == 2
+    assert ex.preparation_pending == snapshot  # No changed hold/decision or reservation.
+
+    # A matching replacement profile reopens the ordinary probe path;
+    # a prior rejection is not permanently cached or converted into PASS.
+    fixed['preparation_adapter_manifest']['files']['runner'] = 'old'
+    ex.preparation_probe_offsets.clear()
+    assert ex._pending_preparation_challenges('local', 2) == [
+        {'job_id': 'old-0'}, {'job_id': 'old-1'}]
+
+
+def test_native_pending_preparation_proofs_survive_large_queue_without_weakening_claim():
+    from trottertracks import rpe_optimizer_concurrent as C
+    from trottertracks import rpe_local_audit_pilot as pilot
+    from trottertracks.rpe_q3_store import JobStore
+
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = {}
+    ex.native_readiness_lock = threading.Lock()
+    ex.native_readiness = {}
+    ex.preparation_pending = {f'prep-{i}': {'decision': {'request_sha256': f'sha-{i}'}}
+                              for i in range(6000)}
+    t = time.monotonic()
+    def proof(i, at=t, *, schema='RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'):
+        return dict(request_sha256=f'sha-{i}', checked_at=at,
+                    facts=dict(schema=schema, request_sha256=f'sha-{i}'))
+
+    with patch.object(pilot, 'unified_binding', return_value={'job_id': 'fixture'}):
+        with patch.object(C.time, 'monotonic', return_value=t):
+            for start in range(0, 6000, 96):
+                ex._record_native_readiness({f'prep-{i}': proof(i)
+                                            for i in range(start, min(start+96, 6000))})
+            # Other observations have their own original 4096-entry limit.
+            ex._record_native_readiness({f'q-{i}': proof(i, schema='RPE_Q3_CURRENT_HOST_FINGERPRINT_V1')
+                                         for i in range(4097)})
+        with patch.object(C.time, 'monotonic', return_value=t+C.NATIVE_READINESS_SECONDS+1):
+            facts = ex._native_worker_facts()
+            assert len(facts) == 6000 + 4096
+            assert all(f'prep-{i}' in facts for i in range(6000))
+            assert 'q-0' not in facts and 'q-4096' in facts
+            expected = dict(request_sha256='sha-0', eligible_host_ids=['local'],
+                            host_fingerprints={'local': Q.digest(facts['prep-0'])})
+            assert JobStore.eligible({}, expected, 'local', facts, 'prep-0', request_sha256='sha-0')
+            assert not JobStore.eligible({}, expected, 'other', facts, 'prep-0', request_sha256='sha-0')
+            assert not JobStore.eligible({}, expected, 'local', {'prep-0': proof(1)['facts']},
+                                         'prep-0', request_sha256='sha-0')
+
+            # A newer negative result revokes the prior PASS; a removed or
+            # modified REQUEST cannot survive on the retained proof.
+            ex._record_native_readiness({'prep-0': dict(request_sha256='sha-0', facts=None,
+                                                       checked_at=time.monotonic())})
+            ex.preparation_pending.pop('prep-1')
+            ex.preparation_pending['prep-2']['decision']['request_sha256'] = 'changed'
+            assert not ex._native_worker_facts(('prep-0', 'prep-1', 'prep-2'))
+            assert not JobStore.eligible({}, expected, 'local', ex._native_worker_facts(),
+                                         'prep-0', request_sha256='sha-0')
+            ex._record_native_readiness({})
+            assert 'prep-1' not in ex.native_readiness and 'prep-2' not in ex.native_readiness
+
+    # Non-fixed/ordinary observations still expire on the original TTL.
+    ex.native_readiness.clear()
+    with patch.object(pilot, 'unified_binding', return_value=None):
+        with patch.object(C.time, 'monotonic', return_value=t):
+            ex._record_native_readiness({'prep-3': proof(3)})
+            assert 'prep-3' in ex._native_worker_facts()
+        with patch.object(C.time, 'monotonic', return_value=t+C.NATIVE_READINESS_SECONDS+1):
+            ex._record_native_readiness({'prep-3': proof(3)})  # A late proof is not fresh.
+            assert 'prep-3' not in ex._native_worker_facts()
+
+
+def test_compact_preparation_scan_grows_past_proven_queue_without_changing_probe_order():
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = {'local_worker': {'prefetch_before_poll': True}}
+    ex.preparation_probe_offsets = {}
+    ex._native_readiness_enabled = lambda host: host == 'local'
+    ex._preparation_probe_targets = lambda: {'local'}
+    ex._host_supports_stage = lambda *_: True
+    calls = []
+    def states(ids):
+        calls.append(len(ids))
+        return {job: ('PREPARATION:compile', 'QUEUED') for job in ids}
+    ex.store = SimpleNamespace(preparation_states=states)
+    ex._pending_preparation_assignment = lambda record, host: dict(job_id=record['request']['request_id'])
+    def record(job):
+        return dict(request=dict(request_id=job),
+                    decision=dict(request_sha256=job, eligible_host_ids=['local']),
+                    reports={'local': job})
+    ex.preparation_pending = {f'proved-{i}': record(f'proved-{i}') for i in range(6000)}
+    fingerprints = {job: job for job in ex.preparation_pending}
+    ex.preparation_pending.update({job: record(job) for job in ('new-1', 'new-2')})
+    assert ex._pending_preparation_challenges('local', 2, fingerprints=fingerprints) == [
+        {'job_id': 'new-1'}, {'job_id': 'new-2'}]
+    assert sum(calls) == 6002
+    assert len(calls) <= 8
