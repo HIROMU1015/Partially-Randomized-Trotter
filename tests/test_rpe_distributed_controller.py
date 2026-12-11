@@ -4222,8 +4222,11 @@ class ControllerFailures(unittest.TestCase):
             adopted_before = [executor.store.row(job.name)['adopted_epoch'] for job in jobs]
             observed = []
             for cid in ('earlier', 'later'):
-                view.refresh_scaled_completions({cid}, proposals=[p for (candidate,_),p in proposals.items()
-                                                                   if candidate == cid])
+                proposal, = [p for (candidate,_), p in proposals.items() if candidate == cid]
+                view.selection_allocation_owner_batch([(cid, [proposal['vector']], view.route(cid))],
+                                                      for_registration=True)
+                with patch.object(view, '_allocation_job_dir', side_effect=AssertionError('recomputed job path')):
+                    view.refresh_scaled_completions({cid}, proposals=[proposal])
                 batch = list(view.read_scaled_completions(proposals.get))
                 self.assertEqual([key[0] for key,_ in batch], [cid])
                 observed.extend(batch)

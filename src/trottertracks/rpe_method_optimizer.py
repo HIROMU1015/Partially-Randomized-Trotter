@@ -2729,7 +2729,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                          for cid, vectors in needs}
                                 jobs = [(cid, [v for v in vectors if v not in saved[cid]], lookup_route(cid) or {})
                                         for cid, vectors in needs]
-                                for cid, owned in ex.selection_allocation_owner_batch(jobs).items():
+                                owners = ex.selection_allocation_owner_batch(jobs, for_registration=True)
+                                for cid, owned in owners.items():
                                     saved[cid].update(owned)
                                 return saved
 

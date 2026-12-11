@@ -1640,10 +1640,17 @@ class ConcurrentExecutor(O.Executor):
         restored = {}
         if getattr(self, 'scaled_registration_replay', False):
             route = self.selection_routes()
+            staged_paths = getattr(self, 'registration_owner_paths', {})
+            self.registration_owner_paths = {}
             jobs = {}
             for proposal in proposals:
                 cid = proposal['configuration_id']
-                job = self._allocation_job_dir(cid, proposal['vector'], route(cid) or {})
+                vector = proposal['vector']
+                current = route(cid) or {}
+                checked_route, checked_paths = staged_paths.get(cid, (None, {}))
+                job = checked_paths.get(vector) if checked_route is current else None
+                if job is None:
+                    job = self._allocation_job_dir(cid, vector, current)
                 jobs[job.name] = job
             # As with the ordinary replay cache, an adopted scientific
             # result is immutable. Look up only jobs not already seen in
@@ -8683,12 +8690,16 @@ class DistributedExecutor(ConcurrentExecutor):
     def selection_allocation_owners(self, cid, vectors, *, route):
         return self.selection_allocation_owner_batch([(cid, vectors, route)])[cid]
 
-    def selection_allocation_owner_batch(self, allocations):
+    def selection_allocation_owner_batch(self, allocations, *, for_registration=False):
         """Look up exact job identities for a bounded registration cohort."""
         jobs_by_candidate = {
             cid: {vector: self._allocation_job_dir(cid, vector, route) for vector in vectors}
             for cid, vectors, route in allocations
         }
+        if for_registration and getattr(self, 'scaled_registration_replay', False):
+            self.registration_owner_paths = {
+                cid: (route, jobs_by_candidate[cid]) for cid, _, route in allocations
+            }
         jobs = dict.fromkeys(job for mapping in jobs_by_candidate.values() for job in mapping.values())
         owners = self.store.attempt_owners(job.name for job in jobs) if jobs else {}
         occupied = {name for name, row in owners.items() if row['state'] != 'CANCELLED'}
