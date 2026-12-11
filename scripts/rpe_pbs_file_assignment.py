@@ -336,7 +336,9 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
             check = ("import json,sys;sys.path.insert(0,sys.argv[1]);"
                      "from trottertracks.rpe_hchain_live_shadow import load_prices;"
                      "load_prices(**json.load(sys.stdin))")
-            hchain = plan['round']['hchain']
+            from trottertracks.rpe_pbs_offline import mapped_paths
+            substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
+            hchain = mapped_paths(plan['round']['hchain'], substitutions)
             subprocess.run([settings['interpreter'], '-IB', '-c', check, str(common_root/'src')],
                            input=json.dumps(dict(settings=shadow, plan_path=hchain['plan']['path'],
                                                  source=hchain['provider_source']['commit'])),
