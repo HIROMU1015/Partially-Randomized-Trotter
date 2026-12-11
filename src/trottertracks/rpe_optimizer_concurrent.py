@@ -1644,6 +1644,223 @@ class ConcurrentExecutor(O.Executor):
                     del deferred[job]
                     self.state.scaled_completions[self.method][job] = None
 
+    def enable_selector_replay_index(self, plan_sha256):
+        """The H-chain entry has already verified the fixed PLAN bytes."""
+        if not hasattr(self, 'store'):
+            return
+        import inspect
+        from . import rpe_q3_evaluation, rpe_selector_replay_index
+        from .rpe_q3_store import digest
+
+        try:
+            validator = digest([self.computation_source, *(
+                inspect.getsource(obj) for obj in
+                (O.Executor.ingest, O.Executor.scope_unknown, O.Executor.route,
+                 O.Executor._allocation_job_dir, O.Executor.expected_for,
+                 O.Executor.prior_route_fields, O.Executor.same_route,
+                 O.job_outcome, O.load_json, O.frac, O._outcome_int,
+                 self._transfer_validation_key, self._replay_identity,
+                 self._replay_route_key, self._index_adopted_replay,
+                 self._index_replay_hit, self._audit_indexed_replay,
+                 self._resume_index_audit, rpe_q3_evaluation, rpe_selector_replay_index))])
+        except (OSError, TypeError):
+            return  # Source identity unavailable; keep ordinary replay.
+        def failed(report, error):
+            details = dict(report)
+            method = details.pop('method', None)
+            try:
+                (self.for_method(method) if method else self).log(
+                    event='Q3_SELECTOR_REPLAY_INDEX_MISMATCH', **details)
+            finally:
+                from .rpe_q3_worker import atomic
+                try:
+                    atomic(self.run_dir/'STOP_REQUESTED.json',
+                           dict(reason='Q3_SELECTOR_REPLAY_INDEX_MISMATCH', requested_epoch=time.time()),
+                           publish_once=True)
+                except FileExistsError:
+                    pass
+                finally:
+                    self._stop_after_failure(error)
+        self.state.selector_replay_index = rpe_selector_replay_index.SelectorReplayIndex(
+            self.run_dir, plan_sha256, validator, failed)
+        self.state.selector_replay_index.recover_pending(self._resume_index_audit)
+
+    def _resume_index_audit(self, method, entry):
+        from .rpe_selector_replay_index import decode_answer
+        from .rpe_q3_evaluation import request_policy
+        from .rpe_q3_store import digest
+        view = self.for_method(method)
+        job = self.run_dir/'jobs'/method/entry['job']
+        request = O.load_json(job/'REQUEST.json')
+        names = ('request_sha256', 'completion_sha256', 'attempt_id', 'outcome_status')
+        replay = dict(zip(names, entry['identity']))
+        if digest(request) != replay['request_sha256']:
+            return False
+        key = request['configuration_id'], O.interleave(request['N_X'], request['N_Y'])
+        if [key[0], list(key[1])] != entry['key']:
+            return False
+        view.route = lambda cid: request['route']
+        view.expected_for = lambda cid, route: request['expected']
+        view.q3_evaluation_policy = request_policy(request)
+        proposal = dict(configuration_id=key[0], vector=key[1],
+                        cost=None if request['cost'] is None else O.frac(request['cost']),
+                        origin=request.get('origin'))
+        if (view._replay_route_key(proposal) != entry['route']
+                or digest(view._transfer_validation_key(proposal, request)) != entry['validation']):
+            return False
+        return view._audit_indexed_replay(job, replay, proposal, decode_answer(entry['answer']))
+
+    def verify_selector_replay_index(self):
+        if index := getattr(self.state, 'selector_replay_index', None):
+            index.verify_all()
+            self.log(event='Q3_SELECTOR_REPLAY_INDEX_VERIFIED', audited=len(index.scheduled),
+                     disabled=index.disabled)
+
+    def _replay_route_key(self, proposal):
+        from .rpe_q3_store import digest
+        cid = proposal['configuration_id']
+        route = self.route(cid)
+        if not route or route.get('kind') not in ('hchain_scoped_q3', 'artificial'):
+            return None
+        # Only the effective candidate's route matters. Do not repeatedly
+        # hash the entire scope's configuration table for each saved job.
+        fields = self.prior_route_fields(route, cid)
+        if route.get('kind') == 'hchain_scoped_q3' and re.fullmatch(
+                r'[0-9a-f]{40}', route.get('view_commit') or ''):
+            fields['route'].pop('interpreter', None)
+            fields['route'].pop('view', None)
+        return digest([fields, self.expected_for(cid, route),
+                       getattr(self, 'q3_evaluation_policy', None)])
+
+    def _index_adopted_replay(self, job, replay, proposal, request, answer):
+        from .rpe_selector_replay_index import encode_answer
+        from .rpe_q3_store import digest
+        index = getattr(self.state, 'selector_replay_index', None)
+        if index is None or index.disabled or answer.get('source') == 'ACCEPTED_CENTRAL_SUMMARY':
+            return
+        try:
+            route = self._replay_route_key(proposal)
+            if route is None or not all(self._replay_identity(replay)):
+                return
+            entry = dict(job=job.name, identity=list(self._replay_identity(replay)),
+                         key=[request['configuration_id'], list(O.interleave(request['N_X'], request['N_Y']))],
+                         cost=request.get('cost'), origin={'kind': (request.get('origin') or {}).get('kind')},
+                         route=route, validation=digest(self._transfer_validation_key(proposal, request)),
+                         answer=encode_answer(dict(answer, calls=0, allocation_rule='RPE_SCALED_SHOTS_V1',
+                                                   same_run_adopted_history=True)))
+            index.remember(self.method, entry)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            pass
+
+    def _index_replay_hit(self, job, replay, entry, proposal_for):
+        from .rpe_selector_replay_index import decode_answer
+        from .rpe_q3_store import digest
+        index = self.state.selector_replay_index
+        if index.disabled:
+            return None
+        try:
+            key = entry['key'][0], tuple(entry['key'][1])
+            proposal = proposal_for(key)
+            if (proposal is None or self.job_dir(proposal) != job
+                    or key[0] != replay['configuration_id']
+                    or self._replay_route_key(proposal) != entry['route']
+                    or (not getattr(self, 'exploratory_cost', False)
+                        and (entry['cost'] is None or O.frac(entry['cost']) != proposal['cost']))
+                    or digest(self._transfer_validation_key(proposal, dict(origin=entry['origin']))) != entry['validation']):
+                return None
+            answer = decode_answer(entry['answer'])
+            if answer['status'] != replay['outcome_status'] or answer.get('calls') != 0:
+                return None
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            return None
+        # Capture the route/expected values of the actual selector decision.
+        # The controller can extend its candidate routes during the audit.
+        checker = copy(self)
+        route = self.route(key[0])
+        expected = self.expected_for(key[0], route)
+        checker.route = lambda cid: route
+        checker.expected_for = lambda cid, rule: expected
+        proposal = deepcopy(proposal)
+        if not index.verify_later(self.method, entry,
+                                  lambda: checker._audit_indexed_replay(job, replay, proposal, answer)):
+            return None
+        nx, ny = O.split(key[1])
+        self._remember_replay(job, replay, proposal,
+                              dict(N_X=nx, N_Y=ny, cost=entry['cost'], origin=entry['origin']), answer)
+        result = dict(answer)
+        if replay.get('scaled_cycle_boundary'):
+            result['scaled_cycle_boundary_attempt'] = replay['attempt_id']
+        return key, result
+
+    def _audit_indexed_replay(self, job, replay, proposal, answer):
+        from .rpe_q3_store import digest
+        current = self.store.row(job.name)
+        if (not current or current['state'] != 'ACCEPTED' or current['adopted_epoch'] is None
+                or current['method'] != self.method
+                or any(current[name] != replay[name] for name in
+                       ('request_sha256', 'completion_sha256', 'attempt_id'))
+                or current['detail'].get('outcome_status') != replay['outcome_status']):
+            return False
+        request = O.load_json(job/'REQUEST.json')
+        if (digest(request) != replay['request_sha256']
+                or self.job_dir(proposal) != job
+                or not self.same_route(job, proposal['configuration_id'], request=request)):
+            return False
+        if not (job/'OUTCOME.json').is_file():
+            actual = self.accepted_summary(job, proposal, request=request)
+            return actual is not None and all(actual[k] == answer[k] for k in
+                                              ('status', 'MSE_lower', 'MSE_upper'))
+        marker = self._outcome_marker(job)
+        receipt = O.load_json(job/'PROCESS_RETURN.json')
+        if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
+            return False
+        actual = O.Executor.ingest(self, job, proposal, calls=0)
+        if marker != self._outcome_marker(job):
+            return False
+        return dict(actual, calls=0, allocation_rule='RPE_SCALED_SHOTS_V1',
+                    same_run_adopted_history=True) == answer
+
+    def _prefetch_replay(self, job, replay, *, allow_index=True):
+        """Only filesystem work, never selector state, adoption or charging."""
+        from .rpe_q3_store import digest
+        try:
+            raw = (job/'OUTCOME.json').is_file()
+            index = self.state.selector_replay_index
+            entry = index.lookup(self.method, job.name, self._replay_identity(replay)) if raw and allow_index else None
+            if entry is not None:
+                return dict(raw=raw, entry=entry)
+            request = O.load_json(job/'REQUEST.json')
+            if digest(request) != replay['request_sha256']:
+                return dict(invalid=True)
+            if not raw:
+                return dict(raw=False, request=request)
+            marker = self._outcome_marker(job)
+            receipt = O.load_json(job/'PROCESS_RETURN.json')
+            if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
+                return dict(invalid=True)
+            decoded = O.job_outcome(job)
+            return dict(raw=True, request=request, marker=marker, receipt=receipt, decoded=decoded)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            return dict(invalid=True)
+
+    def _prefetched_replays(self, jobs, history, enabled):
+        if not enabled:
+            yield from ((i, job, None) for i, job in enumerate(jobs))
+            return
+        # One bounded batch per method. Only adopted rows can be prefetched;
+        # live completions retain their original sequential adoption path.
+        with ThreadPoolExecutor(max_workers=16, thread_name_prefix='rpe-replay-read') as pool:
+            for start in range(0, len(jobs), 16):
+                batch = jobs[start:start+16]
+                if self._controller_rollover_requested():
+                    yield start, batch[0], None
+                    return
+                futures = {job: pool.submit(self._prefetch_replay, job, history[job])
+                           for job in batch if job in history and job not in self.state.scaled_replay_memo}
+                for offset, job in enumerate(batch):
+                    yield start+offset, job, futures[job].result() if job in futures else None
+                self.state.selector_replay_index.flush()
+
     def read_scaled_completions(self, proposal_for, *, boundary_proposals=None, stopped=None):
         """Read published completions and validated same-RUN adopted history.
 
@@ -1659,9 +1876,13 @@ class ConcurrentExecutor(O.Executor):
                 jobs = tuple(self.state.scaled_completions[self.method])
                 self.state.scaled_completions[self.method].clear()
                 history = self.state.scaled_adopted_history[self.method]
-        restored=adopted=0
+        restored=adopted=index_hits=0
         began=time.monotonic()
-        for index, job in enumerate(jobs):
+        replay_index = getattr(self.state, 'selector_replay_index', None)
+        for index, job, prepared in self._prefetched_replays(
+                jobs, history, replay_index is not None and not between_cycles):
+            if replay_index is not None and replay_index.error is not None:
+                raise replay_index.error
             if between_cycles and stopped():
                 break
             if not between_cycles and index % 16 == 0 and self._controller_rollover_requested():
@@ -1681,14 +1902,26 @@ class ConcurrentExecutor(O.Executor):
                 yield key, answer
                 self._after_replay_yield(job, answer, history)
                 continue
-            raw=(job/'OUTCOME.json').is_file()
+            if prepared is not None and prepared.get('entry') is not None:
+                hit = self._index_replay_hit(job, replay, prepared['entry'], proposal_for)
+                if hit is not None:
+                    key, answer = hit
+                    restored += 1
+                    index_hits += 1
+                    yield key, answer
+                    self._after_replay_yield(job, answer, history)
+                    continue
+                prepared = self._prefetch_replay(job, replay, allow_index=False)
+            if prepared is not None and prepared.get('invalid'):
+                continue
+            raw=prepared['raw'] if prepared is not None else (job/'OUTCOME.json').is_file()
             if not raw and replay is None:
                 continue
             if replay is not None:
                 try:
                     from .rpe_q3_store import digest
-                    request = O.load_json(job/'REQUEST.json')
-                    if digest(request)!=replay['request_sha256']:continue
+                    request = prepared['request'] if prepared is not None else O.load_json(job/'REQUEST.json')
+                    if prepared is None and digest(request)!=replay['request_sha256']:continue
                 except (OSError,ValueError,TypeError):
                     continue
             else:
@@ -1719,8 +1952,8 @@ class ConcurrentExecutor(O.Executor):
             if replay is not None:
                 if raw:
                     try:
-                        marker=self._outcome_marker(job)
-                        receipt=O.load_json(job/'PROCESS_RETURN.json')
+                        marker=prepared['marker'] if prepared is not None else self._outcome_marker(job)
+                        receipt=prepared['receipt'] if prepared is not None else O.load_json(job/'PROCESS_RETURN.json')
                         if receipt.get('returncode')!=0 or receipt.get('signal') is not None:continue
                         identity=(marker,replay['request_sha256'],replay['completion_sha256'],
                                   self._transfer_validation_key(proposal,request))
@@ -1729,7 +1962,13 @@ class ConcurrentExecutor(O.Executor):
                         if old is not None and old[0]==identity:
                             answer=dict(old[1])
                         else:
-                            answer=O.Executor.ingest(self,job,proposal,calls=0)
+                            previous = getattr(O._PREDECODED_OUTCOME, 'value', None)
+                            try:
+                                if prepared is not None:
+                                    O._PREDECODED_OUTCOME.value = (job, prepared['decoded'])
+                                answer=O.Executor.ingest(self,job,proposal,calls=0)
+                            finally:
+                                O._PREDECODED_OUTCOME.value = previous
                             if marker!=self._outcome_marker(job):continue
                             if (answer['status']==replay['outcome_status'] and
                                     answer['MSE_lower'] is not None and answer['MSE_upper'] is not None
@@ -1782,8 +2021,12 @@ class ConcurrentExecutor(O.Executor):
             else:
                 restored+=1
                 self._remember_replay(job, replay, proposal, request, remembered)
+                if raw:
+                    self._index_adopted_replay(job, replay, proposal, request, remembered)
             yield key, answer
             self._after_replay_yield(job, answer, history)
+        if index_hits:
+            self.log(event='Q3_SELECTOR_REPLAY_INDEX_USED', hits=index_hits, offered=len(jobs))
         if restored or adopted:
             # seconds includes the selector's own work between yielded results.
             self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored,adopted=adopted,
@@ -1862,6 +2105,8 @@ class ConcurrentExecutor(O.Executor):
             rss=sum(_tree_rss(p)for p in pids)
             with s.cv:s.peak_RSS_KiB=max(s.peak_RSS_KiB,rss)
             if check_owners is not None and time.monotonic() >= next_check:
+                if index := getattr(s, 'selector_replay_index', None):
+                    index.check_external_failure()
                 check_owners()
                 if getattr(self, '_worker_services_ready', False):
                     self._supervise_worker_services()
@@ -2101,7 +2346,10 @@ class ConcurrentExecutor(O.Executor):
             close_publication()
         if drain_observations := getattr(self,'_finish_preparation_observations',None):
             drain_observations()
-        try:self.log(event='EXECUTOR_STOP')
+        try:
+            if index := getattr(s, 'selector_replay_index', None):
+                index.close()
+            self.log(event='EXECUTOR_STOP')
         finally:fcntl.flock(s.driver,fcntl.LOCK_UN);s.driver.close()
 
     def metrics(self):
@@ -10768,6 +11016,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 task.validated_transfer = None
         super()._adopt_answer(job, proposal, answer)
         if current and current['state'] == 'ACCEPTED':
+            index = getattr(self.state, 'selector_replay_index', None)
+            if (index is not None and not index.disabled
+                    and summary is not None and answer.get('source') in ('NEW_Q3_JOB', 'ARTIFICIAL_JOB')
+                    and (current['request'].get('origin') or {}).get('kind') == 'RPE_SCALED_SHOTS_V1'
+                    and self.same_route(job, proposal['configuration_id'], request=current['request'])):
+                self._index_adopted_replay(job, dict(current, outcome_status=answer['status']),
+                                           proposal, current['request'], answer)
             self._release_adopted_task(job, current['request_sha256'])
         if (current and current['state'] == 'ACCEPTED' and current.get('host_id') == 'local' and current.get('attempt_id')
                 and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
@@ -11193,6 +11448,12 @@ class DistributedExecutor(ConcurrentExecutor):
             self._close_worker_rpc()
             if self.local_pbs_horizon:
                 self.store.close_connections()
+        index = getattr(self.state, 'selector_replay_index', None)
+        if index is not None and index.error is not None and not index.error_reported:
+            # A mismatch detected while draining for a handoff must also
+            # fail the normal controller exit, after releasing its resources.
+            index.error_reported = True
+            raise index.error
 
     def advance_cycle(self):
         """Keep live ownership; drop only terminal, durably adopted task objects.

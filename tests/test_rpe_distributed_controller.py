@@ -4046,6 +4046,172 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(restored[1]['calls'],0)
         self.assertEqual(resumed.store.row(task.job.name)['adopted_epoch'],adoption)
 
+    def _seed_selector_replay_index(self, names):
+        first = self.executor()
+        first.enable_selector_replay_index('fixed-plan-sha')
+        view = first.for_method('PR_PAULI')
+        proposals = {}
+        jobs = []
+        for name in names:
+            proposal = dict(self.proposal(name), origin=dict(kind=S.RULE, M=1))
+            task = view._enqueue(proposal, demand=True)
+            assignment, = self.poll(first)['assignments']
+            first.rpc('/v1/complete', self.completion(assignment))
+            view.answer(proposal)
+            key = proposal['configuration_id'], proposal['vector']
+            proposals[key] = proposal
+            jobs.append(task.job)
+        self.close_one(first)
+        return proposals, jobs
+
+    def _selector_replay_successor(self, plan='fixed-plan-sha'):
+        executor = self.executor()
+        executor.enable_selector_replay_index(plan)
+        view = executor.for_method('PR_PAULI')
+        view.q3_time_priority = True
+        view.recover_scaled_completions()
+        return executor, view
+
+    def test_disk_selector_replay_mixed_hits_torn_tail_and_rollover(self):
+        proposals, jobs = self._seed_selector_replay_index(('index-one', 'index-two', 'index-three'))
+        path = self.run/'distributed/Q3_SELECTOR_INDEX/PR_PAULI.jsonl'
+        self.assertTrue(path.is_file())
+        lines = path.read_bytes().splitlines()
+        # Keep the first valid row, corrupt the second identity and tear the third.
+        entries = [json.loads(line) for line in lines if b'"entry"' in line]
+        self.assertEqual(len(entries), 3)
+        entries[1]['entry']['identity'][0] = 'other-request'
+        from trottertracks.rpe_q3_store import digest
+        entries[1]['sha256'] = digest(entries[1]['entry'])
+        with path.open('wb') as stream:
+            for entry in entries[:2]:
+                stream.write(json.dumps(entry).encode()+b'\n')
+            stream.write(b'{"entry":')
+        executor, view = self._selector_replay_successor()
+        before = [executor.store.row(job.name)['adopted_epoch'] for job in jobs]
+        # A rollover before registration defers exactly the existing inbox.
+        view._controller_rollover_part = self.run
+        marker = self.run/'STOP_REQUESTED.json'
+        marker.write_text(json.dumps(dict(reason='PBS_BLOCK_HANDOFF', controller_rollover=dict(protocol=1))))
+        self.assertEqual(list(view.read_scaled_completions(proposals.get)), [])
+        marker.unlink()
+        view.recover_scaled_completions()
+        with patch.object(view, 'take_count', wraps=view.take_count) as counted:
+            actual = list(view.read_scaled_completions(proposals.get))
+            self.assertEqual(counted.call_count, 0)
+        index = executor.state.selector_replay_index
+        executor.verify_selector_replay_index()
+        self.assertEqual(len(index.scheduled), 1)
+        self.assertEqual([executor.store.row(job.name)['adopted_epoch'] for job in jobs], before)
+        self.assertEqual([a['calls'] for _, a in actual], [0, 0, 0])
+        self.close_one(executor)
+        # Rebuilt records survive the torn tail and preserve full yield order.
+        warm, view = self._selector_replay_successor()
+        self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
+        warm.verify_selector_replay_index()
+        self.assertEqual(len(warm.state.selector_replay_index.scheduled), 3)
+        self.close_one(warm)
+        cold, view = self._selector_replay_successor(plan='different-plan')
+        self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
+        cold.verify_selector_replay_index()
+        self.assertEqual(len(cold.state.selector_replay_index.scheduled), 0)
+        self.close_one(cold)
+        with patch('trottertracks.rpe_selector_replay_index.VERSION', 2):
+            versioned, view = self._selector_replay_successor()
+            self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
+            versioned.verify_selector_replay_index()
+            self.assertEqual(len(versioned.state.selector_replay_index.scheduled), 0)
+            self.close_one(versioned)
+        plain = self.executor()
+        view = plain.for_method('PR_PAULI')
+        view.q3_time_priority = True
+        view.recover_scaled_completions()
+        self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
+        restored = [json.loads(line) for line in (self.run/'PROGRESS.jsonl').read_text().splitlines()
+                    if 'Q3_ADOPTED_HISTORY_RESTORED' in line]
+        self.assertEqual([(r['restored'], r['adopted'], r['offered']) for r in restored[-5:]],
+                         [(3, 0, 3)]*5)
+
+    def test_disk_selector_replay_restores_pending_audit_after_exit(self):
+        proposals, _ = self._seed_selector_replay_index(('pending-audit',))
+        ex, view = self._selector_replay_successor()
+        index = ex.state.selector_replay_index
+        self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
+        pending_bytes = index.pending_path.read_bytes()
+        self.close_one(ex)
+        self.assertFalse(index.pending_path.exists())
+        # A killed controller leaves the same already flushed references.
+        index.pending_path.write_bytes(pending_bytes+b'{"torn":')
+        successor, _ = self._selector_replay_successor()
+        successor.verify_selector_replay_index()
+        self.assertEqual(len(successor.state.selector_replay_index.scheduled), 1)
+        self.assertFalse(index.pending_path.exists())
+
+    def test_disk_selector_replay_keeps_new_completion_adoption_once(self):
+        proposals, jobs = self._seed_selector_replay_index(('previous-answer',))
+        current = self.executor()
+        view = current.for_method('PR_PAULI')
+        proposal = dict(self.proposal('new-answer'), origin=dict(kind=S.RULE, M=1))
+        task = view._enqueue(proposal, demand=True)
+        assignment, = self.poll(current)['assignments']
+        current.rpc('/v1/complete', self.completion(assignment))
+        self.assertIsNone(current.store.row(task.job.name)['adopted_epoch'])
+        self.close_one(current)
+        proposals[('new-answer', proposal['vector'])] = proposal
+        ex, view = self._selector_replay_successor()
+        with patch.object(view, 'take_count', wraps=view.take_count) as counted:
+            outputs = list(view.read_scaled_completions(proposals.get))
+        ex.verify_selector_replay_index()
+        self.assertEqual([key[0] for key, _ in outputs], ['new-answer', 'previous-answer'])
+        self.assertEqual(counted.call_count, 1)
+        self.assertEqual(ex.store.counts('PR_PAULI'), 2)
+        self.assertIsNotNone(ex.store.row(task.job.name)['adopted_epoch'])
+        self.assertEqual(len(ex.state.selector_replay_index.scheduled), 1)
+
+    def test_disk_selector_replay_failure_during_finish_is_a_failed_exit(self):
+        proposals, jobs = self._seed_selector_replay_index(('handoff-audit',))
+        path = jobs[0]/'OUTCOME.json'
+        outcome = json.loads(path.read_text())
+        outcome['MSE_upper'] = dict(numerator=9, denominator=1)
+        path.write_text(json.dumps(outcome))
+        ex, view = self._selector_replay_successor()
+        list(view.read_scaled_completions(proposals.get))
+        with self.assertRaisesRegex(RuntimeError, 'review required'):
+            self.close_one(ex)
+        self.assertTrue(ex.state.driver.closed)
+
+    def test_disk_selector_replay_missing_raw_uses_accepted_summary(self):
+        proposals, jobs = self._seed_selector_replay_index(('index-present', 'index-removed'))
+        (jobs[1]/'OUTCOME.json').unlink()
+        ex, view = self._selector_replay_successor()
+        answers = dict(view.read_scaled_completions(proposals.get))
+        ex.verify_selector_replay_index()
+        self.assertEqual(len(ex.state.selector_replay_index.scheduled), 1)
+        self.assertEqual(answers[('index-removed', self.proposal('index-removed')['vector'])]['source'],
+                         'ACCEPTED_CENTRAL_SUMMARY')
+
+    def test_disk_selector_replay_mismatch_stops_and_disables_run(self):
+        proposals, jobs = self._seed_selector_replay_index(('index-mismatch',))
+        path = jobs[0]/'OUTCOME.json'
+        outcome = json.loads(path.read_text())
+        outcome['MSE_upper'] = dict(numerator=9, denominator=1)
+        path.write_text(json.dumps(outcome))
+        ex, view = self._selector_replay_successor()
+        list(view.read_scaled_completions(proposals.get))
+        with self.assertRaisesRegex(RuntimeError, 'review required'):
+            ex.verify_selector_replay_index()
+        self.assertIsNotNone(ex.state.failure)
+        failure = json.loads((self.run/'Q3_SELECTOR_INDEX_FAILED.json').read_text())
+        self.assertEqual(failure['job'], jobs[0].name)
+        self.assertEqual(failure['configuration'], 'index-mismatch')
+        self.assertTrue(ex.state.selector_replay_index.disabled)
+        self.assertEqual(json.loads((self.run/'STOP_REQUESTED.json').read_text())['reason'],
+                         'Q3_SELECTOR_REPLAY_INDEX_MISMATCH')
+        self.assertIn('Q3_SELECTOR_REPLAY_INDEX_MISMATCH', (self.run/'PROGRESS.jsonl').read_text())
+        self.close_one(ex)
+        next_ex, _ = self._selector_replay_successor()
+        self.assertTrue(next_ex.state.selector_replay_index.disabled)
+
     def test_resume_trusts_adopted_q3_publication_without_walking_it(self):
         first=self.executor()
         proposal=self.proposal('adopted-publication')

@@ -2123,6 +2123,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     startup_timing = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
     executor_started = time.monotonic()
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
+    if enable_index := getattr(executor, 'enable_selector_replay_index', None):
+        enable_index(settings['plan']['sha256'])
     if startup_timing:
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='executor',
                               seconds=round(time.monotonic()-executor_started, 3))), flush=True)
@@ -2145,6 +2147,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     report_fraction_cache = {}
 
     def report(*, final=False, wave=False):
+        if final and (verify_index := getattr(executor, 'verify_selector_replay_index', None)):
+            verify_index()
         timing = dict(mode='full', aggregation_seconds=0., frontier_seconds=0.,
                       projection_seconds=0., jsonable_seconds=0., sidecar_seconds=0., view_seconds=0.)
         started = time.monotonic()
