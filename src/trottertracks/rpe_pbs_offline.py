@@ -1358,7 +1358,11 @@ def part_documents(plan, part, profile, path):
                             if rule.get('profile', {}).get('preparation_adapter_manifest'))
                     and (common_root/'src/trottertracks/rpe_hchain_signal_primitives.py').is_file()):
                 release = offline_controller_release(plan, nested)
-                selected['common_signal_adapter'] = common_signal_adapter(common_root, release['worker_source'])
+                signal_release = nested.get('preparation_signal_release', release)
+                selected['common_signal_adapter'] = common_signal_adapter(
+                    Path(signal_release['worker_root']), signal_release['worker_source'])
+            if nested.get('use_common_preparation_adapter') == 'compile_audit':
+                selected['common_preparation_stages'] = ['compile', 'audit']
             if nested.get('use_common_preparation_adapter'):
                 release = offline_controller_release(plan, nested)
                 selected['common_preparation_adapter'] = common_preparation_adapter(
@@ -2836,7 +2840,8 @@ class OfflineSearch:
                         if common_controller_root(self.plan,self.profile):
                             migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
                             for field in ('common_signal_adapter', 'previous_common_signal_adapters',
-                                          'common_preparation_adapter', 'previous_common_preparation_adapters'):
+                                          'common_preparation_adapter', 'previous_common_preparation_adapters',
+                                          'common_preparation_stages'):
                                 if field in new_profile:
                                     old_profile[field] = deepcopy(new_profile[field])
                                 else:

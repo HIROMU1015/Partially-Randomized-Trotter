@@ -3695,3 +3695,50 @@ def test_common_preparation_profiles_keep_q3_and_owned_attempts_separate(tmp_pat
                 q3_storage_adapter={})
     with pytest.raises(ValueError,match='preserve the fixed Q3 adapter'):
         assignment.validate_release_update(update)
+
+
+def test_compile_audit_release_preserves_current_and_owned_signal_transports(tmp_path):
+    import rpe_pbs_file_assignment as assignment
+    from trottertracks import rpe_preparation_worker as worker
+
+    def adapter(root, commit, files):
+        return dict(preparation_adapter_root=str(root),
+                    preparation_adapter_manifest=dict(commit=commit, files=files))
+
+    runner = 'scripts/run_rpe_hchain_preparation.py'
+    current = adapter(tmp_path/'current', 'a'*40, {runner:'a'*64})
+    previous = adapter(tmp_path/'previous', 'b'*40, {runner:'b'*64})
+    oldest = adapter(tmp_path/'oldest', 'c'*40, {runner:'c'*64})
+    price = adapter(tmp_path/'release', 'd'*40, {runner:'d'*64})
+    fixed = adapter(tmp_path/'q3', 'f'*40, {runner:'f'*64})
+    local = dict(host_id='local', adapter_root=str(tmp_path/'q3'),
+                 adapter_manifest=fixed['preparation_adapter_manifest'],
+                 preparation_profiles=[dict(stage=s, provider='HCHAIN_SCOPED',
+                       profile=dict(host_id='local', **fixed)) for s in worker.STAGES],
+                 common_signal_adapter=current, previous_common_signal_adapters=[oldest, previous],
+                 common_preparation_adapter=price, common_preparation_stages=['compile','audit'])
+    signal = dict(stage='signal', provider='HCHAIN_SCOPED', command=['@PYTHON@','-B',
+                  *worker.FIXED_H68_SIGNAL_COMMAND, '--spectral-signals'],
+                  required_adapter_files={runner:'f'*64})
+    def select(request, **binding):
+        return worker.select_preparation_profile(local, dict(request={'preparation':request}, **binding))
+    assert select(signal)['preparation_adapter_root'] == current['preparation_adapter_root']
+    for prior in [oldest, previous]:
+        owned = worker.preparation_profile_core(dict(select(signal), **prior))
+        assert select(signal, attempt_id='owned', host_execution_profile=owned,
+                      host_execution_profile_sha256=worker.digest(owned))['preparation_adapter_root'] == prior['preparation_adapter_root']
+    ordinary = dict(signal, command=signal['command'][:-1])
+    assert select(ordinary)['preparation_adapter_root'] == fixed['preparation_adapter_root']
+    for stage in ('compile','audit'):
+        spec = dict(ordinary, stage=stage, required_adapter_files={runner:'d'*64})
+        selected = select(spec)
+        worker.check_required_adapter(spec, selected['preparation_adapter_manifest'], local)
+        assert selected['preparation_adapter_root'] == price['preparation_adapter_root']
+    base = dict(profile=dict(local, pbs=dict(offline_common_controller=True, worker_root='/old',
+                                            worker_source='a'*40)))
+    update = dict(worker_root='/release', worker_source='d'*40, use_common_preparation_adapter='compile_audit')
+    spec = assignment.updated_worker_spec(base, 't', update)
+    assert spec['profile']['adapter_manifest'] == fixed['preparation_adapter_manifest']
+    retained = dict(worker_root='/old', worker_source='a'*40)
+    assert spec['profile']['pbs']['preparation_signal_release'] == retained
+    assert assignment.updated_worker_spec(spec, 't2', update)['profile']['pbs']['preparation_signal_release'] == retained
