@@ -184,7 +184,10 @@ def selected_deliveries(part, source):
         return {}
     matches = []
     for path in (part.parents[2]/'recovery').glob('*/SESSIONS.json'):
-        record = read(path)
+        envelope = read(path)
+        # A user-stopped resume stores its selection with the prior STOP
+        # receipt. A release handoff stores the same selection at top level.
+        record = envelope.get('resume', envelope)
         if allocation.name in record['selected'].values():
             matches.append(record)
     require(len(matches) <= 1, 'Multiple successor selections for pending Q3')

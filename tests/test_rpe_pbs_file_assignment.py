@@ -4009,3 +4009,34 @@ def test_completed_q3_release_keeps_previously_retired_plan_host():
     with pytest.raises(ValueError,match='unchanged Q3 storage'):
         assignment.validate_release_update(dict(worker_source='b'*40,
             worker_root='/fixed/next',handoff_completed_q3=True,q3_storage_adapter={'other':True}))
+
+def test_pending_q3_reads_stopped_resume_selection_envelopes(tmp_path, monkeypatch):
+    from trottertracks import rpe_pbs_pending_q3 as pending
+
+    part = tmp_path / 'independent-search' / 'parts' / 'part'
+    monkeypatch.setenv('PBS_JOBID', 'retained-reservation')
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', str(tmp_path / 'allocations' / 'successor'))
+    recovery = tmp_path / 'recovery'
+
+    def save(name, record):
+        directory = recovery / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'SESSIONS.json').write_text(json.dumps(record))
+
+    stopped = dict(previous={'local': 'previous'}, selected={'local': 'successor'},
+                   release_update={'worker_source': 'new'}, stopped_run=True)
+    save('user-stop', dict(resume=stopped, prior_shared_stop=None))
+    assert pending.selected_deliveries(part, 'new') == {}
+
+    save('user-stop', dict(resume=dict(stopped, selected={'local': 'another'}), prior_shared_stop=None))
+    proof = {'token': 'previous', 'job_id': 'job'}
+    handoff = dict(previous={'local': 'previous'}, selected={'local': 'successor'},
+                   release_update={'worker_source': 'new', 'handoff_completed_q3': True},
+                   pending_q3_deliveries={'part': [proof]})
+    save('release', handoff)
+    assert pending.selected_deliveries(part, 'new') == {'job': proof}
+    with pytest.raises(ValueError, match='successor or physical reservation differs'):
+        pending.selected_deliveries(part, 'wrong')
+    save('user-stop', dict(resume=stopped, prior_shared_stop=None))
+    with pytest.raises(ValueError, match='Multiple successor selections'):
+        pending.selected_deliveries(part, 'new')
