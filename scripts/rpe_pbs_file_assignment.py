@@ -330,6 +330,17 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
                      'verify_node_preparation(**json.load(sys.stdin))')
             subprocess.run([settings['interpreter'], '-IB', '-c', check, str(Path(spec['transport_root'])/'src')],
                            input=json.dumps(dict(plan=plan, profile=spec['profile'])), text=True, check=True)
+        if shadow := pbs.get('offline_shadow_determination'):
+            # Verify the imported price evidence with the new release and the
+            # actual fixed interpreter before changing session ownership.
+            check = ("import json,sys;sys.path.insert(0,sys.argv[1]);"
+                     "from trottertracks.rpe_hchain_live_shadow import load_prices;"
+                     "load_prices(**json.load(sys.stdin))")
+            hchain = plan['round']['hchain']
+            subprocess.run([settings['interpreter'], '-IB', '-c', check, str(common_root/'src')],
+                           input=json.dumps(dict(settings=shadow, plan_path=hchain['plan']['path'],
+                                                 source=hchain['provider_source']['commit'])),
+                           text=True, check=True)
         if legacy_h2:
             verify_fixed_h2_shot_settings(common_root, settings['interpreter'],
                                           plan['problem']['search']['scaled_shots'])
