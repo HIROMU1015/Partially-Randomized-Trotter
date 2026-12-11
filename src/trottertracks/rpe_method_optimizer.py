@@ -2330,6 +2330,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
                 registrations_pending = getattr(ready_source, 'registrations_pending', lambda: False)
                 registration_scope = getattr(ready_source, 'input_registration_scope', None)
+                scope_revision = getattr(ready_source, 'input_registration_revision', lambda: None)
+                seen_scope_revision = scope_revision()
                 overlap_late_cohorts = budget is None and len(late_lanes) > 1
                 ready_versions = Counter()
 
@@ -2424,9 +2426,17 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     # the selector waits (rpe_optimizer_concurrent). A selector
                     # that adopts standby results on arrival also wakes for a
                     # new result, so the series can offer its next point.
-                    ready = ready_pending
-                    if getattr(ex, 'adopt_deferred_on_arrival', False):
-                        ready = lambda: ready_pending() or ex.scaled_completion_pending()
+                    def ready():
+                        # A producer can cease to block this point without
+                        # publishing a candidate. Re-evaluate the input fence.
+                        nonlocal seen_scope_revision
+                        revision = scope_revision()
+                        if revision != seen_scope_revision:
+                            seen_scope_revision = revision
+                            return True
+                        return (ready_pending() or (
+                            getattr(ex, 'adopt_deferred_on_arrival', False)
+                            and ex.scaled_completion_pending()))
                     await_inputs = getattr(ex, 'await_selector_inputs', None)
                     if await_inputs is not None:
                         return await_inputs(ready, await_stopped)
@@ -2443,6 +2453,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
 
                 if registration_scope is not None:
                     def input_registration_scope():
+                        nonlocal seen_scope_revision
+                        seen_scope_revision = scope_revision()
                         preparing = registration_scope(name)
                         if preparing is None:
                             return None
@@ -2744,7 +2756,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     def registration_front(point):
                         if hasattr(ex, 'note_selector_status'):
                             ex.note_selector_status(phase='SELECTING', phase_epoch=time.time(),
-                                                    registration_point=list(point))
+                                                    registration_point=list(point), small_point_wait=None,
+                                                    small_point_wait_epoch=None)
                         ex.log(event='Q3_SELECTOR_REGISTRATION_FRONT', grid_k=point[0], M=point[1],
                                seconds=time.monotonic()-selector_inputs_started)
 

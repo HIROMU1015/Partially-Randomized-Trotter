@@ -2844,7 +2844,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if input_wait_updates is None:
                     return
                 if not pending:
-                    live_source.set_preparing(frozenset())
+                    live_source.finish_registration()
                     return
                 if indexed_cases is not cases:
                     cases_by_signal = None
@@ -2861,7 +2861,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     preparing_configurations = frozenset(cid
                         for output in outputs
                         for cid in cases_by_signal.get(output, ()))
-                live_source.set_preparing(preparing_configurations)
+                if preparing_configurations:
+                    live_source.begin_registration()
+                    live_source.set_preparing(preparing_configurations)
+                else:
+                    # Exploratory Q3 consumes signals independently of price
+                    # tasks. Price calibration must not keep the signal
+                    # registration fence open after the last signal producer.
+                    live_source.finish_registration()
 
             def publish_executor_routes():
                 executor.routes = {method:optimizer.snapshot_q3_routes(items) for method,items in routes.items()}
@@ -2958,10 +2965,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     with executor.state.cv:
                         publish_executor_routes()
                 live_source.publish(rows, executor.routes, expected, excluded)
-                if finish_small and not pending:
-                    live_source.finish_registration()
-                else:
+                if input_wait_updates is not None:
                     publish_input_scope()
+                elif finish_small and not pending:
+                    live_source.finish_registration()
 
             while not executor._user_stop_requested():
                 if async_report is not None:

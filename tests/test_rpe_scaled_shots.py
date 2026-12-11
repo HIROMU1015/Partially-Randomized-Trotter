@@ -2286,6 +2286,65 @@ def test_prior_history_requires_adoption_for_a_deferred_result(tmp_path):
     assert not can_import_q3_history(job, dict(request, configuration_id='different'))
 
 
+def test_input_wait_rechecks_a_finished_preparation_without_a_ready_candidate(tmp_path, monkeypatch):
+    """A terminal or retired producer can shrink the wait without publishing READY."""
+    from concurrent.futures import ThreadPoolExecutor
+    from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
+    from trottertracks.rpe_preparation_round import ReadySnapshotSource
+
+    method = 'FULL_PF'
+    problem, context, routes = fixture([method], configurations=2)
+    problem['rpe'] = dict(M=0)
+    problem['search'].update(rule=S.RULE, work_conserving_search=True, finish_small_scaled_points=True,
+        exploratory_cost=True, max_steps_per_method=None,
+        scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=1, divisor=1), compare_paper=False))
+    context['saved'].table.clear()
+    context['tau'] = TAU
+    ready, waiting = context['candidates']
+    ready.update(terminal_shot_minimum=12, prices=[F(1), F(1)])
+    waiting.update(ready=False, needs=['SIGNAL'])
+    routes[method][0]['artificial'].update(weights=[1], scale=str(TAU), tau=str(TAU))
+    original_candidates = deepcopy(context['candidates'])
+    executor = ConcurrentExecutor(ROOT, tmp_path/'run', routes, context['expected'], problem,
+                                  budgets={method: None}, science_approved=True)
+    source = ReadySnapshotSource(executor, {c['configuration_id']: c for c in context['candidates']})
+    source.set_preparing(frozenset({waiting['configuration_id'], 'unrelated'}))
+    sleeping, started = threading.Event(), threading.Event()
+    calls = []
+    original_wait = ConcurrentExecutor.await_selector_inputs
+    original_answer = ConcurrentExecutor.answer
+
+    def await_inputs(view, ready, stopped):
+        sleeping.set()
+        return original_wait(view, ready, stopped)
+
+    def answer(view, proposal):
+        calls.append((proposal['configuration_id'], proposal['vector']))
+        answer = original_answer(view, proposal)
+        started.set()
+        return answer
+
+    monkeypatch.setattr(ConcurrentExecutor, 'await_selector_inputs', await_inputs)
+    monkeypatch.setattr(ConcurrentExecutor, 'answer', answer)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(optimize, ROOT, problem, context=context, executor=executor,
+                             methods=[method], max_new={method: 'UNLIMITED'}, ready_source=source)
+        try:
+            assert sleeping.wait(5)
+            assert not started.is_set()
+            source.set_preparing(frozenset({'unrelated'}))
+            assert started.wait(2), 'Finished preparation still blocks Q3 on the next verified point'
+        finally:
+            source.finish_registration()
+            result = future.result(timeout=5)[method]
+
+    assert calls == [(ready['configuration_id'], (22, 22))]
+    assert result['scaled_shots']['all_M_best']['configuration_id'] == ready['configuration_id']
+    assert result['new_calls'] == 1
+    assert list((executor.run_dir/'jobs'/method).glob('*/OUTCOME.json'))
+    assert context['candidates'] == original_candidates
+
+
 def test_published_history_for_another_candidate_does_not_hold_the_ready_q3(tmp_path, monkeypatch):
     from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
     from trottertracks.rpe_preparation_round import ReadySnapshotSource
