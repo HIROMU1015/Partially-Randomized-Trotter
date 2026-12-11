@@ -12,7 +12,8 @@ def normalize_preparation_request(request, *, source_manifest=None, dependencies
     request=deepcopy(request)
     if request.get('route',{}).get('kind')!='preparation':raise ValueError('Preparation route required')
     preparation=request.get('preparation')
-    if not isinstance(preparation,dict)or preparation.get('stage')not in ('signal','compile','audit'):
+    if not isinstance(preparation,dict) or (preparation.get('stage') not in ('signal','compile','audit')
+            and (preparation.get('stage'),preparation.get('provider'))!=('determination','HCHAIN_DETERMINATION')):
         raise ValueError('Preparation stage must be signal, compile, or audit')
     optional = preparation.get('optional_price_validation', False)
     if type(optional) is not bool or (optional and preparation['stage'] != 'compile'):

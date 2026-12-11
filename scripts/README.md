@@ -4,6 +4,11 @@ H-chain PR-DF の保存済み判断を再生するには、リポジトリのル
 `PYTHONPATH=src python scripts/replay_rpe_hchain_decisions.py snapshot.json.gz output.json` を実行する。
 入力には物理候補の保存済みショット・MSE 状態、登録時と更新後のラウンド別 X/Y 単価、
 論理 κ 系列・各 wave・旧報告の順位と frontier を含める。価格単位は RZ で、未確定の単価は null。
+
+同じ入口に `--price-inputs`、`--ledger-dir`、`--phase2-shadow` を渡すと、保存済みの価格証拠から
+(手法, M) ごとの費用区間・候補一覧・次の一手を再生する。台帳ディレクトリは本番から独立した手元のものを使う。
+決定フェーズの MSE worker は `run_rpe_phase2_mse.py`。固定された元の要求・INCONCLUSIVE の結果・精度段を含む
+パケットを受け、固定 decoder と独立版の評価器で MSE 区間と打ち切り状態を出す。
 旧報告の再現を通過すると、新しい出力ファイルに両方の判断と差分を保存する。
 比較は受理済み試行と各時点までに追加済みの κ 点を対象とする。[再生モジュール](../src/trottertracks/rpe_hchain_decision_replay.py)
 

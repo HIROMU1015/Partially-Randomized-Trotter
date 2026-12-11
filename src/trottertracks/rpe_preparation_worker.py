@@ -822,7 +822,8 @@ def requires_signal_range_hold(spec):
 def current_preparation_fingerprint(assignment, base_profile, *, check_workspace=False, runtime_cache=None):
     request=assignment['request'];spec=request['preparation'];profile=select_preparation_profile(base_profile,assignment)
     pauli_calibration_manifest(spec)
-    if spec.get('stage')not in STAGES:raise ValueError('Unknown preparation stage')
+    if spec.get('stage') not in STAGES and (spec.get('stage'),spec.get('provider'))!=('determination','HCHAIN_DETERMINATION'):
+        raise ValueError('Unknown preparation stage')
     if spec.get('publish_pauli_binding') is True:
         publication = profile.get('pauli_binding_publication') or {}
         reference = publication.get('base_ref', '')

@@ -29,6 +29,8 @@ def seed_scope(scope, *, width_increment=1):
 
 
 def _kappa_evidence(row):
+    if 'determination_kappa' in row:
+        return dict(row['determination_kappa'], best=None), row['determination_kappa']['status'] != 'PENDING'
     best = row.get('best')
     complete = not row.get('unresolved_competitors') and not (row.get('adaptive_shots') or {}).get('wait')
     verdict = row.get('minimum_status')
@@ -104,6 +106,8 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None):
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
         if horizon is not None:
             frontier[-1]['M'] = horizon
+        if any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'DOMINATED_KAPPA_POINT') for p in points):
+            frontier[-1]['provisional'] = True
         blocked = [p['blocker'] for p in points if p['blocker']]
         if blocked:
             frontier[-1]['unresolved_points'] = blocked
@@ -296,7 +300,7 @@ class AdaptiveCases:
             ranks.update(dict.fromkeys(pending, rank))
         return ranks
 
-    def advance(self, results, *, updated_ids=None):
+    def advance(self, results, *, updated_ids=None, returned=None):
         added = []
         families = None if updated_ids is None else {
             self.family_by_id[cid] for cid in updated_ids if cid in self.family_by_id}
@@ -306,7 +310,15 @@ class AdaptiveCases:
             wave = []
             for family in self.frontier(results, families=families):
                 key = family_key(family)
-                for point in family['next']:
+                proposals = list(family['next'])
+                if returned and key in returned:
+                    sampled = {_frac(c['kappa']) for c in self.cases_by_family[key]}
+                    sampled.update(_frac(p['kappa']) for p in proposals)
+                    maximum = self.plan['scope'].get('maximum_kappa')
+                    proposals.extend(dict(kappa=str(k),reason='PHASE2_GRID_EDGE')
+                                     for k in sorted({_frac(k) for k in returned[key]}-sampled)
+                                     if maximum is None or k<=_frac(maximum))
+                for point in proposals:
                     case = mapped_case(self.plan, self.families[key][0], point['kappa'], self.worker, self.mapping)
                     self._add(case)
                     wave.append(case)

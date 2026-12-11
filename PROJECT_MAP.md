@@ -1,5 +1,9 @@
 # プロジェクト案内
 
+H-chain の価格改訂と最小費用候補の再生には [保存済み探索の再生入口](scripts/replay_rpe_hchain_decisions.py) を使う。
+`--phase2-shadow` の入力・出力と、独立した決定フェーズの評価器は [スクリプト索引](scripts/README.md) を参照。
+
+
 [H2のDF最適化](scripts/h2_df/README.md) — H-chain共通最適化器でのFull PF・B0I・PR-DFの入力と検証。
 
 [独立PBS探索のRUN保存データの管理](docs/research/rpe_storage_lifecycle.md) — 終了RUNで残すもの・整理するもの、RUNの終了状態、保守スレッドによるRUN終了時の整理（`scripts/maintain_rpe_run_lifecycle.py`）と封印（`RUN_SEAL/`、`src/trottertracks/rpe_run_seal.py`）、新しいRUNの書き込み形式（zstdの証跡、圧縮した最終ROUND_RESULT、partごとの受領記録・公開確認の索引）。

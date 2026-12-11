@@ -75,10 +75,10 @@ class RevisionWave:
             if old is None or int(old['stage'][1]) <= int(row['stage'][1]):
                 self.current[key] = row
 
-    def register(self, provider, plan, cases, rows):
+    def register(self, provider, plan, cases, rows, *, all_methods=False):
         additions, seen = [], set()
         for case in cases:
-            if case['method']!='PR_DF':
+            if case['method']!='PR_DF' and not all_methods:
                 continue
             cid = case['id']
             self.cases[cid] = case
@@ -110,7 +110,7 @@ class RevisionWave:
                 seen.add(key)
         self.record(additions)
         self.seen.update(seen)
-        self.registered.update({c['id']:rows[c['id']].get('price_axes') for c in cases if c['method']=='PR_DF'})
+        self.registered.update({c['id']:rows[c['id']].get('price_axes') for c in cases if c['method']=='PR_DF' or all_methods})
 
     def accept(self, provider, proof, cells):
         decision = Path(proof['path'])
@@ -137,7 +137,7 @@ class RevisionWave:
         self.record(records)
 
     def prioritize(self, outcomes):
-        selected = decide_price_groups(self.cases,outcomes,self.current)
+        selected = decide_price_groups({cid:c for cid,c in self.cases.items() if c['method']=='PR_DF'},outcomes,self.current)
         self.summary = dict(policy_sha256=self.policy.sha256, mode=self.mode,
                             stages=dict(Counter(r['stage'] for r in self.current.values())),
                             states=dict(Counter(r['state'] for r in self.current.values())),
