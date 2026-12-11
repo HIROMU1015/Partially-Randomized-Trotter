@@ -2082,12 +2082,19 @@ class ControllerFailures(unittest.TestCase):
         Q.atomic_json(saved/'SESSIONS.json',dict(previous={'host':old_token},
             selected={'host':new_token},release_update=update,pending_q3_deliveries={part.name:[proof]}))
         (part/'STOP_REQUESTED.json').unlink()
-        with patch.dict(os.environ,dict(PBS_JOBID=release['pbs_job_id'],
+        with patch.dict(os.environ,dict(PBS_JOBID='new-reservation',
                 RPE_PBS_Q3_ALLOCATION_DIR=str(root/'allocations'/new_token))):
             self.assertEqual(H.selected_deliveries(part,self.source),{job:proof})
             with patch.dict(os.environ,{'PBS_JOBID':'another-reservation'}):
-                with self.assertRaisesRegex(ValueError,'original reservation'):
-                    H.verify(part,row,successor=self.source)
+                self.assertEqual(H.verify(part,row,successor=self.source),record)
+                profile_path=leaf/'WORKER_PROFILE.json'
+                prior_profile=profile_path.read_bytes()
+                Q.atomic_json(profile_path,dict(host_id='local',local_result_manifest=True,work_dir='/node/local'))
+                try:
+                    with self.assertRaisesRegex(ValueError,'original reservation'):
+                        H.verify(part,row,successor=self.source)
+                finally:
+                    profile_path.write_bytes(prior_profile)
             successor=self.executor(local_result_manifest=True,independent_local_search=True,
                                     execution_hosts=['local'])
         # Test the normal receipt handler with the verified successor selection.
@@ -2132,7 +2139,8 @@ class ControllerFailures(unittest.TestCase):
             worker.processes = {}
             worker.reported = {}
             worker._upload_artifacts = lambda *_: None
-            worker._service_attempt(leaf,assignment)
+            with patch.dict(os.environ, {'PBS_JOBID':'new-reservation'}):
+                worker._service_attempt(leaf,assignment)
             self.assertEqual(json.loads((leaf/'WORKER_STATE.json').read_bytes())['state'],'TRANSFERRED')
             self.assertEqual(successor.rpc('/v1/complete',payload),dict(ok=True,duplicate=True))
             self.assertEqual(successor.store.row(job)['completion_sha256'],record['completion_sha256'])
@@ -4202,7 +4210,7 @@ class ControllerFailures(unittest.TestCase):
 
     def test_disk_selector_replay_mixed_hits_torn_tail_and_rollover(self):
         proposals, jobs = self._seed_selector_replay_index(('index-one', 'index-two', 'index-three'))
-        path = self.run/'distributed/Q3_SELECTOR_INDEX/PR_PAULI.v2.jsonl'
+        path, = (self.run/'distributed/Q3_SELECTOR_INDEX').glob('PR_PAULI.v2.*.jsonl')
         self.assertTrue(path.is_file())
         lines = path.read_bytes().splitlines()
         # Keep the first valid row, corrupt the second identity and tear the third.
@@ -4237,7 +4245,7 @@ class ControllerFailures(unittest.TestCase):
         warm, view = self._selector_replay_successor()
         self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
         warm.verify_selector_replay_index()
-        self.assertEqual(len(warm.state.selector_replay_index.scheduled), 3)
+        self.assertEqual(len(warm.state.selector_replay_index.scheduled), 2)
         self.close_one(warm)
         cold, view = self._selector_replay_successor(plan='different-plan')
         self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
@@ -4264,9 +4272,9 @@ class ControllerFailures(unittest.TestCase):
         proposals, jobs = self._seed_selector_replay_index(('payload-one', 'payload-two'))
         directory = self.run/'distributed/Q3_SELECTOR_INDEX'
         records = [json.loads(line)['entry'] for line in
-                   (directory/'PR_PAULI.v2.jsonl').read_text().splitlines() if '"entry"' in line]
+                   next(directory.glob('PR_PAULI.v2.*.jsonl')).read_text().splitlines() if '"entry"' in line]
         record = next(r for r in records if r['job'] == jobs[0].name)
-        path = directory/'PR_PAULI.v2.answers.zlib'
+        path, = directory.glob('PR_PAULI.v2.*.answers.zlib')
         with path.open('r+b') as stream:
             stream.seek(record['payload']['offset'])
             byte = stream.read(1)
@@ -4281,7 +4289,12 @@ class ControllerFailures(unittest.TestCase):
         warm, view = self._selector_replay_successor()
         self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
         warm.verify_selector_replay_index()
-        self.assertEqual(len(warm.state.selector_replay_index.scheduled), 2)
+        self.assertEqual(len(warm.state.selector_replay_index.scheduled), 1)
+        self.close_one(warm)
+        again, view = self._selector_replay_successor()
+        self.assertEqual(list(view.read_scaled_completions(proposals.get)), actual)
+        again.verify_selector_replay_index()
+        self.assertEqual(len(again.state.selector_replay_index.scheduled), 0)
 
     def test_disk_selector_replay_restores_pending_audit_after_exit(self):
         proposals, _ = self._seed_selector_replay_index(('pending-audit',))
@@ -4289,13 +4302,15 @@ class ControllerFailures(unittest.TestCase):
         index = ex.state.selector_replay_index
         self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
         pending_bytes = index.pending_path.read_bytes()
+        for future in index.pending:
+            future.result()
         self.close_one(ex)
         self.assertFalse(index.pending_path.exists())
         # A killed controller leaves the same already flushed references.
         index.pending_path.write_bytes(pending_bytes+b'{"torn":')
         successor, _ = self._selector_replay_successor()
         successor.verify_selector_replay_index()
-        self.assertEqual(len(successor.state.selector_replay_index.scheduled), 1)
+        self.assertEqual(len(successor.state.selector_replay_index.scheduled), 0)
         self.assertFalse(index.pending_path.exists())
 
     def test_disk_selector_replay_preserves_unmatched_before_receipt_check(self):
@@ -4313,38 +4328,36 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(len(answers), 1)
         executor.verify_selector_replay_index()
 
-    def test_disk_selector_replay_pending_is_verified_without_source_fingerprint(self):
+    def test_disk_selector_replay_explicit_version_without_source_fingerprint(self):
         proposals, _ = self._seed_selector_replay_index(('no-fingerprint',))
-        ex, view = self._selector_replay_successor()
-        self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
-        index = ex.state.selector_replay_index
-        pending_bytes = index.pending_path.read_bytes()
-        self.close_one(ex)
-        index.pending_path.write_bytes(pending_bytes)
-        successor = self.executor()
         with patch('inspect.getsource', side_effect=OSError('unavailable source')):
-            successor.enable_selector_replay_index('fixed-plan-sha')
-        restored = successor.state.selector_replay_index
-        self.assertFalse(restored.cache_available)
-        self.assertEqual(len(restored.scheduled), 1)
+            successor, view = self._selector_replay_successor()
+        self.assertTrue(successor.state.selector_replay_index.cache_available)
+        self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
         successor.verify_selector_replay_index()
-        self.assertFalse(index.pending_path.exists())
+        self.assertEqual(len(successor.state.selector_replay_index.scheduled), 1)
+        self.close_one(successor)
+        with patch('trottertracks.rpe_selector_replay_index.ANSWER_VERSION', 2):
+            changed, view = self._selector_replay_successor()
+            self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
+            changed.verify_selector_replay_index()
+            self.assertEqual(len(changed.state.selector_replay_index.scheduled), 0)
 
-    def test_disk_selector_replay_corrupt_published_audit_line_stops(self):
+    def test_disk_selector_replay_corrupt_published_audit_line_disables_only_index(self):
         proposals, _ = self._seed_selector_replay_index(('corrupt-audit',))
         ex, view = self._selector_replay_successor()
         self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
         index = ex.state.selector_replay_index
         pending_bytes = index.pending_path.read_bytes()
         self.close_one(ex)
-        # A complete corrupted reference is not an unpublished, torn tail.
         index.pending_path.write_bytes(pending_bytes+b'{invalid}\n')
         successor = self.executor()
         successor.enable_selector_replay_index('fixed-plan-sha')
-        with self.assertRaisesRegex(RuntimeError, 'review required'):
-            successor.verify_selector_replay_index()
+        successor.verify_selector_replay_index()
         self.assertTrue(index.pending_path.exists())
-        self.assertTrue((self.run/'STOP_REQUESTED.json').exists())
+        self.assertTrue(successor.state.selector_replay_index.disabled)
+        self.assertIsNone(successor.state.failure)
+        self.assertFalse((self.run/'STOP_REQUESTED.json').exists())
 
     def test_disk_selector_replay_keeps_new_completion_adoption_once(self):
         proposals, jobs = self._seed_selector_replay_index(('previous-answer',))
@@ -4375,6 +4388,8 @@ class ControllerFailures(unittest.TestCase):
         path.write_text(json.dumps(outcome))
         ex, view = self._selector_replay_successor()
         list(view.read_scaled_completions(proposals.get))
+        for future in ex.state.selector_replay_index.pending:
+            future.result()
         with self.assertRaisesRegex(RuntimeError, 'review required'):
             self.close_one(ex)
         self.assertTrue(ex.state.driver.closed)

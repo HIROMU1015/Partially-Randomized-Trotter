@@ -1,12 +1,55 @@
 """Price revisions at an exploratory wave boundary, outside the allocation lock."""
 from collections import Counter, defaultdict
 from pathlib import Path
+import json
 
 from . import price_model_validation as linear
 from .rpe_price_ledger import revision_rank, PriceLedger, price_record
 from .rpe_price_policy import PricePolicy, cost_interval, fraction
 
 PASS = 'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'
+
+
+class ShadowGuard:
+    # An optional observation stream may fail; the ordinary search may not.
+    def __init__(self, run, enabled):
+        self.enabled = enabled
+        run = Path(run)
+        root = run.parents[2] if (run.parent.name=='parts' and run.parents[1].name=='independent-search') else run
+        self.path = root/'SHADOW_DISABLED.json'
+        self.failure = None
+        self.refresh()
+
+    def refresh(self):
+        if not self.enabled or self.failure is not None:
+            return
+        try:
+            self.failure = json.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            self.failure = dict(stage='restore', reason='Unreadable SHADOW disable record')
+
+    def call(self, stage, action):
+        if not self.enabled:
+            return action()  # APPLY errors retain their original behavior.
+        self.refresh()
+        if self.failure is not None:
+            return None
+        try:
+            return action()
+        except Exception as exc:
+            self.failure = dict(stage=stage, reason=f'{type(exc).__name__}: {exc}')
+            from .rpe_q3_worker import atomic
+            try:
+                atomic(self.path, self.failure, publish_once=True)
+            except OSError:
+                pass
+            try:
+                print(json.dumps(dict(event='HCHAIN_SHADOW_DISABLED', **self.failure)), flush=True)
+            except OSError:
+                pass
+            return None
 
 
 def shot_weights(case, allocation):
@@ -57,7 +100,10 @@ class RevisionWave:
         self.mode = self.policy.revision_mode
         self.run = Path(run)
         self.ledger = PriceLedger(self.run)
-        self.current = self.ledger.current(self.mode,self.policy.sha256)
+        self.direct_evidence = {} if self.mode=='SHADOW' else None
+        self.current = self.ledger.current(self.mode,self.policy.sha256, direct_evidence=self.direct_evidence)
+        self.decision_hashes = {e['path']:e['sha256'] for row in self.current.values()
+                                if row['stage']=='P2' for e in row['evidence']} if self.mode=='SHADOW' else None
         self.seen = set()
         self.registered = {}
         self.cases = {}
@@ -69,10 +115,13 @@ class RevisionWave:
             return
         records = [dict(row,root_policy=self.policy.sha256) for row in records]
         if self.ledger.append(records):
-            self.current = self.ledger.current(self.mode, self.policy.sha256)
+            self.current = self.ledger.current(self.mode, self.policy.sha256, direct_evidence=self.direct_evidence)
+            if self.decision_hashes is not None:
+                self.decision_hashes.update((e['path'],e['sha256']) for row in records
+                                            if row['stage']=='P2' for e in row['evidence'])
 
     def register(self, provider, plan, cases, rows, *, all_methods=False):
-        additions, seen = [], set()
+        additions, seen, receipts = [], set(), {}
         for case in cases:
             if case['method']!='PR_DF' and not all_methods:
                 continue
@@ -91,12 +140,20 @@ class RevisionWave:
                     continue
                 policy = self.policy.for_cell(cell)
                 if direct:
+                    if self.direct_evidence is not None and key in self.direct_evidence:
+                        if fraction(self.direct_evidence[key]) != fraction(a['unit_price_RZ']):
+                            raise ValueError('Direct receipt mean differs from saved registration')
+                        seen.add(key)
+                        continue
                     samples = []
                     for i,e in enumerate(evidence):
-                        path = self.run/'prices'/f"{cell['id']}-{i}.json"
-                        if provider.sha(path)!=e['sha256']:
-                            raise ValueError('Changed direct receipt')
-                        samples.append(provider.receipt_counts(plan,cell,path,i)[a['axis']])
+                        receipt_key = cell['id'], i, e['sha256']
+                        if receipt_key not in receipts:
+                            path = self.run/'prices'/f"{cell['id']}-{i}.json"
+                            if provider.sha(path)!=e['sha256']:
+                                raise ValueError('Changed direct receipt')
+                            receipts[receipt_key] = provider.receipt_counts(plan,cell,path,i)
+                        samples.append(receipts[receipt_key][a['axis']])
                     row = price_record(cell,a['axis'],'P4',policy,evidence,samples=samples,location='registered')
                     if fraction(row['point'])!=fraction(a['unit_price_RZ']):
                         raise ValueError('Direct receipt mean differs from registration')
@@ -141,7 +198,8 @@ class RevisionWave:
         self.summary = dict(policy_sha256=self.policy.sha256, mode=self.mode,
                             stages=dict(Counter(r['stage'] for r in self.current.values())),
                             states=dict(Counter(r['state'] for r in self.current.values())),
-                            unresolved_candidates=len(selected['candidates']), groups=selected['groups'],
+                            unresolved_candidates=len(selected['candidates']),
+                            groups=[dict(group=g['group'], candidates=len(g['candidates'])) for g in selected['groups']],
                             ceilings=selected['ceilings'], measurements=list(self.measurements.values()))
         return selected
 
@@ -158,7 +216,7 @@ class RevisionWave:
         final = []
         while stack:
             active, trace = stack.pop()
-            state, work = domain_progress(provider, plan, self.run, active)
+            state, work = domain_progress(provider, plan, self.run, active, saved_decisions=self.decision_hashes)
             if work:
                 return dict(state, refinement=trace), work
             if state['status']=='VALIDATED':

@@ -712,6 +712,24 @@ class JobStore:
                     owners[row['job_id']] = dict(row)
         return owners
 
+    def replay_audit_rows(self, job_ids):
+        """Batch only the authoritative accepted selector identity, not REQUEST JSON."""
+        ids = list(dict.fromkeys(job_ids))
+        if not ids:
+            return {}
+        result = {}
+        with self._connection(snapshot=True) as db:
+            for start in range(0, len(ids), 500):
+                group = ids[start:start+500]
+                placeholders = ','.join('?' for _ in group)
+                rows = db.execute(
+                    "SELECT job_id,method,request_sha256,completion_sha256,attempt_id,"
+                    "json_extract(detail,'$.outcome_status') AS outcome_status FROM jobs "
+                    "WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL "
+                    f"AND job_id IN ({placeholders})", group)
+                result.update((row['job_id'], dict(row)) for row in rows)
+        return result
+
     def rows_for(self, job_ids):
         """Read one queue snapshot for a scheduling pass."""
         ids = list(dict.fromkeys(job_ids))

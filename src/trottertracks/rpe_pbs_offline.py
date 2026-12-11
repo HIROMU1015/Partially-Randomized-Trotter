@@ -1266,7 +1266,9 @@ def common_preparation_adapter(root, source, h4_raw):
     """Pin the operational H-chain preparation files independently of Q3."""
     from .rpe_hchain_mapper import adapter_capability_files
 
-    files = adapter_capability_files(root, mapper=True, price=True, h4_raw=h4_raw, lowering=True,
+    files = adapter_capability_files(root, mapper=True, price=True,
+                                     price_policy=(Path(root)/'src/trottertracks/rpe_price_policy.py').is_file(),
+                                     h4_raw=h4_raw, lowering=True,
                                      validate=True, signal_backend=True, early_signal=True,
                                      shared_signal_primitives=True)
     return dict(preparation_adapter_root=str(root),
@@ -2476,10 +2478,14 @@ class OfflineSearch:
         return (self.plan['settings'].get('file_assignment_shared_stop') is True
                 or read(marker).get('reason') == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH')
 
+    def _selector_index_restart_held(self):
+        return self.independent and (self.directory/'Q3_SELECTOR_INDEX_RESTART_HOLD.json').exists()
+
     def advance(self, *, disconnected, runnable, batch, stop=False, contact=None, release_update=None,
                 controller_release=None, startup_storage_sample=None):
         stop = stop or self._shared_stop_requested()
-        if controller_release and not stop and getattr(self, 'controller_rollover_path', None):
+        if (controller_release and not stop and not self._selector_index_restart_held()
+                and getattr(self, 'controller_rollover_path', None)):
             if self._advance_controller_rollover(controller_release, runnable=runnable, batch=batch):
                 return True
         if stop and self.process is None and self.claim is not None:
@@ -2513,7 +2519,7 @@ class OfflineSearch:
                         return True
                     if self.independent:
                         self.record_coverage(self.part, nonblocking=True)
-                        if not stop:
+                        if not stop and not self._selector_index_restart_held():
                             self._rotate_waiting_part()
                     self.next_export_at = time.monotonic()+20
                 return True
@@ -2543,7 +2549,7 @@ class OfflineSearch:
             if self.independent and not (self.part/'SEARCH_TERMINATION.json').exists():
                 self.retry_after[self.part.name] = time.monotonic()+30
             self.process, self.part = None, None
-        if (stop or (self.independent and not partition_contact_valid(self.plan,contact))
+        if (stop or self._selector_index_restart_held() or (self.independent and not partition_contact_valid(self.plan,contact))
                 or (not self.independent and not disconnected) or not (runnable or startup_storage_sample)
                 or self.parts_dir is None or not self.storage_ready
                 or self.slots < 1
@@ -2552,7 +2558,7 @@ class OfflineSearch:
         parts = self.parts
         first = self.cursor
         for offset in range(len(parts)):
-            if self._shared_stop_requested():
+            if self._shared_stop_requested() or self._selector_index_restart_held():
                 return False
             index = (first + offset) % len(parts)
             part = parts[index]
@@ -2854,8 +2860,8 @@ class OfflineSearch:
                             settings[key] = deepcopy(current[key])
                     if (spec.get('hchain') and 'offline_shadow_determination' in self.profile.get('pbs',{})):
                         shadow = data['hchain']['shadow_determination']
-                        if migrated['hchain'].get('shadow_determination', shadow) != shadow:
-                            raise ValueError('Shadow determination policy changed during resume')
+                        # SHADOW never changes phase-one decisions. Its new
+                        # policy stream is independent of earlier projections.
                         migrated['hchain']['shadow_determination'] = deepcopy(shadow)
                     if (spec.get('hchain') and 'offline_peer_cost_jobs' in self.profile.get('pbs',{})):
                         hints = data['hchain'].get('offline_peer_cost_incumbent_jobs', [])

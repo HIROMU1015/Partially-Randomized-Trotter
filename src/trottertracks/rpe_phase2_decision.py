@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .rpe_hchain_determination import digest, PASS, FAIL, price_inputs
+from .rpe_hchain_determination import digest, PASS, FAIL, wave_price_inputs
 from .rpe_hchain_price_wave import shot_weights
 from .rpe_price_policy import cost_interval, fraction
 from .rpe_phase2_risk import VERSION, intersect
@@ -17,12 +17,13 @@ def policy_for(price_policy, options):
     policy = dict(mode='OFF', evaluator=VERSION, frontier=[8192,65536,524288],
                   price_policy=price_policy, stages=['P1','P2','P3','P4'], comparison='METHOD_AND_M',
                   cpu_share='3/10', return_rule='NEIGHBOR_KAPPA_AND_K_MINUS_ONE',confirmation_share='4/5',
-                  risk_source='cbc471c913072de45c25a0ed22d51dff8a9b7034',
-                  evaluator_sha256=hashlib.sha256(Path(__file__).with_name('rpe_phase2_risk.py').read_bytes()).hexdigest())
+                  risk_source='cbc471c913072de45c25a0ed22d51dff8a9b7034')
     if options.keys()-{'mode','frontier','cpu_share','confirmation_share',
                        'minimum_direct_paths','max_direct_paths','require_all_direct_rounds'}:
         raise ValueError('Unknown determination settings')
     policy.update(options)
+    if policy['mode'] == 'APPLY':
+        policy['evaluator_sha256'] = hashlib.sha256(Path(__file__).with_name('rpe_phase2_risk.py').read_bytes()).hexdigest()
     if 'minimum_direct_paths' in policy:
         if (type(policy['minimum_direct_paths']) is not int or type(policy.get('max_direct_paths')) is not int
                 or not 2 <= policy['minimum_direct_paths'] <= policy['max_direct_paths']
@@ -36,7 +37,9 @@ def policy_for(price_policy, options):
 
 
 def freeze(directory, policy):
-    path = Path(directory)/'PHASE2_POLICY.json'
+    name = ('PHASE2_POLICY.'+digest(policy)+'.json'
+            if policy['mode'] == 'SHADOW' else 'PHASE2_POLICY.json')
+    path = Path(directory)/name
     with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as f:
         json.dump(policy,f,sort_keys=True)
     try:
@@ -129,12 +132,11 @@ def price_action(row, case, current, estimates, *, confirm=False, share=1, eligi
     return min(candidates,key=lambda item:item[0])[1] if candidates else None
 
 
-def decide(group, cases, current, policy, *, results=None, estimates=None, threshold=None):
+def decide(group, cases, current, policy, *, results=None, estimates=None, threshold=None, inputs=None):
     """Reconstruct a cohort after arrivals, cancellations or admission of new evidence."""
     results,estimates = results or {},estimates or {}
     minimum = policy.get('minimum_direct_paths', 0)
-    intervals,_ = price_inputs(current)
-    decisive,_ = price_inputs(current, minimum)
+    intervals, _, decisive = inputs if inputs is not None else wave_price_inputs(current, minimum)
     direct_policy = policy if minimum else None
     decisive_bounds = {}
     rows, alerts, rejected, mse_failed = [],[],[],[]

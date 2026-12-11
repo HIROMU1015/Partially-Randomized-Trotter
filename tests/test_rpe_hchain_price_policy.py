@@ -116,3 +116,111 @@ def test_append_preserves_history_without_reviving_old_evidence(tmp_path):
     assert ledger.current('SHADOW')['round','X']==exact
     assert len(ledger.db.execute('SELECT * FROM revisions').fetchall())==3
     ledger.close()
+
+
+def test_shadow_policy_stream_and_failure_are_optional(tmp_path, monkeypatch):
+    from trottertracks.rpe_hchain_price_wave import ShadowGuard
+    from trottertracks.rpe_phase2_wave import DecisionWave
+    from trottertracks.rpe_phase2_decision import policy_for, freeze
+
+    first = DecisionWave(tmp_path, 'price', dict(mode='SHADOW'))
+    assert 'evaluator_sha256' not in first.policy
+    # An evaluator file change has no effect on SHADOW policy identity.
+    import hashlib
+    from unittest.mock import patch
+    with patch.object(Path,'read_bytes',side_effect=OSError('unused evaluator')):
+        assert policy_for('price',dict(mode='SHADOW')) == first.policy
+    second = DecisionWave(tmp_path, 'price', dict(mode='SHADOW', frontier=[2,4]))
+    assert first.policy_id != second.policy_id
+    assert len(list(tmp_path.glob('PHASE2_POLICY.*.json'))) == 2
+    assert len(list(tmp_path.glob('PHASE2_DECISIONS.*.sqlite3'))) == 2
+    apply = policy_for('price',dict(mode='APPLY'))
+    assert len(apply['evaluator_sha256']) == 64
+    freeze(tmp_path,apply)
+    with pytest.raises(ValueError,match='immutable determination policy'):
+        freeze(tmp_path,dict(apply,evaluator_sha256='0'*64))
+
+    calls = []
+    def bad():
+        calls.append('shadow')
+        raise ValueError('bad receipt')
+    guard = ShadowGuard(tmp_path,True)
+    assert guard.call('register',bad) is None
+    calls.append('phase1')
+    assert ShadowGuard(tmp_path,True).call('decide',bad) is None
+    assert calls == ['shadow','phase1']
+    assert json.loads(guard.path.read_text())['stage']=='register'
+    with pytest.raises(ValueError,match='bad receipt'):
+        ShadowGuard(tmp_path,False).call('apply',bad)
+
+
+def test_shadow_direct_evidence_hashes_each_cell_once_and_skips_restart(tmp_path):
+    from trottertracks.rpe_hchain_price_wave import RevisionWave
+    folder=tmp_path/'prices';folder.mkdir()
+    evidence=[]
+    for i in range(4):
+        p=folder/f'round-{i}.json'
+        p.write_text(json.dumps(dict(X=10,Y=20)))
+        evidence.append(dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
+    hashes, counts = [], []
+    provider=SimpleNamespace(
+        sha=lambda p: hashes.append(p) or hashlib.sha256(p.read_bytes()).hexdigest(),
+        receipt_counts=lambda plan,cell,p,i: counts.append(p) or json.loads(p.read_bytes()))
+    plan=dict(price_policy=dict(revision_mode='SHADOW'))
+    cases=[dict(id='c',method='PR_DF',rounds=[cell()]),dict(id='d',method='FULL_PF',rounds=[cell()])]
+    rows={c['id']:dict(price_axes=[dict(axis=ax,m=0,price_evidence=evidence,kind='DIRECT_COMPILED_RZ',
+                    unit_price_RZ=10 if ax=='X' else 20) for ax in 'XY']) for c in cases}
+    wave=RevisionWave(plan,tmp_path)
+    wave.register(provider,plan,cases,rows,all_methods=True)
+    assert len(hashes)==len(counts)==4
+    wave.ledger.close()
+    resumed=RevisionWave(plan,tmp_path)
+    resumed.register(provider,plan,cases,rows,all_methods=True)
+    assert len(hashes)==len(counts)==4
+    assert resumed.current['round','Y']['point']=='20'
+    resumed.ledger.close()
+
+
+def test_shadow_completed_domain_reuses_frozen_hashes(tmp_path):
+    from trottertracks.rpe_hchain_matched_price import domain_progress
+    policy=PricePolicy(revision_mode='SHADOW')
+    anchor=dict(cell(),R_outer=1)
+    check=dict(cell('check'),R_outer=2)
+    design=dict(anchors=[anchor],campaign_id='fixture',domain_checks=[[check]])
+    plan=dict(price_policy=dict(revision_mode='SHADOW'))
+    directory=tmp_path/'matched_price_models'/('domain-v2-'+policy.sha256+'-fixture')
+    directory.mkdir(parents=True)
+    forecast=directory/'forecast.json'; decision=directory/'decision.json'
+    models=dict(X={'frozen':True},Y={'frozen':True})
+    forecast.write_text(json.dumps(dict(models=models,checks=[dict(cell=check,indices=[0,1])],
+                                        policy_sha256=policy.sha256)))
+    sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+    decision.write_text(json.dumps(dict(status='VALIDATED',policy_sha256=policy.sha256,
+        prediction=str(forecast),prediction_sha256=sha(forecast))))
+    provider=SimpleNamespace(path_count=lambda *_:4,sha=sha,read=lambda p:json.loads(p.read_bytes()))
+    proof={str(decision):sha(decision)}
+    result,work=domain_progress(provider,plan,tmp_path,design,saved_decisions=proof)
+    assert not work and result['models']==models
+    forecast.write_text('{}')
+    with pytest.raises(ValueError,match='Changed frozen price decision'):
+        domain_progress(provider,plan,tmp_path,design,saved_decisions=proof)
+
+
+@pytest.mark.parametrize('fault',['register','prioritize'])
+def test_shadow_matched_wave_auxiliary_error_leaves_legacy_route_available(tmp_path,fault):
+    from trottertracks.rpe_hchain_price_wave import ShadowGuard
+    from run_rpe_hchain_round import matched_price_wave
+    def fail(*a,**k):
+        raise ValueError('fixture: '+fault)
+    revisions=SimpleNamespace(mode='SHADOW',policy=PricePolicy(revision_mode='SHADOW'),
+                             register=fail if fault=='register' else lambda *a,**k:None,
+                             prioritize=fail)
+    args=(SimpleNamespace(_user_stop_requested=lambda:False),dict(cases=[]),dict(cases=[]),
+          tmp_path,None,None,{}, {}, {}, {}, set(),set(),{}, {})
+    guard=ShadowGuard(tmp_path,True)
+    assert guard.call('matched_price_wave',lambda:matched_price_wave(*args,revisions=revisions)) is None
+    # The ordinary phase-one matched-price path remains callable; no
+    # SHADOW decisions or queues are needed.
+    assert matched_price_wave(*args) is False
+    assert guard.failure['stage']=='matched_price_wave'
+    assert not (tmp_path/'STOP_REQUESTED.json').exists()

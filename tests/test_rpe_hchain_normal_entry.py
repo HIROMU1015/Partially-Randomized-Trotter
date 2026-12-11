@@ -2862,7 +2862,8 @@ def test_successor_seeds_same_node_type_peaks_of_another_host_only_as_provisiona
         assert not (run/'worker/SLOT_STATE.json').exists()
 
 
-def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_path, monkeypatch):
+@pytest.mark.parametrize('shadow_fault',[None,'initialize','register'])
+def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_path, monkeypatch, shadow_fault):
     """Exercise an actual runner wave transition using only artificial metadata."""
     import rpe_hchain_preparation_reuse as reuse
     from trottertracks import rpe_hchain_adaptive_price as adaptive_price
@@ -2880,6 +2881,16 @@ def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_
         executor=dict(distributed=dict(preparation={'budgets':{'signal':'UNLIMITED','compile':'UNLIMITED','audit':'UNLIMITED'}},
             saved_price_ordering=True,fixed_pf_receipt_pruning=True)))
     run=tmp_path/'run';run.mkdir()
+    if shadow_fault:
+        from trottertracks import rpe_hchain_price_wave as price_wave
+        plan['price_policy'] = dict(revision_mode='SHADOW')
+        plan['phase2_policy'] = dict(mode='SHADOW')
+        def fail(*_a, **_k):
+            raise ValueError('fixture SHADOW receipt error')
+        if shadow_fault == 'initialize':
+            monkeypatch.setattr(price_wave.RevisionWave,'__init__',fail)
+        else:
+            monkeypatch.setattr(price_wave.RevisionWave,'register',fail)
     monkeypatch.setattr(hchain,'selected_plan',lambda *_:(plan,plan['cases']))
     monkeypatch.setattr(scope,'provider_root',lambda *_:ROOT)
     provider=SimpleNamespace(select_cases=lambda p,cs:dict(p,cases=list(cs)))
@@ -2935,3 +2946,7 @@ def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_
     assert progress_calls[1]=={c}  # the cost proof has already removed a
     assert progress_calls[2]=={a}  # the restored case is admitted before READY installation
     assert discarded==['leaf'] and reopened==['leaf']
+    if shadow_fault:
+        failure=central.load(run/'SHADOW_DISABLED.json')
+        assert failure['stage']=={'initialize':'initialize','register':'update_determination'}[shadow_fault]
+        assert not (run/'STOP_REQUESTED.json').exists()

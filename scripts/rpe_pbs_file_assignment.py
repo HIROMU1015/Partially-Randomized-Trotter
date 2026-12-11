@@ -331,18 +331,23 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
             subprocess.run([settings['interpreter'], '-IB', '-c', check, str(Path(spec['transport_root'])/'src')],
                            input=json.dumps(dict(plan=plan, profile=spec['profile'])), text=True, check=True)
         if shadow := pbs.get('offline_shadow_determination'):
-            # Verify the imported price evidence with the new release and the
-            # actual fixed interpreter before changing session ownership.
+            # Imported evidence is auxiliary SHADOW only. Check it with
+            # the fixed interpreter, but do not deny ordinary controller
+            # startup: the controller verifies it and disables SHADOW on
+            # failure. The fixed PLAN binding above remains mandatory.
             check = ("import json,sys;sys.path.insert(0,sys.argv[1]);"
                      "from trottertracks.rpe_hchain_live_shadow import load_prices;"
                      "load_prices(**json.load(sys.stdin))")
             from trottertracks.rpe_pbs_offline import mapped_paths
             substitutions = sorted(settings.get('path_map', {}).items(), key=lambda item: -len(item[0]))
             hchain = mapped_paths(plan['round']['hchain'], substitutions)
-            subprocess.run([settings['interpreter'], '-IB', '-c', check, str(common_root/'src')],
-                           input=json.dumps(dict(settings=shadow, plan_path=hchain['plan']['path'],
-                                                 source=hchain['provider_source']['commit'])),
-                           text=True, check=True)
+            try:
+                subprocess.run([settings['interpreter'], '-IB', '-c', check, str(common_root/'src')],
+                               input=json.dumps(dict(settings=shadow, plan_path=hchain['plan']['path'],
+                                                     source=hchain['provider_source']['commit'])),
+                               text=True, check=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(json.dumps(dict(event='SHADOW_PREFLIGHT_UNAVAILABLE', reason=str(exc))), file=sys.stderr)
         if legacy_h2:
             verify_fixed_h2_shot_settings(common_root, settings['interpreter'],
                                           plan['problem']['search']['scaled_shots'])

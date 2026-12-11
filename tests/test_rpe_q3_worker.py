@@ -3067,3 +3067,27 @@ def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_
     assert not (spool/'inflight/attempt'/H.MARKER).exists()
     assert (spool/'remaining/attempt'/H.MARKER).is_file()
     assert W.read(spool/'remaining/attempt/WORKER_STATE.json')['state']=='COMPLETED_PENDING_TRANSFER'
+
+
+def test_handoff_publication_failure_keeps_other_receipts(tmp_path,monkeypatch):
+    from trottertracks import rpe_pbs_pending_q3 as H
+    from types import SimpleNamespace
+    worker = W.Worker.__new__(W.Worker)
+    worker.records = {tmp_path/'bad':dict(job_id='bad',attempt_id='a'),
+                      tmp_path/'good':dict(job_id='good',attempt_id='b')}
+    worker._terminal_resources = {}
+    worker._prepared_q3_handoff = {'fixture':True}
+    worker.profile = {'host_id':'local'}
+    worker.lock = SimpleNamespace(close=lambda:None)
+    worker._reap_supervisors = lambda:None
+    monkeypatch.setattr(W,'read',lambda _:dict(state='COMPLETED_PENDING_TRANSFER'))
+    calls, published = [], []
+    def publish(attempt,assignment,release):
+        if assignment['job_id']=='bad':
+            raise ValueError('damaged receipt')
+        published.append(assignment['job_id'])
+    monkeypatch.setattr(H,'publish',publish)
+    monkeypatch.setattr(W,'event',lambda p,event,**kw:calls.append((event,kw['job_id'])))
+    worker.close()
+    assert published==['good']
+    assert calls==[('Q3_PENDING_TRANSFER_HANDOFF_FAILED','bad'),('Q3_PENDING_TRANSFER_HANDOFF','good')]

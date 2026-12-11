@@ -79,7 +79,7 @@ class PriceLedger:
                                 (key,*stream,json.dumps(row,sort_keys=True)))
         return self.db.total_changes-before
 
-    def current(self, mode, policy=None, *, members=None):
+    def current(self, mode, policy=None, *, members=None, direct_evidence=None):
         latest = {}
         for ident,payload in self.db.execute('SELECT id,payload FROM revisions WHERE mode=? ORDER BY rowid', (mode,)):
             if members is not None and ident not in members:
@@ -88,6 +88,8 @@ class PriceLedger:
             if policy and row.get('root_policy',row['policy']) != policy:
                 continue
             key = (row['physical_id'],row['axis'])
+            if direct_evidence is not None and row['stage']=='P4' and row['state']!='SUPERSEDED':
+                direct_evidence[key + (tuple(e['sha256'] for e in row['evidence']),)] = row['point']
             if row['state']=='SUPERSEDED':
                 if key in latest and digest(latest[key])==row.get('supersedes'):
                     latest.pop(key,None)

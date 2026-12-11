@@ -304,12 +304,13 @@ def verify_startup_contract(settings,plan,distributed):
             {'hchain_assets': dict(path=assets['controller_path'], files=assets['files'])}, verify_file_hash=True)
 
 
-def preparation_capabilities(root, settings, budgets, methods, plan):
+def preparation_capabilities(root, settings, budgets, methods, plan, *, stage_roots=None):
     """Capability files used by the enabled stages of this fixed H-chain plan."""
     from .rpe_hchain_mapper import adapter_capability_files
     from .rpe_hchain_price_lowering import selected as price_lowering
     from .rpe_hchain_preparation_validation import enabled as shared_validation
     required = {}
+    roots = stage_roots or {}
     contract = (plan or {}).get('provider_contract') or {}
     mapper = ('horizons' in (plan or {}).get('scope', {})
               or settings.get('adaptive_kappa') is True and 'PR_DF' in methods)
@@ -319,7 +320,7 @@ def preparation_capabilities(root, settings, budgets, methods, plan):
     signal_policy = (plan or {}).get('signal_backend')
     shared_signal = signal_policy is not None
     if budgets.get('signal') and (mapper or h4_raw or validate or shared_signal):
-        required['signal'] = adapter_capability_files(root, mapper=mapper, h4_raw=h4_raw, validate=validate,
+        required['signal'] = adapter_capability_files(roots.get('signal', root), mapper=mapper, h4_raw=h4_raw, validate=validate,
                                                       signal_backend=shared_signal,
                                                       early_signal=shared_signal and 'startup' in signal_policy,
                                                       shared_signal_primitives=shared_signal and
@@ -330,7 +331,10 @@ def preparation_capabilities(root, settings, budgets, methods, plan):
     if price or lowering or validate or price_mapper:
         for stage in ('compile','audit'):
             if budgets.get(stage):
-                required[stage] = adapter_capability_files(root, mapper=price_mapper, price=price, lowering=lowering, validate=validate)
+                required[stage] = adapter_capability_files(roots.get(stage, root), mapper=price_mapper, price=price, lowering=lowering, validate=validate,
+                    price_policy=bool((plan or {}).get('price_policy', {}).get('revision_mode', 'OFF') != 'OFF'
+                                      or settings.get('price_policy', {}).get('revision_mode', 'OFF') != 'OFF'
+                                      or settings.get('shadow_determination')))
     return required
 
 
@@ -364,7 +368,7 @@ def verify_node_preparation(plan, profile):
     """Read the effective stage profiles on the assigned node before draining or starting."""
     from . import rpe_pbs_offline as offline
     from .rpe_host_profiles import validate_adapter_profile
-    from .rpe_preparation_worker import check_required_adapter, select_preparation_profile
+    from .rpe_preparation_worker import check_required_adapter, select_preparation_profile, common_preparation_request_root
 
     host = profile['host_id']
     root = offline.common_controller_root(plan, profile)
@@ -383,8 +387,11 @@ def verify_node_preparation(plan, profile):
                 raise ValueError(f'{host}: preparation update changed fixed Q3 {key}')
         for binding in [local, *(rule['profile'] for rule in local.get('route_profiles', ()))]:
             validate_adapter_profile(binding)
+    stage_roots = {stage: Path(adapter_root) for stage in ('signal','compile','audit')
+                   if (adapter_root := common_preparation_request_root(local, stage,
+                       legacy_spectral=settings.get('spectral_signals', False) and 'signal_backend' not in fixed))}
     caps = preparation_capabilities(root, settings, distributed['preparation']['budgets'],
-                                    plan['round']['methods'], fixed)
+                                    plan['round']['methods'], fixed, stage_roots=stage_roots)
     directory = (fixed.get('provider_contract') or {}).get('provider_directory', 'scripts/h6_fixed_run')
     for stage, files in caps.items():
         command = ['@PYTHON@', '-B', '@TRANSPORT@/scripts/run_rpe_hchain_preparation.py',

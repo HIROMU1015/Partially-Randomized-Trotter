@@ -2552,14 +2552,42 @@ STOPと残り時間だけを確かめてから起動する。
   旧keeper・旧科学プロセスを手動停止して迂回しない。本番の適用は各RUNの配備許可と
   固定条件・既存要求の互換性照合の後に行う。
 
-### 準備adapter更新後の待機REQUESTの互換性（2026-12-11）
+### 準備adapter更新後の待機REQUESTの互換性（2026-12-11、改訂）
 
-- H-chainのcompile/auditの未割当要求に限り、保存済みの同一REQUEST・同一hostの
-  PASS（元のfingerprint、選択profile、SOURCE、必須adapter commit/filesの一致）から、
-  後継profileに保全された過去の共通準備adapterを選べる。新規要求・不一致・PASSなし・
-  capability以外の失敗は従来の選択経路を使う。旧rootがなければHOLD。
+- H-chainの新規要求の必須adapter filesは、選択された固定共通準備releaseから取得する。
+  controllerだけの更新で準備releaseを固定している場合、controller側ファイルの変更を
+  不一致としない。価格方針OFFの要求には価格方針モジュールを含めない。
+- compile/auditの未割当要求は、後継profileに保全された過去の共通準備adapterの
+  必須filesおよび指定commitが厳密一致する場合、その固定rootを選べる。
+  保存済みPASSは必要条件ではない。root不在・不一致はHOLDのままにする。
 - 再選択だけで発行しない。実行hostの通常metadata probeが元の固定root/HEAD/file SHA・
   SOURCE/入力/runtimeを照合し、`JobStore.eligible` の現行fingerprint判定を通った場合だけ
   普通のclaimを行う。既割当試行は従来の記録済みprofileに従う。
   `PREPARATION_HISTORICAL_ADAPTER_SELECTED` は選択理由を記録し、PASS/ADOPTとは区別する。
   旧要求・台帳・manifestを互換性のために一括書換えしない。
+
+### 入力登録索引とSHADOWの障害の範囲（2026-12-11）
+
+- Q3入力登録索引は補助機能であり、照合不能・一時的I/O障害・busyは最大3回の
+  照合の後に未照合の理由を記録してRUNの索引を無効にする。RUNは停止しない。
+  正当な台帳identity変更は当該entryだけ無効にする。同じ受理済みidentityで通常の
+  照合結果と索引の答えが不一致の場合だけ、該当partにSTOPを公開する。
+  RUNの `Q3_SELECTOR_INDEX_FAILED.json` を保ち、独立探索の
+  `Q3_SELECTOR_INDEX_RESTART_HOLD.json` は他partの自動再開を保留する。
+  稼働中の他partは索引を無効にして探索を続ける。従来版がすでに公開した共有
+  `STOP_REQUESTED.json` は従来のSTOPとして尊重する。新旧のSTOP・再開保留の
+  解除は不一致の内容を確認して利用者の指示に従う。
+- 索引は固定PLAN・computation SOURCE・明示した形式と回答解釈の版で分離する。
+  以前の文脈の索引を起動のたびに読み込まない。使用済みentryの照合は同一文脈と
+  受理台帳identity、REQUEST/PROCESS_RETURN/OUTCOMEのstatが不変なら省略する。
+  handoffは実行中の照合1件だけを待ち、未実行の `VERIFY_PENDING.jsonl` は後継が
+  引き継ぐ。最終報告前の `verify_all` は維持する。未照合は技術的な索引無効化で
+  あり、科学的PASSではない。
+- SHADOWは評価器ファイルのSHAを方針に固定せず、異なる方針ごとの保存先を使う。
+  例外は `SHADOW_DISABLED.json` に記録してそのRUNでSHADOWだけを無効化する。
+  第1段階、固定PLAN/Q3、P1、APPLYの固定評価器・例外時の停止は変更しない。
+  旧方針の記録を削除・上書きしない。
+- 完了未転送Q3は、同一RUNの共有spoolに保存された場合、選択された後継の物理
+  PBS_JOBIDが変わっても通常の所有・元session終了・結果hash照合で受領できる。
+  node-local spoolは元のPBS_JOBIDの条件を維持する。個別公開失敗は元所有を保持した
+  未解決として記録し、他の正常な完了receiptの公開を続ける。

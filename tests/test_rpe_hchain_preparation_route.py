@@ -1895,3 +1895,22 @@ def test_dead_pool_child_preserves_earlier_verified_signal(tmp_path):
     assert published['held_signal_ids'] == ['lost','next']
     assert list((destination/'signals').iterdir()) == [destination/'signals/saved.json']
     assert result['status'] == 'PREPARATION_FAILED' and adopted == ['test']
+
+
+def test_new_preparation_request_binds_pinned_release_not_controller_and_off_policy(tmp_path):
+    from trottertracks.rpe_hchain_mapper import adapter_capability_files
+    import hashlib
+    files=['scripts/run_rpe_hchain_preparation.py','src/trottertracks/rpe_hchain_adaptive_price.py',
+           'src/trottertracks/rpe_price_policy.py']
+    for name in files:
+        p=tmp_path/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('fixed '+name)
+    target=dict(id='price',method='PR',R_outer=2)
+    plan=dict(owner='owner',binding={},scope=dict(price_paths=4),target=-1,compiler='fixed',cases=[],
+              designs=[dict(anchors=[target],holdout=None)],adaptive_price_calibration=True)
+    for mode in ('OFF','SHADOW','APPLY'):
+        packet=dict(plan,price_policy=dict(revision_mode=mode))
+        req=hchain.preparation_request(packet,'a'*64,'compile',[['price',0]],
+               source=dict(commit='b'*40,files={}),assets=dict(controller_path='assets'),adapter_root=tmp_path)
+        required=req['preparation']['required_adapter_files']
+        assert ('src/trottertracks/rpe_price_policy.py' in required)==(mode!='OFF')
+        assert required[files[0]]==hashlib.sha256((tmp_path/files[0]).read_bytes()).hexdigest()

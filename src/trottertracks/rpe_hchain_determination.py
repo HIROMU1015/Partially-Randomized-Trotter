@@ -30,6 +30,17 @@ def price_inputs(current, minimum_direct_paths=0):
     return intervals, points
 
 
+def wave_price_inputs(current, minimum_direct_paths=0):
+    intervals, points = price_inputs(current)
+    decisive = intervals
+    if minimum_direct_paths:
+        decisive = dict(intervals)
+        for key, record in current.items():
+            if record['stage']=='P4' and record.get('basis', {}).get('paths', 0)<minimum_direct_paths:
+                decisive[key] = (0, None)
+    return intervals, points, decisive
+
+
 def allocation_summary(case, allocation, intervals, points, closure):
     weights = list(shot_weights(case, allocation))
     lo, hi = cost_interval(weights, intervals)
@@ -42,9 +53,8 @@ def allocation_summary(case, allocation, intervals, points, closure):
                 point=None if point is None else str(point))
 
 
-def phase1_wave(cases, rows, current, *, historical_incumbents=None, minimum_direct_paths=0):
-    intervals, points = price_inputs(current)
-    decisions, _ = price_inputs(current, minimum_direct_paths)
+def phase1_wave(cases, rows, current, *, historical_incumbents=None, minimum_direct_paths=0, inputs=None):
+    intervals, points, decisions = inputs if inputs is not None else wave_price_inputs(current, minimum_direct_paths)
     decisive = {}
     entries, states, upper, projected = defaultdict(list), defaultdict(dict), {}, []
     indexed = {row['configuration_id']:row for row in rows}

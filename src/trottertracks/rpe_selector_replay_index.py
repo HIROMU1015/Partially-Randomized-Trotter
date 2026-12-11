@@ -1,8 +1,9 @@
 """Disposable same-RUN Q3 selector replay records.
 
 Only already adopted ledger rows can use an entry. The ordinary validation
-remains authoritative and is repeated asynchronously for every entry used
-from disk. No queue or scientific evidence is written here.
+remains authoritative: newly used disk entries are checked asynchronously,
+and durable unchanged checks are reused. No queue or scientific evidence is
+written here.
 """
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
@@ -18,6 +19,10 @@ from .rpe_q3_store import digest
 from .rpe_q3_worker import atomic
 
 VERSION = 2
+# Bump when ingest, evaluation or replay interpretation changes.
+ANSWER_VERSION = 1
+STALE_IDENTITY = object()
+AUDIT_RETRY_DELAYS = (0.1, 0.5)
 BOUNDS = ('MSE_lower', 'MSE_upper')
 
 
@@ -49,6 +54,8 @@ class SelectorReplayIndex:
         independent = part.parent.name == 'parts' and part.parent.parent.name == 'independent-search'
         run = part.parents[2] if independent else part
         self.shared_stop_path = part.parent.parent/'STOP_REQUESTED.json' if independent else None
+        self.restart_hold_path = (part.parent.parent/'Q3_SELECTOR_INDEX_RESTART_HOLD.json'
+                                  if independent else None)
         self.cache_available = validator is not None
         self.context = dict(version=VERSION, run=str(run), part=str(part),
                             plan_sha256=plan_sha256, validator=validator)
@@ -69,11 +76,17 @@ class SelectorReplayIndex:
         self.audit_readers = {}
         self.pending_path = self.directory/'VERIFY_PENDING.jsonl'
         self.pending_stream = None
+        self.verified_path = self.directory/f'VERIFIED.{self.context_key}.jsonl'
+        self.verified = {}
+        self.verified_stream = None
+        self.unverified = 0
         self.pending = []
         self.scheduled = set()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-replay-audit',
                                        initializer=self._lower_priority)
         self.on_failure = on_failure
+        if not self.disabled and self.cache_available:
+            self._load_verified()
 
     @staticmethod
     def _lower_priority():
@@ -82,16 +95,23 @@ class SelectorReplayIndex:
         except (AttributeError, OSError):
             pass
 
-    def _path(self, method, version=VERSION):
+    def _path(self, method, version=None, context=True):
         if not isinstance(method, str) or not method.replace('_', '').isalnum():
             raise ValueError('Invalid selector method')
-        # Preserve v1 files for any outstanding audit. Ordinary v2 lookups
-        # never parse the legacy, potentially multi-GB JSONL.
+        version = VERSION if version is None else version
+        context = self.context_key if context is True else context
+        if context is not None and (not isinstance(context, str) or len(context) != 64
+                                    or any(c not in '0123456789abcdef' for c in context)):
+            raise ValueError('Invalid selector context')
+        # Keep legacy v1/v2 files for outstanding obligations. A new context
+        # never scans or appends to unrelated, potentially multi-GB files.
         name = method+'.jsonl' if version == 1 else f'{method}.v{version}.jsonl'
+        if context is not None:
+            name = f'{method}.v{version}.{context}.jsonl'
         return self.directory/name
 
-    def _payload_path(self, method, version=VERSION):
-        return self._path(method, version).with_suffix('.answers.zlib')
+    def _payload_path(self, method, version=None, context=True):
+        return self._path(method, version, context).with_suffix('.answers.zlib')
 
     def _method(self, method):
         with self.lock:
@@ -117,7 +137,7 @@ class SelectorReplayIndex:
                             job = entry['job']
                             records[job] = entry
                             references[method, job] = dict(method=method, job=job, version=VERSION,
-                                                          offset=offset, sha256=envelope['sha256'])
+                                                          offset=offset, sha256=envelope['sha256'], context=self.context_key)
                         except (ValueError, KeyError, TypeError, AttributeError):
                             continue
             except OSError:
@@ -127,20 +147,21 @@ class SelectorReplayIndex:
                 self.references.update(references)
             return records
 
-    def _read_answer(self, method, version, metadata):
+    def _read_answer(self, method, version, metadata, context=True):
         payload = metadata['payload']
         offset, size = payload['offset'], payload['size']
         if type(offset) is not int or type(size) is not int or offset < 0 or size <= 0:
             raise ValueError('Invalid selector payload locator')
-        key = method, version
+        context = self.context_key if context is True else context
+        key = method, version, context
         with self.lock:
-            if version == VERSION and method in self.payload_streams:
+            if version == VERSION and context == self.context_key and method in self.payload_streams:
                 writer = self.payload_streams[method]
                 writer.flush()
                 self.payload_sizes[key] = writer.tell()
             reader = self.payload_readers.get(key)
             if reader is None:
-                reader = self._payload_path(method, version).open('rb')
+                reader = self._payload_path(method, version, context).open('rb')
                 self.payload_readers[key] = reader
                 self.payload_sizes[key] = os.fstat(reader.fileno()).st_size
             fd = reader.fileno()
@@ -218,7 +239,7 @@ class SelectorReplayIndex:
                 stream.write(json.dumps(envelope, separators=(',', ':')).encode()+b'\n')
                 records[entry['job']] = metadata
                 self.references[method, entry['job']] = dict(method=method, job=entry['job'], version=VERSION,
-                                                              offset=offset, sha256=envelope['sha256'])
+                                                              offset=offset, sha256=envelope['sha256'], context=self.context_key)
             except (OSError, ValueError, TypeError):
                 pass  # Unpublished/orphaned auxiliary bytes are a cold miss.
 
@@ -233,95 +254,158 @@ class SelectorReplayIndex:
     def check_external_failure(self):
         if self.error is not None:
             return
-        # A new or previously inactive part must also respect an uncleared
-        # scientific STOP. After explicit review clears that STOP, the
-        # persistent failure record continues disabling the cache.
+        # Honor already-published legacy RUN STOPs. New mismatches stop the
+        # affected part and fence automatic starts, not running siblings.
         if self.shared_stop_path is not None:
             try:
                 marker = json.loads(self.shared_stop_path.read_text())
-                stopped = marker.get('reason') == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH'
-            except FileNotFoundError:
-                stopped = False
+                if marker.get('reason') == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH':
+                    self.fail(dict(reason='Same RUN has an unresolved legacy index STOP'),
+                              publish=not self.disabled_path.exists(), fence=False)
+                    return
             except (OSError, ValueError, AttributeError):
-                marker = {}
-                stopped = self.disabled_path.exists()
-            if stopped:
-                report = dict(reason='Same RUN has an unresolved selector index STOP',
-                              origin=marker.get('index_context'),
-                              index_failure=marker.get('index_failure'))
-                self.fail(report, publish=not self.disabled_path.exists())
-                return
-        if not self.disabled and self.disabled_path.exists():
-            self.fail(dict(reason='A peer part disabled the same RUN index'), publish=False)
+                pass
+        if self.disabled_path.exists():
+            self.disabled = True
 
-    def fail(self, report, *, publish=True):
+    def disable(self, report):
+        """A failed optional check disables caching, never the RUN."""
+        with self.lock:
+            self.disabled = True
+            self.unverified += 1
+        try:
+            record = dict(context=self.context, kind='UNVERIFIED', **report)
+            with self.lock:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                with (self.directory/'VERIFY_UNAVAILABLE.jsonl').open('ab') as stream:
+                    stream.write(json.dumps(record, separators=(',', ':')).encode()+b'\n')
+            atomic(self.disabled_path, record, publish_once=True)
+        except OSError:
+            pass
+
+    def fail(self, report, *, publish=True, fence=True):
         with self.lock:
             if self.error is not None:
                 return
             self.disabled = True
             self.error = RuntimeError('Q3 selector replay index mismatch; review required')
-        if self.shared_stop_path is not None:
+        if fence and self.restart_hold_path is not None:
             try:
-                atomic(self.shared_stop_path, dict(reason='Q3_SELECTOR_REPLAY_INDEX_MISMATCH',
+                atomic(self.restart_hold_path, dict(reason='Q3_SELECTOR_REPLAY_INDEX_MISMATCH',
                        requested_epoch=time.time(), index_context=self.context, index_failure=report),
                        publish_once=True)
             except OSError:
-                pass  # Keep any earlier STOP and still stop this controller.
+                pass
         if publish:
             try:
-                atomic(self.disabled_path, dict(context=self.context, **report), publish_once=True)
+                # If an inability to audit disabled the index earlier, keep
+                # that record and preserve the later confirmed discrepancy.
+                data = dict(context=self.context, kind='MISMATCH', **report)
+                path = self.disabled_path
+                if path.exists():
+                    path = self.directory/'MISMATCH.json'
+                atomic(path, data, publish_once=True)
             except OSError:
                 pass
         self.on_failure(report, self.error)
 
     @staticmethod
     def _audit_key(reference):
-        return (reference['method'], reference.get('version', 1), reference['offset'], reference['sha256'])
+        return (reference['method'], reference.get('version', 1), reference.get('context'),
+                reference['offset'], reference['sha256'])
+
+    def _load_verified(self):
+        try:
+            with self.verified_path.open('rb') as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        if row['context'] == self.context_key:
+                            self.verified[self._audit_key(row['reference'])] = row['stamp']
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError:
+            pass  # A cold audit is always safe.
+
+    def _record_verified(self, reference, stamp):
+        if reference.get('context') != self.context_key or stamp is True:
+            return  # Legacy references have no context; Boolean tests no stamp.
+        with self.lock:
+            try:
+                if self.verified_stream is None:
+                    self.verified_stream = self.verified_path.open('ab')
+                    self.verified_stream.write(b'\n')
+                row = dict(context=self.context_key, reference=reference, stamp=stamp)
+                self.verified_stream.write(json.dumps(row, separators=(',', ':')).encode()+b'\n')
+                self.verified_stream.flush()
+                self.verified[self._audit_key(reference)] = stamp
+            except (OSError, ValueError, TypeError):
+                pass  # Only the speedup is lost.
 
     def _read_reference(self, reference):
         method, version = reference['method'], reference.get('version', 1)
-        if version not in (1, VERSION):
+        context = reference.get('context')
+        if version not in (1, 2, VERSION):
             raise ValueError('Unsupported outstanding audit version')
-        key = method, version
+        key = method, version, context
         stream = self.audit_readers.get(key)
         if stream is None:
-            stream = self._path(method, version).open('rb')
+            stream = self._path(method, version, context).open('rb')
             self.audit_readers[key] = stream
         stream.seek(reference['offset'])
         envelope = json.loads(stream.readline())
         metadata = envelope['entry']
         checksum = reference['sha256']
-        if envelope['sha256'] != checksum or digest(metadata) != checksum:
+        if (envelope['sha256'] != checksum or digest(metadata) != checksum
+                or context is not None and envelope['context'] != context):
             raise ValueError('Outstanding audit record changed')
         if 'job' in reference and reference['job'] != metadata['job']:
             raise ValueError('Outstanding audit job changed')
-        return metadata if version == 1 else self._read_answer(method, version, metadata)
+        return metadata if version == 1 else self._read_answer(method, version, metadata, context)
 
     def _schedule(self, reference, verification):
         self.scheduled.add(self._audit_key(reference))
 
         def audit():
             entry = None
-            try:
-                entry = self._read_reference(reference)
-                if not verification(reference['method'], entry):
-                    raise ValueError('Current full validation disagrees with indexed answer')
-            except Exception as exc:
-                report = dict(method=reference['method'], job=reference.get('job'),
-                              reference=reference, reason=str(exc))
-                if isinstance(entry, dict):
-                    report.update(job=entry.get('job', reference.get('job')),
+            for delay in (*AUDIT_RETRY_DELAYS, None):
+                try:
+                    entry = self._read_reference(reference)
+                    result = verification(reference['method'], entry)
+                    if result is STALE_IDENTITY:
+                        # Invalidate only this entry. A new ledger identity
+                        # takes the ordinary replay route.
+                        with self.lock:
+                            key = (reference['method'], entry['job'])
+                            if self.references.get(key) == reference:
+                                self.references.pop(key, None)
+                                self.entries.get(key[0], {}).pop(key[1], None)
+                        return
+                    if result is not False and result is not None:
+                        self._record_verified(reference, result)
+                        return
+                    if result is None:
+                        raise ValueError('No audit result')
+                    report = dict(method=reference['method'], job=entry['job'],
+                                  reference=reference, reason='Current full validation disagrees with indexed answer',
                                   identity=entry.get('identity'), answer=entry.get('answer'))
                     key = entry.get('key')
                     if isinstance(key, (list, tuple)) and len(key) == 2:
                         report.update(configuration=key[0], vector=key[1])
-                self.fail(report)
+                    self.fail(report)
+                    return
+                except Exception as exc:
+                    if delay is not None:
+                        time.sleep(delay)
+                        continue
+                    self.disable(dict(method=reference['method'], job=reference.get('job'),
+                                      reference=reference, reason=str(exc), attempts=len(AUDIT_RETRY_DELAYS)+1))
+                    return
 
-        # Queue only a compact immutable reference, not encoded/decoded
-        # fractions or a closure capturing the large answer.
+        # Queue only compact immutable references, not decoded fractions.
         self.pending.append(self.pool.submit(audit))
 
-    def verify_later(self, reference, verification):
+    def verify_later(self, reference, verification, *, stamp=None):
         method, job = reference['method'], reference['job']
         with self.lock:
             if self.disabled or not self.cache_available:
@@ -329,6 +413,8 @@ class SelectorReplayIndex:
             if self.references.get((method, job)) != reference:
                 return False
             key = self._audit_key(reference)
+            if stamp is not None and self.verified.get(key) == stamp:
+                return True
             if key in self.scheduled:
                 return True
             try:
@@ -347,10 +433,13 @@ class SelectorReplayIndex:
             self._schedule(reference, verification)
             return True
 
-    def recover_pending(self, verification):
+    def recover_pending(self, verification, *, stamps_for=None):
         """Resume deferred checks, including v1 references, without loading answers."""
         if self.disabled:
+            if self.pending_path.exists():
+                self.unverified += 1  # Retained earlier unresolved obligations.
             return
+        references = []
         try:
             with self.pending_path.open('r+b') as stream:
                 while True:
@@ -363,20 +452,36 @@ class SelectorReplayIndex:
                         break
                     if not line.strip():
                         continue
-                    reference = json.loads(line)
-                    key = self._audit_key(reference)
-                    with self.lock:
-                        if key not in self.scheduled:
-                            self._schedule(reference, verification)
+                    try:
+                        reference = json.loads(line)
+                        self._audit_key(reference)  # Validate the compact locator.
+                        references.append(reference)
+                    except (ValueError, KeyError, TypeError) as exc:
+                        self.disable(dict(reason='Cannot restore outstanding index audit: '+str(exc)))
+            stamps = {}
+            verified_refs = [ref for ref in references if self._audit_key(ref) in self.verified]
+            if stamps_for is not None and verified_refs:
+                try:
+                    stamps = stamps_for(verified_refs)
+                except Exception:
+                    pass  # Busy or unreadable snapshot: retry via ordinary audits.
+            for reference in references:
+                key = self._audit_key(reference)
+                with self.lock:
+                    stamp = stamps.get((reference['method'], reference.get('job')))
+                    if stamp is not None and self.verified.get(key) == stamp:
+                        continue
+                    if key not in self.scheduled:
+                        self._schedule(reference, verification)
         except FileNotFoundError as exc:
             if Path(exc.filename) != self.pending_path:
-                self.fail(dict(reason='Outstanding audit record missing'))
+                self.disable(dict(reason='Outstanding audit record missing'))
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            self.fail(dict(reason='Cannot restore outstanding index audit: '+str(exc)))
+            self.disable(dict(reason='Cannot restore outstanding index audit: '+str(exc)))
 
     def _clear_verified(self):
         with self.lock:
-            if self.error is not None or self.disabled or any(not future.done() for future in self.pending):
+            if self.error is not None or self.disabled or any(not future.done() or future.cancelled() for future in self.pending):
                 return
             try:
                 if self.pending_stream is not None:
@@ -404,9 +509,9 @@ class SelectorReplayIndex:
         self._clear_verified()
 
     def close(self):
-        # Even a handoff drains checks for entries already used; unread
-        # selector rows stay in the original queue for the next controller.
-        self.pool.shutdown(wait=True)
+        # Final reporting uses verify_all first. A handoff only waits for
+        # the currently running audit; cancelled obligations remain durable.
+        self.pool.shutdown(wait=True, cancel_futures=True)
         self.check_external_failure()
         self._clear_verified()
         with self.lock:
@@ -416,6 +521,12 @@ class SelectorReplayIndex:
                 except OSError:
                     pass
                 self.pending_stream = None
+            if self.verified_stream is not None:
+                try:
+                    self.verified_stream.close()
+                except OSError:
+                    pass
+                self.verified_stream = None
             for streams in (self.payload_streams, self.streams, self.payload_readers, self.audit_readers):
                 for stream in streams.values():
                     try:

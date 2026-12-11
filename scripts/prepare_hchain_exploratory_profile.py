@@ -226,7 +226,7 @@ def prepare_profile(original, old, offline, plan, directory, remote_plan, remote
     contract = plan.get('provider_contract') or {}
     raw_signals = bool(contract.get('pr_df_signal_recipe') or contract.get('pf_signal_recipe'))
     adapter = source_manifest(commit, (*PREPARATION, *adapter_capability_files(
-        ROOT, mapper=True, price=True, h4_raw=raw_signals, lowering=True, validate=True,
+        ROOT, mapper=True, price=True, price_policy=True, h4_raw=raw_signals, lowering=True, validate=True,
         signal_backend=policy is not None, early_signal=policy is not None and 'startup' in policy,
         shared_signal_primitives=policy is not None and policy.get('shared_primitives', False))))
     q3 = source_manifest(commit,Q3)

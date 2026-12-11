@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
@@ -3706,7 +3707,9 @@ def test_common_preparation_profiles_keep_q3_and_owned_attempts_separate(tmp_pat
     assert pinned['pbs']['preparation_common_release'] == expected
     assert offline.preparation_common_release(plan, pinned['pbs']) == expected
     assert pinned['adapter_manifest'] == original['adapter_manifest']
+    monkeypatch.setattr(offline,'common_controller_root',lambda *_: tmp_path/'controller-only')
     scope.verify_node_preparation(plan, pinned)
+    monkeypatch.setattr(offline,'common_controller_root',lambda *_: controller)
     wrong = deepcopy(pinned)
     wrong['pbs']['preparation_common_release']['worker_source'] = 'e'*40
     with pytest.raises(ValueError,match='selected preparation release'):
@@ -3819,7 +3822,7 @@ def test_spectral_mapper_declares_one_more_file_in_the_same_signal_checkout():
     assert new['previous_common_signal_adapters'] == [original]
 
 
-def test_selector_index_failure_stops_active_and_later_independent_parts(tmp_path):
+def test_selector_index_failure_stops_only_affected_part_and_fences_restart(tmp_path):
     from trottertracks.rpe_selector_replay_index import SelectorReplayIndex
     from trottertracks.rpe_pbs_offline import OfflineSearch
     from types import SimpleNamespace
@@ -3833,32 +3836,25 @@ def test_selector_index_failure_stops_active_and_later_independent_parts(tmp_pat
         return SelectorReplayIndex(parts/name, 'plan', 'validator',
                                    lambda report, error: failures.append(name))
     first, peer = opened('active'), opened('peer')
-    later = None
     try:
         first.fail(dict(job='test-job', reason='changed answer'))
         peer.check_external_failure()
-        later = opened('later')
-        later.check_external_failure()
-        assert failures == ['active', 'peer', 'later']
-        assert root.joinpath('Q3_SELECTOR_INDEX_FAILED.json').is_file()
-        marker = parts.parent/'STOP_REQUESTED.json'
-        assert json.loads(marker.read_text())['reason'] == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH'
-        # An old fixed plan without shared user STOP support still holds.
-        keeper = SimpleNamespace(independent=True, directory=parts.parent, plan={'settings': {}})
-        assert OfflineSearch._shared_stop_requested(keeper)
-        marker.unlink()  # Model an explicit review and clearance.
-        reviewed = opened('later')
-        try:
-            reviewed.check_external_failure()
-            assert reviewed.disabled and reviewed.error is None
+        with __import__('contextlib').closing(opened('later')) as later:
+            later.check_external_failure()
+            assert failures == ['active']
+            assert peer.disabled and later.disabled
+            assert root.joinpath('Q3_SELECTOR_INDEX_FAILED.json').is_file()
+            marker = parts.parent/'Q3_SELECTOR_INDEX_RESTART_HOLD.json'
+            assert json.loads(marker.read_text())['reason'] == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH'
+            keeper = SimpleNamespace(independent=True, directory=parts.parent, plan={'settings': {}})
             assert not OfflineSearch._shared_stop_requested(keeper)
-        finally:
-            reviewed.close()
+            assert OfflineSearch._selector_index_restart_held(keeper)
+            marker.unlink()  # Model explicit review and clearance.
+            assert not OfflineSearch._selector_index_restart_held(keeper)
+            assert later.error is None
     finally:
         first.close()
         peer.close()
-        if later is not None:
-            later.close()
 
 
 def test_selector_index_audits_each_distinct_answer(tmp_path):
@@ -3912,7 +3908,7 @@ def test_selector_index_v1_is_cold_but_outstanding_v1_reference_is_verified(tmp_
         index.close()
 
 
-def test_selector_index_published_payload_missing_is_a_failed_audit(tmp_path):
+def test_selector_index_published_payload_missing_disables_only_index(tmp_path):
     from trottertracks.rpe_selector_replay_index import SelectorReplayIndex
 
     index = SelectorReplayIndex(tmp_path, 'plan', 'validator', lambda *_: None)
@@ -3928,9 +3924,83 @@ def test_selector_index_published_payload_missing_is_a_failed_audit(tmp_path):
                                    lambda report, error: failures.append(report))
     try:
         successor.recover_pending(lambda *_: True)
-        with pytest.raises(RuntimeError, match='review required'):
-            successor.verify_all()
-        assert failures[0]['job'] == 'job'
+        successor.verify_all()
+        assert failures == []
         assert successor.disabled and successor.pending_path.exists()
+        assert successor.unverified == 1
+        assert not successor.restart_hold_path
+    finally:
+        successor.close()
+
+
+@pytest.mark.parametrize('fault', ['estale', 'busy', 'stale', 'exhausted'])
+def test_selector_index_optional_audit_failure_is_not_a_stop(tmp_path, monkeypatch, fault):
+    import errno
+    from trottertracks import rpe_selector_replay_index as R
+    from trottertracks.rpe_q3_store import QueueConnectionBusy
+    monkeypatch.setattr(R, 'AUDIT_RETRY_DELAYS', (0, 0))
+    failures = []
+    index = R.SelectorReplayIndex(tmp_path, 'plan', 'validator', lambda *a: failures.append(a))
+    entry = dict(job='job', identity=['request', 'result', 'attempt', 'status'], answer={'value':1})
+    index.remember('PR_DF', entry)
+    _, ref = index.lookup('PR_DF','job',entry['identity'])
+    calls = []
+    def verify(*_):
+        calls.append(1)
+        if fault=='estale' and len(calls)==1 or fault=='exhausted':
+            raise OSError(errno.ESTALE, 'fixture')
+        if fault=='busy' and len(calls)==1:
+            raise QueueConnectionBusy('fixture')
+        if fault=='stale':
+            return R.STALE_IDENTITY
+        return True
+    try:
+        assert index.verify_later(ref, verify)
+        index.verify_all()
+        assert not failures and index.error is None
+        assert index.disabled == (fault=='exhausted')
+        assert len(calls)==(3 if fault=='exhausted' else 1 if fault=='stale' else 2)
+        if fault=='stale':
+            assert index.lookup('PR_DF','job',entry['identity']) is None
+        if fault=='exhausted':
+            assert index.pending_path.exists()
+            assert json.loads(index.disabled_path.read_text())['kind']=='UNVERIFIED'
+    finally:
+        index.close()
+
+
+def test_selector_index_handoff_cancels_backlog_and_successor_drains(tmp_path):
+    import threading
+    from trottertracks.rpe_selector_replay_index import SelectorReplayIndex
+    first = SelectorReplayIndex(tmp_path, 'plan', 'validator', lambda *_: None)
+    started, release = threading.Event(), threading.Event()
+    seen = []
+    def audit(method, record):
+        seen.append(record['job'])
+        started.set()
+        assert release.wait(5)
+        return {'job': record['job']}
+    for i in range(3):
+        entry = dict(job=str(i), identity=['request', 'result', str(i), 'status'], answer={'value': i})
+        first.remember('PR_DF', entry)
+        _, ref = first.lookup('PR_DF',str(i),entry['identity'])
+        assert first.verify_later(ref,audit)
+    assert started.wait(5)
+    closer = threading.Thread(target=first.close)
+    closer.start()
+    # Wait for cancel_futures to take effect, then allow the only active audit to finish.
+    deadline = time.monotonic()+5
+    while not all(f.cancelled() for f in first.pending[1:]) and time.monotonic()<deadline:
+        time.sleep(.01)
+    release.set()
+    closer.join(5)
+    assert not closer.is_alive()
+    assert seen==['0'] and first.pending_path.is_file()
+    successor = SelectorReplayIndex(tmp_path, 'plan','validator',lambda *_: None)
+    try:
+        successor.recover_pending(audit,stamps_for=lambda refs:{('PR_DF','0'):{'job':'0'}})
+        successor.verify_all()
+        assert seen==['0','1','2']
+        assert not successor.pending_path.exists()
     finally:
         successor.close()

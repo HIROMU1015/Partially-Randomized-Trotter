@@ -159,8 +159,19 @@ class PreparationFingerprintContractTests(unittest.TestCase):
             ):
                 self.assertIsNone(P.saved_preparation_adapter_pass(base,changed,'local'))
             self.assertIsNone(P.saved_preparation_adapter_pass(base,record,'foreign'))
+            # Exact historical capabilities are eligible for a new probe
+            # even when no previous PASS has been saved.
+            self.assertEqual(P.current_preparation_fingerprint(task,base)['profile']['preparation_adapter_root'],
+                             old['preparation_adapter_root'])
+            absent=deepcopy(base)
+            absent['previous_common_preparation_adapters'][0]['preparation_adapter_root']=str(self.root/'missing')
+            with self.assertRaisesRegex(ValueError,'Historical preparation adapter root missing'):
+                P.current_preparation_fingerprint(task,absent)
+            mismatched=deepcopy(task)
+            mismatched['request']['preparation']['required_adapter_files']={'adapter.py':'0'*64}
+            mismatched['request_sha256']=P.digest(mismatched['request'])
             with self.assertRaisesRegex(ValueError,'requested common capability'):
-                P.current_preparation_fingerprint(task,base)  # no saved PASS supplied
+                P.current_preparation_fingerprint(mismatched,base)
             fresh=deepcopy(task)
             fresh['request']['preparation']['required_adapter_files']={
                 'adapter.py':new['preparation_adapter_manifest']['files']['adapter.py']}

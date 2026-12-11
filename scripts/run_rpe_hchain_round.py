@@ -296,6 +296,13 @@ def batch_definition(executor, plan, batch, settings, budgets):
         "pr_df_price_lowering", "price_policy", "price_refinement",
         "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
+    if metadata.get('price_policy', {}).get('revision_mode', 'OFF') == 'OFF':
+        metadata.pop('price_policy', None)
+    from trottertracks.rpe_preparation_worker import common_preparation_request_root
+    distributed = getattr(executor, 'distributed', {})
+    adapter_root = common_preparation_request_root(distributed.get('local_worker') or {}, stage,
+                                                   legacy_spectral=settings.get('spectral_signals', False)
+                                                   and 'signal_backend' not in plan)
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])
     if stage == "signal":
@@ -315,7 +322,8 @@ def batch_definition(executor, plan, batch, settings, budgets):
     targets = [[cell["id"], index] for _, cell, index in batch]
     request = preparation_request(packet, checksum, stage, targets, source=settings["provider_source"],
                                   assets=settings["assets"], spectral_signals=settings.get("spectral_signals", False),
-                                  openblas_coretype=settings.get("openblas_coretype"),fixed_plan_sha256=settings["plan"]["sha256"])
+                                  openblas_coretype=settings.get("openblas_coretype"),fixed_plan_sha256=settings["plan"]["sha256"],
+                                  adapter_root=adapter_root)
     contract = dict(request["original_contract"], fixed_plan_sha256=settings["plan"]["sha256"])
     return dict(request=request, contract=contract, approved=True, budget=budgets[stage])
 
@@ -606,6 +614,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                                 matched_recovery[cell['id']] = result
                                 changed = True
             except (OSError, ValueError, KeyError, TypeError) as error:
+                if revisions is not None and revisions.mode=='SHADOW':
+                    raise  # The optional stream is disabled, not the search.
                 state = dict(status='MATCHED_PRICE_INPUT_HOLD', reason=str(error))
             matches.append(dict(state, R_outer=design['matched_R'],
                                 actual_step=design['holdout']['actual_step']))
@@ -2046,13 +2056,28 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if settings.get("price_policy"):
         plan = dict(plan, price_policy=settings["price_policy"])
     shadow_reference = shadow_records = None
-    if shadow := settings.get('shadow_determination'):
-        from trottertracks.rpe_hchain_live_shadow import load_prices
-        shadow_reference, shadow_records = load_prices(shadow, settings['plan']['path'],
-                                                        settings['provider_source']['commit'])
-        plan = dict(plan, price_policy=shadow_reference['policy'],
-                    phase2_policy=dict(mode='SHADOW', minimum_direct_paths=8,
-                                       max_direct_paths=32, require_all_direct_rounds=True))
+    shadow_guard = None
+    revision_mode = plan.get('price_policy', {}).get('revision_mode', 'OFF')
+    requested_phase = plan.get('phase2_policy', {}).get('mode', 'OFF')
+    shadow = settings.get('shadow_determination')
+    if ('APPLY' not in (revision_mode, requested_phase)
+            and (shadow or 'SHADOW' in (revision_mode, requested_phase))):
+        from trottertracks.rpe_hchain_price_wave import ShadowGuard
+        shadow_guard = ShadowGuard(run, True)
+
+    def optional_shadow(stage, action):
+        return shadow_guard.call(stage, action) if shadow_guard is not None else action()
+
+    if shadow:
+        def load_shadow():
+            from trottertracks.rpe_hchain_live_shadow import load_prices
+            return load_prices(shadow, settings['plan']['path'], settings['provider_source']['commit'])
+        loaded = optional_shadow('load_prices', load_shadow)
+        if loaded is not None:
+            shadow_reference, shadow_records = loaded
+            plan = dict(plan, price_policy=shadow_reference['policy'],
+                        phase2_policy=dict(mode='SHADOW', minimum_direct_paths=8,
+                                           max_direct_paths=32, require_all_direct_rounds=True))
     full_plan = plan
     seed_cases = list(cases)
     adaptive = None
@@ -2248,33 +2273,83 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     matched_price_cache = {}
     revisions = None
     revision_cache = {}
-    if plan.get('price_policy', {}).get('revision_mode', 'OFF') != 'OFF':
-        from trottertracks.rpe_hchain_price_wave import RevisionWave
-        revisions = RevisionWave(plan, run)
-        if shadow_records is not None:
-            revisions.record(shadow_records)
-
     phase_mode = plan.get('phase2_policy', {}).get('mode', 'OFF')
-    if phase_mode not in ('OFF', 'SHADOW', 'APPLY') or (phase_mode != 'OFF' and
-            (revisions is None or revisions.mode != phase_mode)):
-        raise ValueError('Determination requires a matching price revision mode')
     decision_wave = determination_backend = None
-    if phase_mode != 'OFF':
-        from trottertracks.rpe_phase2_wave import DecisionWave
-        decision_wave = DecisionWave(run, revisions.policy.sha256, plan['phase2_policy'])
-        if phase_mode == 'APPLY':
-            from rpe_hchain_phase2_backend import Backend
-            determination_backend = Backend(run,executor,settings,decision_wave,revisions)
+
+    def initialize_determination():
+        revisions = None
+        decision_wave = determination_backend = None
+        try:
+            if plan.get('price_policy', {}).get('revision_mode', 'OFF') != 'OFF':
+                from trottertracks.rpe_hchain_price_wave import RevisionWave
+                revisions = RevisionWave(plan, run)
+                if shadow_records is not None:
+                    revisions.record(shadow_records)
+            if phase_mode not in ('OFF', 'SHADOW', 'APPLY') or (phase_mode != 'OFF' and
+                    (revisions is None or revisions.mode != phase_mode)):
+                raise ValueError('Determination requires a matching price revision mode')
+            if phase_mode != 'OFF':
+                from trottertracks.rpe_phase2_wave import DecisionWave
+                decision_wave = DecisionWave(run, revisions.policy.sha256, plan['phase2_policy'])
+                if phase_mode == 'APPLY':
+                    from rpe_hchain_phase2_backend import Backend
+                    determination_backend = Backend(run,executor,settings,decision_wave,revisions)
+            return revisions, decision_wave, determination_backend
+        except Exception:
+            if revisions is not None:
+                revisions.ledger.close()
+            raise
+
+    initialized = optional_shadow('initialize', initialize_determination)
+    if initialized is not None:
+        revisions, decision_wave, determination_backend = initialized
+    else:
+        phase_mode = 'OFF'
     determination_status = {}
     determination_rows = {}
     phase2_grid, phase2_neighbors, phase2_search_changes = {}, {}, set()
 
     last_determination_wave = {}
 
+    def clear_failed_shadow():
+        nonlocal revisions, decision_wave, phase_mode
+        if shadow_guard is None or shadow_guard.failure is None:
+            return
+        if revisions is not None:
+            try:
+                revisions.ledger.close()
+            except Exception:
+                pass
+        revisions = decision_wave = None
+        phase_mode = 'OFF'
+        determination_status.clear()
+        determination_status.update(status='SHADOW_DISABLED', failure=shadow_guard.failure)
+
+    clear_failed_shadow()
+
+    def note_determination():
+        if hasattr(executor, 'note_search_progress') and (revisions is not None or determination_status):
+            summary = dict(prices=revisions.summary if revisions is not None else {}, **determination_status)
+            if shadow_guard is not None and shadow_guard.failure is not None:
+                try:
+                    executor.note_search_progress('determination', summary)
+                except Exception:
+                    pass
+            else:
+                optional_shadow('status', lambda: executor.note_search_progress('determination', summary))
+                clear_failed_shadow()
+
+    note_determination()
+
     def update_determination(*, phase1_ready=True):
+        optional_shadow('update_determination', lambda: _update_determination(phase1_ready=phase1_ready))
+        clear_failed_shadow()
+        note_determination()
+
+    def _update_determination(*, phase1_ready=True):
         if phase_mode == 'OFF':
             return
-        from trottertracks.rpe_hchain_determination import apply_frontier, grid_geometry, phase1_wave, record_wave
+        from trottertracks.rpe_hchain_determination import apply_frontier, grid_geometry, phase1_wave, record_wave, wave_price_inputs
         method_rows = tuple(result.get('by_configuration', ()) for result in results.values())
         price_generation = revisions.ledger.db.total_changes
         old_rows=last_determination_wave.get('sources',())
@@ -2291,8 +2366,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         last_determination_wave.update(sources=method_rows, signature=(len(cases),revisions.ledger.db.total_changes,phase1_ready))
         anchors = {f"{method}/{r['M']}":r['configuration_id'] for method,result in results.items()
                    for r in result.get('scaled_shots',{}).get('estimated_order',()) if r.get('leads_horizon')}
+        minimum_paths = decision_wave.policy.get('minimum_direct_paths', 0)
+        price_inputs = wave_price_inputs(revisions.current, minimum_paths)
         groups, updated = phase1_wave(physical, source, revisions.current,historical_incumbents=anchors,
-                                      minimum_direct_paths=decision_wave.policy.get('minimum_direct_paths', 0))
+                                      minimum_direct_paths=minimum_paths, inputs=price_inputs)
         if adaptive is not None:
             projected = {'PR_DF':dict(by_configuration=updated)}
             if phase_mode == 'SHADOW':
@@ -2315,7 +2392,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         geometry = grid_geometry(logical, source, adaptive.aliases if adaptive is not None else None)
         estimates = determination_price_estimates(executor, full_plan, physical, settings)
         decided = decision_wave.plan(groups, physical, revisions.current, estimates=estimates,
-                                     threshold=Fraction(EPSILON)**2,geometry=geometry)
+                                     threshold=Fraction(EPSILON)**2,geometry=geometry,inputs=price_inputs)
         if determination_backend is not None and not executor._user_stop_requested():
             from trottertracks.rpe_hchain_mapper import family_key
             from trottertracks.rpe_phase2_decision import allocation_id
@@ -2360,6 +2437,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         for group,decision in decided.items():
             compact[group] = {k:(len(v) if k in ('eliminated_by_bound','dominated_inconclusive','failed','mse_failed') else v)
                               for k,v in decision.items()}
+        for decision in compact.values():
+            decision['events'] = [dict(event, allocations=len(event['allocations']))
+                                  if isinstance(event.get('allocations'), list) else event
+                                  for event in decision.get('events', ())]
         determination_status.update(phase2=compact)
         if shadow_reference is not None:
             from trottertracks.rpe_phase2_decision import historical_price_actions
@@ -2422,15 +2503,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 methods=progress, ready=sum(row['ready'] for row in rows.values()),
                                 held_preparations=len(withheld))
                 timing.update(mode='progress', aggregation_seconds=time.monotonic()-started)
-                if revisions is not None:
-                    document['determination'] = dict(prices=revisions.summary, **determination_status)
+                if revisions is not None or determination_status:
+                    document['determination'] = dict(prices=revisions.summary if revisions is not None else {}, **determination_status)
                 write(progress_path, document, compact=True, only_changed=True, timing=timing)
                 return timing
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
-        if revisions is not None:
-            document['determination'] = dict(prices=revisions.summary, **determination_status)
+        if revisions is not None or determination_status:
+            document['determination'] = dict(prices=revisions.summary if revisions is not None else {}, **determination_status)
         if receipt_pruned:
             document['receipt_price_pruning'] = receipt_pruned
         if settings.get('matched_pr_price') is True:
@@ -3047,12 +3128,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             and (future is None or (live_price and matched_work_dirty))):
                         matched_work_dirty = False
                         if revisions is not None:
-                            matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
-                                               results, rows, seen_audits, pending, requests, revision_cache,
-                                               dynamic_ranks=dynamic_ranks, prepare_only=True, revisions=revisions)
+                            optional_shadow('matched_price_wave', lambda: matched_price_wave(
+                                executor, plan, full_plan, run, provider, worker, settings, budgets,
+                                results, rows, seen_audits, pending, requests, revision_cache,
+                                dynamic_ranks=dynamic_ranks, prepare_only=True, revisions=revisions))
+                            clear_failed_shadow()
                             update_determination()
-                            if hasattr(executor, 'note_search_progress'):
-                                executor.note_search_progress('determination', dict(prices=revisions.summary, **determination_status))
                         legacy_plan = plan
                         if 'price_policy' in plan:
                             legacy_plan = {k:v for k,v in plan.items() if k!='price_policy'}
@@ -3126,8 +3207,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if future is None and not pending:
                     if decision_wave is not None:
                         update_determination(phase1_ready=False)
-                        if hasattr(executor,'note_search_progress'):
-                            executor.note_search_progress('determination',dict(prices=revisions.summary,**determination_status))
                         if phase2_search_changes:
                             methods = sorted(phase2_search_changes)
                             phase2_search_changes.clear()

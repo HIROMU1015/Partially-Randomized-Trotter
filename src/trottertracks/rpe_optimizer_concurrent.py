@@ -1648,25 +1648,10 @@ class ConcurrentExecutor(O.Executor):
         """The H-chain entry has already verified the fixed PLAN bytes."""
         if not hasattr(self, 'store'):
             return
-        import inspect
-        from . import rpe_q3_evaluation, rpe_selector_replay_index
+        from . import rpe_selector_replay_index
         from .rpe_q3_store import digest
 
-        try:
-            validator = digest([self.computation_source, *(
-                inspect.getsource(obj) for obj in
-                (O.Executor.ingest, O.Executor.scope_unknown, O.Executor.route,
-                 O.Executor._allocation_job_dir, O.Executor.expected_for,
-                 O.Executor.prior_route_fields, O.Executor.same_route,
-                 O.job_outcome, O.load_json, O.frac, O._outcome_int,
-                 self._transfer_validation_key, self._replay_identity,
-                 self._replay_route_key, self._index_adopted_replay,
-                 self._index_replay_hit, self._audit_indexed_replay,
-                 self._resume_index_audit, rpe_q3_evaluation, rpe_selector_replay_index))])
-        except (OSError, TypeError):
-            # No new cached answers may be used without the source identity.
-            # Previously yielded answers still owe their durable full checks.
-            validator = None
+        validator = digest([rpe_selector_replay_index.ANSWER_VERSION, self.computation_source])
         def failed(report, error):
             details = dict(report)
             method = details.pop('method', None)
@@ -1686,22 +1671,54 @@ class ConcurrentExecutor(O.Executor):
         self.state.selector_replay_index = rpe_selector_replay_index.SelectorReplayIndex(
             self.run_dir, plan_sha256, validator, failed)
         self.state.selector_replay_index.check_external_failure()
-        self.state.selector_replay_index.recover_pending(self._resume_index_audit)
+        self.state.selector_replay_index.recover_pending(self._resume_index_audit,
+                                                        stamps_for=self._resume_index_stamps)
+
+    @staticmethod
+    def _replay_audit_stamp(job, replay):
+        # Preserve the exact accepted-ledger identity. Also invalidate a
+        # receipt if the raw request/return/outcome file was replaced.
+        markers = []
+        for name in ('REQUEST.json', 'PROCESS_RETURN.json', 'OUTCOME.json'):
+            st = (job/name).stat()
+            markers.append([st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+        return dict(identity=list(ConcurrentExecutor._replay_identity(replay)), files=markers)
+
+    def _resume_index_stamps(self, references):
+        rows = self.store.replay_audit_rows(ref['job'] for ref in references if 'job' in ref)
+        stamps = {}
+        for ref in references:
+            method, jid = ref['method'], ref.get('job')
+            row = rows.get(jid)
+            if row is not None and row['method'] == method:
+                try:
+                    stamps[method, jid] = self._replay_audit_stamp(self.run_dir/'jobs'/method/jid, row)
+                except OSError:
+                    pass  # Full validation or retry rather than a skip.
+        return stamps
+
+    def _current_index_identity(self, job, replay):
+        current = self.store.replay_audit_rows([job.name]).get(job.name)
+        return (current is not None and current['method'] == self.method
+                and self._replay_identity(current) == self._replay_identity(replay))
 
     def _resume_index_audit(self, method, entry):
-        from .rpe_selector_replay_index import decode_answer
+        from .rpe_selector_replay_index import decode_answer, STALE_IDENTITY
         from .rpe_q3_evaluation import request_policy
         from .rpe_q3_store import digest
         view = self.for_method(method)
         job = self.run_dir/'jobs'/method/entry['job']
-        request = O.load_json(job/'REQUEST.json')
         names = ('request_sha256', 'completion_sha256', 'attempt_id', 'outcome_status')
         replay = dict(zip(names, entry['identity']))
+        if not view._current_index_identity(job, replay):
+            return STALE_IDENTITY
+        before = self._replay_audit_stamp(job, replay) if (job/'OUTCOME.json').is_file() else None
+        request = O.load_json(job/'REQUEST.json')
         if digest(request) != replay['request_sha256']:
-            return False
+            raise ValueError('Cannot validate indexed REQUEST against accepted hash')
         key = request['configuration_id'], O.interleave(request['N_X'], request['N_Y'])
         if [key[0], list(key[1])] != entry['key']:
-            return False
+            raise ValueError('Cannot reconstruct indexed configuration and vector')
         view.route = lambda cid: request['route']
         view.expected_for = lambda cid, route: request['expected']
         view.q3_evaluation_policy = request_policy(request)
@@ -1711,14 +1728,16 @@ class ConcurrentExecutor(O.Executor):
         if (view._replay_route_key(proposal) != entry['route']
                 or digest(view._transfer_validation_key(proposal, request)) != entry['validation']
                 or entry['cost'] != request.get('cost')):
-            return False
-        return view._audit_indexed_replay(job, replay, proposal, decode_answer(entry['answer']), request=request)
+            raise ValueError('Cannot reconstruct indexed validation context')
+        return view._audit_indexed_replay(job, replay, proposal, decode_answer(entry['answer']),
+                                           request=request, initial_stamp=before)
 
     def verify_selector_replay_index(self):
         if index := getattr(self.state, 'selector_replay_index', None):
             index.verify_all()
-            self.log(event='Q3_SELECTOR_REPLAY_INDEX_VERIFIED', audited=len(index.scheduled),
-                     disabled=index.disabled)
+            self.log(event=('Q3_SELECTOR_REPLAY_INDEX_UNVERIFIED' if index.unverified else
+                            'Q3_SELECTOR_REPLAY_INDEX_VERIFIED'), audited=len(index.scheduled),
+                     disabled=index.disabled, unverified=index.unverified)
 
     def _replay_route_key(self, proposal):
         from .rpe_q3_store import digest
@@ -1781,44 +1800,52 @@ class ConcurrentExecutor(O.Executor):
         # and proposal. The audit reconstructs them from the immutable
         # REQUEST, as on crash recovery, without retaining giant answers in
         # queued closures.
-        if not index.verify_later(reference, self._resume_index_audit):
+        try:
+            stamp = self._replay_audit_stamp(job, replay)
+        except OSError:
+            return None
+        if not index.verify_later(reference, self._resume_index_audit, stamp=stamp):
             return None
         nx, ny = O.split(key[1])
         self._remember_replay(job, replay, proposal,
-                              dict(N_X=nx, N_Y=ny, cost=entry['cost'], origin=entry['origin']), answer)
+                              dict(N_X=nx, N_Y=ny, cost=entry['cost'], origin=entry['origin']), answer, indexed=True)
         result = dict(answer)
         if replay.get('scaled_cycle_boundary'):
             result['scaled_cycle_boundary_attempt'] = replay['attempt_id']
         return key, result
 
-    def _audit_indexed_replay(self, job, replay, proposal, answer, *, request=None):
+    def _audit_indexed_replay(self, job, replay, proposal, answer, *, request=None, initial_stamp=None):
         from .rpe_q3_store import digest
-        current = self.store.row(job.name)
-        if (not current or current['state'] != 'ACCEPTED' or current['adopted_epoch'] is None
-                or current['method'] != self.method
-                or any(current[name] != replay[name] for name in
-                       ('request_sha256', 'completion_sha256', 'attempt_id'))
-                or current['detail'].get('outcome_status') != replay['outcome_status']):
-            return False
+        from .rpe_selector_replay_index import STALE_IDENTITY
+        if request is None and not self._current_index_identity(job, replay):
+            return STALE_IDENTITY
         if request is None:
             request = O.load_json(job/'REQUEST.json')
         if (digest(request) != replay['request_sha256']
                 or self.job_dir(proposal) != job
                 or not self.same_route(job, proposal['configuration_id'], request=request)):
-            return False
+            raise ValueError('Cannot validate indexed route and REQUEST')
         if not (job/'OUTCOME.json').is_file():
             actual = self.accepted_summary(job, proposal, request=request)
-            return actual is not None and all(actual[k] == answer[k] for k in
-                                              ('status', 'MSE_lower', 'MSE_upper'))
-        marker = self._outcome_marker(job)
-        receipt = O.load_json(job/'PROCESS_RETURN.json')
-        if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
-            return False
-        actual = O.Executor.ingest(self, job, proposal, calls=0)
-        if marker != self._outcome_marker(job):
-            return False
-        return dict(actual, calls=0, allocation_rule='RPE_SCALED_SHOTS_V1',
-                    same_run_adopted_history=True) == answer
+            if actual is None:
+                raise ValueError('Cannot validate indexed result from accepted summary')
+            equal = all(actual[k] == answer[k] for k in ('status', 'MSE_lower', 'MSE_upper'))
+            stamp = True  # No raw-file stamp; no subsequent shortcut.
+        else:
+            stamp = initial_stamp if initial_stamp is not None else self._replay_audit_stamp(job, replay)
+            receipt = O.load_json(job/'PROCESS_RETURN.json')
+            if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
+                raise ValueError('Cannot validate indexed process receipt')
+            actual = O.Executor.ingest(self, job, proposal, calls=0)
+            if stamp != self._replay_audit_stamp(job, replay):
+                raise OSError('Indexed input files changed during validation')
+            equal = dict(actual, calls=0, allocation_rule='RPE_SCALED_SHOTS_V1',
+                         same_run_adopted_history=True) == answer
+        # A real mismatch can stop this part only for the same accepted key.
+        # A legitimate requeue/replacement is simply a cold index miss.
+        if not self._current_index_identity(job, replay):
+            return STALE_IDENTITY
+        return stamp if equal else False
 
     def _prefetch_replay(self, job, replay, *, allow_index=True):
         """Only filesystem work, never selector state, adoption or charging."""
@@ -2050,7 +2077,7 @@ class ConcurrentExecutor(O.Executor):
         return tuple(replay.get(name) for name in
                      ('request_sha256', 'completion_sha256', 'attempt_id', 'outcome_status'))
 
-    def _remember_replay(self, job, replay, proposal, request, answer):
+    def _remember_replay(self, job, replay, proposal, request, answer, *, indexed=False):
         """Keep a fully checked adopted result for later selector boundaries.
 
         An adopted same-RUN result does not change: its queue row keeps the
@@ -2064,12 +2091,15 @@ class ConcurrentExecutor(O.Executor):
             expected=self.expected_for(cid, route), policy=getattr(self, 'q3_evaluation_policy', None),
             key=(cid, O.interleave(request['N_X'], request['N_Y'])), cost=request.get('cost'),
             request=dict(origin=request.get('origin')),
-            validation=self._transfer_validation_key(proposal, request), answer=answer)
+            validation=self._transfer_validation_key(proposal, request), answer=answer, indexed=indexed)
 
     def _remembered_replay(self, job, replay, proposal_for):
         memo = self.state.scaled_replay_memo.get(job)
         if memo is None or memo['identity'] != self._replay_identity(replay):
             return None
+        index = getattr(self.state, 'selector_replay_index', None)
+        if memo.get('indexed') and (index is None or index.disabled):
+            return None  # No further use of a disabled optional index.
         key = memo['key']
         cid = key[0]
         proposal = proposal_for(key)
@@ -6388,12 +6418,15 @@ class DistributedExecutor(ConcurrentExecutor):
         assignment=dict(job_id=request['request_id'],request=request,request_sha256=request_sha256,
             source_manifest=prep['source'],input_hashes=prep.get('input_hashes',[]),prefix_key='preparation:'+request_sha256)
         configured = self._configured_preparation_profile(host)
-        prior = saved_preparation_adapter_pass(configured, record, host)
-        if prior is not None:
-            assignment['prior_preparation_pass'] = prior
         profile=preparation_profile_core(select_preparation_profile(
             configured, assignment, artifact_cache=getattr(self, 'artifact_cache', None)))
-        if prior is not None and all(profile.get(k) == v for k,v in prior['adapter'].items()):
+        if any(all(profile.get(k) == v for k,v in option.items())
+               for option in configured.get('previous_common_preparation_adapters', ())):
+            # A prior PASS is optional, retained only for compatibility with
+            # an older worker. It is not needed to select the exact adapter.
+            prior = saved_preparation_adapter_pass(configured, record, host)
+            if prior is not None:
+                assignment['prior_preparation_pass'] = prior
             key = (assignment['job_id'], host, request_sha256)
             seen = getattr(self, '_historical_preparation_selections', None)
             if seen is None:
@@ -6403,7 +6436,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.log(event='PREPARATION_HISTORICAL_ADAPTER_SELECTED', job=assignment['job_id'], host_id=host,
                          adapter_root=profile['preparation_adapter_root'],
                          adapter_commit=profile['preparation_adapter_manifest']['commit'],
-                         reason='EXACT_SAVED_PASS_REQUIRES_CURRENT_FINGERPRINT')
+                         reason=('EXACT_SAVED_PASS_REQUIRES_CURRENT_FINGERPRINT' if prior else
+                                 'EXACT_HISTORICAL_CAPABILITY_REQUIRES_CURRENT_FINGERPRINT'))
         assignment.update(host_execution_profile=profile,host_execution_profile_sha256=digest(profile))
         reference = self._task_release(request, host)
         if reference is not None:
@@ -6516,7 +6550,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # the configured profile on the next wave; recovery after a release
         # or profile change still requires an ordinary request-bound probe.
         from .rpe_preparation_worker import (
-            select_preparation_profile, check_required_adapter, saved_preparation_adapter_pass)
+            select_preparation_profile, check_required_adapter)
         native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
                         and self._native_readiness_enabled(host))
         capability_cache = {}
@@ -6544,14 +6578,12 @@ class DistributedExecutor(ConcurrentExecutor):
                     configured = self._configured_preparation_profile(host)
                 except (OSError, KeyError, ValueError, TypeError):
                     return False  # Normal probing handles an unavailable profile.
-            if saved_preparation_adapter_pass(configured, record, host) is not None:
-                return False  # Per-request prior PASS; the normal probe still must succeed.
             if key not in capability_cache:
                 incompatible = False
                 try:
                     selected = select_preparation_profile(configured, {'request': record['request']})
-                except (OSError, KeyError, ValueError, TypeError):
-                    pass  # Other profile errors retain the normal retry path.
+                except (OSError, KeyError, ValueError, TypeError) as error:
+                    incompatible = str(error) == 'Historical preparation adapter root missing'
                 else:
                     try:
                         check_required_adapter(spec, selected.get('preparation_adapter_manifest'), configured)

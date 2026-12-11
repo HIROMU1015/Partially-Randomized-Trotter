@@ -3055,11 +3055,21 @@ class Worker:
             if release := getattr(self, '_prepared_q3_handoff', None):
                 from .rpe_pbs_pending_q3 import publish
                 for attempt, assignment in self.records.items():
-                    if (attempt not in self._terminal_resources and
-                            read(attempt/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER'):
-                        publish(attempt, assignment, release)
-                        event(self.profile, 'Q3_PENDING_TRANSFER_HANDOFF',
-                              job_id=assignment['job_id'], attempt_id=assignment['attempt_id'])
+                    try:
+                        if (attempt not in self._terminal_resources and
+                                read(attempt/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER'):
+                            publish(attempt, assignment, release)
+                            event(self.profile, 'Q3_PENDING_TRANSFER_HANDOFF',
+                                  job_id=assignment['job_id'], attempt_id=assignment['attempt_id'])
+                    except Exception as exc:
+                        # Keep this attempt owned and unresolved; inventory
+                        # will HOLD it, rather than discard other clean receipts.
+                        try:
+                            event(self.profile, 'Q3_PENDING_TRANSFER_HANDOFF_FAILED',
+                                  job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
+                                  reason=str(exc))
+                        except OSError:
+                            pass  # The unresolved owner is still durable.
         finally:
             self.lock.close()
 

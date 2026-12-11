@@ -83,7 +83,7 @@ def leaves(plan, stage, targets):
         yield cell, index, name
 
 
-def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spectral_signals=False, openblas_coretype=None, fixed_plan_sha256=None):
+def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spectral_signals=False, openblas_coretype=None, fixed_plan_sha256=None, adapter_root=None):
     """Build a request for configure_preparation_graph or submit_preparation.
 
     The plan must already be deposited in the existing artifact cache.
@@ -152,7 +152,9 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
             runtime.setdefault('imports', []).append('scipy.sparse.linalg')
     if mapper or price or h4_raw or lowering or validate or shared_signal:
         request['preparation']['required_adapter_files'] = dict(transport_module('rpe_hchain_mapper').adapter_capability_files(
-            Path(__file__).resolve().parents[1], mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering,
+            Path(adapter_root) if adapter_root is not None else Path(__file__).resolve().parents[1],
+            mapper=mapper, price=price, h4_raw=h4_raw, lowering=lowering,
+            price_policy=bool(plan.get('price_policy') and plan['price_policy'].get('revision_mode', 'OFF') != 'OFF'),
             validate=validate, signal_backend=shared_signal, early_signal='startup' in signal_policy,
             shared_signal_primitives=signal_policy.get('shared_primitives', False)))
     if fixed_plan_sha256 is not None:

@@ -151,8 +151,13 @@ def verify(part, row, *, sessions=None, update=None, successor=None):
     if successor is not None:
         require(marker['successor'] == successor, 'Pending Q3 belongs to another successor')
         job_id = os.environ.get('PBS_JOBID')
-        require(job_id is None or job_id == marker['pbs_job_id'],
-                'Pending Q3 successor is not on the original reservation')
+        # The ordinary independent-search spool is under the shared RUN root.
+        # A separately configured node-local spool cannot be carried across
+        # physical reservations. All owner/session/result checks above remain.
+        shared_spool = Path(profile.get('work_dir', part/'worker')).absolute() == (part/'worker').absolute()
+        if not shared_spool:
+            require(job_id is None or job_id == marker['pbs_job_id'],
+                    'Pending Q3 successor is not on the original reservation')
     if row['state'] == 'ACCEPTED':
         require(row['completion_sha256'] == marker['completion_sha256'], 'Accepted Q3 completion differs')
     state = read(path/'WORKER_STATE.json')['state']

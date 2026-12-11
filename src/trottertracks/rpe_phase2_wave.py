@@ -17,7 +17,9 @@ class DecisionWave:
             db.execute('CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, cohort TEXT, allocation TEXT, status TEXT, job TEXT, request TEXT, result TEXT)')
 
     def connection(self):
-        return sqlite3.connect(self.directory/'PHASE2_DECISIONS.sqlite3',timeout=30)
+        name = ('PHASE2_DECISIONS.'+self.policy_id+'.sqlite3'
+                if self.policy['mode']=='SHADOW' else 'PHASE2_DECISIONS.sqlite3')
+        return sqlite3.connect(self.directory/name,timeout=30)
 
     def accept(self, request_id, receipt):
         """Record the worker's checked result; science inputs belong to the fixed request."""
@@ -51,7 +53,10 @@ class DecisionWave:
                 raise ValueError('Cancelled determination work')
             db.execute("UPDATE work SET status='ACCEPTED',result=? WHERE id=?",(payload,request_id))
 
-    def plan(self, groups, cases, current, *, estimates=None, threshold=None, geometry=None):
+    def plan(self, groups, cases, current, *, estimates=None, threshold=None, geometry=None, inputs=None):
+        from .rpe_hchain_determination import wave_price_inputs
+        if inputs is None:
+            inputs = wave_price_inputs(current, self.policy.get('minimum_direct_paths', 0))
         decisions={}
         with self.connection() as db:
             accepted=db.execute("SELECT result,request FROM work WHERE status='ACCEPTED'").fetchall()
@@ -68,7 +73,7 @@ class DecisionWave:
         for entry in results.values():
             entry.get('mse',[]).sort(key=lambda r:r['frontier'])
         for cohort, group in groups.items():
-            decision=decide(group,cases,current,self.policy,results=results,threshold=threshold,estimates=estimates)
+            decision=decide(group,cases,current,self.policy,results=results,threshold=threshold,estimates=estimates,inputs=inputs)
             if decision['state']=='DETERMINED_MINIMUM' and geometry:
                 row=decision['incumbent']
                 if row['configuration_id'] in geometry:

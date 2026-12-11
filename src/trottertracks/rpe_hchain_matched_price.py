@@ -91,7 +91,7 @@ def precision_check(predicted, calibration_variance, samples, policy=None):
                 calibration_variance=float(calibration_variance), validation_variance=float(validation_variance))
 
 
-def domain_progress(provider, plan, run, design):
+def domain_progress(provider, plan, run, design, *, saved_decisions=None):
     """Freeze an endpoint fit before testing an interior R and a distant q."""
     anchors = design['anchors']
     policy = PricePolicy(**plan['price_policy']).for_cell(anchors[-1]) if plan.get('price_policy') else None
@@ -104,6 +104,28 @@ def domain_progress(provider, plan, run, design):
     directory = run/'matched_price_models'/(prefix + design.get('campaign_id', anchors[-1]['id']))
     directory.mkdir(exist_ok=True, parents=True)
     forecast = directory/'forecast.json'
+    path = directory/'decision.json'
+    if policy and policy.revision_mode=='SHADOW' and path.is_file():
+        # Do not refit immutable completed domains at every shadow wave.
+        # The decision binds its forecast; an already registered decision
+        # also has a fixed SHA in the price ledger.
+        decision_sha = provider.sha(path)
+        decision = provider.read(path)
+        expected_sha = (saved_decisions or {}).get(str(path), decision_sha)
+        if (decision_sha != expected_sha or decision.get('policy_sha256') != policy.sha256
+                or decision.get('prediction') != str(forecast)
+                or decision.get('prediction_sha256') != provider.sha(forecast)
+                or decision.get('status') not in ('VALIDATED','FAIL','HOLD')):
+            raise ValueError('Changed frozen price decision or forecast')
+        saved = provider.read(forecast)
+        if (saved.get('policy_sha256') != policy.sha256
+                or len(saved['checks']) != len(design['domain_checks'])
+                or any(check['cell'] not in alternatives
+                       or len(check['indices']) < 2 or len(set(check['indices'])) != len(check['indices'])
+                       or not set(check['indices']) <= set(range(cap))
+                       for check, alternatives in zip(saved['checks'], design['domain_checks'], strict=True))):
+            raise ValueError('Changed frozen domain validation design')
+        return dict(status=decision['status'], models=saved['models'], path=str(path), sha256=decision_sha), []
 
     def receipt(cell, i):
         return run/'prices'/f"{cell['id']}-{i}.json"

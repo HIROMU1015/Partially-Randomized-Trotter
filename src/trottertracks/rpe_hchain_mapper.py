@@ -18,13 +18,13 @@ H4_SIGNAL_ADAPTER_FILES = tuple('src/trottertracks/'+name+'.py' for name in (
 
 @lru_cache(maxsize=8)
 def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, lowering=False, validate=False,
-                             signal_backend=False, early_signal=False, shared_signal_primitives=False):
+                             signal_backend=False, early_signal=False, shared_signal_primitives=False, price_policy=False):
     """The few new transport dependencies, for ordinary fixed adapter binding."""
     names = ['scripts/run_rpe_hchain_preparation.py']
     if mapper or h4_raw:names.append('src/trottertracks/rpe_hchain_mapper.py')
     if price:
         names.append('src/trottertracks/rpe_hchain_adaptive_price.py')
-        if (Path(root)/'src/trottertracks/rpe_price_policy.py').is_file():
+        if price_policy:
             names.append('src/trottertracks/rpe_price_policy.py')
     if lowering:names.append('src/trottertracks/rpe_hchain_price_lowering.py')
     if validate:

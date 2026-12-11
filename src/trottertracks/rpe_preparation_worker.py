@@ -159,6 +159,26 @@ def _shared_signal_power_transport(selected, common_signal, alternatives):
                for candidate in (common_signal, *alternatives))
 
 
+def common_preparation_request_root(base, stage, *, legacy_spectral=False):
+    """Use the fixed preparation release, not the controller checkout, for new requests."""
+    if stage == 'signal' and legacy_spectral:
+        option = base.get('common_signal_adapter')
+    elif stage in base.get('common_preparation_stages', STAGES):
+        option = base.get('common_preparation_adapter')
+    else:
+        option = None
+    return option['preparation_adapter_root'] if option else None
+
+
+def _exact_historical_preparation_option(base, spec, option):
+    required = spec.get('required_adapter_files')
+    manifest = option.get('preparation_adapter_manifest') or {}
+    return (spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') in ('compile', 'audit')
+            and isinstance(required, dict) and bool(required)
+            and spec.get('required_adapter_commit', manifest.get('commit')) == manifest.get('commit')
+            and all(manifest.get('files', {}).get(name) == sha for name, sha in required.items()))
+
+
 def _historical_common_preparation_option(base, request, proof):
     """Only exact saved compile/audit capabilities, never a generic fallback."""
     spec = request.get('preparation') or {}
@@ -172,9 +192,7 @@ def _historical_common_preparation_option(base, request, proof):
     option = proof.get('adapter')
     if not isinstance(option, dict) or option not in base.get('previous_common_preparation_adapters', ()):
         return None
-    manifest = option.get('preparation_adapter_manifest') or {}
-    if (spec.get('required_adapter_commit', manifest.get('commit')) != manifest.get('commit')
-            or any(manifest.get('files', {}).get(name) != sha for name, sha in required.items())):
+    if not _exact_historical_preparation_option(base, spec, option):
         return None
     return option
 
@@ -261,25 +279,31 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
         # A replay keeps its assigned root and manifest. Historical requests
         # with different required bytes still use their original stage profile.
         options = [base['common_preparation_adapter']]
-        historical = None
         if assigned:
             options.extend(base.get('previous_common_preparation_adapters', ()))
         else:
-            historical = _historical_common_preparation_option(base, request, assignment.get('prior_preparation_pass'))
-            if historical is not None:
-                options.append(historical)
+            # An unowned request can select any configured historical adapter
+            # that supplies its exact required bytes. Fresh request-specific
+            # fingerprint validation is still mandatory before assignment.
+            options.extend(option for option in base.get('previous_common_preparation_adapters', ())
+                           if _exact_historical_preparation_option(base, spec, option))
         required = spec.get('required_adapter_files') or {}
+        missing_historical = False
         for option in options:
             manifest = option['preparation_adapter_manifest']
             if (spec.get('required_adapter_commit', manifest['commit']) == manifest['commit']
                     and all(manifest['files'].get(k) == v for k, v in required.items())
                     and (bound is None or all(bound.get(k) == v for k, v in option.items()))):
+                if not assigned and option != base['common_preparation_adapter']:
+                    # Check actual fixed files in normal fingerprint validation
+                    # (including Git HEAD); do not accept an absent old root.
+                    if not Path(option['preparation_adapter_root']).is_dir():
+                        missing_historical = True
+                        continue
                 adapter = option
-                if historical is not None and option == historical:
-                    root = Path(option['preparation_adapter_root'])
-                    if not root.is_dir():
-                        raise ValueError('Historical preparation adapter root missing')
                 break
+        if adapter is None and missing_historical:
+            raise ValueError('Historical preparation adapter root missing')
     if adapter is not None:
         # Legacy spectral requests retain their exact scientific provider and
         # input hashes. Unpinned transport may select the common runner, and

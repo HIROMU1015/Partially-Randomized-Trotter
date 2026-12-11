@@ -61,7 +61,7 @@ def scoped_parameters(prior, price_paths, calibration_max_m):
 
 def source_files():
     return sorted(set(SOURCE_FILES[1:]) |
-                  set(adapter_capability_files(ROOT, mapper=True, price=True, h4_raw=True, lowering=True,
+                  set(adapter_capability_files(ROOT, mapper=True, price=True, price_policy=True, h4_raw=True, lowering=True,
                                                validate=True, signal_backend=True)) |
                   {'scripts/h2_df/h4_scope_worker.py', 'scripts/run_pr_df_candidate_prices.py'})
 
