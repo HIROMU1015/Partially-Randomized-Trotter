@@ -150,6 +150,9 @@ def verify(part, row, *, sessions=None, update=None, successor=None):
                     'Pending Q3 controller/poller stop differs')
     if successor is not None:
         require(marker['successor'] == successor, 'Pending Q3 belongs to another successor')
+        job_id = os.environ.get('PBS_JOBID')
+        require(job_id is None or job_id == marker['pbs_job_id'],
+                'Pending Q3 successor is not on the original reservation')
     if row['state'] == 'ACCEPTED':
         require(row['completion_sha256'] == marker['completion_sha256'], 'Accepted Q3 completion differs')
     state = read(path/'WORKER_STATE.json')['state']
@@ -186,8 +189,10 @@ def selected_deliveries(part, source):
     rows = record.get('pending_q3_deliveries', {}).get(part.name, [])
     if rows:
         update = record['release_update']
-        require(update.get('handoff_completed_q3') is True and update['worker_source'] == source,
-                'Selected pending Q3 successor differs')
+        host = next(host for host,token in record['selected'].items() if token == allocation.name)
+        require(update.get('handoff_completed_q3') is True and update['worker_source'] == source
+                and all(row['token'] == record['previous'][host] for row in rows),
+                'Selected pending Q3 successor or physical reservation differs')
     answer = {row['job_id']: row for row in rows}
     require(len(answer) == len(rows), 'Duplicate pending Q3 selection')
     return answer

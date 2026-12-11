@@ -2085,6 +2085,9 @@ class ControllerFailures(unittest.TestCase):
         with patch.dict(os.environ,dict(PBS_JOBID=release['pbs_job_id'],
                 RPE_PBS_Q3_ALLOCATION_DIR=str(root/'allocations'/new_token))):
             self.assertEqual(H.selected_deliveries(part,self.source),{job:proof})
+            with patch.dict(os.environ,{'PBS_JOBID':'another-reservation'}):
+                with self.assertRaisesRegex(ValueError,'original reservation'):
+                    H.verify(part,row,successor=self.source)
             successor=self.executor(local_result_manifest=True,independent_local_search=True,
                                     execution_hosts=['local'])
         # Test the normal receipt handler with the verified successor selection.
