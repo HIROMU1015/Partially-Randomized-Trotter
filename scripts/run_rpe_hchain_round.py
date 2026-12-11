@@ -2045,6 +2045,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     plan = prioritize_scoped_cases(plan, settings, unlimited=unlimited)
     if settings.get("price_policy"):
         plan = dict(plan, price_policy=settings["price_policy"])
+    shadow_reference = shadow_records = None
+    if shadow := settings.get('shadow_determination'):
+        from trottertracks.rpe_hchain_live_shadow import load_prices
+        shadow_reference, shadow_records = load_prices(shadow, settings['plan']['path'],
+                                                        settings['provider_source']['commit'])
+        plan = dict(plan, price_policy=shadow_reference['policy'],
+                    phase2_policy=dict(mode='SHADOW', minimum_direct_paths=8,
+                                       max_direct_paths=32, require_all_direct_rounds=True))
     full_plan = plan
     seed_cases = list(cases)
     adaptive = None
@@ -2243,6 +2251,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if plan.get('price_policy', {}).get('revision_mode', 'OFF') != 'OFF':
         from trottertracks.rpe_hchain_price_wave import RevisionWave
         revisions = RevisionWave(plan, run)
+        if shadow_records is not None:
+            revisions.record(shadow_records)
 
     phase_mode = plan.get('phase2_policy', {}).get('mode', 'OFF')
     if phase_mode not in ('OFF', 'SHADOW', 'APPLY') or (phase_mode != 'OFF' and
@@ -2281,9 +2291,21 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         last_determination_wave.update(sources=method_rows, signature=(len(cases),revisions.ledger.db.total_changes,phase1_ready))
         anchors = {f"{method}/{r['M']}":r['configuration_id'] for method,result in results.items()
                    for r in result.get('scaled_shots',{}).get('estimated_order',()) if r.get('leads_horizon')}
-        groups, updated = phase1_wave(physical, source, revisions.current,historical_incumbents=anchors)
+        groups, updated = phase1_wave(physical, source, revisions.current,historical_incumbents=anchors,
+                                      minimum_direct_paths=decision_wave.policy.get('minimum_direct_paths', 0))
         if adaptive is not None:
-            apply_frontier(groups, adaptive.frontier({'PR_DF':dict(by_configuration=updated)}))
+            projected = {'PR_DF':dict(by_configuration=updated)}
+            if phase_mode == 'SHADOW':
+                from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
+                from trottertracks.rpe_kappa_schedule import _frac
+                maximum = adaptive.plan['scope'].get('maximum_kappa')
+                frontier = kappa_frontier(adaptive.cases, projected, adaptive.aliases,
+                                         maximum=None if maximum is None else _frac(maximum))
+            else:
+                frontier = adaptive.frontier(projected)
+            apply_frontier(groups, frontier)
+            determination_status['shadow_kappa'] = dict(Counter(row['status'] for row in frontier))
+
         record_wave(run, decision_wave.policy_id, groups)
         determination_rows.clear()
         determination_rows.update((r['configuration_id'], r) for r in updated if 'determination_kappa' in r)
@@ -2339,6 +2361,23 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             compact[group] = {k:(len(v) if k in ('eliminated_by_bound','dominated_inconclusive','failed','mse_failed') else v)
                               for k,v in decision.items()}
         determination_status.update(phase2=compact)
+        if shadow_reference is not None:
+            from trottertracks.rpe_phase2_decision import historical_price_actions
+            from trottertracks.rpe_hchain_determination import digest
+            observed = {a['configuration_id'] for g in groups.values() for a in g['allocations']
+                        if a['mse']=='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'}
+            evidence = dict(configurations=len(source), cohorts=compact,
+                            kappa=frontier if adaptive is not None else [],
+                            projected_status=determination_status.get('shadow_kappa'))
+            if set(shadow_reference.get('challengers', ())) <= observed and all(
+                    groups.get('PR_DF/'+m,{}).get('provisional_incumbent')
+                    for m in shadow_reference.get('leaders',{})):
+                evidence['historical_price_actions'] = historical_price_actions(
+                    shadow_reference, groups, revisions.current)
+            write(run/'SHADOW_ALIGNMENT.json', evidence, compact=True, only_changed=True)
+            determination_status['alignment'] = dict(path=str(run/'SHADOW_ALIGNMENT.json'),
+                                                    sha256=digest(evidence),
+                                                    configurations=len(source))
 
     def revised_outcomes(outcomes):
         if revisions is None or revisions.mode != 'APPLY' or 'PR_DF' not in outcomes:

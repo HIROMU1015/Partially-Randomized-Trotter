@@ -1461,6 +1461,14 @@ def part_documents(plan, part, profile, path):
             # A distinct transport profile can raise the old two-lane
             # default without editing the fixed scientific ROUND or quota.
             distributed.update(deepcopy(supply))
+        shadow = nested.get('offline_shadow_determination')
+        if shadow is not None:
+            from .rpe_hchain_live_shadow import validate_shadow_settings
+            validate_shadow_settings(shadow)
+            if (common_root is None or not spec.get('hchain')
+                    or spec['hchain']['plan']['sha256'] != shadow['plan_sha256']):
+                raise ValueError('Shadow determination requires its fixed H-chain PLAN')
+            spec['hchain']['shadow_determination'] = deepcopy(shadow)
         peers = (profile.get('pbs') or {}).get('offline_peer_cost_jobs')
         if peers is not None:
             if common_controller_root(plan,profile) is None or not isinstance(peers,dict):
@@ -2837,6 +2845,11 @@ class OfflineSearch:
                                 'q3_time_priority', 'q3_incumbent_leverage_methods'):
                         if key in current:
                             settings[key] = deepcopy(current[key])
+                    if (spec.get('hchain') and 'offline_shadow_determination' in self.profile.get('pbs',{})):
+                        shadow = data['hchain']['shadow_determination']
+                        if migrated['hchain'].get('shadow_determination', shadow) != shadow:
+                            raise ValueError('Shadow determination policy changed during resume')
+                        migrated['hchain']['shadow_determination'] = deepcopy(shadow)
                     if (spec.get('hchain') and 'offline_peer_cost_jobs' in self.profile.get('pbs',{})):
                         hints = data['hchain'].get('offline_peer_cost_incumbent_jobs', [])
                         migrated['hchain']['offline_peer_cost_incumbent_jobs'] = deepcopy(hints)

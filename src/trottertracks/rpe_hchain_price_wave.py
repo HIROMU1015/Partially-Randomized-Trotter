@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from . import price_model_validation as linear
-from .rpe_price_ledger import PriceLedger, price_record
+from .rpe_price_ledger import revision_rank, PriceLedger, price_record
 from .rpe_price_policy import PricePolicy, cost_interval, fraction
 
 PASS = 'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'
@@ -68,12 +68,8 @@ class RevisionWave:
         if not records:
             return
         records = [dict(row,root_policy=self.policy.sha256) for row in records]
-        self.ledger.append(records)
-        for row in records:
-            key = row['physical_id'], row['axis']
-            old = self.current.get(key)
-            if old is None or int(old['stage'][1]) <= int(row['stage'][1]):
-                self.current[key] = row
+        if self.ledger.append(records):
+            self.current = self.ledger.current(self.mode, self.policy.sha256)
 
     def register(self, provider, plan, cases, rows, *, all_methods=False):
         additions, seen = [], set()
@@ -106,7 +102,11 @@ class RevisionWave:
                         raise ValueError('Direct receipt mean differs from registration')
                 else:
                     row = price_record(cell,a['axis'],'P1',policy,evidence,point=a['unit_price_RZ'])
-                additions.append(row)
+                old = self.current.get((cell['id'], a['axis']))
+                if (old is None or revision_rank(old) < revision_rank(row)
+                        or (revision_rank(old) == revision_rank(row)
+                            and old['stage'] != 'P4')):
+                    additions.append(row)
                 seen.add(key)
         self.record(additions)
         self.seen.update(seen)

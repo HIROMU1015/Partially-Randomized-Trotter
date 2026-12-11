@@ -17,10 +17,11 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def price_inputs(current):
+def price_inputs(current, minimum_direct_paths=0):
     intervals, points = {}, {}
     for key, record in current.items():
-        if record['stage'] == 'P1':
+        if (record['stage'] == 'P1' or (record['stage']=='P4' and
+                record.get('basis', {}).get('paths', 0) < minimum_direct_paths)):
             intervals[key] = (0, None)
             continue
         intervals[key] = (fraction(record['lo']), None if record['hi'] is None else fraction(record['hi']))
@@ -41,8 +42,10 @@ def allocation_summary(case, allocation, intervals, points, closure):
                 point=None if point is None else str(point))
 
 
-def phase1_wave(cases, rows, current, *, historical_incumbents=None):
+def phase1_wave(cases, rows, current, *, historical_incumbents=None, minimum_direct_paths=0):
     intervals, points = price_inputs(current)
+    decisions, _ = price_inputs(current, minimum_direct_paths)
+    decisive = {}
     entries, states, upper, projected = defaultdict(list), defaultdict(dict), {}, []
     indexed = {row['configuration_id']:row for row in rows}
     for cid, case in cases.items():
@@ -62,8 +65,9 @@ def phase1_wave(cases, rows, current, *, historical_incumbents=None):
             entry = allocation_summary(case, a, intervals, points, closure)
             entries[key].append(entry)
             settled &= entry['prices_present']
-            if a['status'] == PASS and not closure and entry['upper'] is not None:
-                high = fraction(entry['upper'])
+            lower, high = cost_interval(shot_weights(case, a), decisions)
+            decisive[id(entry)] = lower
+            if a['status'] == PASS and not closure and high is not None:
                 rank = (high, cid, tuple(a['N_X']), tuple(a['N_Y']))
                 if key not in upper or rank < upper[key][0]:
                     upper[key] = (rank, entry)
@@ -76,7 +80,7 @@ def phase1_wave(cases, rows, current, *, historical_incumbents=None):
         shortlist, dominated, excluded = [], [], []
         contenders = defaultdict(list)
         for entry in entries[key]:
-            lo = fraction(entry['lower'])
+            lo = decisive[id(entry)]
             if entry['mse'] == 'INCONCLUSIVE' and ceiling is not None and lo >= ceiling:
                 dominated.append(entry)
                 continue

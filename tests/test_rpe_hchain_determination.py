@@ -286,3 +286,43 @@ def test_phase2_price_action_uses_saved_resource_estimates():
     estimate = estimates.get('p', {})
     assert estimate['estimated_serial_seconds'] >= 8 * 3
     assert estimate['memory_bytes'] >= 4096
+
+
+def test_shadow_eight_paths_and_full_confirmation():
+    from trottertracks.rpe_phase2_decision import decide, policy_for
+    policy = policy_for('price', dict(mode='SHADOW', minimum_direct_paths=8,
+                                      max_direct_paths=32, require_all_direct_rounds=True))
+    cases, rows, current = fixture()
+    for cid, case in cases.items():
+        case['rounds'][0].update(q=1, R_outer=1)
+    for key, record in current.items():
+        record['basis'] = {'paths': 4 if key[0]=='a' else 8}
+    groups, _ = phase1_wave(cases, rows, current, minimum_direct_paths=8)
+    group = groups['PR_DF/0']
+    assert not group['dominated_inconclusive'] and group['incumbent'] is None
+    assert group['provisional_incumbent']['upper']=='4'
+    decision=decide(group,cases,current,policy)
+    assert decision['next']['kind']=='PRICE'
+    assert decision['next']['paths']==8
+    assert not decision['eliminated_by_bound']
+    for key in [('a','X'),('a','Y')]:
+        current[key]['basis']['paths']=8
+    group=phase1_wave(cases,rows,current,minimum_direct_paths=8)[0]['PR_DF/0']
+    assert [e['configuration_id'] for e in group['dominated_inconclusive']]==['b']
+
+
+def test_shadow_resume_preserves_larger_cohort(tmp_path):
+    from trottertracks.rpe_hchain_price_wave import RevisionWave
+    from trottertracks.rpe_price_ledger import price_record
+    wave=RevisionWave({'price_policy':{'revision_mode':'SHADOW'}},tmp_path)
+    c={'id':'p','q':1}
+    evidence=[dict(path='fixture',sha256='0'*64)]
+    small=price_record(c,'X','P4',wave.policy,evidence,samples=[10,20]*2)
+    large=price_record(c,'X','P4',wave.policy,evidence,samples=[10,20]*8)
+    wave.record([small,large]); wave.record([small])
+    assert wave.current['p','X']['basis']['paths']==16
+    wave.ledger.close()
+    resumed=RevisionWave({'price_policy':{'revision_mode':'SHADOW'}},tmp_path)
+    resumed.record([small])
+    assert resumed.current['p','X']['basis']['paths']==16
+    resumed.ledger.close()

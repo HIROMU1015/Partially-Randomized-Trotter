@@ -3777,3 +3777,19 @@ def test_release_update_retires_a_crashed_host_and_resumes_every_package_on_one_
     successor = {HOSTS[0]: spec['token']}
     with pytest.raises(ValueError, match='every selected host'):
         assignment.request_release_drain(path, successor, unretired)
+
+
+def test_shadow_determination_release_preserves_fixed_plan():
+    from copy import deepcopy
+    before=dict(token='a'*32,profile=dict(pbs=dict(offline_common_controller=True)))
+    plan=dict(round=dict(hchain=dict(plan=dict(path='/scientific/PLAN.json',sha256='a'*64))))
+    original=deepcopy(plan)
+    settings=dict(plan_sha256='a'*64,reference=dict(path='/evidence/reference.json.gz',sha256='b'*64),
+                  supplement='/evidence/supplement')
+    update=dict(worker_root='/fixed',worker_source='c'*40,shadow_determination=settings)
+    result=assignment.updated_worker_spec(before,'b'*32,update,plan=plan)
+    assert result['profile']['pbs']['offline_shadow_determination']==settings
+    assert plan==original
+    assert 'offline_shadow_determination' not in before['profile']['pbs']
+    with pytest.raises(ValueError,match='another fixed PLAN'):
+        assignment.updated_worker_spec(before,'b'*32,dict(update,shadow_determination=dict(settings,plan_sha256='d'*64)),plan=plan)
