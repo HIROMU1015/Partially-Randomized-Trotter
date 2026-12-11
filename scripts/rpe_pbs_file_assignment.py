@@ -1844,6 +1844,8 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600, retarg
         next_interrupt = started+min(graces)
     retired = retired_hosts(update)
     pending = set(sessions) - retired
+    next_settlement = started
+    settlement_plan = None
     while True:
         if (root/'independent-search/STOP_REQUESTED.json').exists():
             raise ValueError('Release drain encountered a RUN STOP')
@@ -1879,6 +1881,15 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600, retarg
         remaining=deadline-now
         if remaining <= 0:
             return dict(status='RELEASE_DRAIN_PENDING',sessions=sessions,pending=sorted(pending))
+        if original.get('handoff_completed_preparations') is True and now >= next_settlement:
+            # Older keepers may wait for their unfinished local rows before
+            # writing SESSION_END. Reconcile only exact already-released
+            # attempts on the assigned node, through the existing e50 entry.
+            from rpe_pbs_settle_preparations import settle_released_during_drain
+            if settlement_plan is None:
+                settlement_plan = read(plan_path)
+            settle_released_during_drain(root, settlement_plan, {host:sessions[host] for host in pending})
+            next_settlement = time.monotonic()+15
         if graces and now>=next_interrupt:
             # This local fallback also covers the first upgrade from a
             # worker lacking the fast drain protocol. Never signal remotely;

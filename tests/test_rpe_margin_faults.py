@@ -429,11 +429,11 @@ def test_damaged_completion_is_not_delivered_and_is_reissued(draining_compile, m
 
 
 @pytest.mark.parametrize('draining_compile', ['compile', 'audit', 'signal'], indirect=True)
-@pytest.mark.parametrize('evidence', ['memory-released', 'stale-incomplete'])
+@pytest.mark.parametrize('evidence', ['memory-released', 'memory-released-before-keeper-end', 'stale-incomplete'])
 def test_unfinished_preparation_from_ended_session_is_reissued(draining_compile, published_bytes, monkeypatch, evidence):
     f = draining_compile
     detail = {}
-    if evidence == 'memory-released':
+    if evidence.startswith('memory-released'):
         proof = dict(f.identity, drained=True, pbs_job_id='0.fixture', live_headroom=True)
         policy = dict(allocation_dir=str(f.first), job_id='0.fixture', memory_bytes=1024)
         launch = dict(free_bytes=512, occupied=8)
@@ -444,7 +444,36 @@ def test_unfinished_preparation_from_ended_session_is_reissued(draining_compile,
         f.put(f.leaf/'WORKER_PROFILE.json', dict(profile, **{pressure.UNIFIED:True, pressure.PBS_POLICY:policy}))
         f.put(f.leaf/'PROCESS_RETURN.json', dict(signal=15, automatic_retry=False, **{pressure.ENDED:proof}))
         f.store.update('local', f.job, f.token, 'UNKNOWN', detail)
+        # Seed the signed-off assignment facts retained by a real pressure-controlled launch.
+        with f.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET detail=? WHERE job_id=?', (json.dumps(detail), f.job))
         f.put(f.leaf/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
+        if evidence == 'memory-released-before-keeper-end':
+            import rpe_pbs_settle_preparations as settlement
+            (f.first/'SESSION_END.json').unlink()
+            control = worker.read(f.first/'CONTROL.json')
+            f.put(f.first/'CONTROL.json', dict(control, release_when_idle=True))
+            state = worker.read(f.first/'STATE.json')
+            f.put(f.first/'STATE.json', dict(state,state='DRAINING'))
+            round_spec = worker.read(f.part/'ROUND.json')
+            round_spec['executor']['distributed']['local_worker'] = {'host_id':'local'}
+            f.put(f.part/'ROUND.json',round_spec)
+            f.put(f.part/'distributed/LOCAL_WORKER.json',dict(host_id='local',work_dir=str(f.part/'worker'),
+                    central_artifact_cache_directory=str(f.part/'distributed/artifacts')))
+            monkeypatch.setattr(settlement.pbs,'stamp',lambda: dict(clock_id='clock'))
+            monkeypatch.setattr(settlement,'supervisor_session_ended',lambda _: True)
+            seen = []
+            settle = settlement.settle
+            def observe_settlement(*args, **kwargs):
+                settled = list(settle(*args, **kwargs))
+                seen.extend(settled)
+                return settled
+            monkeypatch.setattr(settlement,'settle',observe_settlement)
+            def end_keeper_after_settlement(_):
+                assert f.store.row(f.job)['state'] == 'QUEUED', seen
+                assert [entry['status'] for entry in seen] == ['RELEASED_WITHOUT_RESULT']
+                f.put(f.first/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
+            monkeypatch.setattr(assignment.time,'sleep',end_keeper_after_settlement)
     else:
         # Keeper has exited, but the older receipt has no timestamp and the
         # attempt's own recorded update/launch is beyond the compile limit.

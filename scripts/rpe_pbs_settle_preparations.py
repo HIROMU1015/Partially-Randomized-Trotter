@@ -1,6 +1,7 @@
 """Settle named local preparation attempts during an existing PBS release drain."""
 import argparse
 import base64
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -229,12 +230,12 @@ def settle(part, allocation, targets, *, execute):
     cache = ArtifactCache(part/'distributed/artifacts')
     budgets = part_round['executor']['distributed']['preparation']['budgets']
     path = part/'distributed/QUEUE.sqlite3'
-    with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2) as db:
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.execute('PRAGMA query_only=ON')
         require(not db.execute("SELECT 1 FROM jobs WHERE state IN ('ASSIGNED','STARTING','RUNNING') LIMIT 1").fetchone(),
                 'The old drain still has active attempts')
     store = JobStore(path) if execute else None
-    with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2) as db:
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.execute('PRAGMA query_only=ON')
         db.row_factory = sqlite3.Row
         for target in targets:
@@ -249,6 +250,38 @@ def settle(part, allocation, targets, *, execute):
                 yield dict(job=job_id, attempt=target[1], status=result)
             except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
                 yield dict(job=job_id, attempt=target[1], status='HELD', reason=str(error))
+
+
+def settle_released_during_drain(root, plan, sessions):
+    """Run the named settlement for released attempts of this local old keeper."""
+    current_job = os.environ.get('PBS_JOBID')
+    if not current_job:
+        return
+    for token in sessions.values():
+        allocation = root/'allocations'/token
+        try:
+            if read(allocation/'SESSION_START.json').get('job_id') != current_job:
+                continue
+        except (OSError, ValueError):
+            continue
+        for package in plan['packages']:
+            if not re.fullmatch(r'[0-9a-f]{20}',package['id']):
+                continue
+            part = root/'independent-search/parts'/package['id']
+            try:
+                drain_scope(part,allocation)
+                queue = part/'distributed/QUEUE.sqlite3'
+                with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                    db.execute('PRAGMA query_only=ON')
+                    targets = db.execute("""SELECT job_id,attempt_id,request_sha256 FROM jobs
+                        WHERE host_id='local' AND state='UNKNOWN'
+                          AND method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                          AND json_extract(detail,'$.resource_released')=1 AND json_type(detail,?)='object'""",
+                        ('$.'+pressure.ENDED,)).fetchall()
+                if targets:
+                    list(settle(part,allocation,targets,execute=True))
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                continue  # the usual ended inventory independently checks the old owners
 
 
 if __name__ == '__main__':
