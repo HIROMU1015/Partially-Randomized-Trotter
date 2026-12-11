@@ -813,7 +813,7 @@ def test_archived_price_entry_uses_common_roundoff_policy(tmp_path, monkeypatch,
     assert json.loads(output.read_text()) == dict(scalar=(.375).hex(), index=2, cohort='archive',
                                                  price_input_source='pinned')
     tail.lambda_r += 1e-15
-    with pytest.raises(ValueError, match='ABSOLUTE_ROUNDOFF'):
+    with pytest.raises(ValueError, match='RELATIVE_ROUNDOFF_1E-12_ABS_FLOOR_1E-16'):
         provider.price(dict(prefix=7, method='PR'), 2, 'archive')
     provider.price = strict_price
     monkeypatch.setattr(sys, 'argv', args)

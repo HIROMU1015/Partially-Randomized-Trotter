@@ -121,6 +121,38 @@ def test_tail_lambda_diagnostic_does_not_relax_exact_gate():
         require_tail_lambda(.5,math.nextafter(.5,1),reason='EXACT')
 
 
+def test_reconstructed_price_roundoff_uses_fixed_h4_values_and_keeps_mse_policy():
+    import pytest
+    from trottertracks.rpe_hchain_price_lowering import require_tail_lambda, within_price_roundoff
+    from trottertracks.rpe_q3_evaluation import same_q3_bounds
+
+    for saved, observed in [('0x1.b7288a1167d2bp+3', '0x1.b7288a1167d2cp+3'),
+                            ('0x1.6e7560c96db11p+1', '0x1.6e7560c96db16p+1')]:
+        a, b = float.fromhex(saved), float.fromhex(observed)
+        assert within_price_roundoff(a, a) and within_price_roundoff(a, b)
+        require_tail_lambda(a, b, reason='rebuilt', allow_roundoff=True)
+        with pytest.raises(ValueError, match='EXACT_BINARY64'):
+            require_tail_lambda(a, b, reason='same metadata')
+    # Closest distinct H4 prefixes in lambda and in the total scalar.
+    for a, b in [(0.08716784725627223, 0.05440471795776202),
+                 (2.2931134739481904, 2.2931012992535114), (1, -1)]:
+        assert not within_price_roundoff(a, b)
+        with pytest.raises(ValueError, match='RELATIVE_ROUNDOFF'):
+            require_tail_lambda(a, b, reason='different inputs', allow_roundoff=True)
+    edge = F(1, 10**12)
+    for diff, accepted in [(edge - F(1, 10**20), True), (edge, True),
+                           (edge + F(1, 10**20), False)]:
+        value = 1 - diff
+        encoded = dict(numerator=str(value.numerator), denominator=str(value.denominator))
+        assert within_price_roundoff(1, encoded) is accepted
+        assert within_price_roundoff(encoded, 1) is accepted
+    for v, accepted in [(0, True), (1e-320, True), (-F(1, 10**16), True),
+                        (F(11, 10**17), False), (math.nan, False), (math.inf, False)]:
+        assert within_price_roundoff(0, v) is accepted
+    mse = dict(status='OK', MSE_lower=1, MSE_upper=1)
+    assert not same_q3_bounds(mse, dict(mse, MSE_upper=1-edge))
+
+
 def test_h4_scoped_compile_accepts_roundoff_and_uses_fixed_phase(monkeypatch):
     from contextlib import nullcontext
     import sys
@@ -147,11 +179,15 @@ def test_h4_scoped_compile_accepts_roundoff_and_uses_fixed_phase(monkeypatch):
         compile_price.assert_called_once_with(state, cell, 0, 'fixture', .375)
         compile_price.reset_mock()
         prep.extracted_identity_coefficient = .25 + 1e-15
+        worker.price(cell, 0, 'fixture')
+        compile_price.assert_called_once_with(state, cell, 0, 'fixture', .375)
+        compile_price.reset_mock()
+        prep.extracted_identity_coefficient = .25 + 1e-11
         with pytest.raises(ValueError, match='tail scalar differs'):
             worker.price(cell, 0, 'fixture')
         prep.extracted_identity_coefficient = scalar
         tail.lambda_r = saved_lambda + 1e-15
-        with pytest.raises(ValueError, match='ABSOLUTE_ROUNDOFF'):
+        with pytest.raises(ValueError, match='RELATIVE_ROUNDOFF_1E-12'):
             worker.price(cell, 0, 'fixture')
         compile_price.assert_not_called()
 

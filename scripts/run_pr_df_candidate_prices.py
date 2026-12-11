@@ -261,11 +261,12 @@ def validate_axis(cell,index,axis,witness,reader=None,source_reader=None):
     if record.get('resolved_context_key')!=canonical(dict(context=pc,resolved=resolved)):raise ValueError('RESOLVED_CONTEXT_HASH_MISMATCH')
     candidate=pc['physical_candidate'];prefix=candidate['prefix']
     if resolved.get('deterministic_fragments')!=list(range(prefix))or resolved.get('randomized_fragments')!=list(range(prefix,pc['binding']['rank'])):raise ValueError('RESOLVED_HEAD_TAIL_ORDER_MISMATCH')
-    from trottertracks.rpe_q3_evaluation import within_roundoff
+    from trottertracks.rpe_hchain_price_lowering import PRICE_ROUNDOFF_POLICY, within_price_roundoff
     require_tail_lambda(pc['split']['lambda_R'],resolved['lambda_R'],reason='RESOLVED_TAIL_LAMBDA_MISMATCH',
                         allow_roundoff=True)
-    if (not within_roundoff(resolved.get('scalar'), pc['expected_scalar'])
-            or not resolved.get('preparation_hash') or not resolved.get('tail_hash')):
+    if not within_price_roundoff(resolved.get('scalar'), pc['expected_scalar']):
+        raise ValueError(f'RESOLVED_PREPARATION_OR_SCALAR_MISMATCH; policy={PRICE_ROUNDOFF_POLICY}')
+    if not resolved.get('preparation_hash') or not resolved.get('tail_hash'):
         raise ValueError('RESOLVED_PREPARATION_OR_SCALAR_MISMATCH')
     expected=pc.get('preparation_hash')
     if expected is not None and expected!=resolved['preparation_hash']:raise ValueError('PREPARATION_HASH_MISMATCH')
