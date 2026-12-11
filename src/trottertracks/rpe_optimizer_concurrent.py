@@ -97,6 +97,13 @@ def diagnostic_hold_reason(value):
     return lines[-1][-512:] if lines else ''
 
 
+def preparation_adapter_mismatch(record, targets):
+    failures = record.get('failures', {})
+    return (bool(targets) and not targets.intersection((record.get('decision') or {}).get('eligible_host_ids', ()))
+            and all('Selected preparation adapter does not provide the requested common capability'
+                    in str(failures.get(host, '')) for host in targets))
+
+
 def compact_hold_diagnostic(decision):
     """Diagnostic-only summary; durable eligibility is left byte-identical."""
     if decision is None:return None
@@ -310,6 +317,8 @@ def queue_status_summary(payload, reasons, rows):
                    queued_task_reasons=dict(Counter(reasons.values())),
                    hosts={host: dict(observation) for host, observation in payload['hosts'].items()},
                    longest_running_preparations=preparations[:10])
+    if 'preparation_adapter_mismatch' in payload:
+        summary['preparation_adapter_mismatch'] = payload['preparation_adapter_mismatch']
     if 'preparation_budget_blocked' in payload:
         summary['preparation_budget_blocked'] = payload['preparation_budget_blocked']
     return summary
@@ -6168,8 +6177,10 @@ class DistributedExecutor(ConcurrentExecutor):
                         and (not admission['optional'] or self._offer_fresh(host))):
                     return None
                 reasons[host] = reason or 'HOST_HAS_NO_FRESH_ACCEPTING_OFFER'
-        return dict(status='HOST_ELIGIBILITY_HOLD',
-            reason='ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED'if targets else'NO_PARTICIPATING_PREPARATION_HOST',
+        reason = 'ALL_PARTICIPATING_PREPARATION_HOSTS_FAIL_OR_UNCHECKED' if targets else 'NO_PARTICIPATING_PREPARATION_HOST'
+        if preparation_adapter_mismatch(record, targets):
+            reason = 'PREPARATION_ADAPTER_CAPABILITY_MISMATCH'
+        return dict(status='HOST_ELIGIBILITY_HOLD', reason=reason,
             host_reasons=reasons,probe_host_ids=sorted(targets))
 
     def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None,
@@ -8642,16 +8653,24 @@ class DistributedExecutor(ConcurrentExecutor):
                                for record in self.preparation_pending.values()) else {})
             budget_blocked = {}
             checking = False
+            mismatches = Counter()
+            probe_hosts = self._preparation_probe_targets() if self.preparation_pending else set()
             pending_states = self.store.preparation_states(self.preparation_pending)
             for job, record in self.preparation_pending.items():
                 if job in pending_states:
                     continue
                 stage = record['request']['preparation']['stage']
+                if record.get('failures'):
+                    targets = {h for h in probe_hosts if self._host_supports_stage(h, record['request'])}
+                    if preparation_adapter_mismatch(record, targets):
+                        mismatches[stage] += 1
                 budget = record.get('budget')
                 if budget not in (None, 'UNLIMITED') and reserved.get(stage, 0) >= budget:
                     budget_blocked[stage] = budget_blocked.get(stage, 0) + 1
                 else:
                     checking = True
+            if mismatches:
+                payload['preparation_adapter_mismatch'] = dict(mismatches)
             if budget_blocked:
                 payload['preparation_budget_blocked'] = {
                     stage: dict(waiting=count, reserved=reserved.get(stage, 0))
@@ -8700,6 +8719,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     else:
                         observation['idle_reason'] = ('NO_READY_TASK' if not ready else
                             'DISPATCH_READINESS_OR_POLL_WAIT' if compatible else 'NO_ELIGIBLE_READY_TASK')
+            if mismatches:
+                for observation in payload['hosts'].values():
+                    if observation.get('idle_reason') == 'PREPARATION_WAIT':
+                        observation['idle_reason'] = 'PREPARATION_ADAPTER_CAPABILITY_MISMATCH'
         s.last_queue_status = queue_status_summary(payload, reasons, snapshot.values())
         marker=queue_wait_signature(payload)
         now=time.monotonic()

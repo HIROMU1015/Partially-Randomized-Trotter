@@ -3625,3 +3625,73 @@ def test_the_launcher_worker_opens_one_search_per_package_lane(tmp_path, monkeyp
     with pytest.raises(ValueError):offline.package_lanes(plan,profile(offline_concurrent_packages=0),allocation,resources)
     source=(ROOT/'src/trottertracks/_pipeline_pbs_worker.py').read_text()
     assert 'package_lanes(' in source and 'offline_searches' in source
+
+
+def test_common_preparation_profiles_keep_q3_and_owned_attempts_separate(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as offline, rpe_preparation_worker as worker
+    from trottertracks import rpe_hchain_scope as scope
+    from trottertracks import rpe_host_profiles as hosts
+    import rpe_pbs_file_assignment as assignment
+
+    controller = Path(offline.__file__).resolve().parents[2]
+    source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=controller, text=True).strip()
+    adapter = offline.common_preparation_adapter(controller, source, True)
+    runner = 'scripts/run_rpe_hchain_preparation.py'
+    required = {runner: adapter['preparation_adapter_manifest']['files'][runner]}
+    old = dict(preparation_adapter_root=str(tmp_path/'previous'),
+               preparation_adapter_manifest=dict(commit='b'*40, files={runner:'0'*64}))
+    local = dict(host_id='local', adapter_root='/fixed/q3', adapter_manifest={'commit':'c'*40},
+                 route_profiles=[], preparation_profiles=[
+                     dict(stage=stage, provider='HCHAIN_SCOPED', profile=dict(host_id='local', **old))
+                     for stage in ('signal','compile','audit')])
+    original = deepcopy(local)
+    local['common_preparation_adapter'] = adapter
+    for stage in ('compile','audit','signal'):
+        req = dict(provider='HCHAIN_SCOPED', stage=stage, required_adapter_files=required)
+        selected = worker.select_preparation_profile(local, {'preparation':req})
+        assert selected['preparation_adapter_manifest'] == adapter['preparation_adapter_manifest']
+        assert selected['preparation_adapter_root'] == str(controller)
+        prior = worker.select_preparation_profile(original, {'preparation':req})
+        bound = worker.preparation_profile_core(prior)
+        replay = dict(request={'preparation':req}, attempt_id='owned',
+                      host_execution_profile=bound, host_execution_profile_sha256=worker.digest(bound))
+        assert worker.select_preparation_profile(local, replay)['preparation_adapter_root'] == old['preparation_adapter_root']
+    legacy = dict(req, command=['@PYTHON@','-B','@TRANSPORT@/'+runner,'--provider',
+                                '@SOURCE@/scripts/h6_fixed_run','--spectral-signals'])
+    common_signal = dict(adapter, preparation_adapter_root='/common/signal')
+    assert worker.select_preparation_profile(dict(local, common_signal_adapter=common_signal),
+        {'preparation':legacy})['preparation_adapter_root'] == '/common/signal'
+    assert original['adapter_manifest'] == local['adapter_manifest']
+
+    profile = dict(original, pbs=dict(independent_root=str(tmp_path), use_common_preparation_adapter=True,
+                                     worker_source=source, worker_root=str(controller)))
+    fixed = dict(provider_contract={}, scope={'system':'H4'})
+    settings = dict(plan={}, provider_source={'commit':source}, adaptive_price_calibration=True)
+    node_round = dict(hchain=settings, executor={'distributed':dict(local_worker=local,
+                              preparation={'budgets':{'compile':'UNLIMITED','audit':'UNLIMITED'}})})
+    plan = dict(round={'methods':['PR_DF'],'executor':{'distributed':{'pbs':{'workers':[
+                    {'host_id':'local','profile':original}]}}}})
+    monkeypatch.setattr(offline,'common_controller_root',lambda *_: controller)
+    monkeypatch.setattr(offline,'pbs_units',lambda _: [{'id':'one'}])
+    monkeypatch.setattr(offline,'part_documents',lambda *_: ({},node_round))
+    monkeypatch.setattr(scope,'fixed_plan',lambda _: (b'',fixed))
+    validations = []
+    validate = hosts.validate_adapter_profile
+    def validate_binding(binding):
+        if binding['adapter_root'] == '/fixed/q3':
+            validations.append(binding['adapter_manifest'])
+        else:
+            validate(binding)
+    monkeypatch.setattr(hosts,'validate_adapter_profile',validate_binding)
+    scope.verify_node_preparation(plan,profile)
+    assert validations == [original['adapter_manifest']]
+    with pytest.raises(ValueError,match='changed fixed Q3'):
+        scope.verify_node_preparation(plan,dict(profile,adapter_root='/different'))
+    del local['common_preparation_adapter']
+    with pytest.raises(ValueError,match='compile: preparation adapter capability mismatch'):
+        scope.verify_node_preparation(plan,profile)
+    update=dict(worker_source=source,worker_root=str(controller),use_common_preparation_adapter=True,
+                q3_storage_adapter={})
+    with pytest.raises(ValueError,match='preserve the fixed Q3 adapter'):
+        assignment.validate_release_update(update)

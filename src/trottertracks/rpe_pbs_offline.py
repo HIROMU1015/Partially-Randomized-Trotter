@@ -1253,17 +1253,30 @@ def common_signal_adapter(root, source):
                 preparation_adapter_manifest=dict(commit=source, files=files))
 
 
-def inherit_common_signal_adapters(previous, current):
-    """Keep the fixed transports needed to redeliver already claimed signals."""
-    active = current.get('common_signal_adapter')
+@lru_cache(maxsize=8)
+def common_preparation_adapter(root, source, h4_raw):
+    """Pin the operational H-chain preparation files independently of Q3."""
+    from .rpe_hchain_mapper import adapter_capability_files
+
+    files = adapter_capability_files(root, mapper=True, price=True, h4_raw=h4_raw, lowering=True,
+                                     validate=True, signal_backend=True, early_signal=True,
+                                     shared_signal_primitives=True)
+    return dict(preparation_adapter_root=str(root),
+                preparation_adapter_manifest=dict(commit=source, files=files))
+
+
+def inherit_common_signal_adapters(previous, current, key='common_signal_adapter'):
+    """Keep fixed transports needed to redeliver already claimed preparation."""
+    history_key = 'previous_' + key + 's'
+    active = current.get(key)
     if active is None:
         return
-    history = [adapter for adapter in previous.get('previous_common_signal_adapters', ()) if adapter != active]
-    retired = previous.get('common_signal_adapter')
+    history = [adapter for adapter in previous.get(history_key, ()) if adapter != active]
+    retired = previous.get(key)
     if retired and retired != active and retired not in history:
         history.append(retired)
     if history:
-        current['previous_common_signal_adapters'] = deepcopy(history)
+        current[history_key] = deepcopy(history)
 
 
 def part_documents(plan, part, profile, path):
@@ -1346,6 +1359,10 @@ def part_documents(plan, part, profile, path):
                     and (common_root/'src/trottertracks/rpe_hchain_signal_primitives.py').is_file()):
                 release = offline_controller_release(plan, nested)
                 selected['common_signal_adapter'] = common_signal_adapter(common_root, release['worker_source'])
+            if nested.get('use_common_preparation_adapter'):
+                release = offline_controller_release(plan, nested)
+                selected['common_preparation_adapter'] = common_preparation_adapter(
+                    common_root, release['worker_source'], problem['problem']['system'] == 'H4')
             restore_h4_large_shot_pf_adapter(problem,spec,selected)
             if (profile.get('pbs') or {}).get('library_threads',1)==1:
                 parallel_hchain_compile_profile(problem, spec, selected)
@@ -2773,11 +2790,12 @@ class OfflineSearch:
             previous = read(file) if saved else None
             if saved and self.independent and name == 'ROUND.json' and isinstance(previous, dict):
                 after = data['executor']['distributed']
-                if after['local_worker'].get('common_signal_adapter'):
+                if any(after['local_worker'].get(key) for key in ('common_signal_adapter', 'common_preparation_adapter')):
                     before = previous['executor']['distributed']
                     for old_profile, new_profile in ((before['local_worker'], after['local_worker']),
                             (before['preparation_profiles']['local'], after['preparation_profiles']['local'])):
-                        inherit_common_signal_adapters(old_profile, new_profile)
+                        for key in ('common_signal_adapter', 'common_preparation_adapter'):
+                            inherit_common_signal_adapters(old_profile, new_profile, key)
             if saved and previous != data:
                 # Existing blocks may have been created before live local
                 # readiness was connected. This changes no physical inputs.
@@ -2817,7 +2835,8 @@ class OfflineSearch:
                         migrate_shared_cache_fields(old_profile,new_profile)
                         if common_controller_root(self.plan,self.profile):
                             migrate_h4_large_shot_pf_adapter(old_profile,new_profile)
-                            for field in ('common_signal_adapter', 'previous_common_signal_adapters'):
+                            for field in ('common_signal_adapter', 'previous_common_signal_adapters',
+                                          'common_preparation_adapter', 'previous_common_preparation_adapters'):
                                 if field in new_profile:
                                     old_profile[field] = deepcopy(new_profile[field])
                                 else:
