@@ -1118,7 +1118,9 @@ class ControllerFailures(unittest.TestCase):
         assert ex.state.metrics['launched'] == 0
 
     def test_native_claim_rolls_back_when_stop_arrives_before_commit(self):
-        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        with patch.dict(os.environ, RPE_PBS_LOCAL_HORIZON='{"deadline":null}'):
+            ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        assert ex.store.short_operation_condition is ex.state.cv
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
         task = self.enqueue(ex, 'stop-during-native-write')
         connection = ex.store.claim_connection
@@ -4419,9 +4421,9 @@ class ControllerFailures(unittest.TestCase):
         resumed.for_method('PR_PAULI').answer(proposal)
         writes = []
         original = type(resumed.store)._connection
-        def counted(store, *, write=False, snapshot=False):
+        def counted(store, *, write=False, **options):
             writes.append(write)
-            return original(store, write=write, snapshot=snapshot)
+            return original(store, write=write, **options)
         with patch.object(type(resumed.store), '_connection', counted):
             again = resumed.for_method('PR_PAULI').answer(proposal)
         self.assertNotIn(True, writes)
