@@ -1,6 +1,7 @@
 """Lossless storage for closed PBS round reports."""
 
 import errno
+from fractions import Fraction
 import gzip
 import hashlib
 import json
@@ -51,9 +52,19 @@ def methods_sidecar_path(path):
 
 
 def _method_state(methods):
-    return {name: dict(stop_reason=(row or {}).get('stop_reason'),
-                       execution_holds=(row or {}).get('execution_holds', []))
-            for name, row in methods.items()}
+    state = {}
+    for name, row in methods.items():
+        row = row or {}
+        entry = dict(stop_reason=row.get('stop_reason'), execution_holds=row.get('execution_holds', []))
+        for key in ('hchain_search_stop', 'prior_q3_holds', 'input_requests', 'unresolved',
+                    'handoff_stop_reason'):
+            if key in row:
+                entry[key] = row[key]
+        technical = (row.get('scaled_shots') or {}).get('technical_recovery')
+        if technical:
+            entry['scaled_shots'] = dict(technical_recovery=technical)
+        state[name] = entry
+    return state
 
 
 def write_methods_sidecar(path, methods, *, stat=None, determination=None):
@@ -94,6 +105,9 @@ def write_methods_sidecar(path, methods, *, stat=None, determination=None):
 def saved_report_methods(path):
     """Return current resume fields, or None if this report needs summarizing."""
     path = Path(path)
+    checkpoint = resume_checkpoint(path)
+    if checkpoint is not None:
+        return checkpoint["methods"]
     try:
         revision = report_revision(saved_report_path(path).stat())
         value = json.loads(methods_sidecar_path(path).read_bytes())
@@ -112,6 +126,9 @@ _STALE_RETRIES = 5
 
 
 def read_saved_report(path, **options):
+    if Path(path).name.removesuffix('.gz') in ROUND_REPORTS and 'parse_int' not in options:
+        from .rpe_kappa_schedule import exact_int
+        options['parse_int'] = exact_int
     # Another NFS client may atomically replace a shared report between the
     # open and the read. The old handle then fails with ESTALE; reopening the
     # same path reads the complete replacement. Other errors are unchanged.
@@ -162,7 +179,125 @@ def report_sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def write_report_archive(path, value, *, return_stat=False):
+# Independent PBS report policy, deliberately outside frozen ROUND/PLAN.
+REPORT_POLICY_VERSION = 1
+
+
+def report_policy(settings, *, independent):
+    return dict(version=REPORT_POLICY_VERSION, asynchronous=independent,
+                hex_integers=independent or settings.get('hex_report_integers') is True)
+
+
+def iter_report_bytes(value, *, convert=False, hex_integers=False):
+    """Compact JSON, without collecting the converted tree or the encoded document.
+
+    The only large temporary is one scalar (e.g. one exact bound). Buffer
+    small tokens so millions of fields do not mean millions of disk writes.
+    The filtering and Fraction representation match optimizer.jsonable.
+    """
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    if convert:
+        from .rpe_method_optimizer import jsonable
+
+    def tokens(item):
+        if convert and isinstance(item, Fraction):
+            item = jsonable(item, hex_integers=hex_integers)
+        if convert and hex_integers and type(item) is int and item.bit_length() > 3322:
+            item = hex(item)
+        if isinstance(item, dict):
+            yield '{'
+            first = True
+            for key, val in item.items():
+                if convert and (key == 'generated_configuration' or
+                        (key in ('prices', 'candidate') and isinstance(val, (list, dict)))):
+                    continue
+                if not first:
+                    yield ','
+                first = False
+                if convert or isinstance(key, str):
+                    yield encoder.encode(str(key))
+                else:
+                    # Match JSON's treatment of numeric, boolean and null keys.
+                    yield encoder.encode(encoder.encode(key))
+                yield ':'
+                yield from tokens(val)
+            yield '}'
+        elif isinstance(item, (list, tuple)):
+            yield '['
+            for i, val in enumerate(item):
+                if i:
+                    yield ','
+                yield from tokens(val)
+            yield ']'
+        else:
+            yield encoder.encode(item)
+
+    buffer = bytearray()
+    for token in tokens(value):
+        buffer.extend(token.encode('utf-8'))
+        if len(buffer) >= 262144:
+            yield buffer
+            buffer = bytearray()
+    buffer.extend(b'\n')
+    yield buffer
+
+
+def write_streamed_report(path, value, *, convert=False, hex_integers=False):
+    """Atomic JSON publication; never assemble a whole report in RAM."""
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.round-report-', delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            for chunk in iter_report_bytes(value, convert=convert, hex_integers=hex_integers):
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+            os.replace(temporary, path)
+            return os.fstat(output.fileno())
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def resume_checkpoint_path(path):
+    return methods_sidecar_path(path).with_name(
+        methods_sidecar_path(path).name.replace('.methods.json', '.resume.json'))
+
+
+def current_report_revision(path):
+    try:
+        return report_revision(saved_report_path(path).stat())
+    except FileNotFoundError:
+        return None
+
+
+def resume_checkpoint(path):
+    """An authoritative, generation-bound checkpoint independent of a full report.
+
+    A later ordinary/final report invalidates it by revision, even after a
+    crash before cleanup. Legacy revision-bound sidecars remain readable.
+    """
+    try:
+        state = json.loads(resume_checkpoint_path(path).read_bytes())
+    except FileNotFoundError:
+        return None
+    if (state['version'] != REPORT_POLICY_VERSION or not isinstance(state['methods'], dict)
+            or not isinstance(state['generation'], str)):
+        raise ValueError('Unsupported or invalid live round checkpoint')
+    if state['base_revision'] != current_report_revision(path):
+        return None
+    return state
+
+
+def write_resume_checkpoint(path, generation, methods, *, phase, pending=True, stop_kind=None, ledger_sequence=None):
+    state = dict(version=REPORT_POLICY_VERSION, generation=generation, phase=phase,
+                 base_revision=current_report_revision(path), methods=methods,
+                 full_report_pending=pending, stop_kind=stop_kind, ledger_sequence=ledger_sequence,
+                 exact_result_source='original queue ledger and accepted job receipts')
+    write_streamed_report(resume_checkpoint_path(path), state)
+    return state
+
+
+def write_report_archive(path, value, *, return_stat=False, convert=False, hex_integers=False):
     """Save a final report of a new PBS RUN part directly in its archive form.
 
     The archive holds the bytes the ordinary compact writer would save
@@ -178,15 +313,12 @@ def write_report_archive(path, value, *, return_stat=False):
     if path.name not in ROUND_REPORTS:
         raise ValueError('Unexpected PBS report path')
     packed = archive_path(path)
-    text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')) + '\n'
     checksum = hashlib.sha256()
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.round-report-', delete=False) as output:
         temporary = Path(output.name)
         try:
             with gzip.GzipFile(fileobj=output, filename='', mode='wb', mtime=0, compresslevel=3) as stream:
-                step = 4 * 1024**2
-                for start in range(0, len(text), step):
-                    block = text[start:start + step].encode()
+                for block in iter_report_bytes(value, convert=convert, hex_integers=hex_integers):
                     checksum.update(block)
                     stream.write(block)
             output.flush()
@@ -281,6 +413,7 @@ def compact_report(path, *, prepare=False, check_compatible=None):
         raise ValueError('Unexpected PBS report path')
     if not path.exists():
         return None
+    checkpoint = resume_checkpoint(path)
     original = _regular(path)
     if original.st_nlink != 1:
         return None
@@ -314,6 +447,10 @@ def compact_report(path, *, prepare=False, check_compatible=None):
         if check_compatible is not None:
             check_compatible()
         path.unlink()
+        if checkpoint is not None:
+            write_resume_checkpoint(path, checkpoint['generation'], checkpoint['methods'],
+                                    phase=checkpoint['phase'], pending=checkpoint['full_report_pending'],
+                                    stop_kind=checkpoint.get('stop_kind'), ledger_sequence=checkpoint.get('ledger_sequence'))
         _sync_directory(path.parent)
     data = dict(original_sha256=expected, original_bytes=original.st_blocks * 512,
                 archive_bytes=retained, prepared=prepare)
@@ -331,6 +468,7 @@ def restore_report(path):
     packed = archive_path(path)
     if path.exists() or not packed.exists():
         return False
+    checkpoint = resume_checkpoint(path)
     info = _regular(packed)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.round-report-', delete=False) as output:
         temporary = Path(output.name)
@@ -344,6 +482,10 @@ def restore_report(path):
             if _identity(_regular(packed)) != _identity(info):
                 raise ValueError('Packed PBS report changed during restoration')
             os.link(temporary, path)
+            if checkpoint is not None:
+                write_resume_checkpoint(path, checkpoint['generation'], checkpoint['methods'],
+                                        phase=checkpoint['phase'], pending=checkpoint['full_report_pending'],
+                                        stop_kind=checkpoint.get('stop_kind'), ledger_sequence=checkpoint.get('ledger_sequence'))
             _sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)

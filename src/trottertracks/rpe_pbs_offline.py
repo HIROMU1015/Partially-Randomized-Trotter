@@ -20,7 +20,7 @@ import time
 
 from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
-from .rpe_saved_report import (read_method_checkpoint, report_revision, report_sha256, saved_report_methods, saved_report_path,
+from .rpe_saved_report import (read_method_checkpoint, report_revision, report_sha256, resume_checkpoint, saved_report_methods, saved_report_path,
                                 write_methods_sidecar)
 
 
@@ -2417,7 +2417,7 @@ class OfflineSearch:
         current = read(path) if path.is_file() else {}
         revision = self._input_revision(part, child_exit=True)
         reasons = []
-        if saved_report_path(part/'ROUND_RESULT.json').is_file():
+        if saved_report_path(part/'ROUND_RESULT.json').is_file() or resume_checkpoint(part/'ROUND_RESULT.json') is not None:
             methods = saved_round_methods(part)
             reasons = (['ROUND_RESULT_SUMMARY_PENDING'] if methods is None else
                        sorted({row['stop_reason'] for row in methods.values() if row.get('stop_reason')}))
@@ -2453,7 +2453,7 @@ class OfflineSearch:
         result = saved_report_path(part/'ROUND_RESULT.json')
         state = part/'KAPPA_STATE.json'
         reasons = set()
-        if result.is_file():
+        if result.is_file() or resume_checkpoint(part/'ROUND_RESULT.json') is not None:
             methods = saved_round_methods(part)
             if methods is None:
                 return  # a large report is still being summarized off this thread
@@ -2774,7 +2774,8 @@ class OfflineSearch:
                     return False
         entry = self._entry()
         held_methods = []
-        if self.plan['round'].get('hchain') and saved_report_path(path/'ROUND_RESULT.json').is_file():
+        if self.plan['round'].get('hchain') and (saved_report_path(path/'ROUND_RESULT.json').is_file()
+                or resume_checkpoint(path/'ROUND_RESULT.json') is not None):
             outcomes = saved_round_methods(path)
             if outcomes is None:
                 # A child process is reading a large report. Keep the

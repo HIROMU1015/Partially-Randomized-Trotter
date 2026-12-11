@@ -2036,8 +2036,18 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if pbs_held_methods:
         if partition is not None or 'case_ids' not in settings:
             raise ValueError('Method holds require an independent PBS package')
-        from trottertracks.rpe_saved_report import read_saved_report
-        previous = read_saved_report(run/'ROUND_RESULT.json', parse_int=optimizer._outcome_int)['methods']
+        from trottertracks.rpe_saved_report import read_saved_report, resume_checkpoint
+        checkpoint = resume_checkpoint(run/'ROUND_RESULT.json')
+        if checkpoint is not None and checkpoint['full_report_pending']:
+            # The scheduler has already fenced these methods. Their original
+            # accepted Q3 receipts are untouched, even if a full report is
+            # still being produced. Never treat a stale full report as the
+            # latest hold state.
+            previous = {m: dict(row, resume_records_exported=False,
+                                exact_result_source='original queue ledger and accepted job receipts')
+                        for m, row in checkpoint['methods'].items()}
+        else:
+            previous = read_saved_report(run/'ROUND_RESULT.json', parse_int=optimizer._outcome_int)['methods']
         for method in pbs_held_methods:
             if (method not in spec['methods'] or previous[method]['stop_reason'] not in
                     ('UNKNOWN_RESULT','STALE_JOB_NEEDS_REVIEW','NO_ROUTE_ADAPTER')):
@@ -2267,6 +2277,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
     independent_round = partition is None and 'case_ids' in settings and startup_timing
     progress_path = run / 'ROUND_PROGRESS.json'
+    from trottertracks.rpe_saved_report import report_policy, read_method_checkpoint
+    from rpe_hchain_async_report import AsyncReport, method_state
+    reporting = report_policy(settings, independent=independent_round)
+    async_report = AsyncReport(result_path) if reporting['asynchronous'] else None
+    previous_method_state = read_method_checkpoint(result_path) if async_report else {}
+    deferred_results = {}
     adaptive_price_cache = {}
     matched_price_cache = {}
     revisions = None
@@ -2481,33 +2497,26 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
 
     nonpositive_prices = {}
     matched_recovery = {}
-    report_fraction_cache = {}
-
-    def report(*, final=False, wave=False):
-        if final and (verify_index := getattr(executor, 'verify_selector_replay_index', None)):
+    def report(*, final=False, wave=False, target=None):
+        # A generation writer has no executor/DB access and only touches its
+        # unique directory. Final scientific termination still verifies.
+        if final and target is None and (verify_index := getattr(executor, 'verify_selector_replay_index', None)):
             verify_index()
         timing = dict(mode='full', aggregation_seconds=0., frontier_seconds=0.,
                       projection_seconds=0., jsonable_seconds=0., sidecar_seconds=0., view_seconds=0.)
         started = time.monotonic()
-        if wave and independent_round and settings.get('compact_intermediate_reports') is True:
-            from rpe_hchain_reporting import wave_progress
-            from trottertracks.rpe_saved_report import read_method_checkpoint
-            previous = read_method_checkpoint(result_path)
-            timing['sidecar_seconds'] = time.monotonic() - started
-            started = time.monotonic()
-            progress = wave_progress(results, previous_methods=previous)
-            if progress and not held_results and not any(getattr(executor, 'execution_holds', {}).values()):
-                document = dict(report_phase='INTERMEDIATE', scope_owner=plan['owner'],
-                                methods=progress, ready=sum(row['ready'] for row in rows.values()),
-                                held_preparations=len(withheld))
-                timing.update(mode='progress', aggregation_seconds=time.monotonic()-started)
-                if revisions is not None or determination_status:
-                    document['determination'] = dict(prices=revisions.summary if revisions is not None else {}, **determination_status)
-                write(progress_path, document, compact=True, only_changed=True, timing=timing)
-                return timing
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
+        if independent_round:
+            document['report_policy'] = reporting
+            if target is not None:
+                document['report_generation'] = target.parent.name
+                if final:
+                    document['report_phase'] = 'STOPPED_SNAPSHOT'
+        if any(row.get('resume_records_exported') is False for row in held_results.values()):
+            document.update(resume_records_exported=False,
+                            exact_result_source='original queue ledger and accepted job receipts')
         if revisions is not None or determination_status:
             document['determination'] = dict(prices=revisions.summary if revisions is not None else {}, **determination_status)
         if receipt_pruned:
@@ -2540,34 +2549,91 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             from rpe_hchain_reporting import intermediate_report
             document=intermediate_report(document)
         document['methods'] = {**document['methods'], **held_results}
-        converting = time.monotonic()
-        timing['projection_seconds'] = converting - projected
-        saved_document = optimizer.jsonable(document, fraction_cache=report_fraction_cache,
-                                            hex_integers=settings.get('hex_report_integers') is True)
-        timing['jsonable_seconds'] = time.monotonic() - converting
+        timing['projection_seconds'] = time.monotonic() - projected
+        from trottertracks.rpe_saved_report import write_streamed_report, write_report_archive, write_methods_sidecar
+        destination = result_path if target is None else target
+        writing = time.monotonic()
         if final and partition is None and settings.get("compressed_round_reports") is True:
-            # New PBS RUNs keep only the archive form of a part's final report.
-            # Intermediate reports stay ordinary JSON so the search is not slowed.
-            from trottertracks.rpe_saved_report import write_report_archive
-            stat = write_report_archive(result_path, saved_document, return_stat=True)
+            stat = write_report_archive(destination, document, return_stat=True, convert=True,
+                                        hex_integers=reporting['hex_integers'])
         else:
-            stat = write(result_path, saved_document, compact=True, only_changed=True, timing=timing)
-        checkpointing = time.monotonic()
-        try:
-            # Workers and the controller share the revision-bound stop reasons and execution holds.
-            from trottertracks.rpe_saved_report import write_methods_sidecar
-            write_methods_sidecar(result_path, saved_document['methods'], stat=stat,
-                                  determination=saved_document.get('determination'))
-        except OSError:
-            pass  # A worker falls back to reading the report itself.
-        if independent_round:
-            progress_path.unlink(missing_ok=True)
+            stat = write_streamed_report(destination, document, convert=True,
+                                         hex_integers=reporting['hex_integers'])
+        timing['write_seconds'] = time.monotonic()-writing
+        timing['output_bytes'] = stat.st_size
+        if target is None:
+            # Retire the live checkpoint only after the full final report is
+            # published. Its base revision also fences a crash here.
+            try:
+                from trottertracks.rpe_saved_report import resume_checkpoint_path
+                write_methods_sidecar(result_path, optimizer.jsonable(
+                    method_state(document['methods']), hex_integers=reporting['hex_integers']), stat=stat,
+                    determination=optimizer.jsonable(document.get('determination'), hex_integers=reporting['hex_integers']))
+                resume_checkpoint_path(result_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            if independent_round:
+                progress_path.unlink(missing_ok=True)
         viewing = time.monotonic()
-        timing['sidecar_seconds'] += viewing - checkpointing
         if partition is None:
-            publish_search_view(result_path, saved_document, logical_run_id=spec.get("round_id"), report_stat=stat)
+            if target is None:
+                publish_search_view(result_path, document, logical_run_id=spec.get("round_id"), report_stat=stat)
+            elif (run/'APPLIED_SCOPE.json').is_file():
+                from trottertracks.rpe_search_view import project_search_view
+                try:
+                    summary = project_search_view(run, destination, stat, document,
+                                                  logical_run_id=spec.get('round_id'))
+                    if summary is not None:
+                        write(destination.with_name('SEARCH_MAP_SUMMARY.json'), summary, compact=True)
+                except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
+                    pass  # display is optional
         timing['view_seconds'] = time.monotonic() - viewing
         return timing
+
+    def checkpoint_report(*, stop=False):
+        nonlocal previous_method_state
+        from rpe_hchain_reporting import wave_progress
+        outcomes = {**results, **held_results, **deferred_results}
+        handoff = stop and report_handoff_for_run(run)
+        state = method_state(outcomes, previous=previous_method_state,
+                             execution_holds=getattr(executor, 'execution_holds', None),
+                             prior_holds=getattr(executor, 'prior_q3_holds', ()),
+                             handoff=handoff)
+        # Replayed open handoffs need no duplicate report. For a held
+        # generation, retain a full snapshot separately if available.
+        if stop:
+            holds = any(row.get('execution_holds') or row.get('prior_q3_holds')
+                        or row.get('scaled_shots', {}).get('technical_recovery')
+                        or any(item['allocations'] for item in row.get('unresolved', ()))
+                        for row in state.values())
+            render = (None if deferred_results or (not holds and defer_rollover_reports(outcomes, ledger_replayed=True))
+                      else lambda path: report(final=True, target=path))
+        else:
+            progress = (wave_progress(outcomes, previous_methods=previous_method_state)
+                        if settings.get('compact_intermediate_reports') is True else None)
+            render = None
+            if progress and not held_results and not any(getattr(executor, 'execution_holds', {}).values()):
+                document = dict(report_phase='INTERMEDIATE', scope_owner=plan['owner'],
+                                methods=progress, ready=sum(row['ready'] for row in rows.values()),
+                                held_preparations=len(withheld))
+                if revisions is not None or determination_status:
+                    document['determination'] = dict(prices=revisions.summary if revisions is not None else {}, **determination_status)
+                write(progress_path, document, compact=True, only_changed=True)
+            else:
+                progress_path.unlink(missing_ok=True)
+                render = lambda path: report(target=path)
+        import sqlite3
+        sequence = None
+        if ledger_sequence := getattr(executor.store, 'report_ledger_sequence', None):
+            try:
+                sequence = ledger_sequence()
+            except (OSError, RuntimeError, sqlite3.Error):
+                pass  # provenance watermark only; the ledger is authoritative
+        generation = async_report.submit(state, render, stop=stop,
+                                         stop_kind=('HANDOFF' if handoff else 'USER_STOP') if stop else None,
+                                         ledger_sequence=sequence)
+        previous_method_state = state
+        return dict(mode='deferred' if render is None else 'asynchronous', generation=generation)
     try:
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"
@@ -2878,6 +2944,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     publish_input_scope()
 
             while not executor._user_stop_requested():
+                if async_report is not None:
+                    try:
+                        async_report.poll()
+                    except OSError as error:
+                        executor.log(event='PBS_REPORT_PUBLICATION_UNAVAILABLE', reason=str(error))
                 signal_order_dirty = False
                 signals_arrived = False
                 if live_kappa:
@@ -2968,8 +3039,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     observed = future.result()
                     signal_order_dirty |= bool(input_waits)
                     input_waits.clear()
-                    results.update((method, value) for method, value in observed.items()
-                                   if not value.get('rollover_report_deferred'))
+                    for method, value in observed.items():
+                        if value.get('rollover_report_deferred'):
+                            deferred_results[method] = value
+                        else:
+                            deferred_results.pop(method, None)
+                            results[method] = value
                     if live_kappa and 'PR_DF' in observed and not observed['PR_DF'].get('rollover_report_deferred'):
                         completed_kappa.update((row['configuration_id'], row)
                                                for row in observed['PR_DF'].get('by_configuration', ()))
@@ -2987,7 +3062,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         # preparation receipt arrived during this wave.
                         refresh = True
                     if optimizer.shared_stop(observed):
-                        report()
+                        if async_report is None:
+                            report()
+                        else:
+                            checkpoint_report()
                         break
                     if (adaptive is not None and 'PR_DF' in observed
                             and observed['PR_DF'].get('stop_reason') not in HCHAIN_LIMIT_STOPS
@@ -2996,7 +3074,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if controller_rollover_for_run(run):
                         break  # the ordinary final stop check still publishes real holds
                     before_report = time.monotonic()
-                    report_timing = report(wave=True)
+                    if async_report is None:
+                        report_timing = report(wave=True)
+                    else:
+                        try:
+                            report_timing = checkpoint_report()
+                        except OSError as error:
+                            executor.log(event='PBS_REPORT_CHECKPOINT_UNAVAILABLE', reason=str(error))
+                            report_timing = dict(mode='unavailable')
                     if startup_timing:
                         executor.log(event='HCHAIN_WAVE_REPORT_TIMING',
                                      seconds=time.monotonic()-before_report, **report_timing)
@@ -3252,8 +3337,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     executor.log(event='PBS_ROLLOVER_SELECTORS_EXITED', seconds=time.monotonic()-began)
                 # An interrupted method keeps its last complete report even
                 # when another method has a decision that must be published.
-                results.update((method, value) for method, value in observed.items()
-                               if not value.get('rollover_report_deferred'))
+                for method, value in observed.items():
+                    if value.get('rollover_report_deferred'):
+                        deferred_results[method] = value
+                    else:
+                        deferred_results.pop(method, None)
+                        results[method] = value
+        if (async_report is not None and not executor.state.failure
+                and (report_handoff_for_run(run) or (run/'STOP_REQUESTED.json').is_file())):
+            checkpoint_report(stop=True)
+            executor.log(event='PBS_STOP_REPORT_DEFERRED', reason='GENERATION_CHECKPOINT_SAVED')
+            return
         if (report_handoff_for_run(run)
                 and not executor.state.failure and defer_rollover_reports(results, ledger_replayed=True)):
             # Preparation receipts and Q3 owners are in the original ledger.
@@ -3273,6 +3367,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             if (result.get('stop_reason') in scaled.GRID_COMPLETE_STOPS
                     and any(f['status'] in ('OPEN', 'WAITING_FOR_POINT') for f in adaptive.frontier(revised_outcomes(results)))):
                 result.update(hchain_search_stop=result['stop_reason'], stop_reason='WAITING_FOR_INPUTS')
+        if async_report is not None:
+            async_report.cancel()
         report(final=True)
         if partition is not None and not optimizer.shared_stop(results):
             complete = wait_partition(run, executor)
@@ -3280,6 +3376,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             complete = partition is None
     finally:
         try:
+            if async_report is not None:
+                async_report.cancel()
             (run/'HCHAIN_IDLE_WAIT.json').unlink(missing_ok=True)
             executor.finish()
         finally:

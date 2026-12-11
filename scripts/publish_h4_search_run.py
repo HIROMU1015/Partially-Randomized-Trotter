@@ -75,7 +75,8 @@ def _search_progress_summary(state):
             try:
                 ref = row.get('reference_kappa')
                 if isinstance(ref, dict):
-                    ref = Fraction(int(ref['numerator']), int(ref['denominator']))
+                    from trottertracks.rpe_kappa_schedule import _frac
+                    ref = _frac(ref)
                 kappa = Fraction(value)
                 if ref is not None:
                     candidate['direction'] = 'UP' if kappa > Fraction(ref) else 'DOWN' if kappa < Fraction(ref) else 'SAME'

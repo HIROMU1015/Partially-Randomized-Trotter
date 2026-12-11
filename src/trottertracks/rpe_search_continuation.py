@@ -745,8 +745,11 @@ def verify(run, problem, spec):
         if relay.exists() and load(relay).get('stopped') is not True:
             raise ValueError('Continuation parent relay is not stopped')
     result = saved_report_path(previous/'ROUND_RESULT.json')
-    if result.exists() or not repair:
-        reasons = {row['stop_reason'] for row in load(result)['methods'].values()}
+    from .rpe_saved_report import resume_checkpoint
+    checkpoint = resume_checkpoint(previous/'ROUND_RESULT.json')
+    if checkpoint is not None or result.exists() or not repair:
+        methods = checkpoint['methods'] if checkpoint is not None else load(result)['methods']
+        reasons = {row['stop_reason'] for row in methods.values()}
         if reasons & {'UNKNOWN_RESULT', 'STALE_JOB_NEEDS_REVIEW', 'NO_ROUTE_ADAPTER', 'HOST_ELIGIBILITY_HOLD'}:
             raise ValueError('Continuation preserves the scientific STOP')
     for marker in ('LAUNCH.json', 'NORMAL_DRIVER.json', 'distributed/LOCAL_DAEMON.json',

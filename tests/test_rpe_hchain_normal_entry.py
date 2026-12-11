@@ -306,7 +306,7 @@ def test_normal_start_resume_pin_the_same_two_worker_round(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(('screened','held'),[(False,False),(True,False),(True,True)])
-def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path, monkeypatch,screened,held):
+def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path, monkeypatch,screened,held, report_case=None):
     import rpe_hchain_preparation_reuse as reuse
     from trottertracks.rpe_q3_store import QueueConnectionBusy
     predecessor = {'session_directory':'/prior/allocations/token','pbs_job':'12.pbs','package':'part'}
@@ -319,6 +319,9 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     if screened:options['screened_ready_streaming']=True
     run = tmp_path / "run"
     run.mkdir()
+    if report_case:
+        monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+        monkeypatch.setenv('RPE_PBS_CONTROLLER_ROLLOVER_PART', str(run))
     cfg = run / "round.json"
     distributed = transport(pool(tmp_path, task_seconds=dict(signal=60, q3=60)))
     central.write(cfg, dict(executor=dict(scheduler="concurrent", distributed=distributed),
@@ -328,6 +331,8 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     central.write(run / "APPLIED_SCOPE.json", dict(run_id=run.name, applied=dict(requested=dict(
         hchain_scope=dict(system="H8", methods={"FULL_PF": {"width_over_h": [1]}})))))
     central.write(run / "PROBLEM.json", problem)
+    if report_case:
+        spec['hchain'].update(case_ids=list(HOSTS), compact_intermediate_reports=True)
     calls = []
     executor = SimpleNamespace(
         _user_stop_requested=lambda: False, state=SimpleNamespace(cv=Condition(), failure=None),
@@ -344,6 +349,11 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     import time
     active=Event();received=[];screen_updates=[];deferred=[]
     executor.log = lambda **event: deferred.append(event['job']) if event['event'] == 'PREPARATION_ADOPTION_QUEUE_BUSY' else None
+    if report_case:
+        executor._user_stop_requested = lambda: (run/'STOP_REQUESTED.json').exists()
+        executor.store.report_ledger_sequence = lambda: 17
+        executor.execution_holds = {}
+        executor.prior_q3_holds = []
     if screened:
         executor.supports_nonblocking_prefetch=True
         def update(*_):
@@ -402,6 +412,15 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
                     with executor.state.cv:executor.state.cv.wait(.02)
                 late,_=take()
                 assert [row['configuration_id'] for row in late]==[HOSTS[1]]
+                if report_case in ('handoff', 'user_stop'):
+                    hold = dict(configuration_id=HOSTS[0], status='UNKNOWN', job='fixture')
+                    executor.execution_holds = {'FULL_PF': {HOSTS[0]: hold}}
+                    marker = (dict(reason='PBS_BLOCK_HANDOFF', release_update={'fixture':True})
+                              if report_case == 'handoff' else dict(reason='USER_REQUESTED_STOP'))
+                    central.write(run/'STOP_REQUESTED.json', marker)
+                    return {'FULL_PF': dict(stop_reason='UNRESOLVED_SCALED_SCOPE', execution_holds=[hold],
+                                            by_configuration=[dict(configuration_id=HOSTS[0], allocations=[
+                                                dict(status='TECHNICAL_HOLD',vector=[1,2])])])}
                 return {'FULL_PF':{'stop_reason':'SCALED_SHOT_GRID_COMPLETE'}}
             finally:active.clear()
         evaluator = ConcurrentExecutor(root, run / "toy-optimizer", {"FULL_PF": []}, {}, problem,
@@ -423,7 +442,32 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
         if held:
             assert args[-1]['executor']['distributed']['pbs_held_methods'] == ['PR_DF']
         return executor,optimize
+    children = []
+    if report_case:
+        from rpe_hchain_async_report import AsyncReport
+        real_start = AsyncReport._start
+        def started(self, *args):
+            real_start(self, *args)
+            children.append(self.active[1])
+        monkeypatch.setattr(AsyncReport, '_start', started)
     hchain.run_round(ROOT, run, problem, spec, [], make_executor=factory,pbs_held_methods=['PR_DF'] if held else [])
+    if report_case in ('handoff', 'user_stop'):
+        import os
+        from trottertracks.rpe_saved_report import resume_checkpoint
+        checkpoint = resume_checkpoint(run/'ROUND_RESULT.json')
+        assert checkpoint['phase'] == 'STOPPED'
+        assert checkpoint['stop_kind'] == ('HANDOFF' if report_case == 'handoff' else 'USER_STOP')
+        assert checkpoint['ledger_sequence'] == 17
+        assert checkpoint['methods']['FULL_PF']['execution_holds'][0]['status'] == 'UNKNOWN'
+        assert not (run/'ROUND_RESULT.json').exists()
+        assert children
+        assert os.waitpid(children[-1], 0)[1] == 0
+        assert (run/'ROUND_REPORT_GENERATIONS'/checkpoint['generation']/'ROUND_RESULT.json').is_file()
+        return
+    if report_case == 'terminal':
+        from trottertracks.rpe_saved_report import resume_checkpoint
+        assert resume_checkpoint(run/'ROUND_RESULT.json') is None
+        assert central.load(run/'ROUND_RESULT.json')['report_policy']['hex_integers'] is True
     if held:
         assert central.load(run/'ROUND_RESULT.json')['methods']['PR_DF'] == saved
         assert not (run/'SEARCH_TERMINATION.json').exists()
@@ -437,6 +481,12 @@ def test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(tmp_path,
     assert set(central.load(run/"ROUND_RESULT.json")["ready"]) == set(HOSTS)
     view = central.load(run/"SEARCH_MAP_SUMMARY.json")
     assert view["system"] == "H8" and view["methods"][0]["scope"] == {"Δ/h": "1"}
+
+
+@pytest.mark.parametrize('report_case', ['handoff', 'user_stop', 'terminal'])
+def test_independent_report_driver_uses_checkpoint_or_full_final(tmp_path, monkeypatch, report_case):
+    test_new_round_feeds_collected_inputs_back_to_the_common_optimizer(
+        tmp_path, monkeypatch, screened=True, held=False, report_case=report_case)
 
 
 def test_two_allocations_sample_and_recover_their_own_artifacts(tmp_path, monkeypatch):

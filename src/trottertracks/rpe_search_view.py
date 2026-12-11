@@ -4,6 +4,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from functools import lru_cache
+from fractions import Fraction
 import json
 import logging
 
@@ -38,10 +39,14 @@ def read_report(path):
 
 def display(value):
     """Keep exact prices and shot counts safe from JavaScript number conversion."""
+    if isinstance(value, Fraction):
+        from .rpe_method_optimizer import jsonable
+        value = jsonable(value, hex_integers=True)
     if isinstance(value, dict) and 'numerator' in value and 'denominator' in value:
         if (is_hex_text(value['numerator']) or is_hex_text(value['denominator'])) and value.get('display'):
             return value['display']  # new PBS RUNs save large exact integers in hexadecimal
-        numerator, denominator = str(value['numerator']), str(value['denominator'])
+        numerator, denominator = (hex(v) if type(v) is int and v.bit_length() > 3322 else str(v)
+                                  for v in (value['numerator'], value['denominator']))
         return numerator if denominator == '1' else f'{numerator}/{denominator}'
     if isinstance(value, list):
         items = ', '.join(display(item) for item in value[:32])
@@ -56,8 +61,11 @@ def fields(document, labels):
 
 
 def detail_bound(value, direction):
+    if isinstance(value, Fraction):
+        value = dict(numerator=value.numerator, denominator=value.denominator)
     if isinstance(value, dict) and 'numerator' in value and 'denominator' in value:
-        if is_hex_text(value['numerator']) or is_hex_text(value['denominator']):
+        if any(is_hex_text(v) or (type(v) is int and v.bit_length() > 3322)
+               for v in (value['numerator'], value['denominator'])):
             number = approximate_ratio(value['numerator'], value['denominator'])
         else:
             with localcontext() as context:

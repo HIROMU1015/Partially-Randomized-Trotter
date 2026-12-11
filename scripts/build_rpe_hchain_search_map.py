@@ -41,7 +41,8 @@ LABELS = ('公式', 'Δ/h', 'p', 'L_D', 'κ', 'K', 'M')
 def read_json(path):
     # Preserve very long integers as decimal strings for display. Ordinary
     # integers (including shot counts) retain their original representation.
-    return json.loads(path.read_bytes(), parse_int=lambda s: s if len(s) > 1000 else int(s))
+    from trottertracks.rpe_saved_report import read_saved_report
+    return read_saved_report(path, parse_int=lambda s: s if len(s) > 1000 else int(s))
 
 
 def show(value):
@@ -194,6 +195,8 @@ def render_method(name, result, scope):
 
 
 def render_run(path, output, expected_system):
+    from trottertracks.rpe_saved_report import saved_report_path
+    path = saved_report_path(path)
     run = path.parent
     applied = read_json(run / 'APPLIED_SCOPE.json')
     problem = read_json(run / 'PROBLEM.json')

@@ -4208,6 +4208,30 @@ class ControllerFailures(unittest.TestCase):
         view.recover_scaled_completions()
         return executor, view
 
+    def test_generation_checkpoint_replays_adopted_result_and_execution_hold(self):
+        from rpe_hchain_async_report import method_state
+        from trottertracks.rpe_saved_report import write_resume_checkpoint
+        proposals, jobs = self._seed_selector_replay_index(('accepted',))
+        hold = dict(configuration_id='independent-hold', method='PR_PAULI',
+                    status='UNKNOWN', reason='FIXTURE_HOLD', job='fixture')
+        state = method_state({'PR_PAULI': dict(stop_reason='UNRESOLVED_SCALED_SCOPE',
+                                               execution_holds=[hold])})
+        write_resume_checkpoint(self.run/'ROUND_RESULT.json','handoff',state,phase='STOPPED')
+        # No full result exists. The successor must use the durable ledger.
+        self.assertFalse((self.run/'ROUND_RESULT.json').exists())
+        successor, view = self._selector_replay_successor()
+        self.assertEqual(successor.execution_holds['PR_PAULI']['independent-hold'], hold)
+        before = successor.store.row(jobs[0].name)['adopted_epoch']
+        self.assertIsNotNone(before)
+        answers = dict(view.read_scaled_completions(proposals.get))
+        answer, = answers.values()
+        self.assertEqual(answer['status'], O.PASS)
+        self.assertEqual(answer['MSE_upper'], Fraction(1,500))
+        self.assertEqual(answer['calls'], 0)
+        successor.verify_selector_replay_index()
+        self.assertEqual(successor.store.row(jobs[0].name)['adopted_epoch'], before)
+        self.assertEqual(successor.store.counts('PR_PAULI'), 1)
+
     def test_disk_selector_replay_mixed_hits_torn_tail_and_rollover(self):
         proposals, jobs = self._seed_selector_replay_index(('index-one', 'index-two', 'index-three'))
         path, = (self.run/'distributed/Q3_SELECTOR_INDEX').glob('PR_PAULI.v2.*.jsonl')

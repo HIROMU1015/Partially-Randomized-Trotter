@@ -574,7 +574,8 @@ def slim(value, *, bound_cache=None):
         if normalized:
             result = long_interval(numerator, denominator)
         else:
-            result = rational(Fraction(int(numerator), int(denominator)))
+            from trottertracks.rpe_kappa_schedule import exact_int
+            result = rational(Fraction(exact_int(numerator), exact_int(denominator)))
         if token is not None and isinstance(result, dict):
             bound_cache[token] = result
         return result

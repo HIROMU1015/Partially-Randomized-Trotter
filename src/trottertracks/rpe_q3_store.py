@@ -911,6 +911,11 @@ class JobStore:
             return {row['job_id']: json.loads(row['detail'])['host_id'] for row in
                     db.execute("SELECT job_id,detail FROM events WHERE event='RESULT_REUSE'")}
 
+    def report_ledger_sequence(self):
+        """Cheap provenance watermark, not an ownership or completion decision."""
+        with self._connection(short=True) as db:
+            return db.execute('SELECT COALESCE(max(sequence),0) FROM events').fetchone()[0]
+
     def idle_revision(self):
         """Positive idle snapshot for a block handoff, not scientific completion."""
         with self._connection(short=True, snapshot=True) as db:

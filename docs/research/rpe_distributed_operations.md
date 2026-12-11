@@ -2592,3 +2592,33 @@ STOPと残り時間だけを確かめてから起動する。
   PBS_JOBIDが変わっても通常の所有・元session終了・結果hash照合で受領できる。
   node-local spoolは元のPBS_JOBIDの条件を維持する。個別公開失敗は元所有を保持した
   未解決として記録し、他の正常な完了receiptの公開を続ける。
+
+### 独立PBS H-chain の報告世代と運用設定 v1（2026-12-11）
+
+- 固定 ROUND/OFFLINE_PLAN は変更せず、controller の運用設定
+  `report_policy(version=1)` で既存RUNを含めた独立H-chainの報告整数を16進
+  （3322 bit超の整数は符号付き `0x` 文字列）にする。科学Q3、結果の原本、入力、
+  採用判定は変更しない。10進整数・10進文字列・16進文字列を `exact_int` / `frac` で
+  厳密に読む。完全報告をcompact JSONの一つの文字列にせず逐次書出し、同一ディレクトリ
+  の一時ファイルから原子的に公開する（gzip最終報告も同じ）。
+- 波の終了時・非終端停止時に `ROUND_RESULT.resume.json` へ世代UUID、QUEUE event連番
+  （取得可能時）、停止種類、方式の停止理由、実行保留、prior Q3保留、技術復旧、
+  未解決構成・保留配分の識別を保存する。受付とexecutorはこの最新の状態を優先し、
+  exact Q3の採用・所有・予算・再生は元台帳とreceiptに委ねる。
+  旧 `ROUND_RESULT.methods.json` のrevision対応形式は引き続き読める。
+- 進行中の要約は小さい `ROUND_PROGRESS.json`。完全な中間報告が必要な波では、
+  Linuxのcopy-on-write子プロセスにその波のメモリを渡して低優先度で生成する。
+  古い未保存の波は取り消し最新にまとめる。引継ぎ/rollover/利用者STOPで
+  報告・表示・最終索引全件検査を同期的に待たない。必要な停止時報告は
+  `ROUND_REPORT_GENERATIONS/<generation>/ROUND_RESULT.json[.gz]` に別名で生成し、
+  後継の通常報告を上書きしない。子は継承したOWNER/DRIVER/SQLite/socketのfdを閉じ、
+  科学計算、台帳更新は行わない。通常の最終終了時は完全報告と最終索引照合を維持する。
+  中断・失敗した補助報告を科学的終了とはみなさず、保留は元の台帳と補助ファイルに残す。
+- 新版の配備はcontrollerと独立PBSの受付・報告読取側の固定共通transport/pyzを揃える。
+  未対応旧版は最新のresume世代を解釈しないため混在や巻戻しを行う前に照合する。
+  固定Q3・準備adapter・待機要求の互換性は通常preflightで別途確認し、RUNや科学SOURCE
+  を直接書き換えない。所有ノードでの読取専用確認
+  `scripts/check_rpe_hchain_report_preflight.py PART_DIRECTORY` はstatと現行の小さい補助
+  ファイルだけから従来の同期報告リスク、サイズ、仮定付き10進/16進時間を表示する。
+  gzipのみの場合は未圧縮サイズが分からないことを明示する。停止・配備判断は利用者の
+  指示に従う。

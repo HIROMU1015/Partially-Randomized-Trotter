@@ -1500,7 +1500,7 @@ def schedule_keys(config):
 def dec_kappa(config):
     """spec.kappa.value as an exact rational (kappa itself, not a multiplier)."""
     v = config['spec']['kappa']['value']
-    return Fraction(int(v['numerator']), int(v['denominator'])) if isinstance(v, dict) else Fraction(str(v))
+    return frac(v)
 
 
 def variant_grid(spec):
@@ -1961,7 +1961,7 @@ def own_price_comparison(candidates, vectors):
 
 
 def jsonable(value, *, fraction_cache=None, hex_integers=False):
-    """JSON form of a search document; ``hex_integers`` only for new PBS RUN reports.
+    """JSON form of a search document; ``hex_integers`` is a report encoding option.
 
     With ``hex_integers`` integers above 3322 bits (1000 digits) are saved
     as ``0x`` text, read back by ``rpe_kappa_schedule.exact_int``. Decimal
