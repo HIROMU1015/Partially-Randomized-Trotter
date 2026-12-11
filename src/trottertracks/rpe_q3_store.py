@@ -398,6 +398,10 @@ class JobStore:
                     job_id TEXT PRIMARY KEY,
                     record TEXT
                 );
+                CREATE TABLE IF NOT EXISTS preparation_science_owners (
+                    science_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL
+                ) WITHOUT ROWID;
             ''')
             if 'eligibility' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute("ALTER TABLE jobs ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'null'")
@@ -1675,6 +1679,31 @@ class JobStore:
         with self._connection(short=True, write=True) as db:
             return self._reserve(db, method, job_id, request, budget, approved, contract, eligibility)
 
+    @staticmethod
+    def _preparation_science_key(request, contract):
+        preparation = request.get('preparation') or {}
+        tagged = preparation.get('scientific_job_sha256')
+        if tagged is None or 'required_adapter_commit' in preparation:
+            return None
+        from .rpe_hchain_science_versions import preparation_science_id
+        if tagged != preparation_science_id(request):
+            raise ValueError('Preparation scientific job identity differs')
+        return digest([tagged, contract])
+
+    @staticmethod
+    def _preparation_science_owner(db, key):
+        row = db.execute("""SELECT j.job_id FROM preparation_science_owners AS o
+                            JOIN jobs AS j ON j.job_id=o.job_id
+                            WHERE o.science_id=? AND j.state!='CANCELLED'""", (key,)).fetchone()
+        return row['job_id'] if row else None
+
+    def preparation_science_owner(self, request, contract):
+        key = self._preparation_science_key(request, contract)
+        if key is None:
+            return None
+        with self._connection() as db:
+            return self._preparation_science_owner(db, key)
+
     def reserve_row(self, **reservation):
         with self._connection(short=True, write=True) as db:
             return self._reserve_row(db, reservation)
@@ -1737,6 +1766,9 @@ class JobStore:
             return False
         if not approved:
             return False
+        science_key = self._preparation_science_key(request, contract)
+        if science_key and self._preparation_science_owner(db, science_key) not in (None, job_id):
+            return False
         if budget not in (None, 'UNLIMITED'):
             used = self._counts(db, method)
             if used >= budget:
@@ -1751,6 +1783,8 @@ class JobStore:
             db.execute("UPDATE jobs SET state='QUEUED',enqueued_epoch=?,updated_epoch=?,eligibility=?,detail=json_remove(detail,'$.cancellation') WHERE job_id=?",
                        (now, now, persistent, job_id))
         self._write_eligibility_ephemeral(db,job_id,transient)
+        if science_key:
+            db.execute('INSERT OR REPLACE INTO preparation_science_owners VALUES (?,?)', (science_key, job_id))
         self._event(db, job_id, 'RESERVE')
         return True
 
@@ -2078,7 +2112,9 @@ class JobStore:
                 or not origin.get('attempt_id') or not origin.get('completion_sha256')):
             return False
         with self._connection(write=True) as db:
-            if db.execute('SELECT 1 FROM jobs WHERE job_id=?',(job_id,)).fetchone():
+            science_key = self._preparation_science_key(request, contract)
+            if (db.execute('SELECT 1 FROM jobs WHERE job_id=?',(job_id,)).fetchone()
+                    or science_key and self._preparation_science_owner(db, science_key)):
                 return False  # never replace an existing attempt or STOP
             if publish is not None:
                 publish()
@@ -2090,6 +2126,8 @@ class JobStore:
                  origin['host_id'],origin['attempt_id'],now,now,now,
                  canonical(dict(prior_partition_reuse=True,origin=origin)),origin['completion_sha256']))
             self._event(db,job_id,'REUSE_PARTITION_PREPARATION',origin)
+            if science_key:
+                db.execute('INSERT OR REPLACE INTO preparation_science_owners VALUES (?,?)', (science_key, job_id))
             return True
 
     def adopt(self, job_id, *, summary=None, scaled_cycle_boundary=False):

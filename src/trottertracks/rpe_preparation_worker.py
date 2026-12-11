@@ -26,6 +26,7 @@ from .rpe_preparation_artifacts import (
     ArtifactCache, artifact_path, artifact_hash, df_calibration_receipt, input_manifest, worker_cache, file_digest,
 )
 from .rpe_q3_timing import append as timing_append
+from .rpe_hchain_science_versions import compatible_preparation, output_versions
 
 STAGES = ('signal', 'compile', 'audit')
 HCHAIN_OUTER_POWER_CPU_BUDGET = 4  # Width used in the fixed-input throughput comparison.
@@ -58,15 +59,14 @@ def pinned_fixed_signal_transport(spec, adapter):
 def check_required_adapter(spec, adapter, base_profile):
     """Require the pinned capability, or the configured common signal runner."""
     required = spec.get('required_adapter_files') or {}
-    if not required:
+    if not required and not spec.get('output_versions'):
         return
     common_runner = any(
         option and option.get('preparation_adapter_manifest') == adapter
         and pinned_fixed_signal_transport(spec, option)
         for option in (base_profile.get('common_signal_adapter'),
                        *base_profile.get('previous_common_signal_adapters', ())))
-    if not common_runner and any((adapter or {}).get('files', {}).get(name) != sha
-                                 for name, sha in required.items()):
+    if not compatible_preparation(spec, adapter) and (not common_runner or spec.get('output_versions')):
         raise ValueError('Selected preparation adapter does not provide the requested common capability')
 
 
@@ -263,8 +263,9 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
     scoped_signal = spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
     legacy_spectral = scoped_signal and '--spectral-signals' in spec.get('command', ())
     def usable(option):
-        return (not spec.get('required_adapter_files')
-                or pinned_fixed_signal_transport(spec, option))
+        if spec.get('output_versions'):
+            return compatible_preparation(spec, option.get('preparation_adapter_manifest'))
+        return not spec.get('required_adapter_files') or pinned_fixed_signal_transport(spec, option)
 
     if common_signal and legacy_spectral and not spec.get('required_adapter_commit'):
         if bound is None:
@@ -290,12 +291,10 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
             history = base.get('previous_common_preparation_adapters', ())
             options.extend(option for option in reversed(history)
                            if _exact_historical_preparation_option(base, spec, option))
-        required = spec.get('required_adapter_files') or {}
         missing_historical = False
         for option in options:
             manifest = option['preparation_adapter_manifest']
-            if (spec.get('required_adapter_commit', manifest['commit']) == manifest['commit']
-                    and all(manifest['files'].get(k) == v for k, v in required.items())
+            if (compatible_preparation(spec, manifest)
                     and (bound is None or all(bound.get(k) == v for k, v in option.items()))):
                 if not assigned and option != base['common_preparation_adapter']:
                     # Check actual fixed files in normal fingerprint validation
@@ -970,6 +969,8 @@ def current_preparation_fingerprint(assignment, base_profile, *, check_workspace
         for name,sha in adapter['files'].items():
             path=adapter_root.joinpath(*artifact_path(name).parts)
             if not path.is_file()or fixed_file_sha(path)!=sha:raise ValueError('Preparation adapter SOURCE hash differs: '+name)
+        if adapter.get('output_versions') and adapter['output_versions'] != output_versions(adapter_root):
+            raise ValueError('Preparation adapter scientific output declarations differ')
     runtime,tools=_runtime(profile,spec.get('runtime_requirements',{}),
                            **({'runtime_cache': runtime_cache} if runtime_cache is not None else {}))
     inputs=input_manifest(request)

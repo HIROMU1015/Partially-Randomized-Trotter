@@ -24,6 +24,7 @@ COMMON_MODULES = {
     'trottertracks/_pipeline_release_deployment.py': '_pipeline_release_deployment.py',
     'trottertracks/rpe_dry_check_recovery.py': 'rpe_dry_check_recovery.py',
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
+    'trottertracks/rpe_hchain_science_versions.py': 'rpe_hchain_science_versions.py',
     'trottertracks/rpe_hchain_mapper.py': 'rpe_hchain_mapper.py',
     'trottertracks/rpe_pbs_attempt_control.py': 'rpe_pbs_attempt_control.py',
     'trottertracks/rpe_pbs_release_interruption.py': 'rpe_pbs_release_interruption.py',

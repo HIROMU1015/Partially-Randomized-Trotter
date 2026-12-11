@@ -21,6 +21,9 @@ def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, l
                              signal_backend=False, early_signal=False, shared_signal_primitives=False, price_policy=False):
     """The few new transport dependencies, for ordinary fixed adapter binding."""
     names = ['scripts/run_rpe_hchain_preparation.py']
+    version_source = 'src/trottertracks/rpe_hchain_science_versions.py'
+    if (Path(root)/version_source).is_file():
+        names.append(version_source)
     if mapper or h4_raw:names.append('src/trottertracks/rpe_hchain_mapper.py')
     if price:
         names.append('src/trottertracks/rpe_hchain_adaptive_price.py')

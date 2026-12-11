@@ -157,6 +157,11 @@ def preparation_request(plan, plan_sha, stage, targets, *, source, assets, spect
             price_policy=bool(plan.get('price_policy') and plan['price_policy'].get('revision_mode', 'OFF') != 'OFF'),
             validate=validate, signal_backend=shared_signal, early_signal='startup' in signal_policy,
             shared_signal_primitives=signal_policy.get('shared_primitives', False)))
+        if adapter_root is not None:
+            versions = transport_module('rpe_hchain_science_versions')
+            selected_versions = versions.stage_versions(versions.output_versions(adapter_root), stage)
+            if selected_versions:
+                request['preparation']['output_versions'] = selected_versions
     if fixed_plan_sha256 is not None:
         request['original_contract']['fixed_plan_sha256']=fixed_plan_sha256
     if archive:

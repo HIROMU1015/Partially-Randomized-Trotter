@@ -17,6 +17,7 @@ from run_rpe_hchain_preparation import publish_preparation
 from rpe_hchain_price_reissue import CAPABILITY_FAILURE, PriceReissues
 from trottertracks.rpe_preparation_queue import normalize_preparation_request
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
+from trottertracks.rpe_hchain_science_versions import OUTPUT_VERSIONS
 from trottertracks.rpe_q3_store import JobStore
 
 OLD_LAMBDA = ('ValueError: Native H4 tail differs from the fixed signal/price input: '
@@ -60,6 +61,7 @@ def fixture(tmp_path, monkeypatch):
     # can be selected even when it does not supply the required bytes.
     executor.distributed['local_worker'].update(host_id='local', common_preparation_adapter=dict(
         preparation_adapter_root=str(ROOT), preparation_adapter_manifest=dict(commit='b'*40,
+            output_versions=OUTPUT_VERSIONS,
             files=__import__('run_rpe_hchain_preparation').transport_module('rpe_hchain_mapper').adapter_capability_files(
                 ROOT, mapper=False, price=True, lowering=True))))
 
@@ -67,6 +69,7 @@ def fixture(tmp_path, monkeypatch):
         value = task(executor, dict(plan,price_cohort='other' if changed_cohort else 'cohort'),
                      [(stage,cell,0)], settings,budgets)['request']
         if old:
+            value['preparation'].pop('output_versions', None)
             value['preparation']['required_adapter_files'][lower] = 'c'*64
         return normalize_preparation_request(value)
 

@@ -31,6 +31,13 @@ def normalize_preparation_request(request, *, source_manifest=None, dependencies
     for name in preparation.get('outputs',[]):artifact_path(name)
     # The derived ID is excluded from its own seed; all execution/scientific
     # fields, including source, inputs, dependencies and command, remain bound.
+    if 'output_versions' in preparation or 'scientific_job_sha256' in preparation:
+        from .rpe_hchain_science_versions import preparation_science_id
+        existing = preparation.get('scientific_job_sha256')
+        scientific = preparation_science_id(request)
+        if scientific is None or existing not in (None, scientific):
+            raise ValueError('Preparation scientific job identity differs')
+        preparation['scientific_job_sha256'] = scientific
     provided=request.pop('request_id',None)
     identity='prep-'+digest(request)[:24]
     if provided is not None and provided!=identity:raise ValueError('Preparation request ID differs from its full definition')

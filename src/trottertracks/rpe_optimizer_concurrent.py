@@ -6596,6 +6596,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # or profile change still requires an ordinary request-bound probe.
         from .rpe_preparation_worker import (
             select_preparation_profile, check_required_adapter)
+        from .rpe_q3_coordinator import digest
         native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
                         and self._native_readiness_enabled(host))
         capability_cache = {}
@@ -6617,7 +6618,7 @@ class DistributedExecutor(ConcurrentExecutor):
             if not isinstance(source_commit, str) or (required_commit is not None and not isinstance(required_commit, str)):
                 return False
             key = (spec['stage'], source_commit, 'required_adapter_commit' in spec,
-                   required_commit, tuple(sorted(required.items())))
+                   required_commit, tuple(sorted(required.items())), digest(spec.get('output_versions')))
             if configured is None:
                 try:
                     configured = self._configured_preparation_profile(host)
@@ -7719,6 +7720,9 @@ class DistributedExecutor(ConcurrentExecutor):
             raise Held('PREPARATION_REQUEST_MISMATCH:'+expected_job_id+':'+job_id)
         method = 'PREPARATION:'+preparation['stage']
         task_contract = dict(evaluation=deepcopy(contract),dependencies=preparation['dependencies'])
+        if expected_job_id is None and preparation.get('scientific_job_sha256'):
+            if owner := self.store.preparation_science_owner(request, task_contract):
+                return owner
         # The ordinary graph registration has no queue lock here. Filesystem
         # lookup, artifact validation and staging do not block worker polls.
         if (not _partition_reuse_checked and self.prior_run_dirs and not preparation.get('dry_check_only')
@@ -7818,10 +7822,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 # max-width numerical alias reservations immediate, since their
                 # subsequent owner checks must see each preceding reservation.
                 if (_reservation_batch is not None and preparation.get('provider') == 'HCHAIN_SCOPED'
+                        and not preparation.get('scientific_job_sha256')
                         and max_width_signal_key(request) is None):
                     _reservation_batch.append(item)
                     return job_id
                 row = self.store.row(job_id) if self.store.reserve(**item) else None
+                if row is None and expected_job_id is None and preparation.get('scientific_job_sha256'):
+                    if owner := self.store.preparation_science_owner(request, task_contract):
+                        return owner
                 self._publish_preparation_reservation(item, row)
             elif row['state'] != 'ACCEPTED':
                 self._restore_task(row, demand=not optional)

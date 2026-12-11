@@ -1914,3 +1914,25 @@ def test_new_preparation_request_binds_pinned_release_not_controller_and_off_pol
         required=req['preparation']['required_adapter_files']
         assert ('src/trottertracks/rpe_price_policy.py' in required)==(mode!='OFF')
         assert required[files[0]]==hashlib.sha256((tmp_path/files[0]).read_bytes()).hexdigest()
+def test_versioned_preparation_accepts_different_transport_with_the_same_science(tmp_path):
+    from trottertracks.rpe_hchain_science_versions import OUTPUT_VERSIONS, VERSION_SOURCE, stage_versions
+    from trottertracks.rpe_preparation_worker import check_required_adapter, select_preparation_profile
+
+    commit = 'a'*40
+    files = {VERSION_SOURCE:'a'*64, 'scripts/run_rpe_hchain_preparation.py':'b'*64}
+    required = {VERSION_SOURCE:'c'*64, 'scripts/run_rpe_hchain_preparation.py':'d'*64}
+    manifest = dict(commit=commit, files=files, output_versions=OUTPUT_VERSIONS)
+    base = dict(host_id='local', preparation_stage='signal', preparation_provider='HCHAIN_SCOPED',
+                common_preparation_adapter={'preparation_adapter_root':str(tmp_path),
+                                            'preparation_adapter_manifest':manifest})
+    spec = dict(stage='signal',provider='HCHAIN_SCOPED',source={'commit':'source'},
+                required_adapter_files=required,output_versions=stage_versions(OUTPUT_VERSIONS,'signal'))
+    selected = select_preparation_profile(base, {'preparation':spec})
+    assert selected['preparation_adapter_manifest'] == manifest
+    check_required_adapter(spec, manifest, base)
+    with pytest.raises(ValueError, match='requested common capability'):
+        check_required_adapter(dict(spec,output_versions={'signal':2}),manifest,base)
+    with pytest.raises(ValueError, match='requested common capability'):
+        check_required_adapter(dict(spec,required_adapter_commit=commit),manifest,base)
+    with pytest.raises(ValueError, match='requested common capability'):
+        check_required_adapter(dict(spec,output_versions=None),manifest,base)

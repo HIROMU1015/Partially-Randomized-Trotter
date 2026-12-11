@@ -10,6 +10,30 @@ sys.path.insert(0, str(ROOT / 'src'))
 from trottertracks.rpe_q3_store import JobStore, digest
 
 
+def test_versioned_preparation_has_one_authoritative_owner_across_transports(tmp_path):
+    from trottertracks.rpe_preparation_queue import normalize_preparation_request
+
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    base = dict(stage='compile',provider='HCHAIN_SCOPED',artificial=True,
+                source={'commit':'fixed','files':{}},command=['compile','cell','axis-X'],
+                output_versions={'compile':1,'price_preparation':1})
+    def request(adapter, **changes):
+        return normalize_preparation_request(dict(method='HCHAIN',route={'kind':'preparation'},
+            preparation=dict(base, required_adapter_files={'runner':adapter}, **changes)))
+
+    a, b = request('one'), request('two')
+    assert a['request_id'] != b['request_id']
+    assert a['preparation']['scientific_job_sha256'] == b['preparation']['scientific_job_sha256']
+    def reserve(r):
+        return store.reserve('PREPARATION:compile',r['request_id'],r,'UNLIMITED',True)
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(reserve,(a,b))) == [False,True]
+    assert store.preparation_science_owner(b,None) in (a['request_id'],b['request_id'])
+    changed = request('two', command=['compile','cell','axis-Y'])
+    assert changed['preparation']['scientific_job_sha256'] != b['preparation']['scientific_job_sha256']
+    assert reserve(changed)
+
+
 def test_restore_missing_host_evidence_preserves_exact_unowned_reservations(tmp_path):
     from trottertracks.rpe_q3_coordinator import prefix_key
     s=JobStore(tmp_path/'QUEUE.sqlite3'); source=digest({'commit':'fixture'}); evaluation={'fixed':True}

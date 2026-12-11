@@ -224,7 +224,7 @@ class PriceReissues:
             profile = checked_profile(request)
             if any(reason == 'OLD_LAMBDA_ROUNDOFF' for _, _, reason, _ in predecessors):
                 lower = 'src/trottertracks/rpe_hchain_price_lowering.py'
-                required = request['preparation']['required_adapter_files'].get(lower)
+                required = profile['preparation_adapter_manifest']['files'].get(lower)
                 if not relative_price_capability(profile['preparation_adapter_root'], required):
                     return self.block(target, 'RELATIVE_PRICE_ADAPTER_REQUIRED')
             for _, old, reason, _ in predecessors:

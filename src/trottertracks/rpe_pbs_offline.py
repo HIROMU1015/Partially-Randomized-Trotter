@@ -1246,11 +1246,13 @@ def fixed_h68_storage_bridge(update):
 @lru_cache(maxsize=8)
 def common_signal_adapter(root, source, *, mapper=False):
     from .rpe_hchain_mapper import adapter_capability_files
+    from .rpe_hchain_science_versions import output_versions
 
     files = adapter_capability_files(root, mapper=mapper, signal_backend=True, validate=True,
                                      early_signal=True, shared_signal_primitives=True)
     return dict(preparation_adapter_root=str(root),
-                preparation_adapter_manifest=dict(commit=source, files=files))
+                preparation_adapter_manifest=dict(commit=source, files=files,
+                    **({'output_versions': versions} if (versions := output_versions(root)) else {})))
 
 
 def preparation_common_release(plan, pbs):
@@ -1265,6 +1267,7 @@ def preparation_common_release(plan, pbs):
 def common_preparation_adapter(root, source, h4_raw):
     """Pin the operational H-chain preparation files independently of Q3."""
     from .rpe_hchain_mapper import adapter_capability_files
+    from .rpe_hchain_science_versions import output_versions
 
     files = adapter_capability_files(root, mapper=True, price=True,
                                      price_policy=(Path(root)/'src/trottertracks/rpe_price_policy.py').is_file(),
@@ -1272,7 +1275,8 @@ def common_preparation_adapter(root, source, h4_raw):
                                      validate=True, signal_backend=True, early_signal=True,
                                      shared_signal_primitives=True)
     return dict(preparation_adapter_root=str(root),
-                preparation_adapter_manifest=dict(commit=source, files=files))
+                preparation_adapter_manifest=dict(commit=source, files=files,
+                    **({'output_versions': versions} if (versions := output_versions(root)) else {})))
 
 
 def inherit_common_signal_adapters(previous, current, key='common_signal_adapter'):
