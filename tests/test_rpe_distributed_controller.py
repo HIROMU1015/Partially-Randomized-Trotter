@@ -4147,6 +4147,54 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(len(successor.state.selector_replay_index.scheduled), 1)
         self.assertFalse(index.pending_path.exists())
 
+    def test_disk_selector_replay_preserves_unmatched_before_receipt_check(self):
+        proposals, jobs = self._seed_selector_replay_index(('unmatched-index',))
+        receipt = jobs[0]/'PROCESS_RETURN.json'
+        original = receipt.read_bytes()
+        executor, view = self._selector_replay_successor()
+        receipt.unlink()
+        self.assertEqual(list(view.read_scaled_completions(lambda key: None)), [])
+        self.assertEqual(view.state.unmatched_scaled_completions[view.method],
+                         {jobs[0]: 'unmatched-index'})
+        receipt.write_bytes(original)
+        view.refresh_scaled_completions({'unmatched-index'})
+        answers = list(view.read_scaled_completions(proposals.get))
+        self.assertEqual(len(answers), 1)
+        executor.verify_selector_replay_index()
+
+    def test_disk_selector_replay_pending_is_verified_without_source_fingerprint(self):
+        proposals, _ = self._seed_selector_replay_index(('no-fingerprint',))
+        ex, view = self._selector_replay_successor()
+        self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
+        index = ex.state.selector_replay_index
+        pending_bytes = index.pending_path.read_bytes()
+        self.close_one(ex)
+        index.pending_path.write_bytes(pending_bytes)
+        successor = self.executor()
+        with patch('inspect.getsource', side_effect=OSError('unavailable source')):
+            successor.enable_selector_replay_index('fixed-plan-sha')
+        restored = successor.state.selector_replay_index
+        self.assertFalse(restored.cache_available)
+        self.assertEqual(len(restored.scheduled), 1)
+        successor.verify_selector_replay_index()
+        self.assertFalse(index.pending_path.exists())
+
+    def test_disk_selector_replay_corrupt_published_audit_line_stops(self):
+        proposals, _ = self._seed_selector_replay_index(('corrupt-audit',))
+        ex, view = self._selector_replay_successor()
+        self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 1)
+        index = ex.state.selector_replay_index
+        pending_bytes = index.pending_path.read_bytes()
+        self.close_one(ex)
+        # A complete corrupted reference is not an unpublished, torn tail.
+        index.pending_path.write_bytes(pending_bytes+b'{invalid}\n')
+        successor = self.executor()
+        successor.enable_selector_replay_index('fixed-plan-sha')
+        with self.assertRaisesRegex(RuntimeError, 'review required'):
+            successor.verify_selector_replay_index()
+        self.assertTrue(index.pending_path.exists())
+        self.assertTrue((self.run/'STOP_REQUESTED.json').exists())
+
     def test_disk_selector_replay_keeps_new_completion_adoption_once(self):
         proposals, jobs = self._seed_selector_replay_index(('previous-answer',))
         current = self.executor()

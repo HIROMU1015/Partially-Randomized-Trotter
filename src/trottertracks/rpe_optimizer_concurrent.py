@@ -1664,7 +1664,9 @@ class ConcurrentExecutor(O.Executor):
                  self._index_replay_hit, self._audit_indexed_replay,
                  self._resume_index_audit, rpe_q3_evaluation, rpe_selector_replay_index))])
         except (OSError, TypeError):
-            return  # Source identity unavailable; keep ordinary replay.
+            # No new cached answers may be used without the source identity.
+            # Previously yielded answers still owe their durable full checks.
+            validator = None
         def failed(report, error):
             details = dict(report)
             method = details.pop('method', None)
@@ -1683,6 +1685,7 @@ class ConcurrentExecutor(O.Executor):
                     self._stop_after_failure(error)
         self.state.selector_replay_index = rpe_selector_replay_index.SelectorReplayIndex(
             self.run_dir, plan_sha256, validator, failed)
+        self.state.selector_replay_index.check_external_failure()
         self.state.selector_replay_index.recover_pending(self._resume_index_audit)
 
     def _resume_index_audit(self, method, entry):
@@ -1736,7 +1739,7 @@ class ConcurrentExecutor(O.Executor):
         from .rpe_selector_replay_index import encode_answer
         from .rpe_q3_store import digest
         index = getattr(self.state, 'selector_replay_index', None)
-        if index is None or index.disabled or answer.get('source') == 'ACCEPTED_CENTRAL_SUMMARY':
+        if index is None or index.disabled or not index.cache_available or answer.get('source') == 'ACCEPTED_CENTRAL_SUMMARY':
             return
         try:
             route = self._replay_route_key(proposal)
@@ -1829,19 +1832,29 @@ class ConcurrentExecutor(O.Executor):
             entry = index.lookup(self.method, job.name, self._replay_identity(replay)) if raw and allow_index else None
             if entry is not None:
                 return dict(raw=raw, entry=entry)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None  # The canonical path determines the metadata error.
+        try:
             request = O.load_json(job/'REQUEST.json')
             if digest(request) != replay['request_sha256']:
                 return dict(invalid=True)
-            if not raw:
-                return dict(raw=False, request=request)
-            marker = self._outcome_marker(job)
-            receipt = O.load_json(job/'PROCESS_RETURN.json')
-            if receipt.get('returncode') != 0 or receipt.get('signal') is not None:
-                return dict(invalid=True)
-            decoded = O.job_outcome(job)
-            return dict(raw=True, request=request, marker=marker, receipt=receipt, decoded=decoded)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             return dict(invalid=True)
+        prepared = dict(raw=raw, request=request)
+        if raw:
+            try:
+                marker = self._outcome_marker(job)
+                receipt = O.load_json(job/'PROCESS_RETURN.json')
+                prepared.update(marker=marker, receipt=receipt)
+                if receipt.get('returncode') == 0 and receipt.get('signal') is None:
+                    prepared['decoded'] = O.job_outcome(job)
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
+                # The ordinary read records unmatched input before checking
+                # the receipt and outcome. Keep that decision in order even
+                # when an optional predecode fails; retry the missing read
+                # only if the candidate is registered.
+                pass
+        return prepared
 
     def _prefetched_replays(self, jobs, history, enabled):
         if not enabled:
@@ -1952,8 +1965,8 @@ class ConcurrentExecutor(O.Executor):
             if replay is not None:
                 if raw:
                     try:
-                        marker=prepared['marker'] if prepared is not None else self._outcome_marker(job)
-                        receipt=prepared['receipt'] if prepared is not None else O.load_json(job/'PROCESS_RETURN.json')
+                        marker=prepared['marker'] if prepared is not None and 'marker' in prepared else self._outcome_marker(job)
+                        receipt=prepared['receipt'] if prepared is not None and 'receipt' in prepared else O.load_json(job/'PROCESS_RETURN.json')
                         if receipt.get('returncode')!=0 or receipt.get('signal') is not None:continue
                         identity=(marker,replay['request_sha256'],replay['completion_sha256'],
                                   self._transfer_validation_key(proposal,request))
@@ -1964,7 +1977,7 @@ class ConcurrentExecutor(O.Executor):
                         else:
                             previous = getattr(O._PREDECODED_OUTCOME, 'value', None)
                             try:
-                                if prepared is not None:
+                                if prepared is not None and 'decoded' in prepared:
                                     O._PREDECODED_OUTCOME.value = (job, prepared['decoded'])
                                 answer=O.Executor.ingest(self,job,proposal,calls=0)
                             finally:
@@ -11017,7 +11030,7 @@ class DistributedExecutor(ConcurrentExecutor):
         super()._adopt_answer(job, proposal, answer)
         if current and current['state'] == 'ACCEPTED':
             index = getattr(self.state, 'selector_replay_index', None)
-            if (index is not None and not index.disabled
+            if (index is not None and not index.disabled and index.cache_available
                     and summary is not None and answer.get('source') in ('NEW_Q3_JOB', 'ARTIFICIAL_JOB')
                     and (current['request'].get('origin') or {}).get('kind') == 'RPE_SCALED_SHOTS_V1'
                     and self.same_route(job, proposal['configuration_id'], request=current['request'])):

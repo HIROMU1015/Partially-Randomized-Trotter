@@ -2449,10 +2449,20 @@ class OfflineSearch:
             reasons=sorted(r for r in reasons if r), input_revision=revision))
         self.input_holds[part.name] = revision
 
+    def _shared_stop_requested(self):
+        if not self.independent:
+            return False
+        marker = self.directory/'STOP_REQUESTED.json'
+        if not marker.exists():
+            return False
+        # Older fixed plans may lack the shared user STOP feature. A failed
+        # Q3 selector index is a scientific RUN STOP for those plans too.
+        return (self.plan['settings'].get('file_assignment_shared_stop') is True
+                or read(marker).get('reason') == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH')
+
     def advance(self, *, disconnected, runnable, batch, stop=False, contact=None, release_update=None,
                 controller_release=None, startup_storage_sample=None):
-        shared_stop = self.independent and self.plan['settings'].get('file_assignment_shared_stop') is True
-        stop = stop or (shared_stop and (self.directory/'STOP_REQUESTED.json').exists())
+        stop = stop or self._shared_stop_requested()
         if controller_release and not stop and getattr(self, 'controller_rollover_path', None):
             if self._advance_controller_rollover(controller_release, runnable=runnable, batch=batch):
                 return True
@@ -2526,7 +2536,7 @@ class OfflineSearch:
         parts = self.parts
         first = self.cursor
         for offset in range(len(parts)):
-            if shared_stop and (self.directory/'STOP_REQUESTED.json').exists():
+            if self._shared_stop_requested():
                 return False
             index = (first + offset) % len(parts)
             part = parts[index]

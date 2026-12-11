@@ -3752,3 +3752,68 @@ def test_compile_audit_release_preserves_current_and_owned_signal_transports(tmp
     retained = dict(worker_root='/old', worker_source='a'*40)
     assert spec['profile']['pbs']['preparation_signal_release'] == retained
     assert assignment.updated_worker_spec(spec, 't2', update)['profile']['pbs']['preparation_signal_release'] == retained
+
+
+def test_selector_index_failure_stops_active_and_later_independent_parts(tmp_path):
+    from trottertracks.rpe_selector_replay_index import SelectorReplayIndex
+    from trottertracks.rpe_pbs_offline import OfflineSearch
+    from types import SimpleNamespace
+
+    root = tmp_path/'run'
+    parts = root/'independent-search'/'parts'
+    for name in ('active', 'peer', 'later'):
+        (parts/name).mkdir(parents=True)
+    failures = []
+    def opened(name):
+        return SelectorReplayIndex(parts/name, 'plan', 'validator',
+                                   lambda report, error: failures.append(name))
+    first, peer = opened('active'), opened('peer')
+    later = None
+    try:
+        first.fail(dict(job='test-job', reason='changed answer'))
+        peer.check_external_failure()
+        later = opened('later')
+        later.check_external_failure()
+        assert failures == ['active', 'peer', 'later']
+        assert root.joinpath('Q3_SELECTOR_INDEX_FAILED.json').is_file()
+        marker = parts.parent/'STOP_REQUESTED.json'
+        assert json.loads(marker.read_text())['reason'] == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH'
+        # An old fixed plan without shared user STOP support still holds.
+        keeper = SimpleNamespace(independent=True, directory=parts.parent, plan={'settings': {}})
+        assert OfflineSearch._shared_stop_requested(keeper)
+        marker.unlink()  # Model an explicit review and clearance.
+        reviewed = opened('later')
+        try:
+            reviewed.check_external_failure()
+            assert reviewed.disabled and reviewed.error is None
+            assert not OfflineSearch._shared_stop_requested(keeper)
+        finally:
+            reviewed.close()
+    finally:
+        first.close()
+        peer.close()
+        if later is not None:
+            later.close()
+
+
+def test_selector_index_audits_each_distinct_answer(tmp_path):
+    from trottertracks.rpe_selector_replay_index import SelectorReplayIndex
+
+    index = SelectorReplayIndex(tmp_path, 'plan', 'validator', lambda *_: None)
+    identity = ['request', 'result', 'attempt', 'status']
+    entry = dict(job='job', identity=identity, key=['candidate', [1]],
+                 validation='validation', route='route', answer={'value': 1})
+    seen = []
+    def verified(value):
+        seen.append(value)
+        return True
+    try:
+        for value in (1, 2):
+            index.remember('PR_DF', dict(entry, answer={'value': value}))
+            hit = index.lookup('PR_DF', 'job', identity)
+            assert index.verify_later('PR_DF', hit, lambda v=value: verified(v))
+        index.verify_all()
+        assert seen == [1, 2]
+        assert len(index.scheduled) == 2
+    finally:
+        index.close()
