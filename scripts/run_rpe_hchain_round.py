@@ -296,8 +296,6 @@ def batch_definition(executor, plan, batch, settings, budgets):
         "pr_df_price_lowering", "price_policy", "price_refinement",
         "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
-    if metadata.get('price_policy', {}).get('revision_mode', 'OFF') == 'OFF':
-        metadata.pop('price_policy', None)
     from trottertracks.rpe_preparation_worker import common_preparation_request_root
     distributed = getattr(executor, 'distributed', {})
     adapter_root = common_preparation_request_root(distributed.get('local_worker') or {}, stage,

@@ -3964,7 +3964,8 @@ def test_selector_index_optional_audit_failure_is_not_a_stop(tmp_path, monkeypat
             assert index.lookup('PR_DF','job',entry['identity']) is None
         if fault=='exhausted':
             assert index.pending_path.exists()
-            assert json.loads(index.disabled_path.read_text())['kind']=='UNVERIFIED'
+            assert json.loads(index.unavailable_path.read_text())['kind']=='UNVERIFIED'
+            assert not index.disabled_path.exists()
     finally:
         index.close()
 

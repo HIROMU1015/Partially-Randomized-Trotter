@@ -62,7 +62,8 @@ class SelectorReplayIndex:
         self.context_key = digest(self.context)
         self.directory = part/'distributed'/'Q3_SELECTOR_INDEX'
         self.disabled_path = run/'Q3_SELECTOR_INDEX_FAILED.json'
-        self.disabled = self.disabled_path.exists()
+        self.unavailable_path = run/'Q3_SELECTOR_INDEX_DISABLED.json'
+        self.disabled = self.disabled_path.exists() or self.unavailable_path.exists()
         self.error = None
         self.error_reported = False
         self.lock = threading.RLock()
@@ -265,7 +266,7 @@ class SelectorReplayIndex:
                     return
             except (OSError, ValueError, AttributeError):
                 pass
-        if self.disabled_path.exists():
+        if self.disabled_path.exists() or self.unavailable_path.exists():
             self.disabled = True
 
     def disable(self, report):
@@ -279,7 +280,12 @@ class SelectorReplayIndex:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 with (self.directory/'VERIFY_UNAVAILABLE.jsonl').open('ab') as stream:
                     stream.write(json.dumps(record, separators=(',', ':')).encode()+b'\n')
-            atomic(self.disabled_path, record, publish_once=True)
+        except OSError:
+            pass
+        try:
+            # Do not publish the legacy MISMATCH marker for a technical
+            # failure; an older sibling might otherwise stop the whole RUN.
+            atomic(self.unavailable_path, record, publish_once=True)
         except OSError:
             pass
 
@@ -298,8 +304,7 @@ class SelectorReplayIndex:
                 pass
         if publish:
             try:
-                # If an inability to audit disabled the index earlier, keep
-                # that record and preserve the later confirmed discrepancy.
+                # Preserve a peer's first confirmed discrepancy as well.
                 data = dict(context=self.context, kind='MISMATCH', **report)
                 path = self.disabled_path
                 if path.exists():

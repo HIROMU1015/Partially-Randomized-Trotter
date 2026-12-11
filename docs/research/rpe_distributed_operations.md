@@ -2569,7 +2569,8 @@ STOPと残り時間だけを確かめてから起動する。
 ### 入力登録索引とSHADOWの障害の範囲（2026-12-11）
 
 - Q3入力登録索引は補助機能であり、照合不能・一時的I/O障害・busyは最大3回の
-  照合の後に未照合の理由を記録してRUNの索引を無効にする。RUNは停止しない。
+  照合の後に未照合の理由を記録して `Q3_SELECTOR_INDEX_DISABLED.json` で
+  RUNの索引を無効にする。RUNは停止しない。旧版の不一致markerとは分離する。
   正当な台帳identity変更は当該entryだけ無効にする。同じ受理済みidentityで通常の
   照合結果と索引の答えが不一致の場合だけ、該当partにSTOPを公開する。
   RUNの `Q3_SELECTOR_INDEX_FAILED.json` を保ち、独立探索の
