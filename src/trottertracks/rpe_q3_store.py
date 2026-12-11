@@ -1426,13 +1426,16 @@ class JobStore:
                            if cycle_boundary_only else '')
         job_filter = ('AND job_id IN (' + ','.join('?' for _ in job_ids) + ')'
                       if job_ids is not None else '')
+        # With an IN list SQLite otherwise chooses method_state and walks
+        # the whole accepted method for each cohort on the production schema.
+        job_index = 'INDEXED BY sqlite_autoindex_jobs_1' if job_ids is not None else ''
         return db.execute(f"""
                 SELECT job_id,attempt_id,request_sha256,completion_sha256,
                        json_extract(detail,'$.outcome_status') AS outcome_status,
                        json_extract(detail,'$.scaled_cycle_boundary') AS scaled_cycle_boundary,
                        json_extract(request,'$.configuration_id') AS configuration_id,
                        adopted_epoch
-                FROM jobs WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
+                FROM jobs {job_index} WHERE method=? AND state='ACCEPTED' AND adopted_epoch IS NOT NULL
                 AND attempt_id IS NOT NULL AND completion_sha256 IS NOT NULL
                 AND json_extract(request,'$.origin.kind')='RPE_SCALED_SHOTS_V1'
                 AND json_extract(detail,'$.outcome_status') IN (
@@ -1444,6 +1447,17 @@ class JobStore:
     def _adopted_scaled_entry(row):
         value = dict(row)
         return (value.pop('adopted_epoch'), value['job_id']), value
+
+    def adopted_scaled_results_for_jobs(self, method, job_ids):
+        """Restore the already adopted receipts of a registered cohort."""
+        ids = list(dict.fromkeys(job_ids))
+        entries = []
+        if ids:
+            with self._connection(snapshot=True, short=True) as db:
+                for start in range(0, len(ids), 500):
+                    entries.extend(self._adopted_scaled_entry(row) for row in self._adopted_scaled_rows(
+                        db, method, job_ids=ids[start:start+500]))
+        return {value['job_id']: value for _, value in sorted(entries, key=lambda item: item[0])}
 
     def adopted_scaled_results(self, method, *, cycle_boundary_only=False):
         """Already adopted same-RUN Q3; never recreate an owner or charge.

@@ -2580,6 +2580,17 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         **({'retain_independent': True} if not finish_small and search.get('rule') == 'RPE_SCALED_SHOTS_V1'
                            and hasattr(ex, 'retire_queued_allocations') else {}))
             if search.get('rule') == 'RPE_SCALED_SHOTS_V1':
+                # Use the shared fixed-grid registration order on independent
+                # PBS only. Width walkers keep their existing registration
+                # and same-RUN boundary replay.
+                batch_registration = (fixed_small_order and search.get('native_hchain_horizons') is True
+                    and search.get('q3_execute_during_input_wait') is True
+                    and not policy['compare_paper'] and len(policy['M']) > 1
+                    and search.get('work_slice_steps') is None
+                    and not search.get('balance_horizon_q3', policy.get('balance_horizon_q3'))
+                    and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                    and small_point_admission is not None
+                    and hasattr(ex, 'selection_allocation_owner_batch'))
                 read_completed = None
                 refresh_completions = None
                 answer_now = None
@@ -2597,7 +2608,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         return cached if cached is not None else ex.answer_now(proposal)
                 if executor is not None and hasattr(ex, 'read_scaled_completions'):
                     if not width_boundary_adoption and hasattr(ex, 'recover_scaled_completions'):
-                        ex.recover_scaled_completions()
+                        if batch_registration:
+                            ex.recover_scaled_completions(by_registration=True)
+                        else:
+                            ex.recover_scaled_completions()
                     ex.completion_pending = ex.scaled_completion_pending
                     read_completed = ex.read_scaled_completions
                     refresh_completions = getattr(ex, 'refresh_scaled_completions', None)
@@ -2697,6 +2711,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                            if finish_small else cands)
                     allocation_owners = None
                     empty_initial_history = ()
+                    allocation_owner_batch = None
                     if (fixed_small_order and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
                             and hasattr(ex, 'selection_allocation_owners')):
                         lookup_route = ex.selection_routes()
@@ -2708,12 +2723,32 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                 saved.update(ex.selection_allocation_owners(cid, unchecked, route=lookup_route(cid) or {}))
                             return saved
 
+                        if batch_registration:
+                            def allocation_owner_batch(needs):
+                                saved = {cid: {v for v in vectors if (cid, v) in table}
+                                         for cid, vectors in needs}
+                                jobs = [(cid, [v for v in vectors if v not in saved[cid]], lookup_route(cid) or {})
+                                        for cid, vectors in needs]
+                                for cid, owned in ex.selection_allocation_owner_batch(jobs).items():
+                                    saved[cid].update(owned)
+                                return saved
+
                         empty_prior = no_prior_jobs
                         if not ex.prior_run_dirs and not prior_q3_holds:
                             empty_prior = {c['configuration_id'] for c in selector_candidates if c['ready']}
                         if empty_prior and ex.empty_current_selection_history():
                             empty_initial_history = empty_prior.difference(cid for cid, _ in table)
                     log_registration = history_io is not None or allocation_owners is not None
+
+                    def registration_front(point):
+                        if hasattr(ex, 'note_selector_status'):
+                            ex.note_selector_status(phase='SELECTING', phase_epoch=time.time(),
+                                                    registration_point=list(point))
+                        ex.log(event='Q3_SELECTOR_REGISTRATION_FRONT', grid_k=point[0], M=point[1],
+                               seconds=time.monotonic()-selector_inputs_started)
+
+                    if batch_registration and hasattr(ex, 'note_selector_status'):
+                        ex.note_selector_status(registration_point=None)
 
                     def inputs_registered(count):
                         if log_registration:
@@ -2752,8 +2787,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             rollover_requested=rollover_requested, small_point_admission=small_point_admission,
                                             on_input_registration=inputs_registered
                                             if log_registration or selector_registration is not None else None,
+                                            on_registration_front=registration_front if batch_registration else None,
                                             arrival_blocked=inputs_registering_elsewhere,
-                                            allocation_owners=allocation_owners, empty_initial_history=empty_initial_history,
+                                            allocation_owners=allocation_owners, allocation_owner_batch=allocation_owner_batch,
+                                            empty_initial_history=empty_initial_history,
                                             on_small_point_wait=(lambda detail: report_small_point_wait(ex, detail))
                                             if executor is not None and finish_small else None,
                                             on_search_progress=(lambda summary: ex.note_search_progress(name, summary))

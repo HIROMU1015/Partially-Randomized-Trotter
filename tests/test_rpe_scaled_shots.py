@@ -2539,3 +2539,98 @@ def test_dominated_inconclusive_and_technical_holds_do_not_hide_a_confirmed_mini
                    science_approved=False, held=[dict(hold, N_X=[6], N_Y=[6])])
     assert report['stop_reason'] == 'UNRESOLVED_SCALED_SCOPE'
     assert report['by_configuration'][0]['unresolved_competitors'] == 1
+
+
+@pytest.mark.parametrize('method', ['FULL_PF', 'TRUNCATED_PF', 'PR_DF'])
+def test_staged_ready_backlog_preserves_fixed_grid_answers(method):
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True,
+                  q3_execute_during_input_wait=True,
+                  scaled_shots=dict(M=[0,1], grid=dict(min_k=-1,max_k=1,divisor=1),compare_paper=False))
+    early = [dict(method=method, M=0, configuration_id=f'early-{i}', name=f'early-{i}',
+                  ready=True, key={}, needs=[], prices=[F(1), F(1)], terminal_shot_minimum=11)
+             for i in range(4)]
+    early[-1]['terminal_shot_minimum'] = 6
+    late = [dict(early[0], M=1, configuration_id=f'late-{i}', name=f'late-{i}', prices=[F(2)]*4)
+            for i in range(130)]
+    saved_cid = early[0]['configuration_id']
+    saved_point = next(iter(S.allocation_menu(0,S.settings(search['scaled_shots']))))
+    saved = (saved_cid, saved_point)
+
+    def run(staged):
+        seen, evaluated, offered, read, receipt_candidates, demand = [], [], [], [], set(), []
+        late_delivery = [late] if staged else []
+        def lookup(cid, vectors):
+            seen.append(cid)
+            return {v for v in vectors if (cid,v) == saved}
+        def lookup_batch(needs):
+            return {cid: lookup(cid, vectors) for cid,vectors in needs}
+        def refresh():
+            return (late_delivery.pop() if late_delivery else []), {}
+        def read_completed(proposal_for):
+            if saved_cid in receipt_candidates and not read and proposal_for(saved) is not None:
+                read.append(saved)
+                yield saved, dict(status=O.PASS,MSE_lower=TAU/2,MSE_upper=TAU/2,
+                                  calls=0,source='SAVED',same_run_adopted_history=True)
+        def answer(row):
+            point = row['configuration_id'], row['vector']
+            assert point != saved
+            assert read == [saved]
+            evaluated.append(point)
+            demand.append(len(seen))
+            status = O.FAIL if row['smallest_grid_k'] < 0 else O.PASS
+            bound = TAU/2 if status == O.PASS else TAU*2
+            return dict(status=status,MSE_lower=bound,MSE_upper=bound,calls=1,source='ARTIFICIAL')
+        def standby(choice, rows):
+            offered.extend((row['configuration_id'], len(seen), row['origin'].get('defer_until_selected'))
+                           for row in rows)
+        result = S.run(method, early if staged else early+late, {}, SimpleNamespace(answer=answer),
+                       search, TAU, None, allocation_owners=lookup,
+                       allocation_owner_batch=lookup_batch if staged else None,
+                       small_point_admission=(lambda point, *, wait: True) if staged else None,
+                       read_completed=read_completed, refresh_completions=lambda ids, **_:receipt_candidates.update(ids),
+                       refresh_ready=refresh, submit_standby=standby)
+        methods = {r['M']: min(g['best']['cost'] for g in result['by_configuration']
+                              if g['M'] == r['M'] and g['best']) for r in result['by_configuration']}
+        return result, evaluated, offered, seen, methods, demand
+
+    reference, first, _, _, old_minima, _ = run(False)
+    current, second, offered, seen, new_minima, demand = run(True)
+    assert set(second) == set(first)
+    assert len(second) == len(first)
+    assert current['stop_reason'] == reference['stop_reason']
+    assert current['incumbent']['vector'] == reference['incumbent']['vector']
+    assert new_minima == old_minima
+    assert sorted(r['configuration_id'] for r in current['by_configuration']) == sorted(
+        r['configuration_id'] for r in reference['by_configuration'])
+    assert seen[:len(early)-1] == [row['configuration_id'] for row in early[:-1]]
+    assert offered and offered[0][1] < len(early)+len(late)
+    assert demand[0] < len(early)+len(late)-1
+
+
+def test_staged_registration_rollover_does_not_register_remaining_tiers(monkeypatch):
+    method = 'PR_DF'
+    policy = dict(M=[0,1], grid=dict(min_k=-1,max_k=0,divisor=1),compare_paper=False)
+    mode = dict(exploratory_cost=True,finish_small_scaled_points=True,
+                q3_execute_during_input_wait=True,scaled_shots=policy)
+    candidates = [dict(method=method, M=i//130, configuration_id=str(i),name=str(i),ready=True,
+                       key={},needs=[],prices=[F(1)]*(2*(1+i//130)),terminal_shot_minimum=11) for i in range(260)]
+    cohorts = []
+    clock = iter(range(100000))
+    monkeypatch.setattr(S,'monotonic',lambda: next(clock))
+
+    def owners(needs):
+        cohorts.append(len(needs))
+        return {cid: set() for cid,_ in needs}
+
+    common = dict(allocation_owners=lambda *_: pytest.fail('expected a batched owner read'),
+                  allocation_owner_batch=owners,small_point_admission=lambda point, *, wait: True,
+                  submit_standby=lambda *_: None)
+    stopped = S.run(method,candidates,{},None,mode,TAU,None,rollover_requested=lambda: bool(cohorts),
+                    defer_rollover_report=lambda:True,**common)
+    assert stopped['rollover_report_deferred']
+    assert cohorts == [64]
+    cohorts.clear()
+    passed = dict(status=O.PASS,MSE_lower=TAU/2,MSE_upper=TAU/2,calls=1,source='ARTIFICIAL')
+    successor = S.run(method,candidates,{},SimpleNamespace(answer=lambda row: passed),mode,TAU,None,**common)
+    assert len(successor['by_configuration']) == len(candidates)
+    assert len(cohorts) == 6

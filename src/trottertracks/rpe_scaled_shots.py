@@ -619,7 +619,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
         input_registration_scope=None, history_catchup=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
-        allocation_owners=None, empty_initial_history=(), reservation_free_many=None, prefetch_readiness=None,
+        allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
+        prefetch_readiness=None, on_registration_front=None,
         kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
@@ -809,7 +810,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             registered[cid, vector] = (c, row)
         return row
 
-    def register(c, *, initial=False):
+    def below_floor_vectors(candidate, menu):
+        cid = candidate['configuration_id']
+        floor = candidate.get('terminal_shot_minimum', 1)
+        return [v for v in menu if v[-1] < floor and (cid, v) not in known and (cid, v) not in held_keys]
+
+    def register(c, *, initial=False, batch_owners=None):
         nonlocal series_dirty
         series_dirty = True
         cutoff.invalidate()
@@ -874,9 +880,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if initial and cid in empty_initial_history:
                 below_floor_owners = set()
             elif floor > 1:
-                vectors = [v for v in menu if v[-1] < floor and (cid, v) not in known and (cid, v) not in held_keys]
+                vectors = below_floor_vectors(c, menu)
                 if vectors:
-                    below_floor_owners = allocation_owners(cid, vectors)
+                    below_floor_owners = (batch_owners[cid] if batch_owners is not None and cid in batch_owners
+                                          else allocation_owners(cid, vectors))
         for vector, aliases in menu.items():
             register_allocation(group, vector, [dict(alias) for alias in aliases] if fixed_menus else aliases,
                                 below_floor_owners=below_floor_owners)
@@ -1352,8 +1359,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     # with dispatch. Its per-series decisions do not depend on later groups.
     staged_inputs = (prioritize_new_work and incremental_small and allocation_owners is not None
                      and small_point_admission is not None and not balance_horizons and not single_time_order)
+    staged_ready = (staged_inputs and allocation_owner_batch is not None
+                    and registration_batch is not None and work_slice is None)
     pending_initial = deque()
     pending_ready_registrations = deque()
+    pending_ready_tiers = deque()
     refreshed_initial = set()
     if staged_inputs:
         historical = {cid for cid, _ in known.keys() | held_keys.keys()}
@@ -1366,34 +1376,67 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
         pending_initial.extend(sorted(((earliest(c), c) for c in candidates), key=lambda row: row[0]))
 
-    def register_initial(batch):
-        ids = set()
+    def register_batch(batch, *, initial):
+        if (handoff := deferred_report()) is not None:
+            return handoff
+        owners = None
+        if staged_ready:
+            needs = []
+            for c in batch:
+                cid, horizon = c['configuration_id'], c['M']
+                if (not cid or (initial and cid in refreshed_initial) or not c['ready'] or c.get('execution_needs') or c.get('unsupported_horizon')
+                        or c.get('technical_recovery_only') or (initial and cid in empty_initial_history)
+                        or c.get('terminal_shot_minimum', 1) <= 1):
+                    continue
+                if horizon not in fixed_menus:
+                    fixed_menus[horizon] = allocation_menu(horizon, policy)
+                if vectors := below_floor_vectors(c, fixed_menus[horizon]):
+                    needs.append((cid, vectors))
+            if needs:
+                owners = allocation_owner_batch(needs)
+        ids, replay_rows = set(), []
         for index, candidate in enumerate(batch):
             if index % 16 == 0 and (handoff := deferred_report()) is not None:
                 return handoff
             cid = candidate['configuration_id']
-            if cid not in refreshed_initial:
-                register(candidate, initial=True)
-                group = groups.get((candidate['method'], cid or candidate['name'], candidate['M']))
-                if group is not None and group['ready']:
-                    ids.add(cid)
+            if initial and cid in refreshed_initial:
+                continue
+            if not initial and pending_initial:
+                refreshed_initial.add(cid)
+            register(candidate, initial=initial, batch_owners=owners)
+            group = groups.get((candidate['method'], cid or candidate['name'], candidate['M']))
+            if group is not None and group['ready']:
+                ids.add(cid)
+                if staged_ready and refresh_completions is not None:
+                    replay_rows.extend(row for row in group['rows']
+                                       if (cid, row['vector']) in registered)
         if (handoff := deferred_report(force=True)) is not None:
             return handoff
-        if not pending_initial and on_input_registration is not None:
+        if initial and not pending_initial and on_input_registration is not None:
             on_input_registration(len(groups))
         if refresh_completions is not None and ids:
-            refresh_completions(ids)
+            if staged_ready:
+                refresh_completions(ids, proposals=replay_rows)
+            else:
+                refresh_completions(ids)
+
+    def pending_registration_point():
+        return min((queue[0][0] for queue in (pending_initial, pending_ready_tiers) if queue), default=None)
 
     def register_next_point():
-        point = pending_initial[0][0]
+        point = pending_registration_point()
+        # Prefer already validated READY when the tiers tie. Initial slots
+        # replaced by that READY are skipped later, with no owner recheck.
+        initial = not pending_ready_tiers or pending_ready_tiers[0][0] != point
+        queue = pending_initial if initial else pending_ready_tiers
         batch = []
-        while pending_initial and pending_initial[0][0] == point:
-            batch.append(pending_initial.popleft()[1])
+        while queue and queue[0][0] == point:
+            batch.append(queue.popleft()[1])
             if len(batch) == registration_batch:
                 break
-        return register_initial(batch)
+        return register_batch(batch, initial=initial)
 
-    if not pending_initial and (handoff := register_initial(candidates)) is not None:
+    if not pending_initial and (handoff := register_batch(candidates, initial=True)) is not None:
         return handoff
     next_progress = 0.
 
@@ -1406,7 +1449,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         counts = dict.fromkeys(('settled', 'outside_domain', 'in_progress', 'input_waiting', 'not_started'), 0)
         for group in groups.values():
             counts[group_progress(group, best_for(group, True), cutoff.dominates)] += 1
-        counts['not_registered'] = len(pending_initial)
+        counts['not_registered'] = len(pending_initial) + len(pending_ready_tiers)
         total = sum(counts.values())
         on_search_progress(dict(configurations=counts, total=total,
                                 settled_fraction=round((counts['settled'] + counts['outside_domain']) / total, 4)
@@ -1416,6 +1459,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     last_wait = None
     last_input_wait = None
     last_readiness_probe = None
+    last_registration_front = None
     while True:
         report_search_progress()
         # A same-RUN handoff can arrive with all heads awaiting dispatch.
@@ -1427,23 +1471,24 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
         refresh_arrival()
         if refresh_ready is not None:
-            if not pending_ready_registrations:
+            added = []
+            if not pending_ready_registrations and not pending_ready_tiers:
                 added, values = refresh_ready()
                 for key, value in values.items():
                     known.setdefault(key, value)
-                if registration_batch is not None:
+                if staged_ready:
+                    # A late candidate may already own a below-floor point.
+                    # The exact rank follows the owner check.
+                    tiers = (((policy['grid']['min_k'], c['M']), c) for c in added)
+                    pending_ready_tiers.extend(sorted(tiers, key=lambda row: row[0]))
+                    added = []
+                elif registration_batch is not None:
                     pending_ready_registrations.extend(added)
-            if registration_batch is not None:
+            if registration_batch is not None and not staged_ready:
                 added = [pending_ready_registrations.popleft()
                          for _ in range(min(registration_batch, len(pending_ready_registrations)))]
-            for index, c in enumerate(added):
-                if index % 16 == 0 and (handoff := deferred_report()) is not None:
-                    return handoff
-                if pending_initial:
-                    refreshed_initial.add(c['configuration_id'])
-                register(c)
-            if added and refresh_completions is not None:
-                refresh_completions({c['configuration_id'] for c in added})
+            if added and (handoff := register_batch(added, initial=False)) is not None:
+                return handoff
         if collect_completed():
             deferred.clear()
         if fatal:
@@ -1572,10 +1617,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                         if active_input_waits:
                             waiting_front = point
                             break
-        if pending_initial and (front is None or pending_initial[0][0] <= front):
-            # Until the next tier is registered, no selector can pass its
-            # lowest possible position in the shared k/M order.
-            lower = min(p for p in (front, waiting_front, pending_initial[0][0]) if p is not None)
+        pending_point = pending_registration_point()
+        if pending_point is not None and (front is None or pending_point <= front):
+            # Keep the shared frontier at the earliest unregistered tier.
+            # The existing standby path may execute a verified series head.
+            lower = min(p for p in (front, waiting_front, pending_point) if p is not None)
             small_point_admission(lower, wait=False)
             if registration_batch is not None and heads and (flagged_stop is None or not flagged_stop()):
                 offer_waiting_standby(heads, catching_up=True)
@@ -1619,9 +1665,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if submit_standby is not None:
                 # Skip a recent re-offer only when the selector will not block:
                 # more registration or a history batch is already pending.
-                offer_waiting_standby(heads, catching_up=bool(pending_initial) or (
+                offer_waiting_standby(heads, catching_up=pending_point is not None or (
                     history_catchup is not None and history_catchup()))
-            if pending_initial:
+            if pending_point is not None:
                 if (handoff := register_next_point()) is not None:
                     return handoff
                 continue
@@ -1641,7 +1687,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                               else 'WORK_SLICE_YIELDED')
             break
         if not proposals and deferred:
-            if pending_initial:
+            if pending_point is not None:
                 if (handoff := register_next_point()) is not None:
                     return handoff
                 continue
@@ -1673,7 +1719,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     and not (flagged_stop is not None and flagged_stop()) and await_ready()):
                 continue
             break
-        references = generation_pool()[0]
+        references = None
         if step_limit is not None and steps >= step_limit:
             requested_stop = 'STEP_LIMIT'
             break
@@ -1682,7 +1728,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             can_continue = slice_mode == 'refill' and budget is None and submit_standby is not None
             if slice_mode == 'drain' and budget is None and free is not None:
                 # Yield to the adaptive outer planner after the reservations.
-                proposals = [row for row in chain(proposals, references) if free(row)]
+                proposals = [row for row in chain(proposals, generation_pool()[0]) if free(row)]
                 references = []
                 can_continue = bool(proposals)
                 draining = True
@@ -1699,11 +1745,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     prefetch_readiness(proposals)
                     last_readiness_probe = front, now
             if defer_standby_adoption:
-                offer_waiting_standby(proposals)
-            if pending_initial and (handoff := register_next_point()) is not None:
+                offer_waiting_standby(proposals, catching_up=staged_ready and pending_point is not None)
+            if pending_point is not None and (handoff := register_next_point()) is not None:
                 return handoff
             continue
         last_readiness_probe = None
+        if (on_registration_front is not None and front is not None
+                and front[0] != float('inf') and last_registration_front is None):
+            on_registration_front(front)
+            last_registration_front = front
         # Sort with current ownership and the latest completed timing snapshot.
         # Pruning, recovery and dispatch still use their exact checks.
         rank_owned = None
@@ -1757,7 +1807,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if deferred and not draining:
                 standby.extend(r for r in heads if (r['configuration_id'], r['vector']) in deferred)
             # Draining has moved free references into the proposals and opens no layers.
-            _, dense, endgame, ordered = ([], [], [], []) if draining else generation_pool()
+            ready_refs, dense, endgame, ordered = ([], [], [], []) if draining else generation_pool()
+            if references is None:
+                references = ready_refs
             if balance_horizons:
                 standby = list(balance_q3_horizons(standby + references + dense, lambda row: row, estimate=estimate,
                                                         leverage=leverage if leverage_evidence else None))
@@ -2028,11 +2080,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     if requested_stop == 'USER_REQUESTED_STOP' and (handoff := deferred_report(force=True)) is not None:
         return handoff
-    if pending_initial:
-        remaining = [c for _, c in pending_initial]
-        pending_initial.clear()
-        if (handoff := register_initial(remaining)) is not None:
-            return handoff
+    if not (staged_ready and requested_stop == 'USER_REQUESTED_STOP'):
+        # A genuine final/limit result keeps its original complete report.
+        while pending_registration_point() is not None:
+            if (handoff := register_next_point()) is not None:
+                return handoff
+    # Work below the stop frontier stays in the original queue for Resume.
     if after_drain is not None:
         def finalize():
             completed = collect_completed()

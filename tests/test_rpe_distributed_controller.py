@@ -4208,6 +4208,40 @@ class ControllerFailures(unittest.TestCase):
         view.recover_scaled_completions()
         return executor, view
 
+    def test_staged_replay_loads_only_registered_candidates_with_or_without_index(self):
+        proposals, jobs = self._seed_selector_replay_index(('earlier','later','last'))
+        before = []
+        for indexed in (False, True):
+            executor = self.executor()
+            if indexed:
+                executor.enable_selector_replay_index('fixed-plan-sha')
+            view = executor.for_method('PR_PAULI')
+            view.q3_time_priority = True
+            view.recover_scaled_completions(by_registration=True)
+            self.assertFalse(view.scaled_completion_pending())
+            adopted_before = [executor.store.row(job.name)['adopted_epoch'] for job in jobs]
+            observed = []
+            for cid in ('earlier', 'later'):
+                view.refresh_scaled_completions({cid}, proposals=[p for (candidate,_),p in proposals.items()
+                                                                   if candidate == cid])
+                batch = list(view.read_scaled_completions(proposals.get))
+                self.assertEqual([key[0] for key,_ in batch], [cid])
+                observed.extend(batch)
+            if indexed:
+                executor.verify_selector_replay_index()
+                self.assertEqual(len(executor.state.selector_replay_index.scheduled), 2)
+            self.assertEqual([executor.store.row(job.name)['adopted_epoch'] for job in jobs], adopted_before)
+            self.assertEqual(executor.store.counts('PR_PAULI'), 3)
+            self.close_one(executor)
+            if indexed:
+                self.assertEqual(observed, before)
+            else:
+                before = observed
+        # The last receipt was still in the ledger after both handoffs.
+        successor, view = self._selector_replay_successor()
+        self.assertEqual([key[0] for key,_ in view.read_scaled_completions(proposals.get)],
+                         ['earlier','later','last'])
+
     def test_generation_checkpoint_replays_adopted_result_and_execution_hold(self):
         from rpe_hchain_async_report import method_state
         from trottertracks.rpe_saved_report import write_resume_checkpoint

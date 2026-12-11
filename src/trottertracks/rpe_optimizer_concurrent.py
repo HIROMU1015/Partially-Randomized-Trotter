@@ -1635,14 +1635,35 @@ class ConcurrentExecutor(O.Executor):
         """
         self.adopt_deferred_on_arrival = bool(enabled)
 
-    def refresh_scaled_completions(self, configuration_ids):
-        """Reoffer early results only when their candidate becomes visible."""
+    def refresh_scaled_completions(self, configuration_ids, *, proposals=()):
+        """Queue accepted history only when its allocations are registered."""
+        restored = {}
+        if getattr(self, 'scaled_registration_replay', False):
+            route = self.selection_routes()
+            jobs = {}
+            for proposal in proposals:
+                cid = proposal['configuration_id']
+                job = self._allocation_job_dir(cid, proposal['vector'], route(cid) or {})
+                jobs[job.name] = job
+            # As with the ordinary replay cache, an adopted scientific
+            # result is immutable. Look up only jobs not already seen in
+            # this controller, including jobs adopted since the last wave.
+            history = self.state.scaled_adopted_history[self.method]
+            restored = {job: history[job] for job in jobs.values() if job in history}
+            missing = [name for name, job in jobs.items() if job not in restored]
+            if missing:
+                restored.update((jobs[name], row) for name, row in
+                                self.store.adopted_scaled_results_for_jobs(self.method, missing).items())
         with self.state.cv:
+            inbox = self.state.scaled_completions[self.method]
             deferred = self.state.unmatched_scaled_completions[self.method]
             for job, configuration in tuple(deferred.items()):
                 if configuration in configuration_ids:
                     del deferred[job]
-                    self.state.scaled_completions[self.method][job] = None
+                    inbox[job] = None
+            if restored:
+                self.state.scaled_adopted_history[self.method].update(restored)
+                inbox.update(dict.fromkeys(restored))
 
     def enable_selector_replay_index(self, plan_sha256):
         """The H-chain entry has already verified the fixed PLAN bytes."""
@@ -8660,27 +8681,28 @@ class DistributedExecutor(ConcurrentExecutor):
                 if job.name in occupied or (job.is_dir() and self._has_job_markers(job))}
 
     def selection_allocation_owners(self, cid, vectors, *, route):
-        """Read owners for one candidate without re-resolving its route per vector."""
-        jobs = {vector: self._allocation_job_dir(cid, vector, route) for vector in vectors}
-        if not jobs:
-            return set()
-        owners = self.store.attempt_owners(job.name for job in jobs.values())
+        return self.selection_allocation_owner_batch([(cid, vectors, route)])[cid]
+
+    def selection_allocation_owner_batch(self, allocations):
+        """Look up exact job identities for a bounded registration cohort."""
+        jobs_by_candidate = {
+            cid: {vector: self._allocation_job_dir(cid, vector, route) for vector in vectors}
+            for cid, vectors, route in allocations
+        }
+        jobs = dict.fromkeys(job for mapping in jobs_by_candidate.values() for job in mapping.values())
+        owners = self.store.attempt_owners(job.name for job in jobs) if jobs else {}
         occupied = {name for name, row in owners.items() if row['state'] != 'CANCELLED'}
-        # Use the same current-owner snapshot as current_job_keys: one lock
-        # acquisition per candidate, not per allocation, and no marker I/O
-        # for a missing job directory. Authoritative claims remain unchanged.
         with self.state.cv:
-            occupied.update(job.name for job in jobs.values()
+            occupied.update(job.name for job in jobs
                             if (task := self.state.tasks.get(job)) is not None and task.status != 'CANCELLED')
         advisory = bool((self.distributed or {}).get('local_result_manifest'))
-        # Earlier RUN directories have ended. Their advisory answer is read
-        # once per process. Current owners are checked above, every time;
-        # they cover a current RUN directory that is also listed as prior.
+        # Current ownership was checked above. The earlier directories use
+        # the same historical lookup and memo as the single-candidate path.
         memo = getattr(self.state, 'selection_prior_owners', None)
         if memo is None:
             memo = self.state.selection_prior_owners = {}
 
-        def prior_owner(vector, job):
+        def prior_owner(cid, vector, job):
             key = self.method, job.name, advisory
             if key not in memo:
                 memo[key] = self.prior_job(dict(configuration_id=cid, vector=vector),
@@ -8688,9 +8710,10 @@ class DistributedExecutor(ConcurrentExecutor):
             return memo[key]
 
         return {
-            vector for vector, job in jobs.items()
-            if job.name in occupied or (job.is_dir() and self._has_job_markers(job))
-            or (self.prior_run_dirs and prior_owner(vector, job))
+            cid: {vector for vector, job in mapping.items()
+                  if job.name in occupied or (job.is_dir() and self._has_job_markers(job))
+                  or (self.prior_run_dirs and prior_owner(cid, vector, job))}
+            for cid, mapping in jobs_by_candidate.items()
         }
 
     def empty_current_selection_history(self):
@@ -11123,39 +11146,42 @@ class DistributedExecutor(ConcurrentExecutor):
                 checks.save(row['job_id'], row['attempt_id'], dict(completion_sha256=row['completion_sha256'],**captured))
             except OSError:pass  # acceleration only
 
-    def recover_scaled_completions(self):
-        # Reoffer already adopted results at every selector boundary for
-        # independent time-priority searches. The selector registers all
-        # currently visible series before it reads these results in bulk.
+    def recover_scaled_completions(self, *, by_registration=False):
+        # Reoffer adopted results at selector boundaries for independent
+        # time-priority searches. A staged selector offers only each cohort's
+        # receipts, through the same identity and audit path.
         # Other searches keep the unadopted inbox and consume explicit width
         # boundary handoffs through the same identity-checked path.
         replay=bool(getattr(self,'q3_time_priority',False) and not getattr(self,'q3_priority_single_horizon',False))
         first = self.method not in self.state.scaled_recovered
         boundary = getattr(self.state, 'width_boundary_adoption', False)
-        if replay:
+        self.scaled_registration_replay = replay and by_registration and not boundary
+        if replay and not self.scaled_registration_replay:
             adopted = self.store.adopted_scaled_results(self.method)
         elif first and boundary:
             adopted = self.store.adopted_scaled_results(self.method, cycle_boundary_only=True)
         else:
             adopted = {}
+        directory = self.run_dir/'jobs'/self.method
+        jobs = {directory/job_id: row for job_id, row in adopted.items()}
+        unadopted = self.store.unadopted_results(self.method) if first else ()
         with self.state.cv:
+            inbox = self.state.scaled_completions[self.method]
             if first:
-                for job_id in self.store.unadopted_results(self.method):
-                    self.state.scaled_completions[self.method][self.run_dir/'jobs'/self.method/job_id] = None
+                inbox.update((directory/job_id, None) for job_id in unadopted)
                 self.state.scaled_recovered.add(self.method)
-            jobs={self.run_dir/'jobs'/self.method/job_id:row for job_id,row in adopted.items()}
             if first and boundary:
                 self.state.scaled_boundary_ready[self.method].update(
                     row['configuration_id'] for row in adopted.values() if row['scaled_cycle_boundary'])
-            if replay:
-                self.state.scaled_adopted_history[self.method]=jobs
+            if replay and not self.scaled_registration_replay:
+                self.state.scaled_adopted_history[self.method] = jobs
             elif boundary:
                 history = self.state.scaled_boundary_history[self.method]
                 history.update(jobs)
                 self.state.scaled_adopted_history[self.method] = history
                 unmatched = self.state.unmatched_scaled_completions[self.method]
                 jobs = (job for job in history if job not in unmatched)
-            self.state.scaled_completions[self.method].update(dict.fromkeys(jobs))
+            inbox.update(dict.fromkeys(jobs))
 
     def width_boundary_candidates(self, configuration_ids):
         with self.state.cv:
