@@ -2703,7 +2703,8 @@ def test_rollout_resumes_user_stopped_run_in_new_reservations(tmp_path,monkeypat
         assert '--drain-and-inventory-for-release-update' not in cmd
         token=cmd[5]
         assert token==new[h][3]['token']  # never an old session in another reservation
-        calls.append(('apply' if '--apply' in cmd else 'probe',h))
+        assert '--apply' not in cmd
+        calls.append(('apply' if '--apply-stopped-inbox' in cmd else 'probe',h))
         return json.dumps(dict(start=dict(job_id=nodes[h][0]),end=None,applied=dict(token=token),
             staged_release_ready=True,fresh_heartbeat=True,
             state=dict(source_sha=update['worker_source'],independent_active=True)))
@@ -3171,6 +3172,39 @@ def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
     data=json.loads(subprocess.check_output([sys.executable,'-B','-c',rollout.PROBE,*args],env=env,text=True))
     assert data['applied']=={'token':token}
     assert data['start'] is None  # attachment is not a scientific start
+
+
+def test_stopped_probe_passes_selected_generation_to_staged_keeper(tmp_path):
+    import os,socket,sys
+    import rpe_pbs_rollout as rollout
+    root=tmp_path/'run'
+    runtime=tmp_path/'runtime'
+    (runtime/'scripts').mkdir(parents=True)
+    token='a'*32
+    generation=tmp_path/'allocations'/('b'*32)
+    packet=generation/'assignments'/token
+    packet.mkdir(parents=True)
+    entry=runtime/'scripts/rpe_pbs_file_assignment.py'
+    entry.write_text(
+        "import json\n"
+        "def apply(packet,*,generation):\n"
+        "    assert generation==packet.parent.parent\n"
+        "    print('keeper verified')\n"
+        "    (packet/'APPLIED.json').write_text(json.dumps({'token':packet.name}))\n")
+    update=tmp_path/'update.json'
+    put(update,dict(worker_source='c'*40,worker_root=str(runtime)))
+    node=socket.gethostname()
+    nodefile=tmp_path/'nodes'
+    nodefile.write_text(node+'\n')
+    env=dict(os.environ,PBS_JOBID='123.test',PBS_NODEFILE=str(nodefile))
+    command=[sys.executable,'-B','-c',rollout.PROBE,str(root),token,str(update),
+             update.read_text(),'123.test',node,str(packet),'--apply-stopped-inbox',str(entry)]
+    result=subprocess.run(command,env=env,text=True,capture_output=True,check=True)
+    assert json.loads(result.stdout)['applied']=={'token':token}
+    assert 'keeper verified' in result.stderr
+    command[-3]=str(tmp_path/'unrelated'/token)
+    failed=subprocess.run(command,env=env,text=True,capture_output=True)
+    assert failed.returncode and 'requires the selected keeper inbox' in failed.stderr
 
 
 def test_stopped_h2_resume_retains_fixed_controller_across_transport_updates(tmp_path):

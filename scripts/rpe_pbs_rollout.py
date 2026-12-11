@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT/'src'))
 # any session. The same bounded probe distinguishes attachment from startup.
 PROBE = r"""
 import hashlib,json,math,os,socket,sqlite3,subprocess,sys,time
-from contextlib import closing
+from contextlib import closing,redirect_stdout
 from pathlib import Path
 root,token,update_file,expected,job,node,destination,*optional=sys.argv[1:]
 target_sessions={}
@@ -47,7 +47,8 @@ if len(optional)>=4 and optional[-4]=='--wait-attach' and optional[-2]=='--wait-
     optional=optional[:-4]
     if not all(math.isfinite(v) and v>=0 for v in (attach_wait,task_wait)):
         raise ValueError('Invalid observation wait')
-if optional and optional!=['allow-missing-release'] and not (len(optional)==2 and optional[0]=='--apply'):
+apply_modes=('--apply','--apply-stopped-inbox')
+if optional and optional!=['allow-missing-release'] and not (len(optional)==2 and optional[0] in apply_modes):
     raise ValueError('Invalid attached apply/probe request')
 if (os.environ.get('PBS_JOBID') != job or
         socket.gethostname().split('.')[0].lower()!=node.split('.')[0].lower()
@@ -103,14 +104,26 @@ if staged_ready and optional==['allow-missing-release']:
         with Path(binding['path']).open('rb') as stream:
             if hashlib.file_digest(stream,'sha256').hexdigest()!=binding['sha256']:
                 raise ValueError('Existing fixed launcher differs')
-if optional[:1]==['--apply']:
+if optional and optional[0] in apply_modes:
     entry=Path(update['worker_root'])/'scripts/rpe_pbs_file_assignment.py'
     if not staged_ready or Path(optional[1])!=entry:
         raise ValueError('Attached apply requires the staged fixed release')
     # Reuse this verified compute attachment. Ordinary apply still performs
     # the complete reservation/ownership fence.
-    subprocess.run([sys.executable,'-B',str(entry),'--apply',destination],
-                   check=True,stdout=subprocess.DEVNULL)
+    if optional[0]=='--apply-stopped-inbox':
+        packet=Path(destination)
+        if packet.name!=token or packet.parent.name!='assignments':
+            raise ValueError('Stopped resume requires the selected keeper inbox')
+        # An older resident keeper can still supervise the verified session.
+        # Use the staged keeper entry, which checks the generation, predecessor
+        # end, ownership and fixed runtime before registering the new session.
+        sys.path.insert(0,str(entry.parent))
+        from rpe_pbs_file_assignment import apply
+        with redirect_stdout(sys.stderr):
+            apply(packet,generation=packet.parent.parent)
+    else:
+        subprocess.run([sys.executable,'-B',str(entry),'--apply',destination],
+                       check=True,stdout=subprocess.DEVNULL)
 directory=Path(root)/'allocations'/token
 def read(path):
     return json.loads(path.read_bytes()) if path.is_file() else None
@@ -495,7 +508,9 @@ def rollout(args):
         finally:
             timings[name] = round(time.monotonic()-began,3)
     def probe(host,row,*,staged=True,apply=False,wait=False,start_sessions=None):
-        action = ('--apply',str(entry)) if apply else (() if staged else ('allow-missing-release',))
+        action = () if staged else ('allow-missing-release',)
+        if apply:
+            action = ('--apply-stopped-inbox' if reservations else '--apply',str(entry))
         attach_wait=getattr(args,'attach_wait_seconds',0) if wait and not start_sessions else 0
         observe_targets=wait and start_jobs and (len(hosts)==1 or start_sessions)
         task_wait=getattr(args,'first_task_wait_seconds',0) if wait and (not start_jobs or observe_targets) else 0
