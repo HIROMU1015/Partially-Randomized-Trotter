@@ -581,6 +581,7 @@ class Worker:
         self.transferred_attempts = set()
         self.transferred_prefixes = set()
         self.terminal_resources = {}
+        self._pending_terminal_outcomes = {}
         self.terminal_preparation_observations = {}
         self.lock = (self.work / 'WORKER.lock').open('a')
         try:
@@ -637,13 +638,16 @@ class Worker:
             return
         profile_path = attempt/'WORKER_PROFILE.json'
         if not profile_path.is_file():
+            self._pending_terminal_outcomes.pop(attempt, None)
             return
         saved = read(profile_path)
         resource_path = attempt/'OWNED_RESOURCES.json'
         previous = read(resource_path) if resource_path.is_file() else {}
-        q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved)
+        outcome = Resources.terminal_outcome_fields(attempt, self._pending_terminal_outcomes)
+        self._pending_terminal_outcomes.pop(attempt, None)
+        q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved, outcome=outcome)
         q3_peak = q3_sample.get('peak_rss_bytes',0)
-        job = dict(state='TRANSFERRED', terminal_success=Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak), resource_class=Resources.measured_resource_class(
+        job = dict(state='TRANSFERRED', terminal_success=Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak, outcome=outcome), resource_class=Resources.measured_resource_class(
             assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
             workload=assignment.get('preparation_workload')),
             dp_workers=Resources.runtime_cpu_footprint(saved, request=assignment['request'], evaluator=assignment.get('q3_evaluator')),
@@ -708,7 +712,11 @@ class Worker:
             if measure and 'pss_bytes' not in sample:
                 sample['pss_bytes']=None
             peak = max(previous.get('peak_rss_bytes', 0), sample['rss_bytes'])
-            q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved) if state == 'COMPLETED_PENDING_TRANSFER' else {}
+            outcome = None
+            q3_sample = {}
+            if state == 'COMPLETED_PENDING_TRANSFER':
+                outcome = Resources.terminal_outcome_fields(attempt, self._pending_terminal_outcomes)
+                q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved, outcome=outcome)
             q3_peak = q3_sample.get('peak_rss_bytes',0)
             peak = max(peak, q3_peak)
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
@@ -724,7 +732,7 @@ class Worker:
             if use_pss:
                 job.update(Resources.owned_pss_observation(sample, previous, observed))
             if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
-                job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
+                job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak, outcome=outcome)
             if job.get('terminal_success') is True:
                 job.update(Resources.terminal_memory_metrics(previous, q3_sample, attempt))
             if (state in ('ASSIGNED','STARTING','RUNNING','UNKNOWN') and resource!='EXITED'

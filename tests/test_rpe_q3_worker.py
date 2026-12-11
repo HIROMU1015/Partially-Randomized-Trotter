@@ -15,6 +15,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from trottertracks import rpe_q3_worker as W
@@ -2598,7 +2600,10 @@ def test_legacy_submit_batch_uses_existing_terminal_metadata(tmp_path,monkeypatc
     assert W.mailbox_submit_batch(profile,[])==[]
 
 
-def test_terminal_resource_offer_reads_decimal_outcome_once_through_transfer(tmp_path, monkeypatch):
+@pytest.mark.parametrize('packaged', [False, True], ids=['native', 'pbs-launcher'])
+def test_terminal_resource_offer_reads_decimal_outcome_once_through_transfer(tmp_path, monkeypatch, packaged):
+    from trottertracks import _pipeline_pbs_q3_worker as pbs_worker
+    module = pbs_worker if packaged else W
     profile, assignment = fixture(str(tmp_path))
     profile['slot_policy'] = dict(mode='auto')
     attempt = Path(profile['work_dir']) / assignment['job_id'] / assignment['attempt_id']
@@ -2620,13 +2625,14 @@ def test_terminal_resource_offer_reads_decimal_outcome_once_through_transfer(tmp
             opened.append(path)
         return original_open(path, *args, **kwargs)
     monkeypatch.setattr(Path, 'open', count_open)
-    worker = W.Worker(profile, 'http://unused')
+    worker = module.Worker(profile, 'http://unused')
     try:
         worker._resource_offer()
         worker._resource_offer()
         W.save_state(attempt, 'TRANSFERRED')
         worker._resource_offer()
-        assert worker._terminal_resources[attempt]['terminal_success'] is True
+        terminal = worker.terminal_resources if packaged else worker._terminal_resources
+        assert terminal[attempt]['terminal_success'] is True
         assert attempt not in worker._pending_terminal_outcomes
         assert opened == [outcome]
     finally:
