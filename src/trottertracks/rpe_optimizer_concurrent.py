@@ -6456,7 +6456,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     raise
 
     def reissue_held_preparation(self, job):
-        """Rebuild one demanded request when no locally configured profile can run it."""
+        """Rebuild one demanded, unowned capability HOLD on the current release."""
         from .rpe_hchain_science_versions import stage_versions
         from .rpe_q3_coordinator import digest
         from .rpe_preparation_queue import normalize_preparation_request
@@ -6476,18 +6476,7 @@ class DistributedExecutor(ConcurrentExecutor):
         if (spec['provider'] != 'HCHAIN_SCOPED' or spec.get('required_adapter_commit')
                 or spec.get('reissued_preparation') or spec.get('dry_check_only')):
             return None
-        try:
-            configured = self._configured_preparation_profile(local)
-            selected = select_preparation_profile(configured, request)
-            check_required_adapter(spec, selected.get('preparation_adapter_manifest'), configured)
-        except ValueError as error:
-            if str(error) != 'Selected preparation adapter does not provide the requested common capability':
-                return None
-        except OSError:
-            return None
-        else:
-            return None  # normal exact or science-compatible readiness
-
+        configured = self._configured_preparation_profile(local)
         signal_runner = spec['stage'] == 'signal' and '--spectral-signals' in spec['command']
         option = configured.get('common_signal_adapter' if signal_runner else 'common_preparation_adapter') or {}
         manifest = option.get('preparation_adapter_manifest') or {}
@@ -6496,7 +6485,10 @@ class DistributedExecutor(ConcurrentExecutor):
         files = manifest.get('files') or {}
         if not versions or not required <= files.keys():
             return None
-        spec['required_adapter_files'] = {name:files[name] for name in required}
+        current_files = {name:files[name] for name in required}
+        if current_files == spec.get('required_adapter_files') and versions == spec.get('output_versions'):
+            return None  # a fresh probe of the current request can clear the old observation
+        spec['required_adapter_files'] = current_files
         spec['output_versions'] = versions
         spec['reissued_preparation'] = [dict(job_id=job, attempt_id=None, reason='OBSOLETE_SCIENCE_CAPABILITY')]
         spec.pop('scientific_job_sha256', None)

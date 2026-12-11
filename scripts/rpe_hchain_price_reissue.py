@@ -232,15 +232,8 @@ class PriceReissues:
                     continue
                 if old['preparation'].get('required_adapter_files') == request['preparation'].get('required_adapter_files'):
                     return self.block(target, 'OBSOLETE_CAPABILITY_UNCHANGED')
-                try:
-                    checked_profile(old)
-                except ValueError as error:
-                    if str(error) != CAPABILITY_FAILURE:
-                        return self.block(target, str(error))
-                else:
-                    # A restored exact historical adapter is a normal
-                    # executable request and must keep its original owner.
-                    return self.block(target, 'HISTORICAL_ADAPTER_AVAILABLE')
+                if old['preparation'].get('required_adapter_commit'):
+                    return self.block(target, 'FIXED_PREPARATION_ADAPTER_COMMIT')
             if any(not same_price_input(old, request, self.executor.artifact_cache, target)
                    for _, old, _, _ in predecessors):
                 return self.block(target, 'FIXED_PRICE_INPUT_DIFFERS')

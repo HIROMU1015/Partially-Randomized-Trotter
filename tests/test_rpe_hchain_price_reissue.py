@@ -179,6 +179,10 @@ def test_reissue_defers_to_existing_owner_and_fixed_identity(fixture,alternative
         f.pending[new['request_id']]=dict(request=new,decision={'eligible_host_ids':[]},failures={})
     f.initialize();f.wave();f.wave()
     assert not f.submitted
+    if alternative == 'accepted':
+        publish_preparation(f.executor, new, f.run)
+        assert (f.run/'prices/physical-0.json').read_bytes() == b'synthetic-price'
+        assert f.store.row(new)['adopted_epoch'] is not None
 
 
 def test_import_successor_that_failed_old_lambda_gets_one_relative_retry(fixture):
@@ -199,21 +203,21 @@ def test_import_successor_that_failed_old_lambda_gets_one_relative_retry(fixture
     assert f.submitted == [successor]
 
 
-def test_absent_or_changed_target_is_not_reissued(fixture):
+def test_demand_reissues_unowned_hold_without_trying_historical_profile(fixture):
     f = fixture
     old = f.make(old=True)
     job = old['request_id']
     record = dict(request=old, decision={'eligible_host_ids':[]}, failures={'local':CAPABILITY_FAILURE})
     f.pending[job] = record
     f.initialize()
-    # An exact historical capability is executable, even with a previously
-    # failed readiness probe. Existing ownership must be retained.
+    # A historical adapter does not count as an accepted alternative.
     f.executor.distributed['local_worker']['previous_common_preparation_adapters'] = [dict(
         preparation_adapter_root=str(ROOT), preparation_adapter_manifest=dict(
             commit='c'*40, files=old['preparation']['required_adapter_files']))]
     f.wave()
-    assert not f.submitted
-    assert f.pending[job] == record
+    successor, = f.submitted
+    assert successor != job and job not in f.pending
+    assert f.store.row(successor)['request']['preparation']['reissued_preparation'][0]['job_id'] == job
 
 
 
