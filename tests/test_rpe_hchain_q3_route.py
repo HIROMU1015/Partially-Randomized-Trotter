@@ -30,13 +30,15 @@ def write(path, data):
 
 
 def prepared(tmp_path, cid, *, owner="fixture", horizon=0, raw_real=1.0, price_independent=False,
-             provider_contract=None):
+             provider_contract=None, requested_step=None):
     inputs = tmp_path / cid
     inputs.mkdir()
     config, signals, prices = (inputs / name for name in ("configuration", "signals", "prices"))
     binding = dict(system="H8", rank=28, hamiltonian="synthetic")
-    config_sha = write(config, dict(id=cid, spec=dict(binding=binding, M=horizon, formula="S2", L_D=4,
-                                                    h=optimizer.enc(Fraction(0.1))),
+    spec = dict(binding=binding, M=horizon, formula="S2", L_D=4, h=optimizer.enc(Fraction(0.1)))
+    if requested_step is not None:
+        spec['delta_pf'] = optimizer.enc(requested_step)
+    config_sha = write(config, dict(id=cid, spec=spec,
                                    rounds=[dict(m=m, q_PF=1, R_outer=1, actual_delta_pf=0.1)
                                            for m in range(horizon + 1)]))
     signals_sha = write(signals, dict(M=horizon, h=0.1, target=-1.0, status="SIGNAL_PACKETS_READY",
@@ -378,7 +380,8 @@ def _prepared_item(run, document, *, inline):
 
 
 def _priced_route(run, cid, *, owner, signal, delta=2, inline=True, extra=None):
-    configuration = dict(spec=dict(delta_pf=dict(numerator=delta, denominator=1), M=1))
+    configuration = dict(spec=dict(delta_pf=optimizer.enc(delta), M=0),
+                         rounds=[dict(m=0, q_PF=1, R_outer=1, actual_delta_pf=0.1)])
     rounds = [dict(m=0, q=1, R_outer=1, signal=dict(raw=[signal, 0.25]),
                    signal_diagnostics=dict(spread=signal))]
     packet = dict(run_id=owner, scope_owner=owner, kind='fixture', methods={'Full PF': rounds})
@@ -411,36 +414,53 @@ def test_prices_apply_to_an_earlier_owner_route_with_the_same_circuits(tmp_path,
         runner.same_priced_circuits(tmp_path, 'a', priced, forged)
 
 
+@pytest.mark.parametrize('inline', [True, False])
+def test_same_binary64_requested_step_still_requires_the_exact_physical_rounds(tmp_path, inline):
+    import run_rpe_hchain_round as runner
+
+    current = _priced_route(tmp_path, 'a', owner='current', signal=0.5, inline=inline)
+    history = _priced_route(tmp_path, 'a', owner='earlier', signal=0.5, inline=not inline,
+                            delta=2 + Fraction(1, 2**53))
+    assert runner.same_priced_circuits(tmp_path, 'a', current, history)
+    bundle = history['configurations']['a']
+    config = runner._prepared_document(tmp_path, bundle['configuration'])
+    for change in (dict(actual_delta_pf=math.nextafter(0.1, 1)), dict(q_PF=2), dict(R_outer=2)):
+        different = dict(config, rounds=[dict(config['rounds'][0], **change)])
+        bundle['configuration'] = _prepared_item(tmp_path, different, inline=not inline)
+        assert not runner.same_priced_circuits(tmp_path, 'a', current, history)
+
+
 def test_price_install_accepts_history_route_and_logs_real_holds(tmp_path, monkeypatch):
     import run_rpe_hchain_round as runner
 
-    method = 'FULL_PF'
+    method = 'PR_DF'
     cases = [dict(id=cid, method=method) for cid in ('history', 'changed', 'nonpositive')]
     plan = dict(cases=cases, exploratory_price_cases=[case['id'] for case in cases])
     spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
     rows = {case['id']: dict(ready=True, M=0, prices=None) for case in cases}
-    routes = {method: [_priced_route(tmp_path, 'history', owner='earlier', signal=0.5 + 2 ** -52, inline=False),
-                       _priced_route(tmp_path, 'changed', owner='earlier', signal=0.5, delta=3, inline=False),
-                       _priced_route(tmp_path, 'nonpositive', owner='earlier', signal=0.5, inline=False)]}
+    rows['history']['preparation_hold'] = 'Prepared prices and accepted Q3 use different signals'
+    routes = {method: [prepared(tmp_path, cid, owner='earlier', raw_real=0.5 + 2 ** -52,
+                                requested_step=step, price_independent=True)
+                       for cid, step in [('history', 2 + Fraction(1, 2**53)), ('changed', 3), ('nonpositive', 2)]]}
     expected = {case['id']: dict(M=0) for case in cases}
-    requested, logged = [], []
+    logged = []
     monkeypatch.setattr(runner, 'install_signal_ready', lambda *args, **kwargs: set())
-    monkeypatch.setattr(runner, 'request_inputs', requested.append)
 
-    def prepared(provider, run, bound, case, models, **kwargs):
+    def priced_case(provider, run, bound, case, models, **kwargs):
         if case['id'] == 'nonpositive':
             raise ValueError('Nonpositive H-chain price prediction at 1/X')
-        return ([dict(unit_price_RZ='3')], dict(signal_packet='current'),
-                _priced_route(run, case['id'], owner='current', signal=0.5))
+        route = prepared(run, case['id'], owner='current', raw_real=0.5, requested_step=2)
+        registry = json.loads(route['configurations'][case['id']]['registered_prices']['json'])
+        return registry['methods']['PR-DF']['axes'], dict(signal_packet='current'), route
 
-    monkeypatch.setattr(runner, 'prepared_case', prepared)
+    monkeypatch.setattr(runner, 'prepared_case', priced_case)
     provider = SimpleNamespace(ready_batch=lambda probe, *args, **kwargs: probe,
                                price_models=lambda *args, **kwargs: ({}, {}),
                                select_cases=lambda plan, cases: dict(plan, cases=cases))
     assert runner.install_ready(provider, plan, tmp_path, rows, routes, expected, spec, final=False,
                                 log=lambda **event: logged.append(event)) == {method}
-    assert rows['history']['prices'] == [3] and 'preparation_hold' not in rows['history']
-    assert [request['configuration_id'] for request in requested] == ['history']
+    assert rows['history']['prices'] == [10, 10] and 'preparation_hold' not in rows['history']
+    assert routes[method][0]['scope_owner'] == 'earlier' and len(routes[method]) == 3
     assert rows['changed']['prices'] is None and rows['nonpositive']['prices'] is None
     assert rows['changed']['preparation_hold'] == 'Prepared prices and accepted Q3 use different signals'
     assert logged == [dict(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=2, reasons={

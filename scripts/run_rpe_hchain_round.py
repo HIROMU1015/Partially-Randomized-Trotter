@@ -1340,6 +1340,30 @@ def _prepared_document(run, item):
     return json.loads(raw)
 
 
+def _same_price_configuration(current, previous):
+    if current == previous:
+        return True
+    if not all(isinstance(config, dict) and isinstance(config.get('spec'), dict)
+               for config in (current, previous)):
+        return False
+    # A requested step is a cap. The rounds record the steps actually compiled.
+    rounds = current.get('rounds')
+    physical_fields = {'m', 'q_PF', 'R_outer', 'actual_delta_pf'}
+    if not isinstance(rounds, list) or not rounds or not all(
+            isinstance(row, dict) and physical_fields <= row.keys() for row in rounds):
+        return False
+    steps = [config['spec'].get('delta_pf') for config in (current, previous)]
+    if any(not isinstance(step, dict) or step.keys() != {'numerator', 'denominator'} for step in steps):
+        return False
+    if current != dict(previous, spec=dict(previous['spec'], delta_pf=steps[0])):
+        return False
+    try:
+        left, right = (float(optimizer.frac(step)) for step in steps)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+    return 0 < left < math.inf and left == right
+
+
 def same_priced_circuits(run, cid, priced, accepted):
     """Whether prices prepared now apply to the circuits of the accepted Q3 route.
 
@@ -1347,8 +1371,8 @@ def same_priced_circuits(run, cid, priced, accepted):
     instead come from an earlier owner of the same fixed plan (PBS predecessor
     history). Its signal packet then differs only in the owner fields and in
     the last floating-point bits of the recomputed raw means. Prices depend on
-    the physical rounds alone, so require the same configuration document and
-    the same packet apart from those owner fields and raw signal values.
+    the physical rounds alone. Compare the requested step at binary64 precision
+    and keep exact comparisons for the physical rounds and other configuration fields.
     """
     names = ('configuration', 'signal_packet')
     current, previous = priced['configurations'][cid], accepted['configurations'][cid]
@@ -1357,7 +1381,8 @@ def same_priced_circuits(run, cid, priced, accepted):
         return False
     if all(current[name]['sha256'] == previous[name]['sha256'] for name in names):
         return True
-    if _prepared_document(run, current['configuration']) != _prepared_document(run, previous['configuration']):
+    if not _same_price_configuration(_prepared_document(run, current['configuration']),
+                                     _prepared_document(run, previous['configuration'])):
         return False
 
     def circuits(packet):
