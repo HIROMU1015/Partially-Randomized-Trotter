@@ -350,6 +350,100 @@ def retry_interrupted_preparation(store,part,row,inventory,round_spec):
         return store.commit_interrupted_preparation_retry((row,proof,count,versions),budget,job)
 
 
+# Bounds for an attempt that has lost its exit receipt. The old reservation
+# and its writer must still be quiescent. A running compile is never cut here.
+RESULTLESS_WAIT_SECONDS = {'signal': 2*3600, 'compile': 12*3600, 'audit': 4*3600, 'q3': 6*3600}
+UNVERIFIABLE_PREPARATION = frozenset(('Pending handoff result hash differs', 'Pending handoff outcome differs'))
+
+
+def retry_resultless_release(store, part, row, root, sessions, round_spec, handoff_failure=None):
+    """Retire one ended old attempt through the existing ownership/charge transaction."""
+    from trottertracks.rpe_local_audit_pilot import request_allows_pressure_stop
+    from trottertracks.rpe_q3_coordinator import digest
+    from trottertracks.rpe_q3_recovery import evidence_version
+    from trottertracks.rpe_q3_worker import session_has_live_members
+    from trottertracks.rpe_q3_timing import stamp
+
+    request, detail = row['request'], row['detail']
+    contract = row.get('contract') or {}
+    is_preparation = row['method'].startswith('PREPARATION:')
+    failed_handoff = handoff_failure or {}
+    corrupt = is_preparation and (failed_handoff.get('reason') in UNVERIFIABLE_PREPARATION
+                                  or failed_handoff.get('missing_receipt') is True)
+    states = ('RUNNING', 'COMPLETED_PENDING_TRANSFER') if corrupt else ('STARTING', 'RUNNING', 'UNKNOWN')
+    if (row['host_id'] != 'local' or row['state'] not in states or row['completion_sha256'] is not None
+            or row['adopted_epoch'] is not None or not request_allows_pressure_stop(request, contract)
+            or not request_allows_pressure_stop(request, contract.get('evaluation'))
+            or retry_blocked_by_detail(detail) or detail.get('collection_retry_pending')):
+        return False
+    if is_preparation:
+        spec = request.get('preparation') or {}
+        stage = spec.get('stage')
+        if spec.get('provider') != 'HCHAIN_SCOPED' or spec.get('dry_check_only'):
+            return False
+        worker, job, transfer = preparation_interruption_paths(part, row)
+        budget = round_spec['executor']['distributed']['preparation']['budgets'][stage]
+        event = 'PREPARATION_RELEASE_REQUEUED'
+    else:
+        if request.get('route', {}).get('kind') != 'hchain_scoped_q3':
+            return False
+        stage = 'q3'
+        worker, job, transfer = locations(part, row)
+        budget = release_budget(round_spec, row)
+        event = 'Q3_TECHNICAL_REQUEUED'
+
+    with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        owner = read(worker/attempt_control.OWNER)
+        assignment = read(worker/'ASSIGNMENT.json')
+        allocation = root/'allocations'/owner['token']
+        start = read(allocation/'SESSION_START.json')
+        pid = owner['supervisor_pid']
+        if (owner['token'] not in sessions.values() or owner['allocation_dir'] != str(allocation)
+                or type(pid) is not int or pid <= 0 or owner['pbs_job_id'] != start['job_id']
+                or read(worker/'SUPERVISOR_STARTED.json').get('pid') != pid
+                or any(owner.get(k) != row[k] or assignment.get(k) != row[k] for k in attempt_control.IDENTITY)
+                or assignment.get('request') != request or read(job/'REQUEST.json') != request
+                or digest(request) != row['request_sha256'] or (worker/RELEASE_RETRY).exists()
+                or (worker/attempt_control.REQUEST).exists() or (worker/attempt_control.INTERRUPTED).exists()):
+            return False
+        ended = attempt_control.keeper_session_exit_evidence(worker, owner)
+        if ended is None:
+            # No durable exit receipt. Require the original clock and check
+            # for survivors while holding the exact attempt lock.
+            now = stamp()
+            age = now['epoch'] - (row['started_epoch'] or row['assigned_epoch'] or now['epoch'])
+            if (owner['clock_id'] != now['clock_id'] or age < RESULTLESS_WAIT_SECONDS[stage]
+                    or session_has_live_members(pid) or attempt_control.detached_child_remains(owner, wait=False)):
+                return False
+        versions = {}
+        paths = (worker, job, transfer)
+        if retry_blocked_by_saved_evidence(paths, versions=versions):
+            return False
+        if any(potential_scientific_evidence(path) for path in paths):
+            return False
+        if not corrupt:
+            for path in paths:
+                outcome = optional(path/'OUTCOME.json')
+                if outcome and outcome.get('status') not in ('UNKNOWN', 'PREPARATION_FAILED'):
+                    return False
+            saved = optional(worker/'PROCESS_RETURN.json')
+            if saved and saved.get('returncode') == 0 and saved.get('signal') is None:
+                return False  # clean return may still be collectable
+        if (job/'OUTCOME.json').exists():
+            return False  # never replace a published result
+        with store._connection() as db:
+            count = db.execute("SELECT count(*) FROM events WHERE job_id=? AND event=?", (row['job_id'],event)).fetchone()[0]
+        if count:
+            return False  # the exact original item gets at most one extra attempt here
+        proof = dict(owner, reason='PBS_UNVERIFIABLE_PREPARATION' if corrupt else 'PBS_RESULTLESS_RELEASE',
+                     terminal_status='RESULTLESS', confirmation='KEEPER_SESSION_END' if ended else 'DEADLINE_AND_NO_WRITER',
+                     scientific_execution_started=True)
+        if corrupt:
+            proof['handoff_failure'] = failed_handoff['reason']
+        return store.commit_resultless_release_retry((row,proof,count,versions),budget,job,event=event)
+
+
 def reconciliation_needed(inventory):
     return inventory.get('status')=='HOLD' or any(
         package.get('technical_preparation_holds') for package in inventory.get('packages',{}).values())
@@ -471,6 +565,7 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                 raise ValueError('Permanent RUN STOP')
             store=JobStore(part/'distributed/QUEUE.sqlite3')
             round_spec=read(part/'ROUND.json')
+            failed_handoffs = {item['job_id']:item for item in record.get('pending_q3_handoff_holds', ())}
             for entry in unresolved:
                 row=store.row(entry['job_id'])
                 if row is None or any(row[k]!=entry[k] for k in ('method','state',*attempt_control.IDENTITY)):
@@ -479,6 +574,15 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                     if ended_sessions and reconcile_scheduler_q3(store,part,row,root,sessions,ended_sessions):
                         restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                         continue
+                    if update and update.get('handoff_completed_preparations') is True:
+                        try:
+                            retried = retry_resultless_release(store,part,row,root,sessions,round_spec,
+                                                               failed_handoffs.get(row['job_id']))
+                        except (OSError, ValueError, KeyError, TypeError):
+                            retried = False  # fall through to the established exact recoveries
+                        if retried:
+                            restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
+                            continue
                     if row['method'].startswith('PREPARATION:'):
                         if (row['detail'].get('pbs_attempt_exit') or {}).get('operator_stop') is False:
                             if retry_interrupted_preparation(store,part,row,inventory,round_spec):

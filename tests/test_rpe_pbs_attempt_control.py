@@ -254,3 +254,79 @@ def test_expired_allocation_after_dry_check_retains_prelaunch_receipt(tmp_path, 
     receipt = worker.read(attempt/'SUPERVISOR_PRELAUNCH_FAILURE.json')
     assert receipt['attempt_id']=='attempt' and receipt['scientific_execution_started'] is False
     assert 'remaining time' in receipt['reason'] and not (attempt/'SCIENTIFIC_STARTING.json').exists()
+
+
+@pytest.mark.parametrize('mode', ['ended', 'expired', 'corrupt', 'unexpired', 'fixed', 'locked'])
+def test_release_retires_exact_resultless_preparation_once(tmp_path, monkeypatch, mode):
+    import fcntl
+    from rpe_pbs_release_interruption import RESULTLESS_WAIT_SECONDS, retry_resultless_release
+    from trottertracks.rpe_preparation_queue import normalize_preparation_request
+    from trottertracks.rpe_q3_timing import stamp
+
+    root = tmp_path/'run'
+    part = root/'independent-search/parts/fixture'
+    allocation = root/'allocations'/('a'*32)
+    store = JobStore(part/'distributed/QUEUE.sqlite3')
+    request = normalize_preparation_request(dict(method='HCHAIN', route={'kind':'preparation'},
+        original_contract=dict(one_shot=mode=='fixed'), preparation=dict(stage='compile',
+        provider='HCHAIN_SCOPED',source=dict(commit='a'*40,files={}),artificial=True)))
+    method, job = 'PREPARATION:compile', request['request_id']
+    assert store.reserve(method,job,request,'UNLIMITED',True)
+    assignment, = store.claim('local',1,allowed_jobs=[job])
+    attempt = assignment['attempt_id']
+    assert store.update('local',job,attempt,'RUNNING',{})
+    if mode == 'corrupt':
+        assert store.update('local',job,attempt,'COMPLETED_PENDING_TRANSFER',{})
+    row = store.row(job)
+    spool = part/'worker'/job/attempt
+    destination = part/'jobs'/method/job
+    for path in (spool, allocation, destination):
+        path.mkdir(parents=True)
+    def write(path, data):
+        path.write_text(json.dumps(data))
+    write(destination/'REQUEST.json',request)
+    write(spool/'ASSIGNMENT.json',assignment)
+    write(spool/'SUPERVISOR_STARTED.json',{'pid':734})
+    write(spool/control.OWNER,dict({k:row[k] for k in control.IDENTITY},
+          allocation_dir=str(allocation),token=allocation.name,clock_id=stamp()['clock_id'],
+          pbs_job_id=PBS_JOB,supervisor_pid=734))
+    lock = spool/'WORKER_PROCESS.lock'
+    lock.touch()
+    write(allocation/'SESSION_START.json',dict(job_id=PBS_JOB,epoch=1))
+    write(allocation/'ALLOCATION.json',dict(job_id=PBS_JOB))
+    if mode not in ('expired','unexpired'):
+        write(allocation/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
+    if mode == 'expired':
+        monkeypatch.setattr('trottertracks.rpe_q3_timing.stamp',
+            lambda original=stamp(): dict(original, epoch=row['started_epoch']+RESULTLESS_WAIT_SECONDS['compile']))
+        monkeypatch.setattr(worker,'session_has_live_members',lambda pid: False)
+        monkeypatch.setattr(control,'detached_child_remains',lambda *a,**kw: False)
+    corruption = None
+    if mode == 'corrupt':
+        write(spool/'OUTCOME.json',{'status':'PREPARATION_COMPLETE','artifacts':{}})
+        corruption = {'reason':'Pending handoff result hash differs'}
+    spec = dict(executor=dict(distributed=dict(preparation=dict(budgets=dict(compile='UNLIMITED')))))
+    args = store,part,row,root,{'pbs':allocation.name},spec,corruption
+    if mode == 'locked':
+        with lock.open('rb') as stream:
+            fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with pytest.raises(BlockingIOError):
+                retry_resultless_release(*args)
+    elif mode in ('fixed','unexpired'):
+        assert not retry_resultless_release(*args)
+    else:
+        assert retry_resultless_release(*args)
+        assert not retry_resultless_release(*args)
+        assert store.row(job)['request'] == request
+        with pytest.raises(ValueError, match='different execution host/attempt'):
+            store.complete_hashed('local',job,attempt,row['request_sha256'],'a'*64)
+        new, = store.claim('local',1,allowed_jobs=[job])
+        assert new['attempt_id'] != attempt and new['request_sha256'] == row['request_sha256']
+        store.complete_hashed('local',job,new['attempt_id'],row['request_sha256'],'b'*64)
+        assert store.row(job)['completion_sha256'] == 'b'*64
+        assert store.adopt(job) and not store.adopt(job)
+        proofs = [event['detail']['retry'] for event in store.events() if event['event']=='PREPARATION_RELEASE_REQUEUED']
+        assert len(proofs) == 1 and proofs[0]['terminal_status'] == 'RESULTLESS'
+        if mode == 'corrupt':
+            assert (spool/'OUTCOME.json').is_file()
+        assert store.retired_attempt(job,'local',attempt,row['request_sha256'])

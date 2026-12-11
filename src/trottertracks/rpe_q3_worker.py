@@ -1885,9 +1885,23 @@ class Worker:
             # finish rather than repeatedly claiming and losing its receipt.
             timeout = 120
         # The independent metadata lanes each have one sender.
-        with nullcontext() if endpoint in ('/v1/prefetch', '/v1/readiness') else self._http_slots:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+        slots = None if endpoint in ('/v1/prefetch', '/v1/readiness') else self._http_slots
+        deadline = getattr(self, '_release_transfer_deadline', None)
+        if deadline is None:
+            with slots if slots is not None else nullcontext():
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    return json.load(response)
+        if slots is not None and not slots.acquire(timeout=max(0, deadline-time.monotonic())):
+            raise TimeoutError('Release transfer grace ended')
+        try:
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Release transfer grace ended')
+            with urllib.request.urlopen(request, timeout=min(timeout, remaining)) as response:
                 return json.load(response)
+        finally:
+            if slots is not None:
+                slots.release()
 
     def _post(self, endpoint, payload):
         return self.transport(endpoint, dict(host_id=self.host_id, **payload))
@@ -2368,15 +2382,17 @@ class Worker:
         if (response or {}).get('disposition') != 'STATE_OUTSIDE_CURRENT_RUN':
             return False
         proof = response.get('retired_attempt') or {}
-        if (state == 'UNKNOWN' and (proof.get('event') == AuditPilot.REQUEUE
-                or (assignment.get(AuditPilot.UNIFIED) is True and proof.get('event') in
-                    ('PREPARATION_RELEASE_REQUEUED', 'Q3_TECHNICAL_REQUEUED')))
-                and assignment.get(AuditPilot.ASSIGNED) is True and proof.get('host_id') == self.host_id
+        if (state == 'UNKNOWN' and (proof.get('resultless_release') is True
+                or assignment.get(AuditPilot.ASSIGNED) is True and (proof.get('event') == AuditPilot.REQUEUE
+                    or assignment.get(AuditPilot.UNIFIED) is True and proof.get('event') in
+                        ('PREPARATION_RELEASE_REQUEUED', 'Q3_TECHNICAL_REQUEUED')))
+                and proof.get('host_id') == self.host_id
                 and all(proof.get(k) == assignment[k] for k in PBSAttempt.IDENTITY)):
             save_state(attempt, 'SUPERSEDED', retired_attempt=proof)
             self.outside_current_run.pop(attempt, None)
         elif (state == 'COMPLETED_PENDING_TRANSFER' and response.get('ok') is True
-                and proof.get('event') in ('Q3_TECHNICAL_REQUEUED','REDISPATCH_AFTER_DRY_CHECK','PBS_READY_BUFFER_REQUEUED')
+                and proof.get('event') in ('Q3_TECHNICAL_REQUEUED','PREPARATION_RELEASE_REQUEUED',
+                                           'REDISPATCH_AFTER_DRY_CHECK','PBS_READY_BUFFER_REQUEUED')
                 and proof.get('host_id') == self.host_id
                 and all(proof.get(k) == assignment[k] for k in PBSAttempt.IDENTITY)):
             previous = read(attempt/'WORKER_STATE.json')
@@ -2428,7 +2444,8 @@ class Worker:
         # Timestamps are not state transitions. Keep the full state receipt
         # locally, but only report a changed state or detail.
         previous=self.reported.get(attempt) or {}
-        transfer_pending = transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER'
+        transfer_pending = (transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER'
+                            and getattr(self, '_release_transfer_deadline', None) is None)
         direct_completion = (transfer_pending and previous.get('state') == 'RUNNING'
                              and state['detail'].get('outcome_status') in COMPLETE_Q3_OUTCOMES
                              and self.profile.get('local_result_manifest') is True
@@ -2773,7 +2790,9 @@ class Worker:
             state = read(attempt/'WORKER_STATE.json')
             if state['state'] not in ('TRANSFERRED','SUPERSEDED','UNKNOWN'):
                 if (handoff and state['state'] == 'COMPLETED_PENDING_TRANSFER'
-                        and completed_local(attempt, self.records[attempt], preparations=preparations)):
+                        and (completed_local(attempt, self.records[attempt], preparations=preparations)
+                             or preparations and Preparation.is_preparation(self.records[attempt])
+                             and supervisor_session_ended(attempt))):
                     continue
                 return True
             if state['state']=='UNKNOWN':
@@ -2992,6 +3011,14 @@ class Worker:
                     next_stop_check = time.monotonic()+1
                     drain = ((pbs_part/'STOP_REQUESTED.json').is_file()
                              or (pbs_part.parent.parent/'STOP_REQUESTED.json').is_file())
+                release = None
+                if (drain and pbs_part is not None and self.host_id == 'local'
+                        and self.profile.get('local_result_manifest') is True):
+                    from .rpe_pbs_pending_q3 import scope
+                    release = scope(pbs_part)
+                    if (release is not None and release.get('preparations')
+                            and getattr(self, '_release_transfer_deadline', None) is None):
+                        self._release_transfer_deadline = time.monotonic()+60
                 if drain and (stop := getattr(self, '_native_readiness_stop', None)) is not None:
                     stop.set()
                 acquire = not drain and not self.stop.is_set() and not (once and polled)
@@ -3010,11 +3037,8 @@ class Worker:
                     break
                 if (drain and pbs_part is not None and self.host_id == 'local'
                         and self.profile.get('local_result_manifest') is True):
-                    from .rpe_pbs_pending_q3 import scope
-                    # No more submissions once only clean completed
-                    # receipts remain. close() joins already-started RPCs,
-                    # cancels queued futures and records the remaining bytes.
-                    release = scope(pbs_part)
+                    # close() joins already-started RPCs, cancels queued
+                    # futures and records the remaining receipts.
                     if release is not None and not self.pending(handoff=release):
                         self._prepared_q3_handoff = release
                         break

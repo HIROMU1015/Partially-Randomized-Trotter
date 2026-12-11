@@ -1310,7 +1310,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                                                                        if host not in retired}, update=update)
                                 except (OSError, ValueError, TypeError, KeyError) as error:
                                     record.setdefault('pending_q3_handoff_holds', []).append(
-                                        dict(pending, reason=str(error)))
+                                        dict(pending, reason=str(error), missing_receipt=isinstance(error, FileNotFoundError)))
                                     continue
                                 record.setdefault('successor_q3_deliveries', []).append(
                                     {k: proof[k] for k in ('token','job_id','attempt_id','request_sha256','completion_sha256')})

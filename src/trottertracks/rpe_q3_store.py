@@ -650,19 +650,22 @@ class JobStore:
     def retired_attempt(self, job, host, attempt, request_sha):
         """Only an explicit redispatch transaction retires an old owner."""
         with self._connection() as db:
-            row = db.execute("""SELECT event FROM events WHERE job_id=?
+            row = db.execute("""SELECT event,json_extract(detail,'$.reason') FROM events WHERE job_id=?
                 AND (event IN ('Q3_TECHNICAL_REQUEUED','REDISPATCH_AFTER_DRY_CHECK',
                                'PBS_READY_BUFFER_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED')
                      OR (event='PREPARATION_RELEASE_REQUEUED'
-                         AND json_extract(detail,'$.reason') IN ('PBS_LIVE_MEMORY_PRESSURE',?)))
+                         AND json_extract(detail,'$.reason') IN ('PBS_LIVE_MEMORY_PRESSURE',
+                             'PBS_RESULTLESS_RELEASE','PBS_UNVERIFIABLE_PREPARATION',?)))
                 AND coalesce(json_extract(detail,'$.original.host_id'),json_extract(detail,'$.host_id'))=?
                 AND coalesce(json_extract(detail,'$.original.attempt_id'),json_extract(detail,'$.attempt_id'))=?
                 AND coalesce(json_extract(detail,'$.original.request_sha256'),json_extract(detail,'$.request_sha256'),
                              json_extract(detail,'$.detail.pbs_admission_exit.request_sha256'))=? LIMIT 1""",
                 (job, AuditPilot.STALLED, host, attempt, request_sha)).fetchone()
         if row:
-            return dict(job_id=job, host_id=host, attempt_id=attempt,
-                        request_sha256=request_sha, event=row[0])
+            proof = dict(job_id=job, host_id=host, attempt_id=attempt, request_sha256=request_sha, event=row[0])
+            if row[1] in ('PBS_RESULTLESS_RELEASE', 'PBS_UNVERIFIABLE_PREPARATION'):
+                proof['resultless_release'] = True
+            return proof
 
     def capacity_history(self, host, epoch, totals):
         with self._connection() as database:
@@ -1296,6 +1299,16 @@ class JobStore:
                 or proof.get('operator_stop') is not False):
             return False
         return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
+    def commit_resultless_release_retry(self, plan, budget, directory, *, event):
+        row, proof, count, _ = plan
+        expected = ('PREPARATION_RELEASE_REQUEUED' if row['method'].startswith('PREPARATION:')
+                    else 'Q3_TECHNICAL_REQUEUED')
+        if (event != expected or count or proof.get('terminal_status') != 'RESULTLESS'
+                or row.get('completion_sha256') is not None or row.get('adopted_epoch') is not None
+                or proof.get('reason') not in ('PBS_RESULTLESS_RELEASE', 'PBS_UNVERIFIABLE_PREPARATION')):
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event=event)
 
     def pending_preparation_failure_retries(self):
         with self._connection() as db:
