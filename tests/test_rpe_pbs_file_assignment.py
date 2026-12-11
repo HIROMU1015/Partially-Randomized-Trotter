@@ -3764,3 +3764,13 @@ def test_release_inventory_pass_only_for_verified_completed_handoff(tmp_path, mo
     assert report['status']=='HOLD'
     assert not report['packages'][part.name].get('successor_q3_deliveries')
     assert report['packages'][part.name]['unresolved'][0]['job_id']=='job'
+
+
+def test_completed_q3_release_keeps_previously_retired_plan_host():
+    # H8 already has one retired logical host in its fixed PLAN; its
+    # existing active reservation remains the only selected session.
+    assignment.validate_release_update(dict(worker_source='b'*40,
+        worker_root='/fixed/next',handoff_completed_q3=True,retired_hosts=['pbs-h8-1']))
+    with pytest.raises(ValueError,match='unchanged Q3 storage'):
+        assignment.validate_release_update(dict(worker_source='b'*40,
+            worker_root='/fixed/next',handoff_completed_q3=True,q3_storage_adapter={'other':True}))
