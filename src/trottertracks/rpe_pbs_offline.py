@@ -1253,6 +1253,14 @@ def common_signal_adapter(root, source, *, mapper=False):
                 preparation_adapter_manifest=dict(commit=source, files=files))
 
 
+def preparation_common_release(plan, pbs):
+    release = pbs.get('preparation_common_release', offline_controller_release(plan, pbs))
+    if (not isinstance(release, dict) or not isinstance(release.get('worker_root'), str)
+            or not Path(release['worker_root']).is_absolute() or not re_full_sha(release.get('worker_source'))):
+        raise ValueError('Common preparation requires a fixed absolute release')
+    return release
+
+
 @lru_cache(maxsize=8)
 def common_preparation_adapter(root, source, h4_raw):
     """Pin the operational H-chain preparation files independently of Q3."""
@@ -1357,17 +1365,16 @@ def part_documents(plan, part, profile, path):
                             for rule in selected.get('preparation_profiles', ())
                             if rule.get('profile', {}).get('preparation_adapter_manifest'))
                     and (common_root/'src/trottertracks/rpe_hchain_signal_primitives.py').is_file()):
-                release = offline_controller_release(plan, nested)
-                signal_release = nested.get('preparation_signal_release', release)
+                signal_release = nested.get('preparation_signal_release', preparation_common_release(plan, nested))
                 selected['common_signal_adapter'] = common_signal_adapter(
                     Path(signal_release['worker_root']), signal_release['worker_source'],
                     mapper=nested.get('use_common_preparation_adapter') == 'compile_audit_signal_mapper')
             if nested.get('use_common_preparation_adapter') in ('compile_audit', 'compile_audit_signal_mapper'):
                 selected['common_preparation_stages'] = ['compile', 'audit']
             if nested.get('use_common_preparation_adapter'):
-                release = offline_controller_release(plan, nested)
+                release = preparation_common_release(plan, nested)
                 selected['common_preparation_adapter'] = common_preparation_adapter(
-                    common_root, release['worker_source'], problem['problem']['system'] == 'H4')
+                    Path(release['worker_root']), release['worker_source'], problem['problem']['system'] == 'H4')
             restore_h4_large_shot_pf_adapter(problem,spec,selected)
             if (profile.get('pbs') or {}).get('library_threads',1)==1:
                 parallel_hchain_compile_profile(problem, spec, selected)
