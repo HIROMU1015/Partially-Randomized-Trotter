@@ -1342,7 +1342,7 @@ def validate_release_update(update):
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
-                              'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter'}
+                              'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter', 'shadow_determination'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1355,6 +1355,9 @@ def validate_release_update(update):
              and update['use_common_preparation_adapter'] not in ('compile_audit', 'compile_audit_signal_mapper')) or 'q3_storage_adapter' in update):
         raise ValueError('A preparation-only release must preserve the fixed Q3 adapter')
     runtime_inputs(update)
+    if 'shadow_determination' in update:
+        from trottertracks.rpe_hchain_live_shadow import validate_shadow_settings
+        validate_shadow_settings(update['shadow_determination'])
     if 'concurrent_packages' in update and (type(update['concurrent_packages']) is not int
                                             or update['concurrent_packages'] < 1):
         raise ValueError('Concurrent packages must be a positive integer')
@@ -1451,6 +1454,13 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
         # watermarks are explicit, so raising the limit does not raise them.
         quota.update(deepcopy(update['storage_limit']))
 
+    if 'shadow_determination' in update:
+        if not plan or not plan.get('round', {}).get('hchain'):
+            raise ValueError('Shadow determination requires a fixed H-chain round')
+        shadow = update['shadow_determination']
+        if shadow['plan_sha256'] != plan['round']['hchain']['plan']['sha256']:
+            raise ValueError('Shadow determination belongs to another fixed PLAN')
+        pbs['offline_shadow_determination'] = deepcopy(shadow)
     if 'controller_supply' in update:
         pbs['offline_controller_supply'] = deepcopy(update['controller_supply'])
     if 'concurrent_packages' in update:

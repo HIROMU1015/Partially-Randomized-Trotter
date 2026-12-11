@@ -33,6 +33,12 @@ def price_record(cell, axis, stage, policy, evidence, *, point=None, samples=Non
                 basis=basis, evidence=evidence, state=state, mode=policy.revision_mode)
 
 
+def revision_rank(row):
+    # A resumed four-path registration cannot erase a later larger cohort.
+    stage = int(row['stage'][1])
+    return stage, row.get('basis', {}).get('paths', 0) if stage == 4 else 0
+
+
 class PriceLedger:
     """One transaction publishes both axes. An interrupted transaction is rolled back."""
     def __init__(self, directory):
@@ -64,7 +70,7 @@ class PriceLedger:
                     prior = json.loads(payload)
                     if prior['policy']!=row['policy'] or prior['state']=='SUPERSEDED':
                         continue
-                    if int(prior['stage'][1])<=int(row['stage'][1]) and row['state']!='SUPERSEDED':
+                    if revision_rank(prior)<=revision_rank(row) and row['state']!='SUPERSEDED':
                         replaced = dict(prior,state='SUPERSEDED',supersedes=prior_id,replaced_by=key)
                         self.db.execute('INSERT OR IGNORE INTO revisions VALUES(?,?,?,?,?)',
                                         (digest(replaced),*stream,json.dumps(replaced,sort_keys=True)))
@@ -85,7 +91,7 @@ class PriceLedger:
             if row['state']=='SUPERSEDED':
                 if key in latest and digest(latest[key])==row.get('supersedes'):
                     latest.pop(key,None)
-            elif key not in latest or int(row['stage'][1]) >= int(latest[key]['stage'][1]):
+            elif key not in latest or revision_rank(row) >= revision_rank(latest[key]):
                 latest[key] = row
         return latest
 
