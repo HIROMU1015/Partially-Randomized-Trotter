@@ -9,6 +9,9 @@ H-chain PR-DF の保存済み判断を再生するには、リポジトリのル
 (手法, M) ごとの費用区間・候補一覧・次の一手を再生する。台帳ディレクトリは本番から独立した手元のものを使う。
 決定フェーズの MSE worker は `run_rpe_phase2_mse.py`。固定された元の要求・INCONCLUSIVE の結果・精度段を含む
 パケットを受け、固定 decoder と独立版の評価器で MSE 区間と打ち切り状態を出す。
+独立SHADOWで評価器を比較・診断する場合は `run_rpe_phase2_resolution.py`（rank / compare / exact）。
+固定された保存要求・OUTCOMEから読み、別ディレクトリへ配分単位の結果と厳密V2のround checkpointを保存する。
+rankは固定4096標本の順序付け専用であり、除外・合格の根拠にはしない。通常controllerのV1入口は変更しない。
 旧報告の再現を通過すると、新しい出力ファイルに両方の判断と差分を保存する。
 比較は受理済み試行と各時点までに追加済みの κ 点を対象とする。[再生モジュール](../src/trottertracks/rpe_hchain_decision_replay.py)
 
