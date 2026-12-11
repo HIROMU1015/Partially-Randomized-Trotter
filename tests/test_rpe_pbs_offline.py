@@ -3742,3 +3742,25 @@ def test_compile_audit_release_preserves_current_and_owned_signal_transports(tmp
     retained = dict(worker_root='/old', worker_source='a'*40)
     assert spec['profile']['pbs']['preparation_signal_release'] == retained
     assert assignment.updated_worker_spec(spec, 't2', update)['profile']['pbs']['preparation_signal_release'] == retained
+
+
+def test_spectral_mapper_declares_one_more_file_in_the_same_signal_checkout():
+    import hashlib
+    from trottertracks import rpe_pbs_offline as offline, rpe_preparation_worker as worker
+
+    root = Path(offline.__file__).resolve().parents[2]
+    source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+    original = offline.common_signal_adapter(root, source)
+    extended = offline.common_signal_adapter(root, source, mapper=True)
+    manifest = extended['preparation_adapter_manifest']
+    mapper = 'src/trottertracks/rpe_hchain_mapper.py'
+    assert extended['preparation_adapter_root'] == original['preparation_adapter_root']
+    assert manifest['files'] == dict(original['preparation_adapter_manifest']['files'],
+                                     **{mapper:hashlib.sha256((root/mapper).read_bytes()).hexdigest()})
+    spec = dict(provider='HCHAIN_SCOPED', stage='signal', required_adapter_files={mapper:manifest['files'][mapper]},
+                command=['@PYTHON@','-B',*worker.FIXED_H68_SIGNAL_COMMAND,'--spectral-signals'])
+    assert not worker.pinned_fixed_signal_transport(spec, original)
+    assert worker.pinned_fixed_signal_transport(spec, extended)
+    new = {'common_signal_adapter':extended}
+    offline.inherit_common_signal_adapters({'common_signal_adapter':original}, new)
+    assert new['previous_common_signal_adapters'] == [original]

@@ -1352,7 +1352,7 @@ def validate_release_update(update):
         raise ValueError('A live controller update changes only the controller and its local poller')
     if 'use_common_preparation_adapter' in update and (
             (update['use_common_preparation_adapter'] is not True
-             and update['use_common_preparation_adapter'] != 'compile_audit') or 'q3_storage_adapter' in update):
+             and update['use_common_preparation_adapter'] not in ('compile_audit', 'compile_audit_signal_mapper')) or 'q3_storage_adapter' in update):
         raise ValueError('A preparation-only release must preserve the fixed Q3 adapter')
     runtime_inputs(update)
     if 'concurrent_packages' in update and (type(update['concurrent_packages']) is not int
@@ -1431,7 +1431,7 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
     if plan is not None and uses_fixed_h2_shot_grid(plan):
         previous = offline_controller_release(plan, pbs)
         pbs['offline_fixed_controller'] = {key: previous[key] for key in ('worker_root', 'worker_source')}
-    if update.get('use_common_preparation_adapter') == 'compile_audit':
+    if update.get('use_common_preparation_adapter') in ('compile_audit', 'compile_audit_signal_mapper'):
         # Retain the actual spectral transport across a price-only handoff.
         pbs.setdefault('preparation_signal_release', {k: pbs[k] for k in ('worker_source', 'worker_root')})
     elif update.get('use_common_preparation_adapter') is True:
