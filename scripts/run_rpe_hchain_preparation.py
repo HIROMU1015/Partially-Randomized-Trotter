@@ -991,9 +991,20 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             pricing = transport_module('rpe_hchain_adaptive_price')
             restored_plan["designs"] = pricing.allowed_designs(state.cases, provider)
             if plan.get('matched_pr_price') is True:
+                policy = (transport_package_module('rpe_price_policy').PricePolicy(**plan['price_policy'])
+                          if plan.get('price_policy') else None)
                 for design in pricing.matched_designs(restored_plan['cases'], provider,
+                        **({'policy':policy} if policy is not None else {}),
                         all_formulas=plan.get('matched_pr_all_formulas') is True,
                         domain_validation=plan.get('pr_price_domain_validation') is True).values():
+                    refinement = plan.get('price_refinement')
+                    if refinement:
+                        if not policy or design['holdout']['id']!=refinement['root']:
+                            continue
+                        for failed, campaign in refinement['trace']:
+                            point, = [p for cohort in design['domain_checks'] for p in cohort if p['id']==failed]
+                            children = pricing.refined_domains(design,point,provider,policy.for_cell(point))
+                            design, = [child for child in children if child['campaign_id']==campaign]
                     restored_plan['designs'].append(dict(anchors=design['anchors'], holdout=None))
                     restored_plan['designs'].extend(dict(anchors=[], holdout=point)
                                                      for point in design['adaptive_holdouts'])

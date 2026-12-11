@@ -293,7 +293,7 @@ def batch_definition(executor, plan, batch, settings, budgets):
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations",
         "saved_preparation_export", "provider_contract", "signal_backend",
         "adaptive_price_calibration", "matched_pr_price", "matched_pr_all_formulas", "pr_price_domain_validation",
-        "pr_df_price_lowering",
+        "pr_df_price_lowering", "price_policy", "price_refinement",
         "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
@@ -443,11 +443,16 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
 
 def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settings, budgets,
                        results, rows, seen, pending, requests, cache, *, dynamic_ranks=None, prepare_only=False,
-                       nonpositive=None, matched_recovery=None):
+                       nonpositive=None, matched_recovery=None, revisions=None):
     """Check matched PR prices for the evaluated leaders, independently of Q3."""
     from trottertracks import price_model_validation as linear
     from trottertracks import rpe_hchain_matched_price as matched
     from trottertracks.rpe_hchain_adaptive_price import matched_designs
+    from trottertracks.rpe_price_policy import PricePolicy
+
+    if revisions is None and 'price_policy' in plan:
+        plan = {k:v for k,v in plan.items() if k!='price_policy'}
+    policy = revisions.policy if revisions is not None else None
 
     contenders = {(row['M'], row['configuration_id']) for result in results.values()
                   for field in ('estimated_order', 'unpriced_feasible')
@@ -455,6 +460,10 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     counts = Counter(M for M, _ in contenders)
     winners = {row['configuration_id'] for row in results.get('PR_DF', {}).get('scaled_shots', {}).get(
         'estimated_order', ()) if row['leads_horizon']}
+    if revisions is not None:
+        revisions.register(provider, plan, plan['cases'], rows)
+        selected_groups = revisions.prioritize(results.get('PR_DF', {}).get('by_configuration', ()))
+        winners = set(selected_groups['candidates'])
     recovery_ids = set()
     if nonpositive:
         recovery_ids = {cid for cid in plan.get('exploratory_price_cases', ())
@@ -466,7 +475,13 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     original_ids = {case['id'] for case in fixed_plan['cases']}
     selected = [case for case in plan['cases'] if case['id'] in winners or case['id'] in recovery_ids]
     finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
-    if finish_small:
+    if revisions is not None:
+        ranks = {}
+        for rank, group in enumerate(selected_groups['groups']):
+            for cid in group['candidates']:
+                ranks.setdefault(cid, rank)
+        selected.sort(key=lambda case: (ranks.get(case['id'],len(ranks)), case['id']))
+    elif finish_small:
         selected.sort(key=lambda case: rows[case['id']]['M'])
     # Every package has the same fixed probe mapper. Include adaptive cases
     # introduced in this package so their physical probes can be rederived.
@@ -481,19 +496,22 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         allow_extra = recovering or plan.get('refine_price_uncertainty') is not True or counts[row['M']] > 1
         extra = [case] if cid not in original_ids else []
         packet = dict(plan, matched_pr_price=True, adaptive_case_definitions=extra)
+        if revisions is not None:
+            packet.update(matched_pr_all_formulas=True,pr_price_domain_validation=True)
         accepted, matches = {}, []
-        campaigns = matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra],
-                                    all_formulas=plan.get('matched_pr_all_formulas') is True,
-                                    domain_validation=bool(plan.get('pr_price_domain_validation')))
+        campaigns = matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra], policy=policy,
+                                    all_formulas=(revisions is not None or plan.get('matched_pr_all_formulas') is True),
+                                    domain_validation=(revisions is not None or bool(plan.get('pr_price_domain_validation'))))
         # One endpoint fit can cover every affected R in this case's group.
         # Keep the legacy campaign tied to its exact R.
         covered = set()
         for key, design in sorted(campaigns.items(), key=lambda item: -item[0][1]):
             group, target = key
             domain = 'domain_checks' in design
-            if domain and group in covered:
+            covers_range = domain and design.get('R_domain', [None,None]) != [target,target]
+            if covers_range and group in covered:
                 continue
-            keys = {k for k in campaigns if k[0] == group and k[1] <= target} if domain else {key}
+            keys = {k for k in campaigns if k[0] == group and k[1] <= target} if covers_range else {key}
             cells = [cell for cell in case['rounds'] if (worker.group_key(cell), cell['R_outer']) in keys]
             if recovering:
                 if not any((cell['id'], axis) in nonpositive and cell['id'] not in matched_recovery
@@ -506,17 +524,30 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
             try:
                 result = cache.get(probe) or work_in_flight.get(probe)
                 if result is None or (result.get('refinement_deferred') and allow_extra):
-                    result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
+                    if revisions is not None and domain:
+                        result, work = revisions.campaign(provider,plan,design,worker,cells)
+                    else:
+                        result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
                     if work:
                         work_in_flight[probe] = result
                     else:
                         cache[probe] = result
+                        if revisions is not None and result['status']=='PRICE_POLICY_ESCALATION':
+                            executor.log(event='PRICE_POLICY_ESCALATION', group=str(group), R=target, reasons=result.get('reasons'))
+                    if revisions is not None:
+                        revisions.measurements[probe] = dict(group=str(group), R=target, status=result['status'],
+                            pending_paths=len(work), qR_work=sum(c['q']*c['R_outer'] for _,c,_ in work))
                     for stage, cell, index in work:
+                        if revisions is not None and revisions.mode=='SHADOW':
+                            continue
                         identity = stage, cell['id'], index
                         if (not budgets.get(stage) or executor._user_stop_requested()
                                 or any((other, cell['id'], index) in seen for other in ('compile', 'audit'))):
                             continue
-                        task = batch_definition(executor, packet, [(stage, cell, index)], settings, budgets)
+                        work_packet = packet
+                        if result.get('refinement'):
+                            work_packet = dict(packet, price_refinement=dict(root=probe, trace=result['refinement']))
+                        task = batch_definition(executor, work_packet, [(stage, cell, index)], settings, budgets)
                         request = task['request']
                         job = executor.submit_preparation(request, budget=task['budget'], approved=True,
                                                           contract=task['contract'])
@@ -526,10 +557,13 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                         if finish_small and dynamic_ranks is not None:
                             dynamic_ranks[job] = (row['M'], *dispatch_preparation_order('price', cell, (0, 1)))
                 state = {k: v for k, v in result.items() if k in ('status', 'path', 'sha256', 'refinement_deferred')}
-                if domain and (result['status'].startswith('WAITING_') or result['status'] == 'VALIDATED'):
+                if covers_range and (result['status'].startswith('WAITING_') or result['status'] in ('VALIDATED','VALIDATED_SUBDOMAINS')):
                     covered.add(group)
                 if result['status'] == 'VALIDATED':
                     accepted.update(dict.fromkeys(keys, result))
+                    if revisions is not None:
+                        revisions.accept(provider,result,cells)
+
                     if recovering:
                         for cell in cells:
                             if cell['id'] in matched_recovery:
@@ -542,6 +576,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                 state = dict(status='MATCHED_PRICE_INPUT_HOLD', reason=str(error))
             matches.append(dict(state, R_outer=design['matched_R'],
                                 actual_step=design['holdout']['actual_step']))
+        if revisions is not None:
+            continue  # Registration and historical Q3 identity are immutable.
         if matches and recovering:
             row['matched_pr_price'] = matches
         if prepare_only or recovering:
@@ -1974,6 +2010,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     q3_budgets = spec.get('max_new_q3_per_method', {})
     unlimited = bool(search_methods) and all(q3_budgets.get(method) == 'UNLIMITED' for method in search_methods)
     plan = prioritize_scoped_cases(plan, settings, unlimited=unlimited)
+    if settings.get("price_policy"):
+        plan = dict(plan, price_policy=settings["price_policy"])
     full_plan = plan
     seed_cases = list(cases)
     adaptive = None
@@ -2165,6 +2203,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     progress_path = run / 'ROUND_PROGRESS.json'
     adaptive_price_cache = {}
     matched_price_cache = {}
+    revisions = None
+    revision_cache = {}
+    if plan.get('price_policy', {}).get('revision_mode', 'OFF') != 'OFF':
+        from trottertracks.rpe_hchain_price_wave import RevisionWave
+        revisions = RevisionWave(plan, run)
+
+    def revised_outcomes(outcomes):
+        if revisions is None or revisions.mode != 'APPLY' or 'PR_DF' not in outcomes:
+            return outcomes
+        source = outcomes['PR_DF']
+        return dict(outcomes, PR_DF=dict(source, by_configuration=revisions.decision_rows(
+            source.get('by_configuration', ()))))
+
     nonpositive_prices = {}
     matched_recovery = {}
     report_fraction_cache = {}
@@ -2185,11 +2236,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 methods=progress, ready=sum(row['ready'] for row in rows.values()),
                                 held_preparations=len(withheld))
                 timing.update(mode='progress', aggregation_seconds=time.monotonic()-started)
+                if revisions is not None:
+                    document['determination'] = dict(prices=revisions.summary)
                 write(progress_path, document, compact=True, only_changed=True, timing=timing)
                 return timing
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
               price_pruned=sorted(excluded))
+        if revisions is not None:
+            document['determination'] = dict(prices=revisions.summary)
         if receipt_pruned:
             document['receipt_price_pruning'] = receipt_pruned
         if settings.get('matched_pr_price') is True:
@@ -2199,6 +2254,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
             frontier_started = time.monotonic()
             outcomes = {**results, **held_results}
+            outcomes = revised_outcomes(outcomes)
             document['adaptive_kappa_frontier'] = adaptive.frontier(outcomes) if adaptive is not None else kappa_frontier(cases, outcomes)
             timing['frontier_seconds'] = time.monotonic() - frontier_started
         if adaptive is not None:
@@ -2235,7 +2291,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         try:
             # Workers and the controller share the revision-bound stop reasons and execution holds.
             from trottertracks.rpe_saved_report import write_methods_sidecar
-            write_methods_sidecar(result_path, saved_document['methods'], stat=stat)
+            write_methods_sidecar(result_path, saved_document['methods'], stat=stat,
+                                  determination=saved_document.get('determination'))
         except OSError:
             pass  # A worker falls back to reading the report itself.
         if independent_round:
@@ -2389,7 +2446,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         def advance_adaptive(outcomes, *, updated_ids=None):
             nonlocal cases, initial_price_plan, plan
             start_wave = len(adaptive.waves)
-            added = adaptive.advance(outcomes, updated_ids=updated_ids)
+            added = adaptive.advance(revised_outcomes(outcomes), updated_ids=updated_ids)
             publish_kappa_progress()
             if not added:
                 return False
@@ -2799,7 +2856,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if (exploratory and settings.get('matched_pr_price') is True
                             and (future is None or (live_price and matched_work_dirty))):
                         matched_work_dirty = False
-                        if matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
+                        if revisions is not None:
+                            matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
+                                               results, rows, seen_audits, pending, requests, revision_cache,
+                                               dynamic_ranks=dynamic_ranks, prepare_only=True, revisions=revisions)
+                            if hasattr(executor, 'note_search_progress'):
+                                executor.note_search_progress('determination', dict(prices=revisions.summary))
+                        legacy_plan = plan
+                        if 'price_policy' in plan:
+                            legacy_plan = {k:v for k,v in plan.items() if k!='price_policy'}
+                        if matched_price_wave(executor, legacy_plan, full_plan, run, provider, worker, settings, budgets,
                                               results, rows, seen_audits, pending, requests, matched_price_cache,
                                               dynamic_ranks=dynamic_ranks, prepare_only=future is not None):
                             initial_ready.add('PR_DF')
@@ -2921,7 +2987,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if adaptive is not None and 'PR_DF' in results:
             result = results['PR_DF']
             if (result.get('stop_reason') in scaled.GRID_COMPLETE_STOPS
-                    and any(f['status'] in ('OPEN', 'WAITING_FOR_POINT') for f in adaptive.frontier(results))):
+                    and any(f['status'] in ('OPEN', 'WAITING_FOR_POINT') for f in adaptive.frontier(revised_outcomes(results)))):
                 result.update(hchain_search_stop=result['stop_reason'], stop_reason='WAITING_FOR_INPUTS')
         report(final=True)
         if partition is not None and not optimizer.shared_stop(results):

@@ -447,7 +447,7 @@ def resolve(config, requested):
     scope = requested["scope"]
     keys(scope, {"system", "methods", "stop", "preparation_budgets", "execution_hosts", "pbs_reservations",
                  "adaptive_shots", "adaptive_price_calibration", "adaptive_kappa_planning", "adaptive_kappa", "widths_to_two",
-                 "q3_evaluation_policy", "exploratory_cost", "matched_pr_price"}, "scope")
+                 "q3_evaluation_policy", "exploratory_cost", "matched_pr_price", "price_policy"}, "scope")
     try:
         settings = deepcopy(config["hchain"])
         _, plan = fixed_plan(settings)
@@ -490,6 +490,10 @@ def resolve(config, requested):
                 raise ValueError('Adaptive κ requires the common same-step price model for new schedules')
             settings.update(adaptive_price_calibration=True, adaptive_kappa_planning=True)
         exploratory_price_defaults(settings)
+        if 'price_policy' in scope:
+            from dataclasses import asdict
+            from .rpe_price_policy import PricePolicy
+            settings['price_policy'] = asdict(PricePolicy(**scope['price_policy']))
         if 'matched_pr_price' in scope:
             if type(scope['matched_pr_price']) is not bool:
                 raise ValueError('matched_pr_price must be a boolean')
@@ -673,6 +677,8 @@ def resolve(config, requested):
                          preparation_budgets=prep, stop=stop)
         if price_lowering(plan) and 'PR_DF' in methods:
             canonical['pr_df_price_lowering'] = price_lowering(plan)
+        if 'price_policy' in settings:
+            canonical['price_policy'] = settings['price_policy']
         if 'exploratory_cost' in settings:
             canonical['exploratory_cost'] = settings['exploratory_cost']
         if settings.get('exploratory_cost') is True:

@@ -269,7 +269,7 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                     raise ValueError(f"Registered direct H-chain price unavailable at {m}/{axis}")
                 price, evidence = saved
                 kind = "DIRECT_COMPILED_RZ"
-            elif preferred == 'MATCHED_MODEL' and Path(previous[m, axis]['price_evidence']['path']).parent.name.startswith('domain-v1-'):
+            elif preferred == 'MATCHED_MODEL' and Path(previous[m, axis]['price_evidence']['path']).parent.name.startswith(('domain-v1-', 'domain-v2-')):
                 registered = previous[m, axis]
                 evidence = registered['price_evidence']
                 price = _registered_matched_price(provider, plan, run, cell, axis, registered)

@@ -65,7 +65,7 @@ def allowed_designs(cases, worker):
     return result
 
 
-def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False, domain_validation=False):
+def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False, domain_validation=False, policy=None):
     """Exact-step PR campaigns for each target R beyond the low-R anchors."""
     mapper = import_module(worker.calibration_design.__module__)
     all_cells = {cell['id']: cell for case in (fixed_cases if fixed_cases is not None else cases)
@@ -96,12 +96,28 @@ def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False, doma
             if domain_validation:
                 # Powers of two preserve a representable binary64 step. Each
                 # pair tests R interpolation and q extrapolation separately.
-                middle = (minimum + target) // 2
-                interior = [probe(q, middle) for q in (8, 16, 32)]
-                distant = [probe(q, target) for q in (16, 32, 64)]
-                if all(anchors + interior + distant):
+                selected = policy.for_cell(template) if policy else None
+                r_grid = selected.interior_R_points if selected else 'MIDPOINT'
+                interior_q = selected.interior_q if selected else (8, 16, 32)
+                distant_q = selected.distant_q if selected else (16, 32, 64)
+                q_min = selected.distant_q_min if selected else 16
+                r_points = [(minimum + target) // 2] if r_grid == 'MIDPOINT' else [
+                    r for r in r_grid if minimum < r < target]
+                if not r_points:
+                    r_points = [(minimum + target) // 2]
+                checks = [[probe(q, r) for q in interior_q] for r in r_points]
+                distant = [probe(q, target) for q in distant_q if q >= q_min]
+                per_r = selected and selected.R_model == 'PER_R'
+                if per_r:
+                    anchors = [probe(1,target),probe(2,target),probe(4,target)]
+                    checks = []
+                checks.append(distant)
+                points = [cell for cohort in checks for cell in cohort]
+                if all(anchors + points):
                     result[key, target] = dict(matched_R=target, anchors=anchors, holdout=distant[0],
-                        adaptive_holdouts=interior + distant, domain_checks=[interior, distant])
+                        adaptive_holdouts=points, domain_checks=checks)
+                    if per_r:
+                        result[key,target]['R_domain'] = [target,target]
                 continue
             if q9 is not None and all(anchors):
                 result[key, target] = dict(matched_R=target, anchors=anchors, holdout=q9,
@@ -154,3 +170,60 @@ def progress(provider, plan, run, *, cache=None, wait_for_calibration=False):
         if cache is not None and design['adaptive_status'] in ('VALIDATED', 'VALIDATION_LIMIT_REACHED'):
             cache[identity] = deepcopy(design)
     return dict(plan, designs=active)
+
+
+def refined_domains(design, failed, worker, policy):
+    """Derive fixed child designs from a parent's predeclared validation cell."""
+    import hashlib
+    import json
+    mapper = import_module(worker.calibration_design.__module__)
+    depth = len(design.get('refinement', ()))
+    if depth >= policy.max_refinements:
+        return []
+    checks = design['domain_checks']
+    if not any(failed in cohort for cohort in checks):
+        raise ValueError('Refinement does not refer to a frozen check')
+    lower, upper = design.get('R_domain', (design['anchors'][0]['R_outer'], design['matched_R']))
+    r, q = failed['R_outer'], failed['q']
+    step = Fraction(failed['actual_step']['numerator'], failed['actual_step']['denominator'])
+    distant = failed in checks[-1]
+    if not distant and not lower < r < upper:
+        return []
+    if distant and any(kind=='distant' for kind,_,_ in design.get('refinement', ())):
+        return []
+    trace = [*design.get('refinement',()), ('distant' if distant else 'interior', r, q)]
+
+    def probe(q_, r_):
+        time = float(step*q_)
+        time = next((v for v in (time,math.nextafter(time,-math.inf),math.nextafter(time,math.inf))
+                     if v/q_==float(step)),None)
+        if time is None:
+            raise ValueError('Refinement cannot preserve the physical step')
+        cell = dict(failed,m=None,T=time,q=q_,R_outer=r_,delta=float(step),calibration_only=True)
+        cell['id'] = mapper.physical_id(cell)
+        # The failed validation value can be an anchor, never its own independent check.
+        return failed if cell['id']==failed['id'] else cell
+
+    children = []
+    for lo,hi in ([(lower,upper)] if distant else [(lower,r),(r,upper)]):
+        anchors = [probe(1,lo),probe(2,lo)]
+        if hi!=lo:
+            anchors.extend([probe(1,hi),probe(4,hi)])
+        anchors.append(failed)
+        anchors = list({a['id']:a for a in anchors}.values())
+        midpoint = (lo+hi)//2
+        positions = [] if midpoint==lo else [[probe(n,midpoint) for n in policy.interior_q]]
+        minimum_q = max(policy.distant_q_min,q+1) if distant else policy.distant_q_min
+        qs = [n for n in policy.distant_q if n>=minimum_q]
+        if not qs:
+            qs = [2*q]
+        positions.append([probe(n,hi) for n in qs])
+        calibration = {a['id'] for a in anchors}
+        positions = [[c for c in cs if c['id'] not in calibration] for cs in positions]
+        if not all(positions):
+            continue
+        campaign = hashlib.sha256(json.dumps([design['holdout']['id'],trace,lo,hi],sort_keys=True).encode()).hexdigest()
+        children.append(dict(matched_R=hi, R_domain=[lo,hi], anchors=anchors, holdout=positions[-1][0],
+                             adaptive_holdouts=[v for group in positions for v in group], domain_checks=positions,
+                             campaign_id=campaign, refinement=trace))
+    return children

@@ -8561,8 +8561,10 @@ class DistributedExecutor(ConcurrentExecutor):
             selectors={method: _status_ages(note, now)
                        for method, note in sorted(getattr(s, 'selector_status', {}).items(), key=lambda item: str(item[0]))},
             queue=None if queue is None else _status_ages(queue, now),
+            **({'determination': s.search_progress['determination']} if 'determination' in
+               (getattr(s, 'search_progress', None) or {}) else {}),
             search_progress={key: _status_ages(value, now)
-                             for key, value in sorted(dict(getattr(s, 'search_progress', None) or {}).items())},
+                             for key, value in sorted(dict(getattr(s, 'search_progress', None) or {}).items()) if key != 'determination'},
             hosts=hosts, metrics=metrics)
 
     def _report_queue_snapshot(self):

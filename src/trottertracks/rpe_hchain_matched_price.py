@@ -5,6 +5,7 @@ from statistics import variance
 
 from . import price_model_validation as linear
 from .rpe_hchain_adaptive_price import VALIDATION_TOLERANCE
+from .rpe_price_policy import PricePolicy, fraction, upper_sqrt
 
 
 AXES = ('X', 'Y')
@@ -68,14 +69,23 @@ def _samples(provider, plan, run, cell, indices):
     return {ax: [row[ax] for row in counts] for ax in AXES}, sources
 
 
-def precision_check(predicted, calibration_variance, samples):
+def precision_check(predicted, calibration_variance, samples, policy=None):
     """Pointwise accuracy and precision of the difference of two independent means."""
     observed = Fraction(sum(samples), len(samples))
     validation_variance = variance([Fraction(v) for v in samples], xbar=observed) / len(samples)
     relative_error = (predicted - observed) / observed
     relative_variance = (calibration_variance + validation_variance) / observed**2
-    precise = relative_variance <= DOMAIN_RELATIVE_SE**2
-    grade = 'HOLD' if not precise else 'PASS' if abs(relative_error) <= VALIDATION_TOLERANCE else 'FAIL'
+    tolerance = fraction(policy.tolerance) if policy else VALIDATION_TOLERANCE
+    precision = fraction(policy.max_relative_se) if policy else DOMAIN_RELATIVE_SE
+    precise = relative_variance <= precision**2
+    error = abs(relative_error)
+    if policy and policy.decision_form == 'INTERVAL':
+        radius = upper_sqrt(relative_variance) * fraction(str(critical_value(len(samples))))
+        grade = 'PASS' if error+radius <= tolerance else 'FAIL'
+    else:
+        grade = 'PASS' if error <= tolerance else 'FAIL'
+    if not precise:
+        grade = 'HOLD'
     return dict(grade=grade, paths=len(samples), relative_error=float(relative_error),
                 relative_standard_error=float(relative_variance)**.5,
                 calibration_variance=float(calibration_variance), validation_variance=float(validation_variance))
@@ -84,10 +94,14 @@ def precision_check(predicted, calibration_variance, samples):
 def domain_progress(provider, plan, run, design):
     """Freeze an endpoint fit before testing an interior R and a distant q."""
     anchors = design['anchors']
+    policy = PricePolicy(**plan['price_policy']).for_cell(anchors[-1]) if plan.get('price_policy') else None
     cap = provider.path_count(plan, anchors[-1])
+    if policy and policy.max_paths is not None:
+        cap = min(cap, policy.max_paths)
     if cap < 2:
         return dict(status='WAITING_FOR_PATH_BUDGET'), []
-    directory = run/'matched_price_models'/('domain-v1-' + anchors[-1]['id'])
+    prefix = 'domain-v2-' + policy.sha256 + '-' if policy else 'domain-v1-'
+    directory = run/'matched_price_models'/(prefix + design.get('campaign_id', anchors[-1]['id']))
     directory.mkdir(exist_ok=True, parents=True)
     forecast = directory/'forecast.json'
 
@@ -99,7 +113,9 @@ def domain_progress(provider, plan, run, design):
         return dict(status='WAITING_FOR_CALIBRATION'), missing
 
     observed = [_samples(provider, plan, run, cell, range(cap)) for cell in anchors]
-    matrix = [[Fraction(provider.features(cell)[f]) for f in FEATURES] for cell in anchors]
+    endpoints = design.get('R_domain', [anchors[0]['R_outer'], design['matched_R']])
+    features = FEATURES if endpoints[0]!=endpoints[1] else ('one','q')
+    matrix = [[Fraction(provider.features(cell)[f]) for f in features] for cell in anchors]
     models = {}
     for ax in AXES:
         records = [linear.record(cell_id=cell['id'], role='CALIBRATION', axis=ax,
@@ -109,8 +125,7 @@ def domain_progress(provider, plan, run, design):
                    implementation={'lowering_id': 'symmetric_directional'}, profile={'compiler': plan['compiler']},
                    n_paths=cap, law=dict(model='ideal_finite_RTE_law', K=cell['K']))
                    for cell, (counts, sources) in zip(anchors, observed, strict=True)]
-        models[ax] = linear.fit(records, features=FEATURES, design_source=dict(
-            R_endpoints=[anchors[0]['R_outer'], design['matched_R']]))
+        models[ax] = linear.fit(records, features=features, design_source=dict(R_endpoints=endpoints))
     # Select using receipt presence only. Both checks and all paths are
     # frozen together, so replay never selects a new point after seeing a miss.
     prior = provider.read(forecast)['checks'] if forecast.is_file() else None
@@ -128,19 +143,21 @@ def domain_progress(provider, plan, run, design):
             indices = saved['indices']
             if len(set(indices)) != len(indices) or len(indices) < 2 or not set(indices) <= set(range(cap)):
                 raise ValueError('Invalid frozen domain validation indices')
-        rhs = [Fraction(provider.features(cell)[f]) for f in FEATURES]
+        rhs = [Fraction(provider.features(cell)[f]) for f in features]
         weights = prediction_weights(matrix, rhs)
         predictions = {ax: provider.enc(linear.predict(models[ax], provider.features(cell))) for ax in AXES}
         variances = {ax: provider.enc(sum(w**2 * variance([Fraction(v) for v in counts[ax]]) / cap
                      for w, (counts, _) in zip(weights, observed, strict=True))) for ax in AXES}
         checks.append(dict(cell=cell, indices=indices, predictions=predictions, calibration_variances=variances))
-    provider.retain(forecast, dict(models=models, checks=checks, rule=dict(
-        relative_error=str(VALIDATION_TOLERANCE), combined_relative_standard_error=str(DOMAIN_RELATIVE_SE),
-        axes=list(AXES), first_paths=4, extend='double only a point held for precision, up to frozen cohort')))
+    version = dict(policy_sha256=policy.sha256) if policy else {}
+    provider.retain(forecast, dict(models=models, checks=checks, **version, rule=dict(
+        relative_error=policy.tolerance if policy else str(VALIDATION_TOLERANCE),
+        combined_relative_standard_error=policy.max_relative_se if policy else str(DOMAIN_RELATIVE_SE),
+        axes=list(AXES), first_paths=policy.initial_paths if policy else 4, extend='double only a point held for precision, up to frozen cohort')))
     outcomes, work = [], []
     for check in checks:
         cell, indices = check['cell'], check['indices']
-        n = min(4, len(indices))
+        n = min(policy.initial_paths if policy else 4, len(indices))
         while True:
             selected = indices[:n]
             missing = [('audit', cell, i) for i in selected if not receipt(cell, i).is_file()]
@@ -149,7 +166,7 @@ def domain_progress(provider, plan, run, design):
                 break
             values, sources = _samples(provider, plan, run, cell, selected)
             axes = {ax: precision_check(provider.exact(check['predictions'][ax]),
-                                        provider.exact(check['calibration_variances'][ax]), values[ax]) for ax in AXES}
+                                        provider.exact(check['calibration_variances'][ax]), values[ax], policy) for ax in AXES}
             grades = {row['grade'] for row in axes.values()}
             if 'FAIL' in grades or 'HOLD' not in grades or n == len(indices):
                 outcomes.append(dict(cell=cell['id'], axes=axes, sources=sources))
@@ -160,7 +177,7 @@ def domain_progress(provider, plan, run, design):
     grades = {row['grade'] for point in outcomes for row in point['axes'].values()}
     status = 'FAIL' if 'FAIL' in grades else 'HOLD' if 'HOLD' in grades else 'VALIDATED'
     path = directory/'decision.json'
-    provider.retain(path, dict(status=status, checks=outcomes, prediction=str(forecast),
+    provider.retain(path, dict(status=status, checks=outcomes, prediction=str(forecast), **version,
                                prediction_sha256=provider.sha(forecast)))
     return dict(status=status, models=models, path=str(path), sha256=provider.sha(path)), []
 

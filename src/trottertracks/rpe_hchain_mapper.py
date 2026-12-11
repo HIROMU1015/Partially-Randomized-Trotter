@@ -22,7 +22,10 @@ def adapter_capability_files(root, *, mapper=False, price=False, h4_raw=False, l
     """The few new transport dependencies, for ordinary fixed adapter binding."""
     names = ['scripts/run_rpe_hchain_preparation.py']
     if mapper or h4_raw:names.append('src/trottertracks/rpe_hchain_mapper.py')
-    if price:names.append('src/trottertracks/rpe_hchain_adaptive_price.py')
+    if price:
+        names.append('src/trottertracks/rpe_hchain_adaptive_price.py')
+        if (Path(root)/'src/trottertracks/rpe_price_policy.py').is_file():
+            names.append('src/trottertracks/rpe_price_policy.py')
     if lowering:names.append('src/trottertracks/rpe_hchain_price_lowering.py')
     if validate:
         names.extend(('src/trottertracks/rpe_hchain_preparation_validation.py',

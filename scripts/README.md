@@ -464,3 +464,5 @@ H4の共通探索用PLANで適応κを使う場合は、`prepare_h4_raw_signal_p
 `maintain_rpe_run_lifecycle.py` は独立PBS探索のRUNの終了状態を記録し（`RUN_END.json`）、閉じたRUNの確定済みデータを既存の終了part用ツールで可逆圧縮・パックする。置き換えられた試行（`SUPERSEDED`）の未転送の証跡は、記録を残してから削除する。整理が終わったRUNは封印し（`RUN_SEAL/`：全ファイルの一覧とSHA-256、整理の前後の容量）、容量計測はその小計を再利用する。割当内の保守スレッドが自動で呼ぶほか、`status`（読むだけ）、`hold`・`release`、計算ノードでの `record`・`waive-hold`・`pass`（`--run` で1つのRUNに限る）を持つ。区分と安全条件は [RUN保存データの管理](../docs/research/rpe_storage_lifecycle.md)。
 
 `compact_rpe_pbs_delivery_cache.py` は終了済み独立PBS partの未参照配送bundleの圧縮用。既定は対象一覧のみ、`--apply` では所有・終了・QUEUE/readiness・SHAを照合し可逆archiveの復元を確認した分だけ整理する。原REQUEST・結果を変更しない。計算ノードでのみ実行し、元bundleの復元には `archive_rpe_preparation_inputs.py --restore-cache` を使用する。 共通のarchive実装（`rpe_delivery_archive.py`・`rpe_pbs_delivery_retention.py`）はPBS計算ノードの容量保守からも使用する。稼働中の分子共有CASでは未確定・QUEUED・受理済み出力・他packageの参照を保護し、古い終端入力のみに限定する。
+
+The H-chain decision replay accepts optional `--price-inputs FILE --ledger-dir DIR` for an offline SHADOW comparison. The input adds physical cases, verified price evidence and optional external P4 receipts to the existing snapshot. Each phase reads the same physical-axis intervals.

@@ -56,7 +56,7 @@ def _method_state(methods):
             for name, row in methods.items()}
 
 
-def write_methods_sidecar(path, methods, *, stat=None):
+def write_methods_sidecar(path, methods, *, stat=None, determination=None):
     """Cache resume fields of the exact report that was read or published."""
     path = Path(path)
     current_stat = saved_report_path(path).stat()
@@ -67,6 +67,8 @@ def write_methods_sidecar(path, methods, *, stat=None):
         return state  # Leave the newer publisher's checkpoint in place.
     target = methods_sidecar_path(path)
     checkpoint = dict(revision=report_revision(stat), methods=state)
+    if determination is not None:
+        checkpoint["determination"] = determination
     try:
         if json.loads(target.read_bytes()) == checkpoint:
             return state
