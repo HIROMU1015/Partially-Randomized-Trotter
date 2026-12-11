@@ -6381,14 +6381,29 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _pending_preparation_assignment(self, record, host):
         from .rpe_q3_coordinator import digest
-        from .rpe_preparation_worker import select_preparation_profile,preparation_profile_core
+        from .rpe_preparation_worker import (
+            select_preparation_profile, preparation_profile_core, saved_preparation_adapter_pass)
         request=record['request'];prep=request['preparation']
         request_sha256=digest(request)
         assignment=dict(job_id=request['request_id'],request=request,request_sha256=request_sha256,
             source_manifest=prep['source'],input_hashes=prep.get('input_hashes',[]),prefix_key='preparation:'+request_sha256)
+        configured = self._configured_preparation_profile(host)
+        prior = saved_preparation_adapter_pass(configured, record, host)
+        if prior is not None:
+            assignment['prior_preparation_pass'] = prior
         profile=preparation_profile_core(select_preparation_profile(
-            self._configured_preparation_profile(host), assignment,
-            artifact_cache=getattr(self, 'artifact_cache', None)))
+            configured, assignment, artifact_cache=getattr(self, 'artifact_cache', None)))
+        if prior is not None and all(profile.get(k) == v for k,v in prior['adapter'].items()):
+            key = (assignment['job_id'], host, request_sha256)
+            seen = getattr(self, '_historical_preparation_selections', None)
+            if seen is None:
+                seen = self._historical_preparation_selections = set()
+            if key not in seen:
+                seen.add(key)
+                self.log(event='PREPARATION_HISTORICAL_ADAPTER_SELECTED', job=assignment['job_id'], host_id=host,
+                         adapter_root=profile['preparation_adapter_root'],
+                         adapter_commit=profile['preparation_adapter_manifest']['commit'],
+                         reason='EXACT_SAVED_PASS_REQUIRES_CURRENT_FINGERPRINT')
         assignment.update(host_execution_profile=profile,host_execution_profile_sha256=digest(profile))
         reference = self._task_release(request, host)
         if reference is not None:
@@ -6500,7 +6515,8 @@ class DistributedExecutor(ConcurrentExecutor):
         # in this wave, before spending worker or SQLite lookup slots. Reload
         # the configured profile on the next wave; recovery after a release
         # or profile change still requires an ordinary request-bound probe.
-        from .rpe_preparation_worker import select_preparation_profile, check_required_adapter
+        from .rpe_preparation_worker import (
+            select_preparation_profile, check_required_adapter, saved_preparation_adapter_pass)
         native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
                         and self._native_readiness_enabled(host))
         capability_cache = {}
@@ -6523,12 +6539,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 return False
             key = (spec['stage'], source_commit, 'required_adapter_commit' in spec,
                    required_commit, tuple(sorted(required.items())))
+            if configured is None:
+                try:
+                    configured = self._configured_preparation_profile(host)
+                except (OSError, KeyError, ValueError, TypeError):
+                    return False  # Normal probing handles an unavailable profile.
+            if saved_preparation_adapter_pass(configured, record, host) is not None:
+                return False  # Per-request prior PASS; the normal probe still must succeed.
             if key not in capability_cache:
-                if configured is None:
-                    try:
-                        configured = self._configured_preparation_profile(host)
-                    except (OSError, KeyError, ValueError, TypeError):
-                        return False  # Normal probing handles an unavailable profile.
                 incompatible = False
                 try:
                     selected = select_preparation_profile(configured, {'request': record['request']})

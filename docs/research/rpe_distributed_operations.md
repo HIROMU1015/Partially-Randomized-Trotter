@@ -2551,3 +2551,15 @@ STOPと残り時間だけを確かめてから起動する。
   既存の照合付き `scripts/rpe_pbs_receive_stopped_q3.py` を用いる。
   旧keeper・旧科学プロセスを手動停止して迂回しない。本番の適用は各RUNの配備許可と
   固定条件・既存要求の互換性照合の後に行う。
+
+### 準備adapter更新後の待機REQUESTの互換性（2026-12-11）
+
+- H-chainのcompile/auditの未割当要求に限り、保存済みの同一REQUEST・同一hostの
+  PASS（元のfingerprint、選択profile、SOURCE、必須adapter commit/filesの一致）から、
+  後継profileに保全された過去の共通準備adapterを選べる。新規要求・不一致・PASSなし・
+  capability以外の失敗は従来の選択経路を使う。旧rootがなければHOLD。
+- 再選択だけで発行しない。実行hostの通常metadata probeが元の固定root/HEAD/file SHA・
+  SOURCE/入力/runtimeを照合し、`JobStore.eligible` の現行fingerprint判定を通った場合だけ
+  普通のclaimを行う。既割当試行は従来の記録済みprofileに従う。
+  `PREPARATION_HISTORICAL_ADAPTER_SELECTED` は選択理由を記録し、PASS/ADOPTとは区別する。
+  旧要求・台帳・manifestを互換性のために一括書換えしない。

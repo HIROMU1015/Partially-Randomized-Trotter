@@ -89,4 +89,97 @@ class PreparationFingerprintContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not preserve H-chain signal range holds'):
             P.validate_preparation_fingerprint(task, profile, facts)
 
+    def test_saved_pass_selects_only_exact_historical_adapter_and_fresh_claim(self):
+        from trottertracks.rpe_q3_store import JobStore
+        from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+        from trottertracks.rpe_q3_worker import host_fingerprints
+
+        def adapter(name, content):
+            root = self.root/name
+            manifest = Fixture.repo(root)
+            path = root/'adapter.py'
+            path.write_text(content)
+            manifest['files']['adapter.py'] = hashlib.sha256(path.read_bytes()).hexdigest()
+            return dict(preparation_adapter_root=str(root), preparation_adapter_manifest=manifest)
+        old, new = adapter('old-adapter','OLD=1'), adapter('new-adapter','NEW=1')
+        fixed = dict(preparation_adapter_root=str(self.root/'source'),preparation_adapter_manifest=self.source)
+        base = dict(self.profile('local'), common_preparation_stages=['compile','audit'],
+                    common_preparation_adapter=old, preparation_profiles=[
+                        dict(stage=stage,provider='HCHAIN_SCOPED',source_commit=self.source['commit'],
+                             profile=dict(self.profile('local'),**fixed)) for stage in ('compile','audit')])
+        prior = deepcopy(base)
+        base['common_preparation_adapter'] = new
+        base['previous_common_preparation_adapters'] = [old]
+        for stage in ('compile','audit'):
+            task = self.task(stage,'pass')
+            request = task['request']
+            prep = request['preparation']
+            prep.update(provider='HCHAIN_SCOPED',required_adapter_files={
+                'adapter.py':old['preparation_adapter_manifest']['files']['adapter.py']})
+            task['request_sha256'] = P.digest(request)
+            fp = P.current_preparation_fingerprint(task,prior)
+            decision = dict(request_sha256=task['request_sha256'],eligible_host_ids=['local'],
+                            host_fingerprints={'local':P.digest(fp)},execution_profiles={'local':fp['profile']})
+            record = dict(request=request,decision=decision,reports={'local':fp},failures={})
+            proof = P.saved_preparation_adapter_pass(base, record, 'local')
+            self.assertIsNotNone(proof)
+            ex = object.__new__(DistributedExecutor)
+            ex._configured_preparation_profile=lambda host:base
+            ex._task_release=lambda request,host:None
+            events=[]
+            ex.log=lambda **event:events.append(event)
+            challenge=ex._pending_preparation_assignment(record,'local')
+            self.assertEqual(challenge['prior_preparation_pass'],proof)
+            self.assertEqual(challenge['host_execution_profile']['preparation_adapter_root'],old['preparation_adapter_root'])
+            self.assertEqual(events[0]['reason'],'EXACT_SAVED_PASS_REQUIRES_CURRENT_FINGERPRINT')
+            observed=host_fingerprints(base,[challenge])
+            self.assertEqual(observed['readiness_errors'],{})
+            current=observed['host_fingerprints'][task['job_id']]
+            self.assertEqual(P.validate_preparation_fingerprint(challenge,base,current),current['profile'])
+            # Saved PASS alone cannot claim; the ordinary current proof is
+            # still required by the real queue transaction.
+            store=JobStore(self.root/('queue-'+stage+'.sqlite3'))
+            self.assertTrue(store.reserve('PREPARATION:'+stage,task['job_id'],request,1,True,eligibility=decision))
+            self.assertEqual(store.claim('local',1,host_fingerprints={}),[])
+            row,=store.claim('local',1,host_fingerprints={task['job_id']:current})
+            self.assertEqual(row['request'],request)
+            owned=dict(task,attempt_id=row['attempt_id'],host_execution_profile=current['profile'],
+                       host_execution_profile_sha256=P.digest(current['profile']))
+            # Existing assigned replay uses its recorded root/manifest and
+            # does not need the new unassigned-request proof.
+            self.assertEqual(P.select_preparation_profile(base,owned)['preparation_adapter_root'],old['preparation_adapter_root'])
+            for changed in (
+                dict(record,decision=dict(decision,eligible_host_ids=[])),
+                dict(record,decision=dict(decision,request_sha256='0'*64)),
+                dict(record,reports={}),
+                dict(record,failures={'local':'Runtime package failure'}),
+                dict(record,request=dict(request,request_id='different')),
+                dict(record,request=dict(request,preparation=dict(prep,
+                    required_adapter_files={'adapter.py':'0'*64}))),
+            ):
+                self.assertIsNone(P.saved_preparation_adapter_pass(base,changed,'local'))
+            self.assertIsNone(P.saved_preparation_adapter_pass(base,record,'foreign'))
+            with self.assertRaisesRegex(ValueError,'requested common capability'):
+                P.current_preparation_fingerprint(task,base)  # no saved PASS supplied
+            fresh=deepcopy(task)
+            fresh['request']['preparation']['required_adapter_files']={
+                'adapter.py':new['preparation_adapter_manifest']['files']['adapter.py']}
+            fresh['request_sha256']=P.digest(fresh['request'])
+            self.assertEqual(P.current_preparation_fingerprint(fresh,base)['profile']['preparation_adapter_root'],
+                             new['preparation_adapter_root'])
+            # Real source hash changed: the current worker probe must HOLD.
+            path=Path(old['preparation_adapter_root'])/'adapter.py'
+            path.write_text('STALE=1')
+            bad=host_fingerprints(base,[challenge])
+            self.assertIn('Preparation adapter SOURCE hash differs',bad['readiness_errors'][task['job_id']])
+            self.assertEqual(bad['host_fingerprints'],{})
+            path.write_text('OLD=1')
+            folder=Path(old['preparation_adapter_root'])
+            folder.rename(folder.with_name('missing'))
+            try:
+                with self.assertRaisesRegex(ValueError,'Historical preparation adapter root missing'):
+                    ex._pending_preparation_assignment(record,'local')
+            finally:
+                folder.with_name('missing').rename(folder)
+
 if __name__=='__main__':unittest.main()
