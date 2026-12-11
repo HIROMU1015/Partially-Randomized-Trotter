@@ -159,6 +159,66 @@ def _shared_signal_power_transport(selected, common_signal, alternatives):
                for candidate in (common_signal, *alternatives))
 
 
+def _historical_common_preparation_option(base, request, proof):
+    """Only exact saved compile/audit capabilities, never a generic fallback."""
+    spec = request.get('preparation') or {}
+    required = spec.get('required_adapter_files')
+    if (spec.get('provider') != 'HCHAIN_SCOPED' or spec.get('stage') not in ('compile', 'audit')
+            or not isinstance(required, dict) or not required
+            or not isinstance(proof, dict) or proof.get('host_id') != base.get('host_id')
+            or proof.get('request_sha256') != digest(request)
+            or not re.fullmatch(r'[0-9a-f]{64}', proof.get('fingerprint_sha256') or '')):
+        return None
+    option = proof.get('adapter')
+    if not isinstance(option, dict) or option not in base.get('previous_common_preparation_adapters', ()):
+        return None
+    manifest = option.get('preparation_adapter_manifest') or {}
+    if (spec.get('required_adapter_commit', manifest.get('commit')) != manifest.get('commit')
+            or any(manifest.get('files', {}).get(name) != sha for name, sha in required.items())):
+        return None
+    return option
+
+
+def saved_preparation_adapter_pass(base, record, host):
+    """Select a prior exact host PASS from the durable pending readiness record.
+
+    This only selects the old adapter for a *new* ordinary fingerprint probe.
+    It is not an eligibility decision or authorization to launch.
+    """
+    if not base.get('previous_common_preparation_adapters'):
+        return None
+    try:
+        request, decision = record['request'], record['decision']
+        spec = request['preparation']
+        if (host != base.get('host_id') or spec.get('provider') != 'HCHAIN_SCOPED'
+                or spec.get('stage') not in ('compile', 'audit')
+                or host not in decision['eligible_host_ids']
+                or decision['request_sha256'] != digest(request)):
+            return None
+        failure = (record.get('failures') or {}).get(host)
+        if failure and failure.removeprefix('ValueError: ') != (
+                'Selected preparation adapter does not provide the requested common capability'):
+            return None
+        report = record['reports'][host]
+        prior_profile = decision['execution_profiles'][host]
+        fingerprint = decision['host_fingerprints'][host]
+        if (report.get('schema') != 'RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'
+                or report.get('request_sha256') != decision['request_sha256']
+                or report.get('stage') != spec['stage'] or report.get('provider') != spec['provider']
+                or report.get('source_manifest') != spec['source']
+                or report.get('profile') != prior_profile or prior_profile.get('host_id') != host
+                or digest(report) != fingerprint):
+            return None
+        option = {name:prior_profile[name] for name in ('preparation_adapter_root','preparation_adapter_manifest')}
+        proof = dict(host_id=host, request_sha256=decision['request_sha256'],
+                     fingerprint_sha256=fingerprint, adapter=option)
+        if _historical_common_preparation_option(base, request, proof) is not None:
+            return proof
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def select_preparation_profile(base, assignment, *, artifact_cache=None):
     request=assignment.get('request',assignment);spec=request['preparation']
     matches=[rule for rule in base.get('preparation_profiles',[]) if
@@ -201,8 +261,13 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
         # A replay keeps its assigned root and manifest. Historical requests
         # with different required bytes still use their original stage profile.
         options = [base['common_preparation_adapter']]
+        historical = None
         if assigned:
             options.extend(base.get('previous_common_preparation_adapters', ()))
+        else:
+            historical = _historical_common_preparation_option(base, request, assignment.get('prior_preparation_pass'))
+            if historical is not None:
+                options.append(historical)
         required = spec.get('required_adapter_files') or {}
         for option in options:
             manifest = option['preparation_adapter_manifest']
@@ -210,6 +275,10 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
                     and all(manifest['files'].get(k) == v for k, v in required.items())
                     and (bound is None or all(bound.get(k) == v for k, v in option.items()))):
                 adapter = option
+                if historical is not None and option == historical:
+                    root = Path(option['preparation_adapter_root'])
+                    if not root.is_dir():
+                        raise ValueError('Historical preparation adapter root missing')
                 break
     if adapter is not None:
         # Legacy spectral requests retain their exact scientific provider and
