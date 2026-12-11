@@ -1244,10 +1244,10 @@ def fixed_h68_storage_bridge(update):
 
 
 @lru_cache(maxsize=8)
-def common_signal_adapter(root, source):
+def common_signal_adapter(root, source, *, mapper=False):
     from .rpe_hchain_mapper import adapter_capability_files
 
-    files = adapter_capability_files(root, signal_backend=True, validate=True,
+    files = adapter_capability_files(root, mapper=mapper, signal_backend=True, validate=True,
                                      early_signal=True, shared_signal_primitives=True)
     return dict(preparation_adapter_root=str(root),
                 preparation_adapter_manifest=dict(commit=source, files=files))
@@ -1360,8 +1360,9 @@ def part_documents(plan, part, profile, path):
                 release = offline_controller_release(plan, nested)
                 signal_release = nested.get('preparation_signal_release', release)
                 selected['common_signal_adapter'] = common_signal_adapter(
-                    Path(signal_release['worker_root']), signal_release['worker_source'])
-            if nested.get('use_common_preparation_adapter') == 'compile_audit':
+                    Path(signal_release['worker_root']), signal_release['worker_source'],
+                    mapper=nested.get('use_common_preparation_adapter') == 'compile_audit_signal_mapper')
+            if nested.get('use_common_preparation_adapter') in ('compile_audit', 'compile_audit_signal_mapper'):
                 selected['common_preparation_stages'] = ['compile', 'audit']
             if nested.get('use_common_preparation_adapter'):
                 release = offline_controller_release(plan, nested)
