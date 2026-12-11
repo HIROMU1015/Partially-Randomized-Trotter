@@ -5,16 +5,24 @@ candidates, creates approvals, expires leases, or starts a numerical worker.
 """
 import base64
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import Future
 import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import select
+import selectors
+import socket
+import sqlite3
 import subprocess
 import stat
 import threading
+import time
 
 
 def digest(value):
@@ -300,6 +308,7 @@ def install_files(job, files):
     shared_events = {}
     dirty=set()
     for name, encoded in files.items():
+        rpc_remaining()
         destination = _artifact_destination(job, name)
         value = base64.b64decode(encoded, validate=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -376,6 +385,7 @@ def staged_result_digest(files, *, manifest=None, identities=None, retained=None
         size = 0
         with (proof.open() if archived else path.open('rb')) as stream:
             for block in iter(lambda:stream.read(3*256*1024), b''):
+                rpc_remaining()
                 if checksum is not None:
                     checksum.update(block)
                 size += len(block)
@@ -440,6 +450,7 @@ def install_local_result(job, files, manifest, *, identities=None):
     """Install finalized files at trusted owned paths, retaining exact content."""
     job=Path(job);linked_identities={}
     for name,source in files.items():
+        rpc_remaining()
         source=Path(source)
         original_identity=identities.get(name) if identities is not None else None
         verified=linked_identities.get(original_identity,original_identity)
@@ -561,34 +572,247 @@ def publish_staged_files(stage, job, *, capture_signature=False):
     return None
 
 
+RPC_TIMEOUT_HEADER = 'X-RPE-RPC-Timeout-Ms'
+RPC_LANE_LIMITS = {'completion': 36, 'status': 8, 'state': 12, 'dispatch': 8}
+RPC_REQUEST_SECONDS = {'/v1/complete': 55, '/v1/poll': 110}
+_RPC_REQUEST = ContextVar('rpe_rpc_request', default=None)
+_RPC_RETRY_RESPONSE = (b'HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n'
+                       b'Retry-After: 1\r\nContent-Type: application/json\r\n'
+                       b'Content-Length: 28\r\n\r\n{"error":"RPC_RETRY","ok":0}')
+
+
+class RPCDeferred(Exception):
+    """The caller may replay the same request using its ordinary identity."""
+
+
+def rpc_request():
+    return _RPC_REQUEST.get()
+
+
+def rpc_remaining(request=None):
+    request = rpc_request() if request is None else request
+    return request.remaining() if request is not None else None
+
+
+def rpc_acquire(lock, timeout=None):
+    request = rpc_request()
+    if request is None:
+        return lock.acquire() if timeout is None else lock.acquire(timeout=timeout)
+    stop = None if timeout is None else time.monotonic()+timeout
+    while True:
+        remaining = request.remaining()
+        if stop is not None:
+            remaining = min(remaining, max(0., stop-time.monotonic()))
+        if lock.acquire(timeout=min(.05, remaining)):
+            try:
+                request.remaining()
+            except RPCDeferred:
+                lock.release()
+                raise
+            return True
+        if stop is not None and time.monotonic() >= stop:
+            return False
+
+
+@contextmanager
+def rpc_lock(lock):
+    rpc_acquire(lock)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+class RequestDeadline:
+    def __init__(self, connection, started, seconds):
+        self.started = started
+        self.until = started+seconds
+        self.connection = connection
+        self.poller = select.poll() if hasattr(select, 'poll') else None
+        if self.poller is not None:
+            self.poller.register(connection, select.POLLIN | select.POLLHUP | select.POLLERR)
+
+    def remaining(self, *, peer=True):
+        remaining = self.until-time.monotonic()
+        if remaining <= 0:
+            raise RPCDeferred('RPC deadline expired')
+        if peer and (self.poller.poll(0) if self.poller is not None
+                     else select.select([self.connection], [], [], 0)[0]):
+            try:
+                if not self.connection.recv(1, socket.MSG_PEEK | getattr(socket, 'MSG_DONTWAIT', 0)):
+                    raise RPCDeferred('RPC client disconnected')
+            except BlockingIOError:
+                pass
+            except OSError as error:
+                raise RPCDeferred('RPC client disconnected') from error
+        return remaining
+
+
+class DeadlineReader(io.RawIOBase):
+    """Apply the absolute deadline to every socket read, including headers."""
+    def __init__(self, connection, deadline):
+        self.connection = connection
+        self.deadline = deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.connection.settimeout(self.deadline.remaining(peer=False))
+        return self.connection.recv_into(buffer)
+
+
+def rpc_lane(path):
+    if path in ('/v1/attempt', '/v1/attempts'):
+        return 'status'
+    if path == '/v1/state':
+        return 'state'
+    if path in ('/v1/complete', '/v1/artifacts/missing', '/v1/artifacts/put'):
+        return 'completion'
+    return 'dispatch'
+
+
 class Server(ThreadingHTTPServer):
     request_queue_size = 256
     daemon_threads = True
     allow_reuse_address = True
+    ingress_limit = 64
+    header_seconds = 2
+
+    def __init__(self, address, handler, *, lane_limits=None, request_seconds=None):
+        self.lanes = {name: threading.BoundedSemaphore(limit)
+                      for name, limit in (RPC_LANE_LIMITS if lane_limits is None else lane_limits).items()}
+        self.request_seconds = RPC_REQUEST_SECONDS if request_seconds is None else request_seconds
+        self.ingress = selectors.DefaultSelector()
+        self.inflight = {}
+        super().__init__(address, handler)
+
+    def _reject(self, request):
+        try:
+            # Best effort on the accept thread. A congested peer cannot make
+            # the accept thread wait or consume another handler.
+            request.send(_RPC_RETRY_RESPONSE)
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
+    def process_request(self, request, address):
+        request.setblocking(False)
+        if len(self.ingress.get_map()) >= self.ingress_limit:
+            self._reject(request)
+            return
+        self.ingress.register(request, selectors.EVENT_READ, (address, time.monotonic()))
+
+    def service_actions(self):
+        for key, _ in self.ingress.select(0):
+            request = key.fileobj
+            address, started = key.data
+            try:
+                data = request.recv(4096, socket.MSG_PEEK)
+            except BlockingIOError:
+                continue
+            except OSError:
+                data = b''
+            line, newline, _ = data.partition(b'\n')
+            if data and not newline and len(data) < 4096:
+                continue
+            self.ingress.unregister(request)
+            if not newline:
+                self._reject(request)
+                continue
+            fields = line.split()
+            path = fields[1].decode('ascii', 'replace') if len(fields) == 3 else ''
+            gate = self.lanes[rpc_lane(path)]
+            if not gate.acquire(blocking=False):
+                self._reject(request)
+                continue
+            self.inflight[request] = gate, RequestDeadline(request, started, self.request_seconds.get(path, 9))
+            try:
+                super().process_request(request, address)
+            except Exception:
+                del self.inflight[request]
+                gate.release()
+                self.handle_error(request, address)
+                self.shutdown_request(request)
+        now = time.monotonic()
+        for key in list(self.ingress.get_map().values()):
+            if now-key.data[1] >= self.header_seconds:
+                self.ingress.unregister(key.fileobj)
+                self._reject(key.fileobj)
+
+    def process_request_thread(self, request, address):
+        gate, deadline = self.inflight[request]
+        token = _RPC_REQUEST.set(deadline)
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            _RPC_REQUEST.reset(token)
+            del self.inflight[request]
+            gate.release()
+
+    def server_close(self):
+        if pending := self.ingress.get_map():
+            for key in list(pending.values()):
+                self.shutdown_request(key.fileobj)
+        self.ingress.close()
+        super().server_close()
 
 
-def serve(executor, bind, port):
+def serve(executor, bind, port, **limits):
     if bind not in ('127.0.0.1', 'localhost', '::1'):
         raise ValueError('Distributed Q3 RPC must bind loopback; use SSH transport')
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
-        def do_POST(self):
+
+        def setup(self):
+            super().setup()
+            self.rfile.close()
+            self.rfile = io.BufferedReader(DeadlineReader(self.connection, rpc_request()))
+
+        def handle(self):
             try:
+                super().handle()
+            except (OSError, RPCDeferred):
+                pass  # socket or request already expired
+
+        def do_POST(self):
+            deadline = rpc_request()
+            try:
+                advertised = self.headers.get(RPC_TIMEOUT_HEADER)
+                if advertised and advertised.isdecimal() and len(advertised) <= 9:
+                    deadline.until = min(deadline.until, deadline.started+int(advertised)/1000)
                 size = int(self.headers.get('Content-Length', '0'))
-                if size <= 0: raise ValueError('JSON body required')
+                if size <= 0:
+                    raise ValueError('JSON body required')
+                deadline.remaining(peer=False)
                 value = json.loads(self.rfile.read(size))
+                deadline.remaining()
                 result = executor.rpc(self.path, value)
                 code = 200
+            except (RPCDeferred, TimeoutError) as exc:
+                code, result = 503, dict(error='RPC_RETRY', reason=str(exc))
             except Exception as exc:
-                code, result = 409, dict(error=type(exc).__name__+': '+str(exc))
-            payload = json.dumps(result, default=str).encode()
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            try: self.wfile.write(payload)
-            except (BrokenPipeError, ConnectionResetError): pass
-    server = Server((bind, port), Handler)
-    thread = threading.Thread(target=server.serve_forever, name='rpe-q3-rpc', daemon=True)
+                busy = (isinstance(exc, sqlite3.OperationalError) and
+                        (getattr(exc, 'sqlite_errorcode', 0) or 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+                code = 503 if busy else 409
+                result = (dict(error='RPC_RETRY', reason=str(exc)) if busy else
+                          dict(error=type(exc).__name__+': '+str(exc)))
+            try:
+                self.connection.settimeout(min(.25, deadline.remaining(peer=False)) if code != 503 else .25)
+                payload = json.dumps(result, default=str).encode()
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                if code == 503:
+                    self.send_header('Retry-After', '1')
+                self.end_headers()
+                self.wfile.write(payload)
+            except (OSError, RPCDeferred):
+                pass
+
+    server = Server((bind, port), Handler, **limits)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02},
+                              name='rpe-q3-rpc', daemon=True)
     thread.start()
     return server, thread

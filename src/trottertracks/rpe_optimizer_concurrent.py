@@ -1530,7 +1530,9 @@ class ConcurrentExecutor(O.Executor):
     def _user_stop_requested(self):
         """Stop intake and release only unassigned work; preserve remote owners."""
         if not (self.run_dir/'STOP_REQUESTED.json').exists():return False
-        with self.state.cv:
+        from .rpe_q3_coordinator import rpc_lock
+
+        with rpc_lock(self.state.cv):
             for task in tasks_with_status(self.state,'QUEUED'):
                 self._cancel(task, cancellation=dict(reason='USER_STOP_REQUESTED'))
             self.state.cv.notify_all()
@@ -8713,7 +8715,9 @@ class DistributedExecutor(ConcurrentExecutor):
         retained = self._queue_handoff_reason()
         if retained is None:
             return super()._user_stop_requested()
-        with self.state.cv:
+        from .rpe_q3_coordinator import rpc_lock
+
+        with rpc_lock(self.state.cv):
             if self._controller_rollover_requested():
                 self._release_rollover_waiters()
                 return True
@@ -9327,9 +9331,10 @@ class DistributedExecutor(ConcurrentExecutor):
 
     @contextmanager
     def _rpc_queue_lock(self, path, host, *, claim_timings=None, phase=None, defer_if_busy=False):
+        from .rpe_q3_coordinator import rpc_acquire
         waiting = time.monotonic()
         condition = self.state.cv
-        if not condition.acquire(timeout=_NATIVE_POLL_QUEUE_WAIT_SECONDS if defer_if_busy else -1):
+        if not rpc_acquire(condition, _NATIVE_POLL_QUEUE_WAIT_SECONDS if defer_if_busy else None):
             yield False
             return
         acquired = time.monotonic()
@@ -9382,15 +9387,17 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _batch_local_ledger_write(self, kind, host, value, write):
         """Write a bounded group without holding the optimizer condition."""
+        from .rpe_q3_coordinator import RPCDeferred, rpc_lock, rpc_remaining, rpc_request
+
         reply = Future()
         batch_name = kind + '_batch'
-        with self.worker_state_batch_lock:
+        with rpc_lock(self.worker_state_batch_lock):
             batch = getattr(self, batch_name)
             leader = batch is None or len(batch) >= 32
             if leader:
                 batch = []
                 setattr(self, batch_name, batch)
-            batch.append((value, reply))
+            batch.append((value, reply, rpc_request()))
         if leader:
             # Allow concurrent native lanes a brief opportunity to gather.
             # While the direct ledger writer is busy, gathering continues up to 32.
@@ -9402,19 +9409,28 @@ class DistributedExecutor(ConcurrentExecutor):
                 # them with claims, completion and requeue. They must not
                 # hold the optimizer's queue lock during a slow disk commit.
                 # UNKNOWN keeps its original reconciliation path under cv.
-                with self.worker_state_write_lock:
+                with rpc_lock(self.worker_state_write_lock):
                     acquired = time.monotonic()
                     with self.worker_state_batch_lock:
                         if getattr(self, batch_name) is batch:
                             setattr(self, batch_name, None)
+                    live = []
+                    for item, result, request in batch:
+                        try:
+                            if request is not None:
+                                request.remaining()
+                        except RPCDeferred as error:
+                            result.set_exception(error)
+                        else:
+                            live.append((item, result))
                     timings = {}
-                    rows = write((item for item, _ in batch), timings)
+                    rows = write((item for item, _ in live), timings)
                     written = time.monotonic()
                     with self.worker_state_batch_lock:
                         self.state.metrics[batch_name+'_items'] += len(rows)
                         self.state.metrics[batch_name+'_commits'] += 1
                 timings.update(batch_wait_seconds=acquired-waiting, batch_items=len(rows))
-                for (_, result), row in zip(batch, rows):
+                for (_, result), row in zip(live, rows):
                     if isinstance(row, Exception):
                         result.set_exception(row)
                     else:
@@ -9426,11 +9442,17 @@ class DistributedExecutor(ConcurrentExecutor):
                 with self.worker_state_batch_lock:
                     if getattr(self, batch_name) is batch:
                         setattr(self, batch_name, None)
-                for _, result in batch:
+                for _, result, _ in batch:
                     if not result.done():
                         result.set_exception(error)
                 if not isinstance(error, Exception):
                     raise
+        if rpc_request() is not None:
+            while not reply.done():
+                try:
+                    return reply.result(timeout=min(.05, rpc_remaining()))
+                except TimeoutError:
+                    continue
         return reply.result()
 
     @staticmethod
@@ -9443,10 +9465,13 @@ class DistributedExecutor(ConcurrentExecutor):
         return dict(ok=True)
 
     def rpc(self, path, value):
+        from .rpe_q3_coordinator import rpc_lock, rpc_remaining
+
+        rpc_remaining()
         if path in ('/v1/complete','/v1/state') and value.get('job_id') and value.get('attempt_id'):
             owner=self.store.attempt_owner(value['job_id'])
             if owner is not None and (value.get('host_id'),value['attempt_id'])==(owner['host_id'],owner['attempt_id']):
-                with self.worker_contact_lock:
+                with rpc_lock(self.worker_contact_lock):
                     self.worker_contact[value['host_id']]=time.time()
         if path == '/v1/complete':
             return self._receive_completion(value)
@@ -9565,7 +9590,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     task = s.tasks.get(job)
                     detail = row['detail']
                     if detail.get('prelaunch_rejection'):
-                        with self.native_readiness_lock:
+                        with rpc_lock(self.native_readiness_lock):
                             self.prelaunch_recovery_interval = PRELAUNCH_RECOVERY_SECONDS
                     if (detail.get(AuditPilot.ASSIGNED) is True and detail.get(AuditPilot.ENDED)
                             and detail.get('resource_released') is True and not detail.get('preparation_retry_hold')):
@@ -9605,11 +9630,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 and (record.get('decision') or {}).get('request_sha256') == proof['request_sha256'])
 
     def _record_native_readiness(self, observations):
+        from .rpe_q3_coordinator import rpc_lock
+
         if not isinstance(observations, dict):
             raise ValueError('Readiness observations must map job IDs to check results')
         reusable_allocation = AuditPilot.unified_binding((getattr(self, 'distributed', None) or {}).get('local_worker') or {})
         changed = False
-        with self.native_readiness_lock:
+        with rpc_lock(self.native_readiness_lock):
             now = time.monotonic()
             cutoff = now - NATIVE_READINESS_SECONDS
             for job, old in list(self.native_readiness.items()):
@@ -9648,7 +9675,9 @@ class DistributedExecutor(ConcurrentExecutor):
         return changed
 
     def _native_worker_facts(self, jobs=None):
-        with self.native_readiness_lock:
+        from .rpe_q3_coordinator import rpc_lock
+
+        with rpc_lock(self.native_readiness_lock):
             after = time.monotonic() - NATIVE_READINESS_SECONDS
             records = (self.native_readiness.items() if jobs is None
                        else ((job, self.native_readiness.get(job)) for job in jobs))
@@ -9833,6 +9862,7 @@ class DistributedExecutor(ConcurrentExecutor):
             deadline = poll_started + _DIRECT_OFFER_SECONDS - _NATIVE_POLL_QUEUE_WAIT_SECONDS
 
         def expired():
+            Q.rpc_remaining()
             return deadline is not None and time.monotonic() >= deadline
 
         def defer_offer(phase, assignments=(), *, reason='QUEUE_LOCK_BUSY'):
@@ -9892,7 +9922,7 @@ class DistributedExecutor(ConcurrentExecutor):
         host_capacity = value.get('capacity')
         if host_capacity is not None and (type(host_capacity) is not int or host_capacity < 0):
             raise ValueError('Nonnegative host capacity required')
-        with self.worker_contact_lock:
+        with Q.rpc_lock(self.worker_contact_lock):
             self.worker_contact[host] = time.time()
         # Profile and request validation are independent of queue ownership.
         preparation_reports = (None if native_readiness else
@@ -9924,7 +9954,7 @@ class DistributedExecutor(ConcurrentExecutor):
                                native_readiness=native_readiness,
                                cached_prefixes=value.get('cached_prefixes', []),
                                host_fingerprints=fingerprints, readiness_errors=value.get('readiness_errors'))
-            with self.worker_contact_lock:
+            with Q.rpc_lock(self.worker_contact_lock):
                 previous = self.hosts.get(host)
                 if previous is not None and poll_started < previous.get('poll_started', float('-inf')):
                     return previous['host_admission'], False
@@ -10877,7 +10907,7 @@ class DistributedExecutor(ConcurrentExecutor):
         )
 
         host, job_id, attempt = (value[k] for k in ('host_id', 'job_id', 'attempt_id'))
-        with self.transfer_locks[hash((job_id, attempt)) % len(self.transfer_locks)]:
+        with Q.rpc_lock(self.transfer_locks[hash((job_id, attempt)) % len(self.transfer_locks)]):
             row = self.store.row(job_id)
             if row is None or (host, attempt) != (row['host_id'], row['attempt_id']):
                 raise ValueError('Different execution host/attempt')
@@ -10940,6 +10970,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         files is not None and preparation_transfer_retry_matches(
                             files, transfer/'TRANSPORT_TIMING.jsonl', row['completion_sha256'])):
                     raise ValueError('Duplicate completion changed artifacts')
+                Q.rpc_remaining()
                 self._publish_transfer(row)
                 receipt = json.loads((job/'PROCESS_RETURN.json').read_text())
                 if not preparation:
@@ -10948,13 +10979,14 @@ class DistributedExecutor(ConcurrentExecutor):
                     try:self._learn_q3_memory(row,transfer)
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                         self.log(event='Q3_MEMORY_OBSERVATION_FAILED',host_id=host,reason=str(error))
-                with self._defer_progress(), self.state.cv:
+                with self._defer_progress(), Q.rpc_lock(self.state.cv):
                     self._finish_received_task(job, row, receipt)
                 return dict(ok=True, duplicate=True)
 
             started = time.monotonic()
             view = self.for_method(row['method'])
             view.log(event='RESULT_RECEIVED', job=job_id, host_id=host, attempt_id=attempt)
+            Q.rpc_remaining()
             transfer.mkdir(parents=True, exist_ok=True)
             if local_manifest is not None:
                 Q.install_local_result(transfer,local_files,local_manifest,identities=local_identities)
@@ -10990,7 +11022,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if success and (receipt.get('returncode') != 0 or receipt.get('signal') is not None):
                     rejection = 'Successful outcome without a clean adapter exit'
                 else:
-                    with self.state.cv:
+                    with Q.rpc_lock(self.state.cv):
                         task = self.state.tasks.get(job)
                         proposal = task.proposal if task else dict(configuration_id=row['request']['configuration_id'],
                             vector=O.interleave(row['request']['N_X'], row['request']['N_Y']))
@@ -11011,7 +11043,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     if (target.exists() or target.is_symlink()) and not Q._same_artifact(source, target):
                         raise ValueError('Pending handoff existing publication differs: '+name)
             verified = time.monotonic()
-            with self._defer_progress(), self.state.cv:
+            with self._defer_progress(), Q.rpc_lock(self.state.cv):
                 lock_acquired = time.monotonic()
                 task = self.state.tasks.get(job)
                 if rejection is not None:
@@ -11034,6 +11066,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     retry_options['preparation_retry_reason']=reason
             identity = dict(host_id=host, job_id=job_id, attempt_id=attempt,
                             request_sha256=row['request_sha256'], completion_sha=completion_sha)
+            Q.rpc_remaining()
             if not preparation and self._independent_local_host(host):
                 def write(items, timings):
                     return self.store.complete_hashed_many(items, timings=timings)
@@ -11082,7 +11115,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                     self.log(event='Q3_MEMORY_OBSERVATION_FAILED',host_id=host,reason=str(error))
             # The EXIT record is written once the shared lock is released.
-            with self._defer_progress(), self.state.cv:
+            with self._defer_progress(), Q.rpc_lock(self.state.cv):
                 if marker is not None and task is not None and task is self.state.tasks.get(job):
                     task.validated_transfer = (marker, validation_key, validation)
                 if observation is not None:
@@ -11151,11 +11184,13 @@ class DistributedExecutor(ConcurrentExecutor):
             self._record_local_q3_cpu(samples)
 
     def _learn_q3_memory(self,row,transfer):
+        from .rpe_q3_coordinator import rpc_lock
+
         if self.q3_memory_learner is None or not self.q3_memory_learner.policy:
             return
         from .rpe_q3_memory import observation
         sample=observation(row,transfer)
-        with self.state.cv:self._update_q3_memory(sample)
+        with rpc_lock(self.state.cv):self._update_q3_memory(sample)
 
     def _update_q3_memory(self,sample):
         if (sample is None or self.q3_memory_learner is None or not self.q3_memory_learner.policy

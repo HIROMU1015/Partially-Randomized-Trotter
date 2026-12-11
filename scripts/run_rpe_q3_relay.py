@@ -280,10 +280,14 @@ class Relay:
             with (self.directory/'EVENTS.jsonl').open('a') as output: output.write(json.dumps(row)+'\n')
 
     def post(self, path, value):
+        from trottertracks.rpe_q3_coordinator import RPC_TIMEOUT_HEADER
+
         payload = json.dumps(value).encode()
-        request = urllib.request.Request(self.url+path, payload, {'Content-Type': 'application/json'})
+        timeout = self.config.get('request_timeout_seconds', 60)
+        request = urllib.request.Request(self.url+path, payload, {
+            'Content-Type': 'application/json', RPC_TIMEOUT_HEADER: str(int(timeout*1000))})
         try:
-            with urllib.request.urlopen(request, timeout=self.config.get('request_timeout_seconds', 60)) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.load(response)
         except TimeoutError as error:
             raise TimeoutError('Controller RPC '+path+' timed out') from error

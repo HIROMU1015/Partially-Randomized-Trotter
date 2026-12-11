@@ -1876,6 +1876,8 @@ class Worker:
 
     def _http(self, endpoint, payload):
         data = json.dumps(payload, allow_nan=False).encode()
+        from .rpe_q3_coordinator import RPC_TIMEOUT_HEADER
+
         request = urllib.request.Request(self.controller + endpoint, data=data, headers={'Content-Type': 'application/json'})
         timeout = 10
         if endpoint == '/v1/complete':
@@ -1891,6 +1893,7 @@ class Worker:
         deadline = getattr(self, '_release_transfer_deadline', None)
         if deadline is None:
             with slots if slots is not None else nullcontext():
+                request.add_header(RPC_TIMEOUT_HEADER, str(int(timeout*1000)))
                 with urllib.request.urlopen(request, timeout=timeout) as response:
                     return json.load(response)
         if slots is not None and not slots.acquire(timeout=max(0, deadline-time.monotonic())):
@@ -1899,7 +1902,9 @@ class Worker:
             remaining = deadline-time.monotonic()
             if remaining <= 0:
                 raise TimeoutError('Release transfer grace ended')
-            with urllib.request.urlopen(request, timeout=min(timeout, remaining)) as response:
+            timeout = min(timeout, remaining)
+            request.add_header(RPC_TIMEOUT_HEADER, str(int(timeout*1000)))
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.load(response)
         finally:
             if slots is not None:

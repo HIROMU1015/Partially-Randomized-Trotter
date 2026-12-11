@@ -19,6 +19,7 @@ import time
 import uuid
 import zlib
 from .rpe_q3_timing import stamp
+from .rpe_q3_coordinator import rpc_acquire, rpc_remaining
 from . import rpe_local_audit_pilot as AuditPilot
 
 
@@ -180,15 +181,16 @@ _IDLE_CONNECTIONS = 16
 
 def _begin_immediate(db, *, patient):
     deadline = time.monotonic() + _WRITE_BEGIN_SECONDS if patient else None
+    remote = rpc_remaining() is not None
     while True:
+        rpc_remaining()
         try:
             db.execute('BEGIN IMMEDIATE')
             return
         except sqlite3.OperationalError as error:
             code = getattr(error, 'sqlite_errorcode', 0) or 0
-            if (deadline is None or db.in_transaction
-                    or code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-                    or time.monotonic() >= deadline):
+            if (db.in_transaction or code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    or not remote and (deadline is None or time.monotonic() >= deadline)):
                 raise
         time.sleep(.05)
 
@@ -462,7 +464,7 @@ class JobStore:
             if not self._short_lock.acquire(blocking=False):
                 yield self._idle_dbs, busy_ms
                 return
-        elif not self._short_lock.acquire(timeout=-1 if busy_ms is None else busy_ms / 1000):
+        elif not rpc_acquire(self._short_lock, None if busy_ms is None else busy_ms / 1000):
             error = QueueConnectionBusy('Short queue connection is busy')
             error.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise error
@@ -481,6 +483,10 @@ class JobStore:
         slot = (self._short_connection_slot(busy) if short and reuse
                 else nullcontext((self._idle_dbs, busy)))
         with slot as (idle, busy):
+            remaining = rpc_remaining()
+            if remaining is not None:
+                poll_busy = min(100, int(remaining*1000))
+                busy = poll_busy if busy is None else min(busy, poll_busy)
             with self._checkout(idle, reuse, busy, write, snapshot, opened, claim_timings) as db:
                 yield db
 
@@ -528,6 +534,7 @@ class JobStore:
     @contextmanager
     def _transaction(self, db, *, write=False, snapshot=False, claim_timings=None, patient=False):
         began = None
+        rpc_remaining()
         if write:
             if claim_timings is None:
                 _begin_immediate(db, patient=patient)
@@ -540,6 +547,7 @@ class JobStore:
                     claim_timings['sqlite_begin'] = began - beginning
         elif snapshot:
             db.execute('BEGIN')
+        rpc_remaining()  # Do not mutate after an expired BEGIN or busy wait.
         yield db
         if write or snapshot:
             if began is None:
