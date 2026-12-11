@@ -3716,6 +3716,9 @@ def test_common_preparation_profiles_keep_q3_and_owned_attempts_separate(tmp_pat
     switch = assignment.updated_worker_spec(dict(profile=pinned), 'next3',
         dict(worker_root='/another', worker_source='e'*40, use_common_preparation_adapter=True))
     assert 'preparation_common_release' not in switch['profile']['pbs']
+    price_only = assignment.updated_worker_spec(dict(profile=pinned), 'next4',
+        dict(worker_root='/another', worker_source='e'*40, use_common_preparation_adapter='compile_audit'))
+    assert price_only['profile']['pbs']['preparation_signal_release'] == expected
     with pytest.raises(ValueError,match='preserve the current preparation'):
         assignment.validate_release_update(dict(controller_only, use_common_preparation_adapter=True))
     with pytest.raises(ValueError,match='changed fixed Q3'):
