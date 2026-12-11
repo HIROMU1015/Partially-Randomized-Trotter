@@ -3696,6 +3696,28 @@ def test_common_preparation_profiles_keep_q3_and_owned_attempts_separate(tmp_pat
     monkeypatch.setattr(hosts,'validate_adapter_profile',validate_binding)
     scope.verify_node_preparation(plan,profile)
     assert validations == [original['adapter_manifest']]
+    # The controller may change without changing the exact preparation root
+    # or manifest; the new controller's required bytes still have to match.
+    before = dict(profile=dict(profile, pbs=dict(profile['pbs'], offline_common_controller=True)))
+    controller_only = dict(worker_root=str(tmp_path/'new-controller'), worker_source='d'*40,
+                           keep_common_preparation_adapter=True)
+    pinned = assignment.updated_worker_spec(before, 'next', controller_only)['profile']
+    expected = dict(worker_root=str(controller), worker_source=source)
+    assert pinned['pbs']['preparation_common_release'] == expected
+    assert offline.preparation_common_release(plan, pinned['pbs']) == expected
+    assert pinned['adapter_manifest'] == original['adapter_manifest']
+    scope.verify_node_preparation(plan, pinned)
+    wrong = deepcopy(pinned)
+    wrong['pbs']['preparation_common_release']['worker_source'] = 'e'*40
+    with pytest.raises(ValueError,match='selected preparation release'):
+        scope.verify_node_preparation(plan,wrong)
+    again = assignment.updated_worker_spec(dict(profile=pinned), 'next2', controller_only)
+    assert again['profile']['pbs']['preparation_common_release'] == expected
+    switch = assignment.updated_worker_spec(dict(profile=pinned), 'next3',
+        dict(worker_root='/another', worker_source='e'*40, use_common_preparation_adapter=True))
+    assert 'preparation_common_release' not in switch['profile']['pbs']
+    with pytest.raises(ValueError,match='preserve the current preparation'):
+        assignment.validate_release_update(dict(controller_only, use_common_preparation_adapter=True))
     with pytest.raises(ValueError,match='changed fixed Q3'):
         scope.verify_node_preparation(plan,dict(profile,adapter_root='/different'))
     del local['common_preparation_adapter']

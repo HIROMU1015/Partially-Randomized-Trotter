@@ -1342,7 +1342,8 @@ def validate_release_update(update):
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
-                              'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter'}
+                              'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter',
+                              'keep_common_preparation_adapter'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1354,6 +1355,10 @@ def validate_release_update(update):
             (update['use_common_preparation_adapter'] is not True
              and update['use_common_preparation_adapter'] != 'compile_audit') or 'q3_storage_adapter' in update):
         raise ValueError('A preparation-only release must preserve the fixed Q3 adapter')
+    if 'keep_common_preparation_adapter' in update and (
+            update['keep_common_preparation_adapter'] is not True
+            or 'use_common_preparation_adapter' in update or 'q3_storage_adapter' in update):
+        raise ValueError('Controller-only update must preserve the current preparation and Q3 adapters')
     runtime_inputs(update)
     if 'concurrent_packages' in update and (type(update['concurrent_packages']) is not int
                                             or update['concurrent_packages'] < 1):
@@ -1431,6 +1436,14 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
     if plan is not None and uses_fixed_h2_shot_grid(plan):
         previous = offline_controller_release(plan, pbs)
         pbs['offline_fixed_controller'] = {key: previous[key] for key in ('worker_root', 'worker_source')}
+    if update.get('keep_common_preparation_adapter'):
+        if pbs.get('use_common_preparation_adapter') is not True:
+            raise ValueError('Keep preparation requires an existing common preparation adapter')
+        pbs.setdefault('preparation_common_release', {k: pbs[k] for k in ('worker_source', 'worker_root')})
+    elif update.get('use_common_preparation_adapter'):
+        # An explicit preparation update selects the new release, not a
+        # controller-only pin left by a prior handoff.
+        pbs.pop('preparation_common_release', None)
     if update.get('use_common_preparation_adapter') == 'compile_audit':
         # Retain the actual spectral transport across a price-only handoff.
         pbs.setdefault('preparation_signal_release', {k: pbs[k] for k in ('worker_source', 'worker_root')})

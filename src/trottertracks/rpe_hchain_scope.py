@@ -178,7 +178,7 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
         storage_watermarks = dict(zip(storage_fields, (100 * 1024**3, 40 * 1024**3, 35 * 1024**3)))
     # A fresh scoped RUN already has its own manifest-bound Q3 adapter.
     legacy_bindings = ('q3_storage_adapter', 'offline_controller_overlay', 'offline_fixed_controller',
-                       'offline_controller_supply')
+                       'offline_controller_supply', 'preparation_common_release')
     for key in legacy_bindings:
         pbs.pop(key, None)
     for worker in pbs['workers']:
@@ -400,11 +400,12 @@ def verify_node_preparation(plan, profile):
         except ValueError as exc:
             different = [n for n, sha in files.items() if manifest.get('files', {}).get(n) != sha]
             raise ValueError(f'{host} {stage}: preparation adapter capability mismatch: {", ".join(different)}') from exc
+        release = offline.preparation_common_release(plan, profile['pbs'])
         if (profile['pbs'].get('use_common_preparation_adapter')
                 and stage in local.get('common_preparation_stages', caps) and '--spectral-signals' not in command
-                and (selected.get('preparation_adapter_root') != str(root)
-                     or manifest.get('commit') != offline.offline_controller_release(plan, profile['pbs'])['worker_source'])):
-            raise ValueError(f'{host} {stage}: preparation adapter must use the selected controller release')
+                and (selected.get('preparation_adapter_root') != release['worker_root']
+                     or manifest.get('commit') != release['worker_source'])):
+            raise ValueError(f'{host} {stage}: preparation adapter must use the selected preparation release')
         validate_adapter_profile(dict(adapter_root=selected.get('preparation_adapter_root') or str(root),
                                       adapter_manifest=manifest))
 
