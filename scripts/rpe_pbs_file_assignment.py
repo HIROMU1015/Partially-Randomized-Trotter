@@ -4,6 +4,7 @@ The login node only receives files and runs short PBS management commands.
 The ordinary keeper's attach_managed() remains the ownership authority.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -33,6 +34,20 @@ SSH_CONNECT_OPTION = f'ConnectTimeout={SSH_CONNECT_TIMEOUT}'
 
 def read(path):
     return json.loads(Path(path).read_bytes())
+
+
+@contextmanager
+def release_selection_lock(root, previous, *, wait=True):
+    """Use the same fence for choosing a release target and attaching it."""
+    import fcntl
+    marker = root/'recovery'/hashlib.sha256(encode(previous)).hexdigest()
+    marker.mkdir(parents=True, exist_ok=True)
+    with (marker/'OWNER.lock').open('a+b') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as error:
+            raise ValueError('Release successor selection is in progress') from error
+        yield marker/'SESSIONS.json'
 
 
 def exact_file(path, data):
@@ -1206,10 +1221,11 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
     drained = {host: row for host, row in records.items()
                if not (host in retired and row.get('detached_before_start'))}
     controls = [row.get('control', {}) for row in drained.values()]
-    update = controls[0].get('transport_release_update') if controls else None
+    from trottertracks.rpe_pbs_pending_q3 import release_target
+    update = release_target(controls[0]) if controls else None
     same_run_release = (not ownership_only and update is not None
                         and not (root/'independent-search/STOP_REQUESTED.json').exists()
-                        and all(control.get('stop') is True and control.get('transport_release_update') == update
+                        and all(control.get('stop') is True and release_target(control) == update
                                 for control in controls))
     # A zipapp has no sibling source tree. The package's fixed runtime on
     # this compute node supplies the same history reader used by the child.
@@ -1472,6 +1488,7 @@ def release_binding(root, host, binding, start):
 
 
 def release_update_bindings(inventory, plan, root, previous, update, *, predecessors=()):
+    from trottertracks.rpe_pbs_pending_q3 import release_target
     retired = retired_hosts(update, plan)
     options = dict(predecessors=predecessors) if predecessors else {}
     check_interrupted_inventory(inventory, plan, root, previous, release_update=True, retired=retired, **options)
@@ -1479,7 +1496,7 @@ def release_update_bindings(inventory, plan, root, previous, update, *, predeces
         if host in retired:
             continue  # no successor; check_interrupted_inventory proved its end
         control = row.get('control')
-        if not isinstance(control,dict) or (control.get('stop') is True and control.get('transport_release_update') != update):
+        if not isinstance(control,dict) or (control.get('stop') is True and release_target(control) != update):
             raise ValueError('Release update inventory encounters a permanent session STOP')
     return {host: release_binding(root, host, row['pilot'], row['session_start'])
             for host, row in inventory['sessions'].items() if host not in retired}
@@ -1593,7 +1610,7 @@ def release_launcher_staleness(target, rolling):
     return stale
 
 
-def request_release_drain(plan_path, sessions, update):
+def request_release_drain(plan_path, sessions, update, *, retarget_from=None):
     """Drain only this fleet on its retained named reservations, on a compute node.
 
     A version update is not a permanent RUN STOP. Keep all old control and
@@ -1601,8 +1618,12 @@ def request_release_drain(plan_path, sessions, update):
     """
     on_compute_node()
     import rpe_pbs_pilot as pilot
+    from trottertracks.rpe_pbs_pending_q3 import release_target
     validate_release_update(update)
     rolling = update.get('keep_running_attempts') is True
+    if retarget_from is not None and (rolling or update.get('retired_hosts')
+                                     or not re.fullmatch(r'[0-9a-f]{40}', retarget_from)):
+        raise ValueError('Retarget only an existing drain on the same reservations')
     plan_path = Path(plan_path).resolve()
     plan = read(plan_path)
     root = plan_path.parent.parent
@@ -1665,8 +1686,14 @@ def request_release_drain(plan_path, sessions, update):
             if key not in checked:
                 verify_assignment_runtime(predecessor,plan,controller_rollover=True,previous=True)
                 checked.add(key)
-    with pilot.managed_pool_locks(*(pool for host,row in rows.items()
-                                    for pool in (row[3],pilot.managed_pool(root,host)))):
+    # The already running worker keeps the original stop and interruption
+    # contract. Only the transport chosen for the next session may change.
+    transport_keys = {'worker_root', 'worker_source', 'launcher', 'runtime_inputs'}
+    selection_lock = (release_selection_lock(root, sessions, wait=False) if retarget_from is not None
+                      else nullcontext())
+    retargeted = False
+    with selection_lock as selection, pilot.managed_pool_locks(
+            *(pool for host,row in rows.items() for pool in (row[3],pilot.managed_pool(root,host)))):
         if (root/'independent-search'/'STOP_REQUESTED.json').exists():
             raise ValueError('Release drain encountered a RUN STOP')
         writes = []
@@ -1682,8 +1709,23 @@ def request_release_drain(plan_path, sessions, update):
                            for other in pilot.sessions(generation))):
                 raise ValueError('Release drain is not the current reservation owner: '+host)
             control = pilot.read(directory/'CONTROL.json', {})
-            if (control.get('stop') is True and control.get('transport_release_update') != update):
-                raise ValueError('Release drain encountered a permanent session STOP: '+host)
+            chosen = release_target(control)
+            if control.get('stop') is True and chosen != update:
+                if retarget_from is None or not isinstance(chosen, dict):
+                    raise ValueError('Release drain encountered a permanent session STOP: '+host)
+                if (control.get('release_when_idle') is not True or selection.exists()
+                        or all((row[0]/'SESSION_END.json').exists() for row in rows.values())
+                        or chosen['worker_source'] != retarget_from
+                        or {k:v for k,v in chosen.items() if k not in transport_keys}
+                           != {k:v for k,v in update.items() if k not in transport_keys}):
+                    raise ValueError('Release drain target, phase or fixed settings differ: '+host)
+                changes = control.get('transport_release_targets', ())
+                writes.append((directory/'CONTROL.json',
+                               dict(control, transport_release_targets=[*changes, update])))
+                retargeted = True
+                continue
+            if retarget_from is not None and (control.get('stop') is not True or chosen != update):
+                raise ValueError('There is no selected release drain to retarget: '+host)
             if rolling:
                 capability = pilot.read(directory/'CONTROLLER_ROLLOVER.json', {})
                 selected = control.get('controller_release_update')
@@ -1707,12 +1749,13 @@ def request_release_drain(plan_path, sessions, update):
             if (directory/'SESSION_END.json').exists():
                 if not release_drain_end(read(directory/'SESSION_END.json')):
                     raise ValueError('Release drain encountered an abnormal session end: '+host)
-            else:
+            elif control.get('stop') is not True:
                 writes.append((directory/'CONTROL.json',
                                dict(control,stop=True,release_when_idle=True,transport_release_update=update)))
         for control, value in writes:
             pilot.atomic(control,value)
     return dict(status='CONTROLLER_RELEASE_REQUESTED' if rolling else 'RELEASE_DRAIN_REQUESTED', sessions=sessions,
+                **({'retargeted': True} if retargeted else {}),
                 **({'worker_modules_pending': worker_pending} if worker_pending else {}))
 
 
@@ -1763,7 +1806,7 @@ def release_drain_end(end):
     return type(code) is int and (reason, code == 0) in (('WORKER_EXIT', True), ('WORKER_ERROR', False))
 
 
-def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
+def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600, retarget_from=None):
     """One finite compute-side operation; ordinary drain, then final inventory.
 
     A technical wait expiry does not terminate the scientific worker or
@@ -1773,7 +1816,9 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
         raise ValueError('Invalid release drain wait')
     if update.get('keep_running_attempts') is True:
         raise ValueError('Live controller updates retain the existing PBS session')
-    request_release_drain(plan_path, sessions, update)
+    from trottertracks.rpe_pbs_pending_q3 import release_target
+    options = {'retarget_from': retarget_from} if retarget_from is not None else {}
+    request_release_drain(plan_path, sessions, update, **options)
     root = Path(plan_path).resolve().parent.parent
     started = time.monotonic()
     deadline = started+wait_seconds
@@ -1796,12 +1841,15 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
     while True:
         if (root/'independent-search/STOP_REQUESTED.json').exists():
             raise ValueError('Release drain encountered a RUN STOP')
+        original = update
         for host in list(pending):
             directory = root/'allocations'/sessions[host]
             control_path = directory/'CONTROL.json'
             control = read(control_path) if control_path.is_file() else {}
-            if control.get('stop') is True and control.get('transport_release_update') != update:
+            if control.get('stop') is True and release_target(control) != update:
                 raise ValueError('Release drain control changed: '+host)
+            if control.get('stop') is True:
+                original = control['transport_release_update']
             end = directory/'SESSION_END.json'
             if not end.is_file():
                 if control.get('stop') is not True:
@@ -1814,7 +1862,10 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
             options=dict(retired=retired) if retired else {}
             inventory=ended_inventory(plan_path,sessions,**options)
             if reconciliation_needed(inventory):
-                restored=reconcile_interruptions(plan_path,sessions,update,inventory)
+                if original == update:
+                    original = next((read(root/'allocations'/token/'CONTROL.json')['transport_release_update']
+                                     for host, token in sessions.items() if host not in retired), update)
+                restored=reconcile_interruptions(plan_path,sessions,original,inventory)
                 if restored:
                     inventory=ended_inventory(plan_path,sessions,**options)
             return inventory
@@ -1827,9 +1878,9 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
             # worker lacking the fast drain protocol. Never signal remotely;
             # the exact supervisor on this physical node owns the adapter.
             if compile_grace is None:
-                request_interruptions(plan_path,sessions,update)
+                request_interruptions(plan_path,sessions,original)
             else:
-                request_interruptions(plan_path,sessions,update,
+                request_interruptions(plan_path,sessions,original,
                     include_q3=grace is not None and now-started>=grace,
                     include_compile=now-started>=compile_grace)
             next_interrupt=time.monotonic()+5
@@ -1838,7 +1889,7 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600):
 
 def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=None):
     """Fence a single successor fleet on the compute filesystem before any attachment."""
-    import fcntl
+    from trottertracks.rpe_pbs_pending_q3 import release_target
     previous, selected = resume['previous'], resume['selected']
     hosts = set(plan_hosts(plan))
     retired = retired_hosts(resume.get('release_update'), plan)
@@ -1847,10 +1898,7 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
             or set(previous.values()) & set(selected.values()) or selected[spec['profile']['host_id']] != spec['token']):
         raise ValueError('Interrupted recovery session set differs')
     fixed = spec['profile']['pbs']['offline_plan']
-    marker = root/'recovery'/hashlib.sha256(encode(previous)).hexdigest()
-    marker.mkdir(parents=True, exist_ok=True)
-    with (marker/'OWNER.lock').open('a+b') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with release_selection_lock(root, previous) as record:
         controls = [root/'allocations'/token/'CONTROL.json' for token in previous.values()]
         update = resume.get('release_update')
         if update is not None:
@@ -1858,10 +1906,9 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         def check_stop():
             if ((root/'independent-search/STOP_REQUESTED.json').exists()
                     or any(path.is_file() and (control := read(path)).get('stop') is True
-                           and (update is None or control.get('transport_release_update') != update) for path in controls)):
+                           and (update is None or release_target(control) != update) for path in controls)):
                 raise ValueError('Interrupted recovery encountered a RUN STOP')
         check_stop()
-        record = marker/'SESSIONS.json'
         if not record.is_file():
             options = dict(retired=retired) if retired else {}
             inventory = (ended_inventory(fixed['path'], previous, **options)
@@ -2454,6 +2501,8 @@ def main():
     mode.add_argument('--drain-and-inventory-for-release-update', type=Path, metavar='REMOTE_PLAN')
     parser.add_argument('--drain-wait-seconds', type=float, default=600,
                         help='Maximum wait for old sessions in the one-shot compute operation, not a calculation limit')
+    parser.add_argument('--retarget-from', metavar='SHA',
+                        help='Select a different transport during the same drain, if SHA is still selected')
     parser.add_argument('--publish-after-prepare', action='store_true',
                         help='Prepare and publish the selected release packet in one local operation')
     parser.add_argument('--release-file', type=Path, help='Fixed worker root/SHA and optional launcher/supply settings')
@@ -2489,6 +2538,8 @@ def main():
         parser.error('--publish-after-prepare applies to release or stopped resume preparation')
     if args.release_file and not release_mode:
         parser.error('--release-file applies only to release updates')
+    if args.retarget_from and not (args.drain_for_release_update or args.drain_and_inventory_for_release_update):
+        parser.error('--retarget-from applies only to a release drain')
     if release_mode:
         if not args.release_file:
             parser.error('Release update requires --release-file')
@@ -2505,13 +2556,14 @@ def main():
         sessions = dict(value.split('=',1) for value in args.session)
         if len(sessions) != len(args.session):
             parser.error('Repeated release drain host')
+        options = dict(retarget_from=args.retarget_from) if args.retarget_from else {}
         if args.drain_and_inventory_for_release_update:
             result = drain_and_inventory(args.drain_and_inventory_for_release_update,sessions,
-                                         read(args.release_file),wait_seconds=args.drain_wait_seconds)
+                                         read(args.release_file),wait_seconds=args.drain_wait_seconds,**options)
             if args.output and result['status'] in ('PASS','HOLD'):
                 exact_file(args.output,encode(result))
         else:
-            result = request_release_drain(args.drain_for_release_update,sessions,read(args.release_file))
+            result = request_release_drain(args.drain_for_release_update,sessions,read(args.release_file),**options)
         print(json.dumps(result))
     elif args.prepare_release_update:
         if not all((args.output,args.inventory_file,args.remote_packet,args.remote_script)) or args.reservation:

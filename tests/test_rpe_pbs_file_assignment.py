@@ -1895,6 +1895,15 @@ def test_ended_preparation_handoff_keeps_missing_workdir_failure(tmp_path, monke
 @pytest.mark.parametrize('hosts', [('pbs-a',), HOSTS])
 @pytest.mark.parametrize('change_storage',[False,True])
 def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, monkeypatch, hosts, change_storage):
+    _check_release_update(tmp_path, monkeypatch, hosts, change_storage, retarget=False)
+
+
+@pytest.mark.parametrize('hosts', [('pbs-a',), HOSTS])
+def test_release_retargets_only_the_successor_while_the_original_drains(tmp_path, monkeypatch, hosts):
+    _check_release_update(tmp_path, monkeypatch, hosts, change_storage=True, retarget=True)
+
+
+def _check_release_update(tmp_path, monkeypatch, hosts, change_storage, *, retarget):
     run, old, _ = prepare(tmp_path, monkeypatch, hosts=hosts)
     plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
     _, multi, packets = assignment.selected_packets(old)
@@ -1945,8 +1954,25 @@ def test_clean_release_update_reuses_fixed_run_and_named_reservations(tmp_path, 
     assert pending==dict(status='RELEASE_DRAIN_PENDING',sessions=previous,pending=sorted(previous))
     assert checks and checks[-1][0]['transport_root']==update['worker_root']
     assert not (root/'independent-search/STOP_REQUESTED.json').exists()
+    original = update
+    if retarget:
+        update = dict(original, worker_source='d'*40, worker_root='/other/fixed-release')
+        with pytest.raises(ValueError, match='permanent session STOP'):
+            assignment.request_release_drain(path, previous, update)
+        with pytest.raises(ValueError, match='target, phase or fixed settings'):
+            assignment.request_release_drain(path, previous, dict(update, share_peer_costs=False),
+                                             retarget_from=original['worker_source'])
+        assert assignment.request_release_drain(path, previous, update, retarget_from=original['worker_source'])['retargeted']
+        assert not assignment.request_release_drain(path, previous, update,
+                                                    retarget_from=original['worker_source']).get('retargeted')
+        with pytest.raises(ValueError, match='target, phase or fixed settings'):
+            assignment.request_release_drain(path, previous, dict(update, worker_source='e'*40),
+                                             retarget_from=original['worker_source'])
     for control in controls.values():
-        assert assignment.read(control)==dict(stop=True,release_when_idle=True,transport_release_update=update)
+        expected = dict(stop=True, release_when_idle=True, transport_release_update=original)
+        if retarget:
+            expected['transport_release_targets'] = [update]
+        assert assignment.read(control) == expected
         put(control.parent/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=2))
     inventory = assignment.drain_and_inventory(path,previous,update,wait_seconds=0)
     assert inventory['status']=='PASS'

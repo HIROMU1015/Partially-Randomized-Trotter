@@ -633,8 +633,10 @@ def rollout(args):
         else:
             first = hosts[0]
             session_args = [value for h in hosts for value in ('--session',h+'='+sessions[h])]
+            prior_target = getattr(args, 'retarget_from', None)
+            retarget = ('--retarget-from',prior_target) if prior_target else ()
             inventory = timed('drain_and_inventory',lambda:json.loads(at(first,interpreter,'-B',entry,'--drain-and-inventory-for-release-update',
-                remote_plan,'--release-file',args.remote_release_file,*session_args,
+                remote_plan,'--release-file',args.remote_release_file,*session_args,*retarget,
                 '--drain-wait-seconds',str(args.drain_wait_seconds),
                 timeout=max(1800,args.drain_wait_seconds+300))))
             if inventory['status'] != 'PASS':
@@ -771,6 +773,8 @@ def main():
     parser.add_argument('--identity',type=Path)
     parser.add_argument('--known-hosts',type=Path)
     parser.add_argument('--drain-wait-seconds',type=float,default=600)
+    parser.add_argument('--retarget-from',metavar='SHA',
+                        help='Select a new transport while the previous SHA is still draining on its keeper')
     parser.add_argument('--attach-wait-seconds',type=float,default=30,
                         help='One bounded attached-node observation for a fresh controller heartbeat')
     parser.add_argument('--first-task-wait-seconds',type=float,default=0,
@@ -780,7 +784,8 @@ def main():
     parser.add_argument('--execute',action='store_true',help='Perform an explicitly authorized same-RUN update; otherwise plan only')
     args = parser.parse_args()
     if args.fleet_plan:
-        if any((args.prior,args.output,args.remote_packet,args.node,args.status_file,args.reservation,args.start_jobs)):
+        if any((args.prior,args.output,args.remote_packet,args.node,args.status_file,args.reservation,args.start_jobs,
+                args.retarget_from)):
             parser.error('Fleet packet, node and job inputs belong in --fleet-plan')
     elif not args.prior or not args.output:
         parser.error('Select --prior and --output, or --fleet-plan')

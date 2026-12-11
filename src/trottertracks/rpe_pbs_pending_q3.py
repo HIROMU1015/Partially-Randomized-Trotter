@@ -26,6 +26,12 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def release_target(control):
+    """The latest target, independently of the old controller's stop marker."""
+    changes = control.get('transport_release_targets', ())
+    return changes[-1] if changes else control.get('transport_release_update')
+
+
 def scope(part):
     """Only an explicit same-reservation release, never a user/ordinary STOP."""
     if part is None:
@@ -121,9 +127,10 @@ def verify(part, row, *, sessions=None, update=None, successor=None):
             'Pending Q3 reservation differs')
     control, state, start, end = (read(allocation/name) for name in
         ('CONTROL.json','STATE.json','SESSION_START.json','SESSION_END.json'))
-    chosen = control['transport_release_update']
-    require(control['stop'] is True and chosen.get('handoff_completed_q3') is True
-            and chosen['worker_source'] == marker['successor']
+    original = control['transport_release_update']
+    chosen = release_target(control)
+    require(control['stop'] is True and original.get('handoff_completed_q3') is True
+            and chosen.get('handoff_completed_q3') is True and original['worker_source'] == marker['successor']
             and state['source_sha'] == marker['source']
             and state['clock_id'] == marker['clock_id']
             and start['job_id'] == state['job_id'] == marker['pbs_job_id']
@@ -149,7 +156,7 @@ def verify(part, row, *, sessions=None, update=None, successor=None):
                     and exit_record['controller_pid'] == endpoint['pid'],
                     'Pending Q3 controller/poller stop differs')
     if successor is not None:
-        require(marker['successor'] == successor, 'Pending Q3 belongs to another successor')
+        require(chosen['worker_source'] == successor, 'Pending Q3 belongs to another successor')
         job_id = os.environ.get('PBS_JOBID')
         # The ordinary independent-search spool is under the shared RUN root.
         # A separately configured node-local spool cannot be carried across
