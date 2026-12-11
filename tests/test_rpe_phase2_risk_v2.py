@@ -39,11 +39,12 @@ def run(view):
     sys.path[:0] = [str(view/'src'),str(view/'tests')]
     os.environ['GIT_DIR'] = subprocess.check_output(
         ['git','-C',str(ROOT),'rev-parse','--absolute-git-dir'],text=True).strip()
-    from check_rpe_total_decoder_risk import CASES,R
+    from check_rpe_total_decoder_risk import CASES,R,make,oracle
     import trottertracks
     trottertracks.__path__.append(str(ROOT/'src/trottertracks'))
     from trottertracks.rpe_phase2_risk import compute as v1
     from trottertracks.rpe_phase2_risk_v2 import compute as v2, rank_estimate
+    from trottertracks.rpe_phase2_terminal_bound import lower_bound
     def compare(raws,shots,target,h):
         job = ('PR-DF',[dict(m=m,signal=dict(raw=dict(real=x,imag=y)))
                         for m,(x,y) in enumerate(raws)],shots,'synthetic',1,h,target)
@@ -66,7 +67,18 @@ def run(view):
         assert m==rank_estimate(job,allocation='artificial',threshold=Fraction(1,10),risk=R.D,total=R)
         assert m['ranking_only'] and m['ci95'][0]<=m['mean']<=m['ci95'][1]
     for case in CASES.values():
-        compare(case['raws'],case['vector'],case.get('target',0.),10.)
+        raws,shots,target=case['raws'],case['vector'],case.get('target',0.)
+        compare(raws,shots,target,10.)
+        args=make(vector=shots,raws=raws,target=target)
+        args['config']['spec']['h']=10.
+        exact=oracle(args)['mse']
+        inputs=[dict(m=m,signal=dict(raw=dict(real=x,imag=y))) for m,(x,y) in enumerate(raws)]
+        job=('PR-DF',inputs,shots,'synthetic',1,10.,target)
+        for window in (4,16384):
+            lower=Fraction(lower_bound(job,risk=R.D,total=R,round_cells=window)['MSE_lower'])
+            assert 0 <= lower <= exact
+            if len(shots)==1 and window==16384:
+                assert lower==exact
     rng = random.Random(20261211)
     for i in range(32):
         rounds = 1+i%3
