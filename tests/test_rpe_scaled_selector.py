@@ -3,6 +3,7 @@
 H4_LOOP_DIGESTS were recorded from the separate H4 loop at ca2897cf32 (before
 the two loops were merged). Each covers the order of Q3 answers, dispatch
 waits and the final per-allocation statuses, reasons, minima and stop reason.
+The provisional-price boundary cases intentionally changed at b423384964.
 """
 from fractions import Fraction
 from hashlib import sha256
@@ -155,9 +156,21 @@ H4_LOOP_DIGESTS = {
 }
 
 
+# b423384964 keeps provisional-price boundaries open instead of treating
+# estimated prices as final cutoffs. Seed 15 takes two more upper steps;
+# the other three seeds report provisional HOLD at the same evaluated points.
+H4_PROVISIONAL_BOUNDARY_DIGESTS = {
+    15: '131abdb45206b7b1',
+    246: 'c9930b9ef0f5477a',
+    279: '0f64a5a0cb7d33e7',
+    1022: '0f8a4ff4604f0d0a',
+}
+
+
 @pytest.mark.parametrize('seed', sorted(H4_LOOP_DIGESTS))
 def test_common_loop_reproduces_the_former_h4_loop(seed):
-    assert scientific_digest(seed) == H4_LOOP_DIGESTS[seed]
+    expected = H4_PROVISIONAL_BOUNDARY_DIGESTS.get(seed, H4_LOOP_DIGESTS[seed])
+    assert scientific_digest(seed) == expected
 
 
 def bounds(passed):
@@ -237,12 +250,13 @@ def standby_digest(seed, historical):
 
 # Recorded before the per-cycle caching of dispatch keys, references and
 # lookahead layers (5b61973225): every answer, standby list (order included)
-# and retirement is unchanged.
+# and retirement is unchanged by caching. The intentional exception is marked below.
 STANDBY_DIGESTS = {
     (1, True): '2add8e41937c022b',
     (10, True): 'acbd2ab8d2d767fd',
     (11, True): '23f41fc30149a7a0',
-    (15, True): 'f5ebc8ab0b6aa37b',
+    # b423384964 extends c1 and c3 to (22, 22) and adds two waves.
+    (15, True): '0254bcf8fe47551b',
     (17, True): '180145fcbb76757a',
     (18, True): '8a095c61e9eb7459',
     (19, True): '677bac77e8510fb3',

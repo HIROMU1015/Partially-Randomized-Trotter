@@ -7,6 +7,8 @@ recovered as an out-of-grid allocation.
 from fractions import Fraction
 import json
 
+import pytest
+
 from trottertracks import rpe_method_optimizer as O
 from trottertracks import rpe_scaled_shots as S
 from trottertracks.rpe_scaled_shots_h4 import BoundaryWalk
@@ -22,11 +24,7 @@ def candidate(cid, prices):
                 prices=prices, price_quote={'policy': 'A'})
 
 
-def search(depth):
-    return dict(SEARCH, lookahead=depth)
-
-
-def run(candidates, late, *, depth=16, held=(), thresholds=None):
+def run(candidates, late, *, depth=16, held=(), thresholds=None, exploratory=True):
     """``late`` maps a configuration to (ready cycle, its priced candidate)."""
     thresholds = thresholds or {}
     log = dict(queried=[], standby=[], retired=[])
@@ -43,7 +41,8 @@ def run(candidates, late, *, depth=16, held=(), thresholds=None):
         calls['ready'] += 1
         return [c for at, c in late.values() if at == calls['ready']], {}
 
-    result = S.run('FULL_PF', [dict(c) for c in candidates], {}, None, search(depth), TAU, None,
+    search = dict(SEARCH, lookahead=depth, exploratory_cost=exploratory)
+    result = S.run('FULL_PF', [dict(c) for c in candidates], {}, None, search, TAU, None,
                    answer_now=answer_now, submit_standby=lambda choice, rest: log['standby'].append(
                        [dict(r) for r in rest]),
                    retire_allocations=lambda keys: log['retired'].append(dict(keys)),
@@ -91,18 +90,20 @@ def test_lower_step_runs_while_prices_are_pending_and_is_adopted_by_the_priced_w
     assert step['status'] == O.PASS and step['smallest_grid_k'] == -1
 
 
-def test_priced_walk_declines_and_retires_a_queued_early_step():
-    # c1 is cheaper at every allocation, so c0 stops at its lower cost floor.
+def test_provisional_price_does_not_prune_a_queued_lower_step():
+    # b423384964: a provisional cost floor cannot rule out a smaller vector.
     expensive = candidate('c0', None)
     cheap = candidate('c1', [Fraction(1), Fraction(1)])
     late = {'c0': (12, candidate('c0', [Fraction(5), Fraction(5)]))}
     log, result = run([expensive, cheap], late)
     assert {r['vector'] for r in lookahead_rows(log) if r['configuration_id'] == 'c0'} == {(6, 6)}
-    withdrawn = [batch for batch in log['retired'] if ('c0', (6, 6)) in batch]
-    assert withdrawn == [{('c0', (6, 6)): dict(status='NOT_SELECTED', reason='BOUNDARY_LOOKAHEAD_NOT_EXTENDED')}]
+    step = ('c0', (6, 6))
+    assert log['queried'].count(step) == 1
+    assert [batch[step] for batch in log['retired'] if step in batch] == [dict(status=O.PASS, reason=None)]
     c0 = next(g for g in result['by_configuration'] if g['configuration_id'] == 'c0')
-    assert c0['adaptive_boundary_status'] == 'LOWER_COST_FLOOR'
-    assert (6, 6) not in {r['vector'] for r in c0['allocations']}
+    assert c0['adaptive_boundary_status'] == 'ALL_AXES_ONE_SHOT'
+    assert c0['best']['vector'] == (1, 1)
+    assert result['scaled_shots']['all_M_best']['configuration_id'] == 'c1'
     _, reference = run([expensive, cheap], late, depth=1)
     assert science(result) == science(reference)
 
@@ -149,14 +150,24 @@ def test_interrupted_early_step_is_recovered_as_the_walked_step(tmp_path):
     assert record['status'] == O.PASS
 
 
-def test_interrupted_early_step_declined_by_the_priced_walk_is_not_selected(tmp_path):
+@pytest.mark.parametrize('exploratory', [False, True], ids=['fixed-prices', 'provisional-prices'])
+def test_interrupted_early_step_follows_priced_walk(tmp_path, exploratory):
     hold = interrupted_step(tmp_path)
     cheap = candidate('c1', [Fraction(1), Fraction(1)])
     late = {'c0': (2, candidate('c0', [Fraction(5), Fraction(5)]))}
-    _, result = run([candidate('c0', None), cheap], late, held=[hold])
+    candidates = [candidate('c0', None), cheap]
+    log, result = run(candidates, late, held=[hold], exploratory=exploratory)
     c0 = next(g for g in result['by_configuration'] if g['configuration_id'] == 'c0')
-    assert c0['adaptive_boundary_status'] == 'LOWER_COST_FLOOR'
-    assert (6, 6) not in {r['vector'] for r in c0['allocations']}
-    assert science(result) == science(run([candidate('c0', None), cheap], late)[1])
     record, = S.recovery_report([hold], result, [])
-    assert (record['status'], record['reason']) == ('NOT_SELECTED', 'BOUNDARY_LOOKAHEAD_NOT_EXTENDED')
+    if exploratory:
+        assert c0['adaptive_boundary_status'] == 'ALL_AXES_ONE_SHOT'
+        step = next(r for r in c0['allocations'] if r['vector'] == (6, 6))
+        assert step['recovery_job_id'] == hold['job_id']
+        assert log['queried'].count(('c0', (6, 6))) == 1
+        assert (record['status'], record['reason']) == (O.PASS, None)
+    else:
+        assert c0['adaptive_boundary_status'] == 'LOWER_COST_FLOOR'
+        assert (6, 6) not in {r['vector'] for r in c0['allocations']}
+        assert (record['status'], record['reason']) == ('NOT_SELECTED', 'BOUNDARY_LOOKAHEAD_NOT_EXTENDED')
+    assert science(result) == science(run(candidates, late, exploratory=exploratory)[1])
+    assert result['scaled_shots']['all_M_best']['configuration_id'] == 'c1'
