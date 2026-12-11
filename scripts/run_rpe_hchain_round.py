@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 from rpe_hchain_q3 import Q3HistoryInputCache, ScopedSignalInputCache, prepared_case, prepared_signals, request_inputs
 import rpe_hchain_legacy as legacy_io
+from rpe_hchain_price_reissue import price_probe_keys
 from run_rpe_hchain_preparation import (
     planned_inputs, preparation_request, publish_live_signals, publish_preparation, recover_failed_batch,
 )
@@ -445,32 +446,40 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
         if not budgets.get(stage):
             continue
         missing = {}
+        reissues = getattr(executor, 'hchain_price_reissues', None)
         for cell in cells:
             cid = cell['id']
             if cid in skip_cells or cid in missing:
                 continue
             indices = []
             for index in range(provider.path_count(plan, cell)):
-                # Both stages publish the same price leaf. Respect either
-                # existing owner, even before its result is available.
-                if any((other,cid,index) in seen for other in ('compile','audit')):
+                was_seen = any((other,cid,index) in seen for other in ('compile','audit'))
+                if was_seen and (reissues is None or not reissues.may_reissue((cid,index))):
                     continue
                 if (run/'prices'/f"{cid}-{index}.json").is_file():
                     seen.add((stage,cid,index))
+                    if reissues:
+                        reissues.done.add((cid,index))
                     continue
-                indices.append(index)
+                predecessors = reissues.consider((cid,index), was_seen) if reissues else None if was_seen else []
+                if predecessors is not None:
+                    indices.append((index, predecessors))
             if indices:
                 missing[cid] = cell, indices
         ordered = ordered_hchain_price_cells(executor, plan, [v[0] for v in missing.values()], stage, settings)
         if finish_small:
             ordered.sort(key=lambda cell: horizons.get(('price', cell['id']), default_M))
         for cell in ordered:
-            for index in missing[cell['id']][1]:
+            for index, predecessors in missing[cell['id']][1]:
                 if executor._user_stop_requested():
                     return
                 task = batch_definition(executor, plan, [(stage, cell, index)], settings, budgets)
                 request = task['request']
+                if reissues and not reissues.bind(task, (cell['id'],index), predecessors):
+                    continue
                 job = executor.submit_preparation(request, budget=task['budget'], approved=True, contract=task['contract'])
+                if reissues:
+                    reissues.submitted((cell['id'],index),job,predecessors)
                 seen.add((stage,cell['id'],index))
                 pending.add(job)
                 requests[job] = request
@@ -588,16 +597,25 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                         if revisions is not None and revisions.mode=='SHADOW':
                             continue
                         identity = stage, cell['id'], index
-                        if (not budgets.get(stage) or executor._user_stop_requested()
-                                or any((other, cell['id'], index) in seen for other in ('compile', 'audit'))):
+                        if not budgets.get(stage) or executor._user_stop_requested():
+                            continue
+                        was_seen = any((other, cell['id'], index) in seen for other in ('compile', 'audit'))
+                        reissues = getattr(executor, 'hchain_price_reissues', None)
+                        predecessors = (reissues.consider((cell['id'],index), was_seen) if reissues
+                                        else None if was_seen else [])
+                        if predecessors is None:
                             continue
                         work_packet = packet
                         if result.get('refinement'):
                             work_packet = dict(packet, price_refinement=dict(root=probe, trace=result['refinement']))
                         task = batch_definition(executor, work_packet, [(stage, cell, index)], settings, budgets)
                         request = task['request']
+                        if reissues and not reissues.bind(task, (cell['id'],index), predecessors):
+                            continue
                         job = executor.submit_preparation(request, budget=task['budget'], approved=True,
                                                           contract=task['contract'])
+                        if reissues:
+                            reissues.submitted((cell['id'],index),job,predecessors)
                         seen.add(identity)
                         pending.add(job)
                         requests[job] = request
@@ -1553,26 +1571,6 @@ def pruned_price_batch(request, skip_cells):
     return bool(prices) and all(cell in skip_cells for cell in prices)
 
 
-def price_probe_keys(request):
-    """Return the exact preparation target keys used by bounded admission."""
-    preparation = request["preparation"]
-    command = preparation.get("command", ())
-    if "--targets" not in command:
-        return set()
-    try:
-        targets = json.loads(command[command.index("--targets") + 1])
-        keys = {(preparation["stage"], cid, index) for cid, index in targets
-                if isinstance(cid, str) and type(index) is int and index >= 0}
-        if len(keys) != len(targets):
-            return set()
-        outputs = {name for name in preparation["outputs"] if name.endswith(".json")}
-        if outputs != {f"prices/{cid}-{index}.json" for _, cid, index in keys}:
-            return set()
-        return keys
-    except (IndexError, KeyError, TypeError, ValueError):
-        return set()
-
-
 def exclusive_pruned_price_cells(designs, pruned_designs, design_key):
     """A physical price probe can be retired only if every design using it is pruned."""
     obsolete, retained = set(), set()
@@ -1780,7 +1778,8 @@ def rewatch_preparations(store, withheld, pending):
     return bool(resumed)
 
 
-def rewatch_owned_preparations(store, owner, pending, requests, seen_audits, seen_signals, withheld):
+def rewatch_owned_preparations(store, owner, pending, requests, seen_audits, seen_signals, withheld, *,
+                              reissues=None):
     """Observe restored queue owners even when the selector did not submit them.
 
     A readiness reservation may be restored asynchronously after the initial
@@ -1806,6 +1805,8 @@ def rewatch_owned_preparations(store, owner, pending, requests, seen_audits, see
         else:
             seen_audits.update((prep['stage'], cid, index) for cid, index in targets)
         requests[job] = request
+        if reissues is not None and prep['stage'] != 'signal':
+            reissues.track_request(job, request)
         pending.add(job)
         added = True
     return added
@@ -2720,6 +2721,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         rewatch_preparation_imports(executor.store, plan['owner'], pending, requests, seen_audits,
                                     seen_adaptive_signals,
                                     legacy_h4_run=run if plan['binding'].get('system') == 'H4' else None)
+        if (independent_round
+                and getattr(executor, 'distributed', {}).get('local_worker', {}).get('common_preparation_adapter')
+                and hasattr(executor.store, 'hchain_price_reissue_targets')):
+            from rpe_hchain_price_reissue import PriceReissues
+            try:
+                executor.hchain_price_reissues = PriceReissues(
+                    executor, run, plan['owner'], settings['plan']['sha256'], requests.items())
+            except (QueueConnectionBusy, OSError) as error:
+                executor.log(event='HCHAIN_PRICE_REISSUE_INDEX_UNAVAILABLE', reason=str(error))
         dynamic_ranks = {}
         if adaptive is not None:
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
@@ -2971,7 +2981,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if now-last_owned_watch >= owned_watch_interval:
                     last_owned_watch = now
                     rewatched = rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
-                                                           seen_audits, seen_adaptive_signals, withheld)
+                                                           seen_audits, seen_adaptive_signals, withheld,
+                                                           reissues=getattr(executor,'hchain_price_reissues',None))
                     # The scan reads every preparation record of a large
                     # shared-filesystem queue; spend at most ~10% of the time.
                     owned_watch_interval = min(60., max(2., 9*(time.monotonic()-now)))
@@ -2992,10 +3003,18 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         executor.log(event='HCHAIN_LIVE_SIGNALS_PUBLISHED', signals=len(published))
                         signals_arrived = True
                         refresh = priority_dirty = True
+                if (reissues := getattr(executor,'hchain_price_reissues',None)) is not None and reissues.retired:
+                    pending.difference_update(reissues.retired)
+                    for job in reissues.retired:
+                        withheld.pop(job, None)
+                    reissues.retired.clear()
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
                     try:
                         receipt = publish_preparation(executor, job, run)
                         if receipt is not None and receipt['status'] == 'PREPARATION_FAILED':
+                            if requests[job]['preparation'].get('reissued_preparation'):
+                                executor.log(event='HCHAIN_PRICE_PREPARATION_REISSUE_FAILED', job=job,
+                                             reason=receipt.get('failure_summary'))
                             receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
                     except QueueConnectionBusy:
                         # Result and retry publication are idempotent. Leave
@@ -3019,6 +3038,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         replacement = receipt['job_id']
                         pending.add(replacement)
                         requests[replacement] = receipt['request']
+                        if (reissues := getattr(executor,'hchain_price_reissues',None)) is not None:
+                            reissues.track_request(replacement, receipt['request'])
                         if input_wait_updates is not None and (rank := dynamic_ranks.get(job, ranks.get(job))):
                             dynamic_ranks[replacement] = rank
                             signal_order_dirty = True
@@ -3315,7 +3336,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     with executor.state.cv:
                         restored = rewatch_preparations(executor.store, withheld, pending)
                         restored |= rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
-                                                              seen_audits, seen_adaptive_signals, withheld)
+                                                              seen_audits, seen_adaptive_signals, withheld,
+                                                              reissues=getattr(executor,'hchain_price_reissues',None))
                         if not restored:
                             break
                 if 'case_ids' in settings and hasattr(executor.store,'idle_revision'):

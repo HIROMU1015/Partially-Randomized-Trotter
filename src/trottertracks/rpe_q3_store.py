@@ -941,6 +941,33 @@ class JobStore:
                 ORDER BY enqueued_epoch,job_id
             """)]
 
+    def hchain_price_reissue_targets(self, owner, fixed_plan):
+        """Project target names once; avoid reading large accepted receipts per wave."""
+        with self._connection() as db:
+            return list(db.execute("""
+                SELECT job_id,json_extract(request,'$.preparation.outputs'),state,
+                       json_extract(detail,'$.outcome_status'),json_extract(request,'$.preparation.reissued_preparation')
+                FROM jobs WHERE method IN ('PREPARATION:compile','PREPARATION:audit')
+                  AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'
+                  AND json_extract(request,'$.original_contract.scope_owner')=?
+                  AND json_extract(request,'$.original_contract.fixed_plan_sha256')=?
+            """, (owner, fixed_plan)))
+
+    def hchain_price_reissue_rows(self, job_ids):
+        # Only identity/failure metadata; eligibility reports can be large.
+        with self._connection() as db:
+            result = {}
+            for row in db.execute(
+                    "SELECT job_id,method,state,attempt_id,request_sha256,completion_sha256,request,"
+                    "json_extract(detail,'$.outcome_status') AS outcome_status "
+                    "FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(list(job_ids)),)):
+                item = dict(row)
+                item['request'] = json.loads(item['request'])
+                item['detail'] = {'outcome_status':item.pop('outcome_status')}
+                result[item['job_id']] = item
+            return result
+
     def preparation_states(self, job_ids, *, with_retry_candidates=False):
         """Read scheduling states without deserializing preparation payloads."""
         state_sql=(f"CASE WHEN {_PREPARATION_RETRY_CANDIDATE} THEN 'TECHNICAL_RETRY_CANDIDATE' ELSE state END"
