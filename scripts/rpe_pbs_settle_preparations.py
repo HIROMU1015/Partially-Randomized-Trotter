@@ -177,10 +177,11 @@ def settle_one(store, row, part, allocation, target, profile, cache, budget, *, 
             recheck()
             save_state(worker, 'SUPERSEDED', retired_attempt=retired)
             return 'ALREADY_RELEASED'
-    require(row and row['host_id'] == 'local' and row['method'] == 'PREPARATION:compile'
+    require(row and row['host_id'] == 'local' and row['method'] in ('PREPARATION:signal', 'PREPARATION:compile', 'PREPARATION:audit')
             and row['attempt_id'] == attempt and row['request_sha256'] == sha
             and transfer.digest(row['request']) == sha
-            and row['request']['preparation']['provider'] == 'HCHAIN_SCOPED',
+            and row['request']['preparation']['provider'] == 'HCHAIN_SCOPED'
+            and row['method'] == 'PREPARATION:'+row['request']['preparation']['stage'],
             'Exact local preparation owner differs')
     worker = exact_path(part/'worker'/job_id, attempt)
     job = exact_path(part/'jobs'/row['method'], job_id)
@@ -226,7 +227,7 @@ def settle(part, allocation, targets, *, execute):
             and profile['central_artifact_cache_directory'] == str(part/'distributed/artifacts'),
             'Unexpected local preparation transport')
     cache = ArtifactCache(part/'distributed/artifacts')
-    budget = part_round['executor']['distributed']['preparation']['budgets']['compile']
+    budgets = part_round['executor']['distributed']['preparation']['budgets']
     path = part/'distributed/QUEUE.sqlite3'
     with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2) as db:
         db.execute('PRAGMA query_only=ON')
@@ -241,6 +242,8 @@ def settle(part, allocation, targets, *, execute):
             try:
                 row = store.row(job_id) if execute else JobStore._decoded(
                     db.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone())
+                method = row['method'] if row else ''
+                budget = budgets.get(method.removeprefix('PREPARATION:'), 0)
                 result = settle_one(store, row, part, allocation, target, profile, cache, budget,
                                     execute=execute, recheck=recheck)
                 yield dict(job=job_id, attempt=target[1], status=result)

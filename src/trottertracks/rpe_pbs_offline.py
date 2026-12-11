@@ -2222,7 +2222,19 @@ class OfflineSearch:
                 or not update.get('worker_source') or not update.get('worker_root')
                 or (part/'SEARCH_TERMINATION.json').exists()):
             return None
-        if not self._settled_release_child():
+        worker_relinquished = False
+        process = getattr(self, 'process', None)
+        if update.get('handoff_completed_preparations') is True and process is not None and process.poll() is not None:
+            # Receipt settlement and retirement belong to inventory after
+            # the keeper ends. The old side has no final export to await.
+            try:
+                worker_exit = read(part/'distributed/LOCAL_WORKER_EXIT.json')
+                endpoint = read(part/'distributed/ENDPOINT.json')
+                worker_relinquished = (worker_exit['reason'] == 'RELEASE_PENDING_Q3_HANDOFF'
+                    and worker_exit['returncode'] == 0 and worker_exit['controller_pid'] == endpoint['pid'] == process.pid)
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        if not worker_relinquished and not self._settled_release_child():
             return None
         allocation = Path(self.profile['pbs']['allocation_dir'])
         try:

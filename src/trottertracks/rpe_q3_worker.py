@@ -46,6 +46,8 @@ if hasattr(sys, 'set_int_max_str_digits'):
 
 STATES = {'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER', 'TRANSFERRED', 'SUPERSEDED'}
 TERMINAL_RESOURCE_VERSION = 3
+TRANSFER_RETRY_SECONDS = 15 * 60
+TRANSFER_RETRY = 'PBS_TRANSFER_RETRY.json'
 Q3_READINESS_CACHE_ENV = 'RPE_Q3_READINESS_CACHE_DIRECTORY'
 # Dry-check headroom uses node CPU averaged over this window (seconds).
 READINESS_CPU_AVERAGE_SECONDS = 60.
@@ -825,7 +827,7 @@ _TRANSFER_OMIT = {'ASSIGNMENT.json', 'WORKER_PROFILE.json', 'WORKER_STATE.json',
     'SUPERVISOR_STARTED.json', 'SCIENTIFIC_STARTING.json', 'WORKER_LAUNCH.json', 'WORKER_SUPERVISOR.log',
     'SUPERVISOR_LAUNCH.json', 'STARTING.json', 'LAUNCH.json', 'REQUEST.json'}
 _TRANSFER_OMIT.update((PBSAttempt.OWNER, PBSAttempt.REQUEST, PBSAttempt.INTERRUPTED, PBSAttempt.STOP_TIMING,
-                       AuditPilot.MEMORY_FAILURE_STOP, 'PBS_PENDING_Q3_HANDOFF.json'))
+                       AuditPilot.MEMORY_FAILURE_STOP, 'PBS_PENDING_Q3_HANDOFF.json', TRANSFER_RETRY))
 
 
 def result_bundle_paths(attempt):
@@ -2404,6 +2406,33 @@ class Worker:
                                                  else time.monotonic()+30)
         return True
 
+    def _transfer_retry_window(self, attempt, assignment, *, start=False):
+        """A persistent local delivery deadline that survives poller replacement."""
+        if not (self.host_id == 'local' and self.profile.get('local_result_manifest') is True):
+            return None
+        windows = getattr(self, '_transfer_retry_windows', None)
+        if windows is None:
+            windows = self._transfer_retry_windows = {}
+        if attempt not in windows:
+            identity = {key: assignment[key] for key in PBSAttempt.IDENTITY}
+            path = attempt/TRANSFER_RETRY
+            try:
+                record = read(path)
+                if any(record.get(key) != value for key,value in identity.items()):
+                    raise ValueError('Transfer retry receipt belongs to another attempt')
+            except FileNotFoundError:
+                if not start:
+                    return None
+                record = dict(identity, **stamp(), local_deadline=time.monotonic()+TRANSFER_RETRY_SECONDS)
+                atomic(path, record, publish_once=True)
+            clock = stamp()
+            if clock['clock_id'] == record['clock_id']:
+                windows[attempt] = record['local_deadline']
+            else:
+                windows[attempt] = time.monotonic()+max(0., TRANSFER_RETRY_SECONDS
+                                                       -max(0.,clock['epoch']-record['epoch']))
+        return windows[attempt]
+
     def _service_attempt(self, attempt, assignment, *, transfer=True):
         outside=getattr(self,'outside_current_run',None)
         if outside is None:
@@ -2482,6 +2511,19 @@ class Worker:
         if transfer_pending:
             if not hasattr(self,'_transfer_backoff'):self._transfer_backoff={}
             deadline,delay=self._transfer_backoff.get(attempt,(0,1))
+            try:
+                maximum = self._transfer_retry_window(attempt, assignment)
+            except (OSError, ValueError, KeyError, TypeError):
+                return  # a later observation can read the exact local receipt
+            if maximum is not None and time.monotonic() >= maximum:
+                expired = getattr(self, '_expired_transfers', None)
+                if expired is None:
+                    expired = self._expired_transfers = set()
+                if attempt not in expired:
+                    expired.add(attempt)
+                    event(self.profile, 'TRANSFER_RETRY_EXPIRED', job_id=assignment['job_id'],
+                          attempt_id=assignment['attempt_id'], disposition='SAME_RUN_SUCCESSOR')
+                return
             if time.monotonic()<deadline:return
             try:
                 started = time.monotonic()
@@ -2524,6 +2566,7 @@ class Worker:
                               coalesced_terminal_report=direct_completion)
                 save_state(attempt, 'TRANSFERRED', duplicate=response.get('duplicate', False))
                 self._transfer_backoff.pop(attempt,None)
+                getattr(self, '_transfer_retry_windows', {}).pop(attempt, None)
                 Storage.reclaim_transferred_attempt(self.profile.get('storage_limit'), attempt)
                 completions = getattr(self, '_native_q3_completion_times', None)
                 if completions is not None and not response.get('duplicate') and not Preparation.is_preparation(assignment):
@@ -2539,6 +2582,11 @@ class Worker:
                     event(self.profile, 'TRANSFER_METRIC_OFFLINE', job_id=assignment['job_id'], reason=str(error))
             except (OSError, ValueError, urllib.error.URLError) as error:
                 self._transfer_backoff[attempt]=(time.monotonic()+delay,min(delay*2,30))
+                try:
+                    self._transfer_retry_window(attempt, assignment, start=True)
+                except (OSError, ValueError, KeyError, TypeError) as receipt_error:
+                    event(self.profile, 'TRANSFER_RETRY_RECEIPT_UNAVAILABLE', job_id=assignment['job_id'],
+                          reason=str(receipt_error))
                 event(self.profile, 'TRANSFER_PENDING', job_id=assignment['job_id'], reason=str(error))
 
     def _artifact_inventory_payload(self):

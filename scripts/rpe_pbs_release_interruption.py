@@ -358,7 +358,7 @@ UNVERIFIABLE_PREPARATION = frozenset(('Pending handoff result hash differs', 'Pe
 
 def retry_resultless_release(store, part, row, root, sessions, round_spec, handoff_failure=None):
     """Retire one ended old attempt through the existing ownership/charge transaction."""
-    from trottertracks.rpe_local_audit_pilot import request_allows_pressure_stop
+    from trottertracks import rpe_local_audit_pilot as pressure
     from trottertracks.rpe_q3_coordinator import digest
     from trottertracks.rpe_q3_recovery import evidence_version
     from trottertracks.rpe_q3_worker import session_has_live_members
@@ -372,8 +372,8 @@ def retry_resultless_release(store, part, row, root, sessions, round_spec, hando
                                   or failed_handoff.get('missing_receipt') is True)
     states = ('RUNNING', 'COMPLETED_PENDING_TRANSFER') if corrupt else ('STARTING', 'RUNNING', 'UNKNOWN')
     if (row['host_id'] != 'local' or row['state'] not in states or row['completion_sha256'] is not None
-            or row['adopted_epoch'] is not None or not request_allows_pressure_stop(request, contract)
-            or not request_allows_pressure_stop(request, contract.get('evaluation'))
+            or row['adopted_epoch'] is not None or not pressure.request_allows_pressure_stop(request, contract)
+            or not pressure.request_allows_pressure_stop(request, contract.get('evaluation'))
             or retry_blocked_by_detail(detail) or detail.get('collection_retry_pending')):
         return False
     if is_preparation:
@@ -406,6 +406,17 @@ def retry_resultless_release(store, part, row, root, sessions, round_spec, hando
                 or assignment.get('request') != request or read(job/'REQUEST.json') != request
                 or digest(request) != row['request_sha256'] or (worker/RELEASE_RETRY).exists()
                 or (worker/attempt_control.REQUEST).exists() or (worker/attempt_control.INTERRUPTED).exists()):
+            return False
+        if is_preparation and detail.get(pressure.ENDED) and detail.get('resource_released') is True:
+            from rpe_pbs_settle_preparations import release_pressure_attempt
+            # The same released-memory proof and charge as the named manual
+            # entry, now invoked by the ordinary same-RUN drain.
+            if not (session_has_live_members(pid) or attempt_control.detached_child_remains(owner, wait=False)):
+                def recheck():
+                    if (root/'independent-search/STOP_REQUESTED.json').exists():
+                        raise ValueError('Permanent RUN STOP')
+                return release_pressure_attempt(store,row,job,worker,transfer,assignment,
+                    read(worker/'WORKER_PROFILE.json'),owner,budget,execute=True,recheck=recheck) == 'RELEASED_WITHOUT_RESULT'
             return False
         ended = attempt_control.keeper_session_exit_evidence(worker, owner)
         if ended is None:

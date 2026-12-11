@@ -6563,12 +6563,12 @@ class DistributedExecutor(ConcurrentExecutor):
     def _pending_preparation_challenges(self, host, free_slots, *, fingerprints=None, inflight=None,
                                         refresh_due=None, advisory=False, max_challenges=None):
         if host not in self._preparation_probe_targets():return []
-        pending = self.preparation_pending.copy()
-        ids = list(pending)
-        if not ids:
+        pending = self.preparation_pending
+        size = len(pending)
+        if not size:
             self.preparation_probe_offsets.pop(host, None)
             return []
-        start = self.preparation_probe_offsets.get(host, 0) % len(ids)
+        start = self.preparation_probe_offsets.get(host, 0) % size
         # Fill the current offer. Even a busy host can check the next request
         # in advance. Scan just enough compact state rows to fill the window.
         target = max(1, free_slots)
@@ -6583,8 +6583,14 @@ class DistributedExecutor(ConcurrentExecutor):
             return []
         challenges, changed, examined = [], set(), 0
         feedback = getattr(getattr(self, 'state', None), 'queue_feedback', {}).get(host, {})
-        preferred = [job for job in feedback.get('audit_prefetch_jobs', ()) if job in pending][:max(0, target-1)]
-        rotated = [(job, True) for job in preferred] + [(job, False) for job in ids[start:]+ids[:start]]
+        preferred = list(islice((job for job in feedback.get('audit_prefetch_jobs', ()) if job in pending), target))
+        def fallback():
+            # Snapshot keys only if the explicit demand did not fill the
+            # window. A removed readiness record may disappear meanwhile.
+            ids = list(pending)
+            for job in chain(islice(ids, start, None), islice(ids, start)):
+                yield job, False
+        rotated = chain(((job, True) for job in preferred), fallback())
         prefetched = set()
         batch = max(32, target)
         checked_at = time.time()
@@ -6638,21 +6644,23 @@ class DistributedExecutor(ConcurrentExecutor):
                 capability_cache[key] = incompatible
             return capability_cache[key]
 
-        offset = 0
-        while offset < len(rotated):
-            group = rotated[offset:offset+batch]
-            offset += len(group)
+        next_batch = len(preferred) or batch
+        while keys := list(islice(rotated, next_batch)):
+            next_batch = batch
+            group = [(job, priority, record) for job,priority in keys
+                     if (priority or job not in prefetched) and (record := pending.get(job)) is not None]
+            records = {job:record for job,_,record in group}
             before = len(challenges)
             def skip_before_read(job):
-                record = pending[job]
+                record = records[job]
                 request_sha = (record.get('decision') or {}).get('request_sha256')
                 return (still_incompatible(record)
                         or (request_sha and (inflight or {}).get(job) == request_sha)
                         or (host in record.get('failures', {}) and
                             checked_at - record.get('failure_epochs', {}).get(host, 0) < 60))
 
-            excluded = {job for job, _ in group if skip_before_read(job)}
-            candidates = [job for job, _ in group if job not in excluded]
+            excluded = {job for job in records if skip_before_read(job)}
+            candidates = [job for job in records if job not in excluded]
             # With both the request-bound native PASS and the exact accepted
             # report, the ordinary loop skips absent and QUEUED rows; it also
             # skips all other states except CANCELLED. For a wide retained
@@ -6660,7 +6668,7 @@ class DistributedExecutor(ConcurrentExecutor):
             # state index instead of touching thousands of large job rows.
             # Refresh-due audit requests still use the normal state lookup.
             def retained(job):
-                record = pending[job]
+                record = records[job]
                 decision = record.get('decision') or {}
                 proof = (fingerprints or {}).get(job)
                 sha = decision.get('request_sha256')
@@ -6680,14 +6688,13 @@ class DistributedExecutor(ConcurrentExecutor):
                 states.update((job, (None, 'CANCELLED')) for job in cancelled)
             else:
                 states = self.store.preparation_states(candidates) if candidates else {}
-            for job_id, priority in group:
+            for job_id, priority, record in group:
                 if not priority:
                     examined += 1
                     if job_id in prefetched:
                         continue
                 if job_id in excluded:
                     continue
-                record = pending[job_id]
                 # An identical request under an active worker check should
                 # leave room for the next candidate to be prepared.
                 request_sha = (record.get('decision') or {}).get('request_sha256')
@@ -6743,10 +6750,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 # connection per small wave. Grow only compact state reads,
                 # not the worker's challenge window or dispatch order.
                 batch *= 2
+                next_batch = batch
         if changed:
             with self.state.cv:
                 self._save_preparation_pending(changed)
-        self.preparation_probe_offsets[host] = (start + examined) % len(ids)
+        self.preparation_probe_offsets[host] = (start + examined) % size
         return challenges
 
     def _check_pending_preparation_reports(self, host, fingerprints, errors, *, native=False):

@@ -2,6 +2,7 @@
 from base64 import b64encode
 from contextlib import nullcontext
 from copy import deepcopy
+from collections import UserDict
 import hashlib
 import json
 import math
@@ -9,7 +10,6 @@ from pathlib import Path
 import sys
 from threading import Event
 from time import monotonic
-import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -201,7 +201,6 @@ def test_foreign_owner_and_changed_receipt_are_rejected(compile_attempt, publish
     assert row['attempt_id'] == attempt and row['host_id'] == 'local'
 
 
-@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M1: demanded readiness copies all 30,000 HOLD records')
 def test_demanded_preparation_readiness_is_bounded(tmp_path, published_bytes):
     ex = object.__new__(DistributedExecutor)
     ex.store = JobStore(tmp_path / 'queue.sqlite3')
@@ -213,7 +212,20 @@ def test_demanded_preparation_readiness_is_bounded(tmp_path, published_bytes):
                             failures={'local': 'old profile mismatch'})
     ex.store.save_preparation_readiness(pending)
     demand = list(pending)[-100:]
-    ex.preparation_pending = pending
+    class CountedReadiness(UserDict):
+        reads = 0
+        def __getitem__(self, key):
+            self.reads += 1
+            return super().__getitem__(key)
+        def __iter__(self):
+            for key in self.data:
+                self.reads += 1
+                yield key
+        def copy(self):
+            self.reads += len(self)
+            return self.data.copy()
+
+    ex.preparation_pending = CountedReadiness(pending)
     ex.preparation_probe_offsets = {'local': len(pending) - len(demand)}
     ex.state = SimpleNamespace(queue_feedback={'local': {'audit_prefetch_jobs': demand}})
     ex.distributed = {}
@@ -221,24 +233,24 @@ def test_demanded_preparation_readiness_is_bounded(tmp_path, published_bytes):
     ex._native_readiness_enabled = lambda host: False
     ex._host_supports_stage = lambda host, request: True
     ex._pending_preparation_assignment = lambda record, host: record['request']
-    tracemalloc.start()
-    try:
-        started = monotonic()
-        ready = ex._pending_preparation_challenges('local', len(demand), max_challenges=len(demand))
-        seconds = monotonic() - started
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    ledger_reads = []
+    read_states = ex.store.preparation_states
+    def counted_states(ids):
+        ledger_reads.extend(ids)
+        return read_states(ids)
+    ex.store.preparation_states = counted_states
+    ready = ex._pending_preparation_challenges('local', len(demand), max_challenges=len(demand))
     assert [row['request_id'] for row in ready] == demand
     assert all(digest(row) == pending[row['request_id']]['decision']['request_sha256'] for row in ready)
     assert len(ex.preparation_pending) == 30_000
     assert not ex.store.events()
-    if seconds > 3 or peak > 2 * 1024**2:
-        raise MissingMarginBehavior(f'100 demanded among 30,000 HOLD: {seconds:.3f}s, {peak / 1024**2:.2f} MiB')
+    assert set(ledger_reads) <= set(demand)
+    assert ex.preparation_pending.reads + len(ledger_reads) <= 4 * len(demand)
 
 
 @pytest.fixture
-def draining_compile(tmp_path, monkeypatch):
+def draining_compile(request, tmp_path, monkeypatch):
+    stage = getattr(request, 'param', 'compile')
     run, output, prepared = release_fixtures.prepare(tmp_path, monkeypatch)
     plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
     _, _, packets = assignment.selected_packets(output)
@@ -250,8 +262,9 @@ def draining_compile(tmp_path, monkeypatch):
         allocation = root/'allocations'/spec['token']
         put(allocation/'SPEC.json', spec)
         put(allocation/'PILOT.json', dict(managed_host=host, token=str(i)*32))
-        put(allocation/'SESSION_START.json', dict(job_id=f'{i}.fixture'))
-        put(allocation/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0))
+        put(allocation/'SESSION_START.json', dict(job_id=f'{i}.fixture', epoch=1))
+        put(allocation/'ALLOCATION.json', dict(job_id=f'{i}.fixture'))
+        put(allocation/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0, epoch=2))
         put(allocation/'CONTROL.json', dict(stop=True, transport_release_update=update))
         put(allocation/'STATE.json', dict(state='EXITED', exit_reason='CONTROLLER_STOP_DRAIN',
                                             source_sha='a'*40, clock_id='clock', job_id=f'{i}.fixture'))
@@ -265,19 +278,23 @@ def draining_compile(tmp_path, monkeypatch):
     (part/'OWNER.lock').touch()
     (part/'FAST_DRIVER.lock').touch()
     put(part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF', release_update=dict(source='b'*40)))
+    put(part/'ROUND.json', dict(executor=dict(distributed=dict(preparation=dict(budgets={stage:'UNLIMITED'})))))
+    monkeypatch.setattr(assignment, 'request_release_drain', lambda *a, **kw: None)  # controls already published
     put(part/'distributed/ENDPOINT.json', dict(pid=123))
     put(part/'distributed/LOCAL_WORKER_EXIT.json',
         dict(reason='RELEASE_PENDING_Q3_HANDOFF', returncode=0, controller_pid=123))
 
     store = JobStore(part/'distributed/QUEUE.sqlite3')
-    request = normalize_preparation_request(dict(route={'kind': 'preparation'}, method='ARTIFICIAL',
-        preparation=dict(stage='compile', provider='ARTIFICIAL', artificial=True, source={'commit': 'c'*40, 'files': {}})))
+    request = normalize_preparation_request(dict(route={'kind': 'preparation'}, method='HCHAIN',
+        preparation=dict(stage=stage, provider='HCHAIN_SCOPED', artificial=True,
+                         source={'commit': 'c'*40, 'files': {}})))
     job = request['request_id']
-    assert store.reserve('PREPARATION:compile', job, request, 'UNLIMITED', True)
+    method = 'PREPARATION:'+stage
+    assert store.reserve(method, job, request, 'UNLIMITED', True)
     row, = store.claim('local', 1)
     token, sha = row['attempt_id'], row['request_sha256']
     store.update('local', job, token, 'RUNNING')
-    request_path = part/'jobs/PREPARATION:compile'/job/'REQUEST.json'
+    request_path = part/'jobs'/method/job/'REQUEST.json'
     put(request_path, request)
     leaf = part/'worker'/job/token
     identity = dict(job_id=job, attempt_id=token, request_sha256=sha)
@@ -288,7 +305,9 @@ def draining_compile(tmp_path, monkeypatch):
     put(leaf/'WORKER_PROFILE.json', dict(host_id='local', local_result_manifest=True))
     (part/'worker/WORKER.lock').touch()
     put(leaf/'PBS_ATTEMPT_OWNER.json', dict(identity, allocation_dir=str(first), token=first.name,
-                                          pbs_job_id='0.fixture', clock_id='clock'))
+                                          pbs_job_id='0.fixture', clock_id='clock', supervisor_pid=987))
+    put(leaf/'SUPERVISOR_STARTED.json', {'pid':987})
+    (leaf/'WORKER_PROCESS.lock').touch()
     monkeypatch.setattr(worker, 'supervisor_session_ended', lambda _: True)
 
     def completed():
@@ -297,15 +316,20 @@ def draining_compile(tmp_path, monkeypatch):
         put(leaf/'PROCESS_RETURN.json', dict(returncode=0, signal=None))
         put(leaf/'PREPARATION_RECEIPT.json', dict(returncode=0, signal=None, source=request['preparation']['source']))
         put(leaf/'ARTIFACT_MANIFEST.json', {})
-        put(leaf/'OUTCOME.json', dict(request_id=job, request_sha256=sha, stage='compile',
+        put(leaf/'OUTCOME.json', dict(request_id=job, request_sha256=sha, stage=stage,
             source_manifest=request['preparation']['source'], status='PREPARATION_COMPLETE', artifacts={}))
 
     spool = object.__new__(worker.Worker)
     spool.records = {leaf: work}
     spool._terminal_resources = {}
 
+    nodefile = tmp_path/'fixture-nodes'
+    nodefile.write_text(assignment.socket.gethostname()+'\n')
     def inventory():
-        return assignment.ended_inventory(plan_path, prepared['sessions'])
+        with monkeypatch.context() as environment:
+            environment.setenv('PBS_JOBID', '0.fixture')
+            environment.setenv('PBS_NODEFILE', str(nodefile))
+            return assignment.drain_and_inventory(plan_path, prepared['sessions'], update)
 
     yield SimpleNamespace(**locals())
     assert plan_path.read_bytes() == fixed_plan
@@ -382,7 +406,6 @@ def assert_reissued_after_drain(f):
         f.store.complete_hashed('local', f.job, f.token, f.sha, 'e'*64)
 
 
-@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M3: release still holds a mismatched compile')
 def test_damaged_completion_is_not_delivered_and_is_reissued(draining_compile, monkeypatch, published_bytes):
     f = draining_compile
     f.completed()
@@ -405,37 +428,46 @@ def test_damaged_completion_is_not_delivered_and_is_reissued(draining_compile, m
         assert evidence.read_bytes() == original
 
 
+@pytest.mark.parametrize('draining_compile', ['compile', 'audit', 'signal'], indirect=True)
 @pytest.mark.parametrize('evidence', ['memory-released', 'stale-incomplete'])
-@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M3: ended preparation remains owned without a result')
-def test_unfinished_preparation_from_ended_session_is_reissued(draining_compile, published_bytes, evidence):
+def test_unfinished_preparation_from_ended_session_is_reissued(draining_compile, published_bytes, monkeypatch, evidence):
     f = draining_compile
     detail = {}
     if evidence == 'memory-released':
         proof = dict(f.identity, drained=True, pbs_job_id='0.fixture', live_headroom=True)
-        detail = dict(resource_released=True, **{pressure.ENDED: proof, pressure.ASSIGNED: True})
-        f.put(f.leaf/'PROCESS_RETURN.json', dict(signal=15, automatic_retry=False, **{pressure.ENDED: proof}))
+        policy = dict(allocation_dir=str(f.first), job_id='0.fixture', memory_bytes=1024)
+        launch = dict(free_bytes=512, occupied=8)
+        detail = dict(resource_released=True, **{pressure.ENDED:proof, pressure.ASSIGNED:True,
+                                               pressure.UNIFIED:True, pressure.LIVE_LAUNCH:launch})
+        f.put(f.leaf/'ASSIGNMENT.json', dict(f.work, **{pressure.ASSIGNED:True, pressure.UNIFIED:True}))
+        profile = worker.read(f.leaf/'WORKER_PROFILE.json')
+        f.put(f.leaf/'WORKER_PROFILE.json', dict(profile, **{pressure.UNIFIED:True, pressure.PBS_POLICY:policy}))
+        f.put(f.leaf/'PROCESS_RETURN.json', dict(signal=15, automatic_retry=False, **{pressure.ENDED:proof}))
         f.store.update('local', f.job, f.token, 'UNKNOWN', detail)
         f.put(f.leaf/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
-        assert not f.spool.pending(handoff=f.release)
     else:
-        # Even the compile maximum in M3 has elapsed, with exact ended-owner
-        # evidence. A recent incomplete attempt is not the injected fault.
+        # Keeper has exited, but the older receipt has no timestamp and the
+        # attempt's own recorded update/launch is beyond the compile limit.
+        f.put(f.first/'SESSION_END.json', dict(reason='WORKER_EXIT',returncode=0))
         with f.store._connection(write=True) as db:
-            db.execute("UPDATE jobs SET enqueued_epoch=1, updated_epoch=1 WHERE job_id=?", (f.job,))
+            db.execute("UPDATE jobs SET assigned_epoch=1, started_epoch=1, updated_epoch=1 WHERE job_id=?", (f.job,))
+        monkeypatch.setattr('trottertracks.rpe_q3_timing.stamp', lambda: dict(clock_id='clock', epoch=13*3600))
         f.put(f.leaf/'WORKER_STATE.json', dict(state='RUNNING', detail=detail, epoch=1))
+    monkeypatch.setattr(worker, 'session_has_live_members', lambda _: False)
+    monkeypatch.setattr('trottertracks.rpe_pbs_attempt_control.detached_child_remains', lambda *a, **kw: False)
     assert not (f.leaf/'OUTCOME.json').exists()
     assert not (f.leaf/'PREPARATION_RECEIPT.json').exists()
     assert_reissued_after_drain(f)
 
 
-@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M3: consecutive transfer retries have backoff but no terminal deadline')
 def test_transfer_retries_stop_after_deadline(draining_compile, monkeypatch, published_bytes):
     f = draining_compile
     f.completed()
     raw = (f.leaf/'OUTCOME.json').read_bytes()
     s = f.spool
     s.reported = {}
-    s.profile = {'host_id': 'local'}
+    s.profile = {'host_id': 'local', 'local_result_manifest': True}
+    s.host_id = 'local'
     s._reconcile = lambda attempt, work: worker.read(attempt/'WORKER_STATE.json')
     s._upload_artifacts = lambda *args: None
     s._outside_attempt = lambda *args, **kwargs: False
@@ -458,9 +490,16 @@ def test_transfer_retries_stop_after_deadline(draining_compile, monkeypatch, pub
     assert {digest for _, digest in sends} == {f.sha}
     assert (f.leaf/'OUTCOME.json').read_bytes() == raw
     assert count_events(f.store, f.job, 'ADOPT') == 0
-    if any(elapsed >= 13*3600 for elapsed, _ in sends):
-        raise MissingMarginBehavior('completion attempts still sent at 13–14 hours into the same outage')
-    assert not s.pending() or (f.leaf/handoff.MARKER).is_file()
+    assert all(elapsed < worker.TRANSFER_RETRY_SECONDS for elapsed, _ in sends)
+    retry = worker.read(f.leaf/worker.TRANSFER_RETRY)
+    assert retry['request_sha256'] == f.sha
+    s._transfer_retry_windows.clear()  # simulate poller replacement on the same reservation
+    s._service_attempt(f.leaf, f.work)
+    assert all(elapsed < worker.TRANSFER_RETRY_SECONDS for elapsed, _ in sends)
+    assert not s.pending(handoff=f.release)
+    handoff.publish(f.leaf, f.work, f.release)
+    assert handoff.verify(f.part, f.store.row(f.job), sessions={f.release['token']},
+                          update=f.update)['completion_sha256']
 
 
 @pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='§5: there is no independent sampled check before further cross-version reuse')
