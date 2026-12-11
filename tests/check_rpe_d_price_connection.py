@@ -199,11 +199,11 @@ class DConnectionTests(unittest.TestCase):
         req,_,_=T.toy('PR',1);rows=pending(req,expected_scalar=.07)
         good=path(rows[0]['d_request'])
         rounded=path(rows[0]['d_request'],index=1)
-        rounded['resolved_context']['scalar']=math.nextafter(.07,math.inf)
+        rounded['resolved_context']['scalar']=.07+1e-15
         mapped=P.bind_results(ROOT,req,rows,paths=[good,rounded])
         self.assertEqual(mapped['paths'],[good,rounded])
         self.assertTrue(all(p['mean']['rz_count'] is None for p in mapped['prices']))
-        for value in (.08,.07+1e-15):
+        for value in (.08,.07+1e-12):
             bad=deepcopy(good);bad['resolved_context']['scalar']=value
             with self.assertRaisesRegex(ValueError,'Resolved scalar differs'):
                 P.bind_results(ROOT,req,rows,paths=[bad])

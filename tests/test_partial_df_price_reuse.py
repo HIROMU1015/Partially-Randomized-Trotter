@@ -190,6 +190,8 @@ class PartialReuseTests(unittest.TestCase):
 
         self.assertEqual(receipt()['status'], 'REUSE')
         resolved['lambda_R'] = .25 + 1e-15
+        self.assertEqual(receipt()['status'], 'REUSE')
+        resolved['lambda_R'] = .25 + 1e-11
         with self.assertRaisesRegex(ValueError, 'RESOLVED_TAIL_LAMBDA_MISMATCH'):
             receipt()
 

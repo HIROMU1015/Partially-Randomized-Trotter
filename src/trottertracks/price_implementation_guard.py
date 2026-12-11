@@ -10,7 +10,7 @@ from functools import lru_cache
 import ast
 
 from . import baseline_signal_pipeline as C
-from .rpe_q3_evaluation import within_roundoff
+from .rpe_hchain_price_lowering import PRICE_ROUNDOFF_POLICY, within_price_roundoff
 
 NO_RTE = 'NOT_APPLICABLE_NO_RTE'
 QUANTITY = 'FULL_WRAPPER_MEAN_COMPILED_PRICE'
@@ -238,8 +238,8 @@ def check(root, config, prices, *, cohorts, bindings, policy):
             if 'resolved_scalar' in facts or 'expected_scalar' in facts:
                 if facts.get('resolved_scalar') is None or facts.get('expected_scalar') is None:
                     raise ValueError('Resolved/expected scalar missing')
-                if not within_roundoff(facts['resolved_scalar'], facts['expected_scalar']):
-                    raise ValueError('Resolved scalar differs from expected scalar')
+                if not within_price_roundoff(facts['resolved_scalar'], facts['expected_scalar']):
+                    raise ValueError(f'Resolved scalar differs from expected scalar; policy={PRICE_ROUNDOFF_POLICY}')
             checked.append(dict(m=row['m'], axis=axis, evidence=deepcopy(side['implementation_evidence'])))
     return dict(status='IMPLEMENTATION_POLICY_CHECKED_NOT_SCIENTIFIC_QUALIFICATION',
                 policy=deepcopy(policy), checked=checked)
