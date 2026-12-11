@@ -3832,10 +3832,62 @@ def test_selector_index_audits_each_distinct_answer(tmp_path):
     try:
         for value in (1, 2):
             index.remember('PR_DF', dict(entry, answer={'value': value}))
-            hit = index.lookup('PR_DF', 'job', identity)
-            assert index.verify_later('PR_DF', hit, lambda v=value: verified(v))
+            hit, reference = index.lookup('PR_DF', 'job', identity)
+            assert hit['answer']['value'] == value
+            assert index.verify_later(reference, lambda method, record: verified(record['answer']['value']))
         index.verify_all()
         assert seen == [1, 2]
         assert len(index.scheduled) == 2
     finally:
         index.close()
+
+
+def test_selector_index_v1_is_cold_but_outstanding_v1_reference_is_verified(tmp_path):
+    from trottertracks.rpe_selector_replay_index import SelectorReplayIndex
+    from trottertracks.rpe_q3_store import digest
+
+    index = SelectorReplayIndex(tmp_path, 'plan', 'validator', lambda *_: None)
+    entry = dict(job='legacy', identity=['request', 'result', 'attempt', 'status'],
+                 key=['candidate', [1]], validation='validation', route='route', answer={'value': 1})
+    checksum = digest(entry)
+    index.directory.mkdir(parents=True)
+    legacy = dict(context=digest(dict(index.context, version=1)), entry=entry, sha256=checksum)
+    (index.directory/'PR_DF.jsonl').write_text(json.dumps(legacy)+'\n')
+    index.pending_path.write_text(json.dumps(dict(method='PR_DF', offset=0, sha256=checksum))+'\n')
+    seen = []
+    def verify(method, record):
+        seen.append((method, record))
+        return True
+    try:
+        assert index.lookup('PR_DF', 'legacy', entry['identity']) is None
+        index.recover_pending(verify)
+        index.verify_all()
+        assert seen == [('PR_DF', entry)]
+        assert not index.pending_path.exists()
+        assert (index.directory/'PR_DF.jsonl').is_file()
+    finally:
+        index.close()
+
+
+def test_selector_index_published_payload_missing_is_a_failed_audit(tmp_path):
+    from trottertracks.rpe_selector_replay_index import SelectorReplayIndex
+
+    index = SelectorReplayIndex(tmp_path, 'plan', 'validator', lambda *_: None)
+    entry = dict(job='job', identity=['request', 'result', 'attempt', 'status'],
+                 key=['candidate', [1]], validation='validation', route='route', answer={'value': 1})
+    index.remember('PR_DF', entry)
+    _, reference = index.lookup('PR_DF', 'job', entry['identity'])
+    index.close()
+    index.pending_path.write_text(json.dumps(reference)+'\n')
+    index._payload_path('PR_DF').unlink()
+    failures = []
+    successor = SelectorReplayIndex(tmp_path, 'plan', 'validator',
+                                   lambda report, error: failures.append(report))
+    try:
+        successor.recover_pending(lambda *_: True)
+        with pytest.raises(RuntimeError, match='review required'):
+            successor.verify_all()
+        assert failures[0]['job'] == 'job'
+        assert successor.disabled and successor.pending_path.exists()
+    finally:
+        successor.close()
