@@ -275,7 +275,7 @@ def verify_fixed_h2_shot_settings(release_root, interpreter, shot_settings):
         raise ValueError(failure)
 
 
-def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=False):
+def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=False, previous=False):
     """Fixed runtime and launcher import checks; callers run on a compute node."""
     if launcher is not None:
         if launcher['path'] != spec['python'] or hashlib.sha256(Path(launcher['path']).read_bytes()).hexdigest() != launcher['sha256']:
@@ -319,6 +319,17 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
         result = subprocess.run(offline_controller_command(plan, pbs, entry, *options),
                        check=True, timeout=30, text=True,
                        stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL, **probe)
+        scoped_preparation = ((plan['round'].get('executor') or {}).get('distributed') or {}).get('preparation')
+        if (not previous and (plan['round'].get('hchain') or {}).get('plan')
+                and (scoped_preparation or spec['profile'].get('preparation_profiles')
+                     or pbs.get('use_common_preparation_adapter'))):
+            # This can also be called by a standalone keeper zipapp. Load the
+            # verifier from the staged transport and hash the selected controller.
+            check = ('import json, sys; sys.path.insert(0, sys.argv[1]); '
+                     'from trottertracks.rpe_hchain_scope import verify_node_preparation; '
+                     'verify_node_preparation(**json.load(sys.stdin))')
+            subprocess.run([settings['interpreter'], '-IB', '-c', check, str(Path(spec['transport_root'])/'src')],
+                           input=json.dumps(dict(plan=plan, profile=spec['profile'])), text=True, check=True)
         if legacy_h2:
             verify_fixed_h2_shot_settings(common_root, settings['interpreter'],
                                           plan['problem']['search']['scaled_shots'])
@@ -1331,7 +1342,7 @@ def validate_release_update(update):
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
-                              'concurrent_packages', 'retired_hosts'}
+                              'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1339,6 +1350,9 @@ def validate_release_update(update):
             update['keep_running_attempts'] is not True
             or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
         raise ValueError('A live controller update changes only the controller and its local poller')
+    if 'use_common_preparation_adapter' in update and (
+            update['use_common_preparation_adapter'] is not True or 'q3_storage_adapter' in update):
+        raise ValueError('A preparation-only release must preserve the fixed Q3 adapter')
     runtime_inputs(update)
     if 'concurrent_packages' in update and (type(update['concurrent_packages']) is not int
                                             or update['concurrent_packages'] < 1):
@@ -1417,6 +1431,8 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
         previous = offline_controller_release(plan, pbs)
         pbs['offline_fixed_controller'] = {key: previous[key] for key in ('worker_root', 'worker_source')}
     pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
+    if update.get('use_common_preparation_adapter'):
+        pbs['use_common_preparation_adapter'] = True
     if 'q3_storage_adapter' in update:
         pbs['q3_storage_adapter'] = deepcopy(update['q3_storage_adapter'])
     if 'storage_limit' in update:
@@ -1536,7 +1552,7 @@ def request_release_drain(plan_path, sessions, update):
         from trottertracks.rpe_pbs_attempt_control import CONTROLLER_ROLLOVER_PROTOCOL
     for host,(directory,spec,physical,pool) in rows.items():
         target = released_worker_spec(spec,spec['token'],physical,update,plan=plan)
-        key = (target['python'], update['worker_source'], target['transport_root'])
+        key = (target['python'], update['worker_source'], target['transport_root'], host)
         if key not in checked or 'q3_storage_adapter' in update:
             if rolling:
                 verify_assignment_runtime(target,plan,controller_rollover=True)
@@ -1554,9 +1570,9 @@ def request_release_drain(plan_path, sessions, update):
             prior = dict(worker_source=capability.get('source'),worker_root=capability.get('worker_root'))
             verified_controllers[host] = prior
             predecessor = updated_worker_spec(spec,spec['token'],prior)
-            key = (predecessor['python'], prior['worker_source'], prior['worker_root'])
+            key = (predecessor['python'], prior['worker_source'], prior['worker_root'], host)
             if key not in checked:
-                verify_assignment_runtime(predecessor,plan,controller_rollover=True)
+                verify_assignment_runtime(predecessor,plan,controller_rollover=True,previous=True)
                 checked.add(key)
     with pilot.managed_pool_locks(*(pool for host,row in rows.items()
                                     for pool in (row[3],pilot.managed_pool(root,host)))):

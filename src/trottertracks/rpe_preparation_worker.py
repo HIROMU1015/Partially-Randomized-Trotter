@@ -172,9 +172,6 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
     elif spec.get('artificial') is True:selected=deepcopy(base)
     else:raise ValueError('No verified preparation profile for stage/provider')
     if selected.get('host_id')!=base.get('host_id'):raise ValueError('Preparation profile belongs to another host')
-    if ('required_adapter_commit' in spec
-            and (selected.get('preparation_adapter_manifest') or {}).get('commit') != spec['required_adapter_commit']):
-        raise ValueError('Preparation requires the selected replacement adapter')
     for name in ('work_dir','slots','slot_policy','artifact_cache_directory',
                  'preparation_metadata_cache_directory','prior_artifact_cache_directories','pbs'):
         if name in base:selected[name]=deepcopy(base[name])
@@ -198,13 +195,31 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
             adapter = next((option for option in (common_signal, *alternatives)
                             if usable(option) and all(bound.get(key) == value for key, value in option.items())),
                            None)
+    elif (spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') in STAGES
+          and not legacy_spectral and base.get('common_preparation_adapter')):
+        # A replay keeps its assigned root and manifest. Historical requests
+        # with different required bytes still use their original stage profile.
+        options = [base['common_preparation_adapter']]
+        if assigned:
+            options.extend(base.get('previous_common_preparation_adapters', ()))
+        required = spec.get('required_adapter_files') or {}
+        for option in options:
+            manifest = option['preparation_adapter_manifest']
+            if (spec.get('required_adapter_commit', manifest['commit']) == manifest['commit']
+                    and all(manifest['files'].get(k) == v for k, v in required.items())
+                    and (bound is None or all(bound.get(k) == v for k, v in option.items()))):
+                adapter = option
+                break
     if adapter is not None:
         # Legacy spectral requests retain their exact scientific provider and
         # input hashes. Unpinned transport may select the common runner, and
         # so may a pinned fixed H6/H8 signal whose other pinned files match.
         selected.update(deepcopy(adapter))
+    if ('required_adapter_commit' in spec
+            and (selected.get('preparation_adapter_manifest') or {}).get('commit') != spec['required_adapter_commit']):
+        raise ValueError('Preparation requires the selected replacement adapter')
     power_width = 0
-    if scoped_signal and common_signal and (adapter is not None or (
+    if scoped_signal and common_signal and (legacy_spectral and adapter is not None or (
             not legacy_spectral and _shared_signal_power_transport(selected, common_signal, alternatives))):
         if isinstance(bound, dict):
             # Use the controller's reservation during the check and launch.
@@ -231,7 +246,7 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
             if target_count < 1:
                 raise ValueError('H-chain signal batch has no fixed targets')
             # A worker-spool profile already records the exact reserved width.
-            if not power_width and adapter is None and not (scoped_profile and assigned):
+            if not power_width and not (legacy_spectral and adapter is not None) and not (scoped_profile and assigned):
                 selected['task_cpu_count'] = min(selected['task_cpu_count'], target_count)
         elif spec['stage'] in ('compile', 'audit'):
             selected['task_cpu_count'] = min(selected['task_cpu_count'], 2)

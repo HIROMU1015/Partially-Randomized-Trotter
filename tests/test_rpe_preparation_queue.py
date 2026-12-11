@@ -1239,3 +1239,17 @@ def test_signal_input_index_reads_each_saved_request_once(monkeypatch):
     # Only signal rows are parsed, and each saved request only once.
     assert parsed == ['d1', None, 'd1', 'd2']
     assert C._signal_jobs_with_input(Store(), 'd1') == ['a', 'd']  # a fresh store rebuilds its own index
+
+
+def test_preparation_capability_diagnostic_requires_every_participating_host():
+    from trottertracks.rpe_optimizer_concurrent import preparation_adapter_mismatch, queue_status_summary
+    error = 'ValueError: Selected preparation adapter does not provide the requested common capability'
+    row = dict(failures={'a': error, 'b': error}, decision={'eligible_host_ids':[]})
+    assert preparation_adapter_mismatch(row, {'a', 'b'})
+    assert not preparation_adapter_mismatch(row, {'a', 'b', 'c'})
+    assert not preparation_adapter_mismatch(row, set())
+    row['decision']['eligible_host_ids'].append('b')
+    assert not preparation_adapter_mismatch(row, {'a','b'})
+    summary = queue_status_summary(dict(active=0,capacity=96,hosts={},
+                                  preparation_adapter_mismatch={'compile':3,'audit':1}), {}, [])
+    assert summary['preparation_adapter_mismatch'] == {'compile':3,'audit':1}
