@@ -4232,6 +4232,29 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(successor.store.row(jobs[0].name)['adopted_epoch'], before)
         self.assertEqual(successor.store.counts('PR_PAULI'), 1)
 
+    def test_disk_selector_first_build_does_not_decode_unregistered_raw_outcomes(self):
+        proposals, jobs = self._seed_selector_replay_index(('not-ready-yet', 'ready-now'))
+        # A different fixture namespace has no on-disk answers yet, as on the
+        # first index build. The actual accepted queue rows are unchanged.
+        executor, view = self._selector_replay_successor(plan='first-build')
+        before = [executor.store.row(job.name)['adopted_epoch'] for job in jobs]
+        ready = {key: proposal for key, proposal in proposals.items()
+                 if key[0] == 'ready-now'}
+        with patch.object(O, 'job_outcome', wraps=O.job_outcome) as decoded:
+            restored = list(view.read_scaled_completions(ready.get))
+            self.assertEqual([key[0] for key, _ in restored], ['ready-now'])
+            self.assertEqual({call.args[0] for call in decoded.call_args_list}, {jobs[1]})
+            decoded.reset_mock()
+            # The unmatched raw result is not decoded until its own input
+            # registration, and keeps its original adoption and zero charge.
+            view.refresh_scaled_completions({'not-ready-yet'})
+            later = list(view.read_scaled_completions(proposals.get))
+            self.assertEqual([key[0] for key, _ in later], ['not-ready-yet'])
+            self.assertEqual({call.args[0] for call in decoded.call_args_list}, {jobs[0]})
+            self.assertTrue(all(answer['calls'] == 0 for _, answer in restored+later))
+        self.assertEqual([executor.store.row(job.name)['adopted_epoch'] for job in jobs], before)
+        executor.verify_selector_replay_index()
+
     def test_disk_selector_replay_mixed_hits_torn_tail_and_rollover(self):
         proposals, jobs = self._seed_selector_replay_index(('index-one', 'index-two', 'index-three'))
         path, = (self.run/'distributed/Q3_SELECTOR_INDEX').glob('PR_PAULI.v2.*.jsonl')
@@ -5551,3 +5574,61 @@ def test_compact_preparation_scan_grows_past_proven_queue_without_changing_probe
         {'job_id': 'new-1'}, {'job_id': 'new-2'}]
     assert sum(calls) == 6002
     assert len(calls) <= 8
+
+
+def test_wide_preparation_probe_uses_cancelled_exceptions_for_exact_retained_passes():
+    """The wide read avoids payload rows but retains cancellation, retry and ordering."""
+    ex = object.__new__(DistributedExecutor)
+    ex.preparation_probe_offsets = {}
+    ex._native_readiness_enabled = lambda host: host == 'local'
+    ex._preparation_probe_targets = lambda: {'local'}
+    ex._host_supports_stage = lambda *_: True
+    ex._pending_preparation_assignment = lambda row, host: dict(job_id=row['request']['request_id'])
+    ex.state = SimpleNamespace(queue_feedback={'local': {'audit_prefetch_jobs': ['refresh']}})
+    rows, fingerprints, ledger, full_reads, compact_reads = {}, {}, {}, [], []
+
+    def add(job, state, *, current=True, report=True):
+        proof = dict(schema='RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1',
+                     request_sha256=job if current else 'stale')
+        if state is not None:
+            ledger[job] = state
+        fingerprints[job] = proof
+        rows[job] = dict(request=dict(request_id=job), decision=dict(
+            request_sha256=job, eligible_host_ids=['local']),
+            reports={'local': proof} if report else {})
+
+    for i in range(96):
+        add(f'proved-{i}', ('QUEUED', 'ACCEPTED', None, 'RUNNING')[i % 4])
+    ledger['proved-61'] = 'CANCELLED'
+    add('inflight', 'QUEUED')
+    add('refresh', 'QUEUED')
+    add('stale', 'QUEUED', current=False, report=False)
+    add('changed-report', 'QUEUED', report=False)
+    ex.preparation_pending = rows
+
+    def states(ids):
+        full_reads.extend(ids)
+        return {job: ('PREPARATION:audit', ledger[job]) for job in ids if job in ledger}
+
+    def cancellations(ids):
+        compact_reads.extend(ids)
+        return {job for job in ids if ledger.get(job) == 'CANCELLED'}
+
+    ex.store = SimpleNamespace(preparation_states=states, cancelled_job_ids=cancellations)
+    args = dict(fingerprints=fingerprints, inflight={'inflight': 'inflight'},
+                refresh_due={'refresh': 'refresh'})
+    # The ordinary, non-widened scan provides the reference behaviour.
+    ex.distributed = {}
+    expected = ex._pending_preparation_challenges('local', 4, **args)
+    assert [x['job_id'] for x in expected] == ['refresh', 'proved-61', 'stale', 'changed-report']
+    ex.preparation_probe_offsets.clear()
+    full_reads.clear()
+    compact_reads.clear()
+    ex.distributed = {'local_worker': {'prefetch_before_poll': True}}
+    assert ex._pending_preparation_challenges('local', 4, **args) == expected
+    assert len(compact_reads) >= 32
+    assert 'proved-61' in compact_reads
+    assert 'refresh' in full_reads and 'refresh' not in compact_reads
+    assert 'stale' in full_reads and 'changed-report' in full_reads
+    assert 'inflight' not in full_reads and 'inflight' not in compact_reads
+    assert len(set(full_reads)) < len(rows) // 2

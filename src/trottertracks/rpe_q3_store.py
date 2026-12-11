@@ -950,6 +950,20 @@ class JobStore:
                 f"SELECT job_id, method, {state_sql} FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))",
                 (json.dumps(list(job_ids)),))}
 
+    def cancelled_job_ids(self, job_ids):
+        """Cancellation exceptions for already proven advisory preparation work.
+
+        The existing state/enqueue index covers this query, even when job
+        rows contain large request and eligibility payloads.
+        """
+        ids = list(job_ids)
+        if not ids:
+            return set()
+        with self._connection() as db:
+            return {row[0] for row in db.execute(
+                "SELECT job_id FROM jobs INDEXED BY jobs_state_enqueue WHERE state='CANCELLED' "
+                "AND job_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
+
     def rows(self):
         with self._connection() as db:
             return [self._decoded(row) for row in db.execute(f'SELECT * FROM {self._read_jobs} ORDER BY enqueued_epoch,job_id')]

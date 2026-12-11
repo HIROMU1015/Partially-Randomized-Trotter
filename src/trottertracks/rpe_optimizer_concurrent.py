@@ -1865,23 +1865,25 @@ class ConcurrentExecutor(O.Executor):
                 return dict(invalid=True)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             return dict(invalid=True)
-        prepared = dict(raw=raw, request=request)
-        if raw:
-            try:
-                marker = self._outcome_marker(job)
-                receipt = O.load_json(job/'PROCESS_RETURN.json')
-                prepared.update(marker=marker, receipt=receipt)
-                if receipt.get('returncode') == 0 and receipt.get('signal') is None:
-                    prepared['decoded'] = O.job_outcome(job)
-            except (OSError, ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
-                # The ordinary read records unmatched input before checking
-                # the receipt and outcome. Keep that decision in order even
-                # when an optional predecode fails; retry the missing read
-                # only if the candidate is registered.
-                pass
+        # A cache miss may belong to a configuration whose allocation table
+        # has not even been registered yet. Prefetch only its compact REQUEST
+        # (which the selector needs to defer it); do not read/decode the raw
+        # outcome or process receipt before proposal_for says it is usable.
+        return dict(raw=raw, request=request)
+
+    def _prefetch_registered_outcome(self, job, prepared):
+        """Parallel raw reads only for allocations registered by the selector."""
+        try:
+            marker = self._outcome_marker(job)
+            receipt = O.load_json(job/'PROCESS_RETURN.json')
+            prepared.update(marker=marker, receipt=receipt)
+            if receipt.get('returncode') == 0 and receipt.get('signal') is None:
+                prepared['decoded'] = O.job_outcome(job)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
+            pass  # The canonical path retries any missing optional predecode.
         return prepared
 
-    def _prefetched_replays(self, jobs, history, enabled):
+    def _prefetched_replays(self, jobs, history, enabled, proposal_for):
         if not enabled:
             yield from ((i, job, None) for i, job in enumerate(jobs))
             return
@@ -1895,8 +1897,23 @@ class ConcurrentExecutor(O.Executor):
                     return
                 futures = {job: pool.submit(self._prefetch_replay, job, history[job])
                            for job in batch if job in history and job not in self.state.scaled_replay_memo}
+                prepared = {job: future.result() for job, future in futures.items()}
+                outcomes = {}
+                # The selector owns proposal_for and its registration table.
+                # Do not consult it from I/O threads or predecode unmatched
+                # raw outcomes. Keep each batch's original yield order.
+                for job, value in prepared.items():
+                    if value is None or not value.get('raw') or 'request' not in value:
+                        continue
+                    request = value['request']
+                    try:
+                        key = request['configuration_id'], O.interleave(request['N_X'], request['N_Y'])
+                    except (KeyError, TypeError, ValueError):
+                        continue  # Leave the ordinary validation unchanged.
+                    if proposal_for(key) is not None:
+                        outcomes[job] = pool.submit(self._prefetch_registered_outcome, job, value)
                 for offset, job in enumerate(batch):
-                    yield start+offset, job, futures[job].result() if job in futures else None
+                    yield start+offset, job, outcomes[job].result() if job in outcomes else prepared.get(job)
                 self.state.selector_replay_index.flush()
 
     def read_scaled_completions(self, proposal_for, *, boundary_proposals=None, stopped=None):
@@ -1918,7 +1935,7 @@ class ConcurrentExecutor(O.Executor):
         began=time.monotonic()
         replay_index = getattr(self.state, 'selector_replay_index', None)
         for index, job, prepared in self._prefetched_replays(
-                jobs, history, replay_index is not None and not between_cycles):
+                jobs, history, replay_index is not None and not between_cycles, proposal_for):
             if replay_index is not None and replay_index.error is not None:
                 raise replay_index.error
             if between_cycles and stopped():
@@ -6597,15 +6614,49 @@ class DistributedExecutor(ConcurrentExecutor):
             group = rotated[offset:offset+batch]
             offset += len(group)
             before = len(challenges)
-            incompatible = {job for job, _ in group if still_incompatible(pending[job])}
-            candidates = [job for job, _ in group if job not in incompatible]
-            states = self.store.preparation_states(candidates) if candidates else {}
+            def skip_before_read(job):
+                record = pending[job]
+                request_sha = (record.get('decision') or {}).get('request_sha256')
+                return (still_incompatible(record)
+                        or (request_sha and (inflight or {}).get(job) == request_sha)
+                        or (host in record.get('failures', {}) and
+                            checked_at - record.get('failure_epochs', {}).get(host, 0) < 60))
+
+            excluded = {job for job, _ in group if skip_before_read(job)}
+            candidates = [job for job, _ in group if job not in excluded]
+            # With both the request-bound native PASS and the exact accepted
+            # report, the ordinary loop skips absent and QUEUED rows; it also
+            # skips all other states except CANCELLED. For a wide retained
+            # prefix, read only those exceptions from the existing covering
+            # state index instead of touching thousands of large job rows.
+            # Refresh-due audit requests still use the normal state lookup.
+            def retained(job):
+                record = pending[job]
+                decision = record.get('decision') or {}
+                proof = (fingerprints or {}).get(job)
+                sha = decision.get('request_sha256')
+                return (isinstance(proof, dict) and sha
+                        and proof.get('schema') == 'RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'
+                        and proof.get('request_sha256') == sha
+                        and host in decision.get('eligible_host_ids', ())
+                        and record.get('reports', {}).get(host) == proof
+                        and (refresh_due or {}).get(job) != sha)
+
+            proven = {job for job in candidates if retained(job)} if native_local else set()
+            if len(proven) >= max(32, target):
+                candidates = [job for job in candidates if job not in proven]
+                states = self.store.preparation_states(candidates) if candidates else {}
+                cancelled = self.store.cancelled_job_ids(proven)
+                excluded.update(proven - cancelled)
+                states.update((job, (None, 'CANCELLED')) for job in cancelled)
+            else:
+                states = self.store.preparation_states(candidates) if candidates else {}
             for job_id, priority in group:
                 if not priority:
                     examined += 1
                     if job_id in prefetched:
                         continue
-                if job_id in incompatible:
+                if job_id in excluded:
                     continue
                 record = pending[job_id]
                 # An identical request under an active worker check should
@@ -8611,7 +8662,16 @@ class DistributedExecutor(ConcurrentExecutor):
     def selection_allocation_owners(self, cid, vectors, *, route):
         """Read owners for one candidate without re-resolving its route per vector."""
         jobs = {vector: self._allocation_job_dir(cid, vector, route) for vector in vectors}
+        if not jobs:
+            return set()
         owners = self.store.attempt_owners(job.name for job in jobs.values())
+        occupied = {name for name, row in owners.items() if row['state'] != 'CANCELLED'}
+        # Use the same current-owner snapshot as current_job_keys: one lock
+        # acquisition per candidate, not per allocation, and no marker I/O
+        # for a missing job directory. Authoritative claims remain unchanged.
+        with self.state.cv:
+            occupied.update(job.name for job in jobs.values()
+                            if (task := self.state.tasks.get(job)) is not None and task.status != 'CANCELLED')
         advisory = bool((self.distributed or {}).get('local_result_manifest'))
         # Earlier RUN directories have ended. Their advisory answer is read
         # once per process. Current owners are checked above, every time;
@@ -8629,8 +8689,7 @@ class DistributedExecutor(ConcurrentExecutor):
 
         return {
             vector for vector, job in jobs.items()
-            if (job.name in owners and owners[job.name]['state'] != 'CANCELLED')
-            or self._has_current_job_path(job)
+            if job.name in occupied or (job.is_dir() and self._has_job_markers(job))
             or (self.prior_run_dirs and prior_owner(vector, job))
         }
 

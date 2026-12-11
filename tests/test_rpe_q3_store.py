@@ -1145,3 +1145,19 @@ def test_queue_store_profile_charges_time_and_reads_to_the_outer_caller(tmp_path
     assert profile.drain() is None
     if QueueStoreProfile.thread_rchar() is not None:
         assert summary['read_bytes'] >= 0
+
+
+def test_cancelled_job_ids_read_only_the_covering_state_index(tmp_path):
+    store = JobStore(tmp_path/'queue.sqlite3')
+    for job in ('queued', 'cancelled', 'other-cancelled'):
+        assert store.reserve('PR_DF', job, {'artificial': True, 'padding': 'x'*65536}, 8, True)
+    for job in ('cancelled', 'other-cancelled'):
+        assert store.cancel('PR_DF', job)
+    assert store.cancelled_job_ids(['queued', 'cancelled', 'missing']) == {'cancelled'}
+    assert store.cancelled_job_ids([]) == set()
+    with store._connection() as db:
+        plan = db.execute(
+            "EXPLAIN QUERY PLAN SELECT job_id FROM jobs INDEXED BY jobs_state_enqueue "
+            "WHERE state='CANCELLED' AND job_id IN (SELECT value FROM json_each(?))",
+            ('["queued","cancelled"]',)).fetchall()
+    assert any('COVERING INDEX jobs_state_enqueue' in row[3] for row in plan)

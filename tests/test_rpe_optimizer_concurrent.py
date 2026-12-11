@@ -869,3 +869,35 @@ def test_finished_prior_owner_rechecks_sqlite_wal_export_changes(tmp_path):
             db.execute('UPDATE results SET record=? WHERE key=?',('{}','FULL_PF/job'));db.commit()
             assert not view._ended_incompatible_prior(job,prop)
             assert proof.call_count==3
+
+
+def test_selection_owner_lookup_batches_the_live_lock_and_missing_markers(tmp_path):
+    view = C.DistributedExecutor.__new__(C.DistributedExecutor)
+    view.method, view.contract, view.run_dir = 'FULL_PF', 'artificial', tmp_path
+    view.distributed = {}
+    view.prior_run_dirs = []
+
+    class CountingCondition(threading.Condition):
+        count = 0
+        def __enter__(self):
+            self.count += 1
+            return super().__enter__()
+
+    view.state = types.SimpleNamespace(cv=CountingCondition(), tasks={})
+    vectors = [(n, n) for n in range(1, 101)]
+    route = dict(kind='hchain_scoped_q3')
+    jobs = [view._allocation_job_dir('case', vector, route) for vector in vectors]
+    view.store = types.SimpleNamespace(attempt_owners=lambda _: {
+        jobs[0].name: {'state': 'QUEUED'}, jobs[1].name: {'state': 'CANCELLED'},
+        jobs[2].name: {'state': 'CANCELLED'}})
+    view.state.tasks[jobs[1]] = types.SimpleNamespace(status='QUEUED')
+    view.state.tasks[jobs[3]] = types.SimpleNamespace(status='CANCELLED')
+    for job, marker in ((jobs[2], 'STARTING.json'), (jobs[4], 'OUTCOME.json'), (jobs[5], 'LAUNCH.json')):
+        job.mkdir(parents=True)
+        (job/marker).touch()
+    with patch.object(view, '_has_job_markers', wraps=view._has_job_markers) as markers:
+        assert view.selection_allocation_owners('case', vectors, route=route) == {
+            vectors[i] for i in (0, 1, 2, 4, 5)}
+        assert view.state.cv.count == 1
+        assert markers.call_count == 3
+    assert view.selection_allocation_owners('case', [], route=route) == set()
