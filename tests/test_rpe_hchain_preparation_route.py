@@ -1936,3 +1936,45 @@ def test_versioned_preparation_accepts_different_transport_with_the_same_science
         check_required_adapter(dict(spec,required_adapter_commit=commit),manifest,base)
     with pytest.raises(ValueError, match='requested common capability'):
         check_required_adapter(dict(spec,output_versions=None),manifest,base)
+
+
+@pytest.mark.parametrize('stage', ['signal', 'compile', 'audit'])
+def test_obsolete_preparation_is_reissued_once_only_when_demanded(tmp_path, stage):
+    from threading import Condition
+    from run_rpe_hchain_round import reissue_demanded_preparations
+    from trottertracks.rpe_hchain_science_versions import OUTPUT_VERSIONS, VERSION_SOURCE
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    from trottertracks.rpe_q3_store import JobStore
+
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    request = normalize_preparation_request(dict(method='HCHAIN', route={'kind':'preparation'},
+        original_contract=dict(fixed_plan_sha256='f'*64, binding={'system':'H4'}), preparation=dict(
+            stage=stage, provider='HCHAIN_SCOPED', inputs={'PLAN.json':'b'*64}, outputs=['leaf.json'],
+            source={'commit':'a'*40,'files':{}}, command=['fixed-runner'],
+            required_adapter_files={'runner.py':'a'*64}, artificial=True)))
+    job = request['request_id']
+    original = dict(request=request, approved=True, budget=8, contract={'fixed':'scope'},
+                    failures={'local':'Selected preparation adapter does not provide the requested common capability'})
+    store.save_preparation_readiness({job:original})
+    local = dict(host_id='local', common_preparation_adapter=dict(preparation_adapter_root=str(ROOT),
+        preparation_adapter_manifest=dict(commit='b'*40, output_versions=OUTPUT_VERSIONS,
+                                          files={'runner.py':'b'*64, VERSION_SOURCE:'c'*64})))
+    executor = SimpleNamespace(store=store, source_manifest=None, preparation_pending={job:original},
+        _configured_preparation_profile=lambda host: local, _user_stop_requested=lambda: False,
+        distributed={'local_worker':local}, state=SimpleNamespace(cv=Condition()), log=lambda **kw: None,
+        preparation_compat_reissues={}, preparation_holds={}, eligibility_holds={})
+    executor.reissue_held_preparation = lambda job: DistributedExecutor.reissue_held_preparation(executor, job)
+    pending, requests, withheld = set(), {job:request}, {job:original}
+    assert reissue_demanded_preparations(executor, [], pending, requests, withheld) == {}
+    assert store.preparation_compat_reissues() == {}
+    (new,) = reissue_demanded_preparations(executor, [job], pending, requests, withheld).values()
+    assert new != job and pending == {new} and withheld == {}
+    assert store.preparation_compat_reissues() == {job:new}
+    assert executor.reissue_held_preparation(job) == new
+    rebuilt = requests[new]
+    assert rebuilt['original_contract'] == request['original_contract']
+    for key in ('source', 'command', 'inputs', 'outputs'):
+        assert rebuilt['preparation'][key] == request['preparation'][key]
+    assert rebuilt['preparation']['required_adapter_files']['runner.py'] == 'b'*64
+    assert rebuilt['preparation']['reissued_preparation'][0]['job_id'] == job
+    assert executor.preparation_pending[new]['budget'] == original['budget']

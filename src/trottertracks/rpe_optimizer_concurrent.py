@@ -2792,6 +2792,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.preparation_pending_path = run/'distributed'/'PREPARATION_PENDING.json'
         from .rpe_preparation_artifacts import read_preparation_readiness
         self.preparation_pending = read_preparation_readiness(self.preparation_pending_path.parent)
+        self.preparation_compat_reissues = self.store.preparation_compat_reissues()
         # Readiness failures are observations, not permanent host exclusions.
         # Recheck unstarted reservations on Resume as well as unreserved work.
         saved_jobs = self.store.preparation_states(self.preparation_pending)
@@ -6454,6 +6455,78 @@ class DistributedExecutor(ConcurrentExecutor):
                     self.preparation_pending[job] = record
                     raise
 
+    def reissue_held_preparation(self, job):
+        """Rebuild one demanded request when no locally configured profile can run it."""
+        from .rpe_hchain_science_versions import stage_versions
+        from .rpe_q3_coordinator import digest
+        from .rpe_preparation_queue import normalize_preparation_request
+        from .rpe_preparation_worker import check_required_adapter, select_preparation_profile
+
+        local = (self.distributed.get('local_worker') or {}).get('host_id')
+        if not local or self._user_stop_requested():
+            return None
+        with self.state.cv:
+            if successor := self.preparation_compat_reissues.get(job):
+                return successor
+            old = self.preparation_pending.get(job)
+            if not old or old['approved'] is not True or not preparation_adapter_mismatch(old, {local}):
+                return None
+            request = deepcopy(old['request'])
+        spec = request['preparation']
+        if (spec['provider'] != 'HCHAIN_SCOPED' or spec.get('required_adapter_commit')
+                or spec.get('reissued_preparation') or spec.get('dry_check_only')):
+            return None
+        try:
+            configured = self._configured_preparation_profile(local)
+            selected = select_preparation_profile(configured, request)
+            check_required_adapter(spec, selected.get('preparation_adapter_manifest'), configured)
+        except ValueError as error:
+            if str(error) != 'Selected preparation adapter does not provide the requested common capability':
+                return None
+        except OSError:
+            return None
+        else:
+            return None  # normal exact or science-compatible readiness
+
+        signal_runner = spec['stage'] == 'signal' and '--spectral-signals' in spec['command']
+        option = configured.get('common_signal_adapter' if signal_runner else 'common_preparation_adapter') or {}
+        manifest = option.get('preparation_adapter_manifest') or {}
+        versions = stage_versions(manifest.get('output_versions', {}), spec['stage'])
+        required = (spec.get('required_adapter_files') or {}).keys()
+        files = manifest.get('files') or {}
+        if not versions or not required <= files.keys():
+            return None
+        spec['required_adapter_files'] = {name:files[name] for name in required}
+        spec['output_versions'] = versions
+        spec['reissued_preparation'] = [dict(job_id=job, attempt_id=None, reason='OBSOLETE_SCIENCE_CAPABILITY')]
+        spec.pop('scientific_job_sha256', None)
+        request.pop('request_id', None)
+        try:
+            selected = select_preparation_profile(configured, request)
+            check_required_adapter(spec, selected.get('preparation_adapter_manifest'), configured)
+            request = normalize_preparation_request(request, source_manifest=self.source_manifest)
+        except (OSError, ValueError):
+            return None
+        successor = request['request_id']
+        decision = dict(request_sha256=digest(request), eligible_host_ids=[], host_fingerprints={},
+                        execution_profiles={}, reasons=['PREPARATION_HOST_METADATA_PENDING'])
+        new = dict(request=request, budget=old['budget'], approved=old['approved'], contract=old['contract'],
+                   decision=decision, reports={}, failures={}, probe_started_epoch=time.time())
+        with self.state.cv:
+            if (self.preparation_pending.get(job) is not old or self._user_stop_requested()
+                    or not preparation_adapter_mismatch(old, {local})
+                    or not self.store.replace_held_preparation(job, old, successor, new)):
+                return None
+            self.preparation_pending.pop(job)
+            self.preparation_holds.pop(job, None)
+            self.eligibility_holds.pop(job, None)
+            self.preparation_compat_reissues[job] = successor
+            self.preparation_pending[successor] = new
+            getattr(self, 'independent_hchain_preparations', set()).add(successor)
+            self.state.cv.notify_all()
+        self.log(event='HCHAIN_PREPARATION_COMPAT_REISSUED', job=job, successor=successor, stage=spec['stage'])
+        return successor
+
     def _pending_preparation_assignment(self, record, host):
         from .rpe_q3_coordinator import digest
         from .rpe_preparation_worker import (
@@ -7726,6 +7799,8 @@ class DistributedExecutor(ConcurrentExecutor):
         if expected_job_id is not None and job_id != expected_job_id:
             from .pr_candidate_completion import Held
             raise Held('PREPARATION_REQUEST_MISMATCH:'+expected_job_id+':'+job_id)
+        if expected_job_id is None and (successor := getattr(self, 'preparation_compat_reissues', {}).get(job_id)):
+            return successor
         method = 'PREPARATION:'+preparation['stage']
         task_contract = dict(evaluation=deepcopy(contract),dependencies=preparation['dependencies'])
         if expected_job_id is None and preparation.get('scientific_job_sha256'):
@@ -8124,6 +8199,11 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _wait_candidate_preparation(self, proposal, *, wait=True):
         for job_id in self.preparation_dependencies.get(proposal['configuration_id'], []):
+            from .rpe_q3_store import QueueConnectionBusy
+            try:
+                job_id = self.reissue_held_preparation(job_id) or job_id
+            except (OSError, QueueConnectionBusy):
+                pass  # the next normal demand can repeat the readiness check
             result = self.preparation_result(job_id, wait=wait)
             if result is None and not wait:
                 return dict(status='DISPATCH_PENDING', reason='CANDIDATE_PREPARATION_RUNNING',

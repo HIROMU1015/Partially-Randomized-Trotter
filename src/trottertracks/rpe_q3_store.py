@@ -391,6 +391,7 @@ class JobStore:
                 );
                 CREATE INDEX IF NOT EXISTS q3_technical_redispatch ON events(job_id) WHERE event='Q3_TECHNICAL_REQUEUED';
                 CREATE INDEX IF NOT EXISTS preparation_release_retry ON events(job_id) WHERE event='PREPARATION_RELEASE_REQUEUED';
+                CREATE INDEX IF NOT EXISTS preparation_compat_reissue ON events(job_id) WHERE event='PREPARATION_COMPAT_REISSUED';
                 CREATE INDEX IF NOT EXISTS pbs_buffer_redispatch ON events(job_id) WHERE event='PBS_READY_BUFFER_REQUEUED';
                 CREATE INDEX IF NOT EXISTS prelaunch_redispatch
                     ON events(job_id) WHERE event='REDISPATCH_AFTER_DRY_CHECK';
@@ -610,6 +611,29 @@ class JobStore:
                 removed = [job for job in removed if current(job)]
             if values:database.executemany('INSERT OR REPLACE INTO preparation_readiness VALUES (?, ?)', values)
             if removed:database.executemany('DELETE FROM preparation_readiness WHERE job_id=?', removed)
+
+    def preparation_compat_reissues(self):
+        with self._connection() as db:
+            return dict(db.execute("""SELECT job_id, json_extract(detail,'$.successor')
+                FROM events WHERE event='PREPARATION_COMPAT_REISSUED'"""))
+
+    def replace_held_preparation(self, old_job, old, new_job, new):
+        """Retire an unowned readiness record and enqueue its new metadata together."""
+        with self._connection(short=True, write=True) as db:
+            saved = db.execute("SELECT record FROM preparation_readiness WHERE job_id=?", (old_job,)).fetchone()
+            owner = db.execute("SELECT state,attempt_id FROM jobs WHERE job_id=?", (old_job,)).fetchone()
+            if (saved is None or saved[0] is None or json.loads(saved[0])['request'] != old['request']
+                    or owner is not None and (owner['state'] != 'CANCELLED' or owner['attempt_id'] is not None)):
+                return False
+            if db.execute("SELECT 1 FROM jobs WHERE job_id=?", (new_job,)).fetchone():
+                return False
+            db.execute("INSERT OR IGNORE INTO preparation_readiness VALUES (?,?)", (new_job,canonical(new)))
+            if self.path.with_name('PREPARATION_PENDING.json').exists():
+                db.execute("UPDATE preparation_readiness SET record=NULL WHERE job_id=?", (old_job,))
+            else:
+                db.execute("DELETE FROM preparation_readiness WHERE job_id=?", (old_job,))
+            self._event(db, old_job, 'PREPARATION_COMPAT_REISSUED', dict(successor=new_job, original=old))
+            return True
 
     def registered_q3_configurations(self, candidates):
         """Protect historical/owned Q3 identities before retiring price leaves."""

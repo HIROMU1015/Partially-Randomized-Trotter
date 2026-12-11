@@ -1078,6 +1078,29 @@ def rank_waited_signal_inputs(ranks, waiting, cases, pending, requests):
             for job, rank in ranks.items()}
 
 
+def reissue_demanded_preparations(executor, jobs, pending, requests, withheld):
+    """Keep watching an immutable successor of a demanded, unowned leaf."""
+    from trottertracks.rpe_q3_store import QueueConnectionBusy
+
+    replacements = {}
+    for old in jobs:
+        try:
+            new = executor.reissue_held_preparation(old)
+            if new is None:
+                continue
+            record = executor.preparation_pending.get(new) or executor.store.row(new)
+        except (OSError, QueueConnectionBusy):
+            continue
+        if record is None:
+            continue
+        requests[new] = record['request']
+        pending.discard(old)
+        pending.add(new)
+        withheld.pop(old, None)
+        replacements[old] = new
+    return replacements
+
+
 def preparation_priority_descriptors(graph, executor):
     from trottertracks.rpe_preparation_queue import preparation_job_id
     descriptors = []
@@ -2766,15 +2789,30 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
 
         def publish_preparation_priorities():
             nonlocal published_ranks, published_kappa
-            updated = rank_waited_signal_inputs(dict(ranks, **dynamic_ranks),
-                {cid for ids in input_waits.values() for cid in ids
-                 if cid in rows and cid not in excluded and not rows[cid]['ready']},
-                cases, pending, requests)
+            waiting = {cid for ids in input_waits.values() for cid in ids
+                       if cid in rows and cid not in excluded and not rows[cid]['ready']}
+            # A prior HOLD may already have left the ordinary result watcher.
+            # Re-probe only the producer leaves of the selector's actual frontier.
+            if waiting and independent_round and hasattr(executor, 'reissue_held_preparation'):
+                producers = pending_signal_outputs(pending | withheld.keys(), requests)
+                demanded = {job for case in cases if case['id'] in waiting for cell in case['rounds']
+                            if (job := producers.get(f"signals/{cell['id']}.json"))}
+                replacements = reissue_demanded_preparations(executor, demanded, pending, requests, withheld)
+                for old, new in replacements.items():
+                    if rank := dynamic_ranks.get(old, ranks.get(old)):
+                        dynamic_ranks[new] = rank
+            updated = rank_waited_signal_inputs(dict(ranks, **dynamic_ranks), waiting, cases, pending, requests)
             kappa = ({}, {})
             if prioritize_kappa:
                 candidates = adaptive.work_priorities(dict(completed_kappa, **settled),
                     excluded | held_kappa | selector_kappa_holds, configurations=rows)
-                prep = kappa_preparation_priorities(plan, worker, rows, pending, requests, candidates)
+                prep = kappa_preparation_priorities(plan, worker, rows, pending | withheld.keys(), requests, candidates)
+                if independent_round and hasattr(executor, 'reissue_held_preparation'):
+                    replacements = reissue_demanded_preparations(executor, prep, pending, requests, withheld)
+                    for old, new in replacements.items():
+                        prep[new] = prep.pop(old)
+                        if rank := dynamic_ranks.get(old, ranks.get(old)):
+                            dynamic_ranks[new] = rank
                 kappa = candidates, prep
             if updated != published_ranks or kappa != published_kappa:
                 install_preparation_priorities(executor, updated, kappa=kappa if kappa != published_kappa else None)
