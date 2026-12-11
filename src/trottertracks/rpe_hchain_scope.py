@@ -400,7 +400,8 @@ def verify_node_preparation(plan, profile):
         except ValueError as exc:
             different = [n for n, sha in files.items() if manifest.get('files', {}).get(n) != sha]
             raise ValueError(f'{host} {stage}: preparation adapter capability mismatch: {", ".join(different)}') from exc
-        if (profile['pbs'].get('use_common_preparation_adapter') and '--spectral-signals' not in command
+        if (profile['pbs'].get('use_common_preparation_adapter')
+                and stage in local.get('common_preparation_stages', caps) and '--spectral-signals' not in command
                 and (selected.get('preparation_adapter_root') != str(root)
                      or manifest.get('commit') != offline.offline_controller_release(plan, profile['pbs'])['worker_source'])):
             raise ValueError(f'{host} {stage}: preparation adapter must use the selected controller release')
