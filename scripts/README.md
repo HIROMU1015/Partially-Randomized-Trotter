@@ -1,5 +1,13 @@
 # scripts 索引
 
+H-chain PR-DF の保存済み判断を再生するには、リポジトリのルートで
+`PYTHONPATH=src python scripts/replay_rpe_hchain_decisions.py snapshot.json.gz output.json` を実行する。
+入力には物理候補の保存済みショット・MSE 状態、登録時と更新後のラウンド別 X/Y 単価、
+論理 κ 系列・各 wave・旧報告の順位と frontier を含める。価格単位は RZ で、未確定の単価は null。
+旧報告の再現を通過すると、新しい出力ファイルに両方の判断と差分を保存する。
+比較は受理済み試行と各時点までに追加済みの κ 点を対象とする。[再生モジュール](../src/trottertracks/rpe_hchain_decision_replay.py)
+
+
 [H4の3方式・離散130条件](../docs/research/h4_three_method_discrete_20261120/HANDOFF.md)：通常 `run_rpe_search.py` の `delta_over_h_values` とPR-DF絶対κの `values`、保存候補の厳密な離散制限。
 
 `ensure_rpe_relay_transport.py` は通常Start/Resume後に指定runの配送版を選ぶ中央運用helper。固定科学コードを保ち、既存Stop・所有照合でrelayのみ切り替え、同じinvocation内の区間切替にも追従する。設定と検収は上記H4 HANDOFF、人工検査は `tests/test_rpe_relay_transport_*.py`。

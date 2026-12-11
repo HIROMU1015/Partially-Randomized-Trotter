@@ -18,6 +18,32 @@ DEFAULT = dict(M=[11, 12, 13], grid=dict(min_k=-12, max_k=16, divisor=4), compar
 TERMINAL_MSE_PRUNED = 'MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD'
 
 
+def own_grid_prune_reason(k, cost, feasible_k, best):
+    if feasible_k is not None and k > feasible_k:
+        return 'OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS'
+    if best is not None and (cost, k) >= (best['cost'], best['smallest_grid_k']):
+        return 'OWN_GRID_PASS_COST_OR_TIE'
+    return None
+
+
+def exploratory_verdict(best, feasible, blockers, waiting):
+    if best is not None:
+        return 'PROVISIONAL_EVALUATED_MINIMUM' if blockers else 'PROVISIONAL_GRID_MINIMUM'
+    if feasible is not None:
+        return 'MSE_PASS_COST_UNAVAILABLE'
+    return 'NO_CONFIRMED_GRID_POINT' if blockers or waiting else 'NO_GRID_POINT_MEETS_LIMIT'
+
+
+def exploratory_order(winners):
+    """Order feasible exploratory grid winners and mark all ties at each horizon."""
+    by_horizon = {}
+    order = []
+    for cost, horizon, cid in sorted(winners):
+        lead = by_horizon.setdefault(horizon, cost)
+        order.append(dict(configuration_id=cid, M=horizon, cost=cost, leads_horizon=cost == lead))
+    return order
+
+
 def settings(value=None):
     supplied = {} if value is None else value
     if isinstance(supplied,dict) and 'adaptive_boundaries' in supplied:
@@ -1043,11 +1069,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     reference.append(row)
             elif walk is not None and walk.prune_upper(group, row):
                 pass
-            elif exploratory and feasible_k is not None and k > feasible_k:
-                # A higher common multiplier cannot lower any integer shot count.
-                row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_DOMINATES_INTEGER_COUNTS')
-            elif best is not None and (row['cost'], k) >= (best['cost'], best['smallest_grid_k']):
-                row.update(status='COST_PRUNED', reason='OWN_GRID_PASS_COST_OR_TIE')
+            elif reason := own_grid_prune_reason(k, row['cost'], feasible_k, best):
+                row.update(status='COST_PRUNED', reason=reason)
             elif not cutoff.prune(group, row):
                 grid.append(row)
         if adaptive and not grid:
@@ -1805,10 +1828,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 feasible = min((r for r in group['rows'] if r['status'] == O.PASS
                                 and r['smallest_grid_k'] is not None),
                                key=lambda r: r['smallest_grid_k'], default=None)
-                if best is not None:
-                    verdict = 'PROVISIONAL_GRID_MINIMUM' if not blockers else 'PROVISIONAL_EVALUATED_MINIMUM'
-                elif feasible is not None:
-                    verdict = 'MSE_PASS_COST_UNAVAILABLE'
+                verdict = exploratory_verdict(best, feasible, blockers, group.get('adaptive_wait'))
             boundary_status = group.get('boundary_status')
             if walk is not None and boundary_status in walk.WAITS:
                 unresolved_rows = True
@@ -1972,11 +1992,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         reference = min(compared, key=lambda r:r[:3])[3] if compared else None
         shortlist = {}
         if exploratory:
-            by_horizon = {}
-            estimated_order = []
-            for cost, M, cid, _, _ in sorted(winners, key=lambda w: w[:3]):
-                lead = by_horizon.setdefault(M, cost)
-                estimated_order.append(dict(configuration_id=cid, M=M, cost=cost, leads_horizon=cost == lead))
+            estimated_order = exploratory_order(w[:3] for w in winners)
             shortlist = dict(cost_stage='EXPLORATORY_SHORTLIST', estimated_order=estimated_order,
                 unpriced_feasible=[dict(configuration_id=r['configuration_id'], M=r['M'])
                                    for r in rows if r.get('mse_feasible')
