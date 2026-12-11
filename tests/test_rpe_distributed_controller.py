@@ -2153,6 +2153,83 @@ class ControllerFailures(unittest.TestCase):
             Q.atomic_json(part/'STOP_REQUESTED.json',dict(reason='PBS_BLOCK_HANDOFF',
                             controller_rollover=dict(protocol=1)))
 
+    def test_pending_compile_received_after_retarget_preserves_original_attempt(self):
+        self._check_pending_preparation('compile')
+
+    def test_pending_signal_received_after_retarget_preserves_original_attempt(self):
+        self._check_pending_preparation('signal')
+
+    def test_pending_audit_received_after_retarget_preserves_original_attempt(self):
+        self._check_pending_preparation('audit')
+
+    def _check_pending_preparation(self, stage):
+        from trottertracks import rpe_pbs_pending_q3 as H, rpe_q3_worker as W
+        from trottertracks.rpe_preparation_queue import normalize_preparation_request
+
+        root = Path(self.tmp.name)/'run'
+        self.run = part = root/'independent-search/parts'/('p'*20)
+        ex = self.executor(local_result_manifest=True)
+        prep = normalize_preparation_request(dict(route={'kind':'preparation'},method='ARTIFICIAL',
+            preparation=dict(stage=stage, provider='ARTIFICIAL', artificial=True, source=ex.source_manifest)))
+        job = ex.submit_preparation(prep, budget=1, approved=True)
+        work, = ex.rpc('/v1/poll', dict(host_id='local', slots=1, source_sha=self.source))['assignments']
+        attempt = work['attempt_id']
+        ex.rpc('/v1/state',dict(host_id='local',job_id=job,attempt_id=attempt,state='RUNNING',detail={}))
+        row = ex.store.row(job)
+        leaf = part/'worker'/job/attempt
+        old = root/'allocations'/('a'*32)
+        new = root/'allocations'/('b'*32)
+        for directory in (leaf, old, root/'recovery/fixture'):
+            directory.mkdir(parents=True)
+        original = dict(worker_source='c'*40,worker_root=str(ROOT),handoff_completed_q3=True,
+                        handoff_completed_preparations=True)
+        update = dict(original,worker_source=self.source)
+        release = dict(allocation=str(old),token=old.name,pbs_job_id='test',clock_id='test-clock',
+                       source='d'*40,successor=original['worker_source'],preparations=True)
+        source = work['request']['preparation']['source']
+        outcome = dict(request_id=job,request_sha256=row['request_sha256'],stage=stage,
+                       source_manifest=source,status='PREPARATION_COMPLETE',artifacts={},
+                       execution_profile_sha256=work.get('host_execution_profile_sha256'))
+        Q.atomic_json(leaf/'ASSIGNMENT.json',work)
+        Q.atomic_json(leaf/'WORKER_PROFILE.json',dict(host_id='local',local_result_manifest=True))
+        Q.atomic_json(leaf/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER'))
+        Q.atomic_json(leaf/'PROCESS_RETURN.json',dict(returncode=0,signal=None))
+        Q.atomic_json(leaf/'PREPARATION_RECEIPT.json',dict(returncode=0,signal=None,source=source))
+        Q.atomic_json(leaf/'ARTIFACT_MANIFEST.json',{})
+        Q.atomic_json(leaf/'OUTCOME.json',outcome)
+        Q.atomic_json(leaf/'PBS_ATTEMPT_OWNER.json',dict(
+            {k:work[k] for k in H.A.IDENTITY}, allocation_dir=str(old),token=old.name,clock_id='test-clock',
+            pbs_job_id='test'))
+        Q.atomic_json(old/'CONTROL.json',dict(stop=True,transport_release_update=original,
+                                             transport_release_targets=[update]))
+        Q.atomic_json(old/'SESSION_START.json',dict(job_id='test'))
+        Q.atomic_json(old/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0))
+        Q.atomic_json(old/'STATE.json',dict(source_sha=release['source'],clock_id='test-clock',job_id='test',
+                                          state='EXITED',exit_reason='CONTROLLER_STOP_DRAIN'))
+        with patch.object(W,'supervisor_session_ended',return_value=True):
+            self.assertFalse(H.completed_local(leaf,work))
+            self.assertTrue(H.terminal_outcome(leaf,work,dict(returncode=0,signal=None),outcome,preparations=True))
+            record=H.publish(leaf,work,release)
+        proof = {k:record[k] for k in ('token','job_id','attempt_id','request_sha256','completion_sha256')}
+        Q.atomic_json(root/'recovery/fixture/SESSIONS.json',dict(previous={'host':old.name},selected={'host':new.name},
+                      release_update=update,pending_q3_deliveries={part.name:[proof]}))
+        payload = dict(host_id='local',job_id=job,attempt_id=attempt,request_sha256=row['request_sha256'],
+                       files=W.result_bundle(leaf))
+        with patch.dict(os.environ,dict(PBS_JOBID='test',RPE_PBS_Q3_ALLOCATION_DIR=str(new))):
+            ex._pending_q3_deliveries = H.selected_deliveries(part,self.source)
+            with self.assertRaisesRegex(ValueError,'another successor'):
+                H.verify(part,row,successor=original['worker_source'])
+            invalid = dict(payload,files=dict(payload['files'], **{'OUTCOME.json':base64.b64encode(b'{}').decode()}))
+            with self.assertRaisesRegex(ValueError,'completion hash'):
+                ex.rpc('/v1/complete',invalid)
+            self.assertTrue(ex.rpc('/v1/complete',payload)['ok'])
+            self.assertEqual(ex.rpc('/v1/complete',payload),dict(ok=True,duplicate=True))
+        self.assertTrue(ex.store.adopt(job))
+        self.assertFalse(ex.store.adopt(job))
+        events = [item['event'] for item in ex.store.events() if item['job_id']==job]
+        self.assertEqual((events.count('ASSIGN'),events.count('ACCEPT'),events.count('ADOPT')),(1,1,1))
+        self.assertEqual(ex.store.row(job)['completion_sha256'],record['completion_sha256'])
+
     def test_local_manifest_completion_shares_inode_and_keeps_legacy_digest(self):
         from trottertracks.rpe_q3_worker import local_result_manifest
         executor=self.executor(local_result_manifest=True)

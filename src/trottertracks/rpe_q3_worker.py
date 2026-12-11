@@ -2766,13 +2766,14 @@ class Worker:
         owners = []
         if handoff:
             from .rpe_pbs_pending_q3 import completed_local
+        preparations = isinstance(handoff, dict) and handoff.get('preparations') is True
         for attempt in self.records:
             if attempt in self._terminal_resources:
                 continue
             state = read(attempt/'WORKER_STATE.json')
             if state['state'] not in ('TRANSFERRED','SUPERSEDED','UNKNOWN'):
                 if (handoff and state['state'] == 'COMPLETED_PENDING_TRANSFER'
-                        and completed_local(attempt, self.records[attempt])):
+                        and completed_local(attempt, self.records[attempt], preparations=preparations)):
                     continue
                 return True
             if state['state']=='UNKNOWN':
@@ -3010,11 +3011,11 @@ class Worker:
                 if (drain and pbs_part is not None and self.host_id == 'local'
                         and self.profile.get('local_result_manifest') is True):
                     from .rpe_pbs_pending_q3 import scope
-                    # No more submissions once only clean completed Q3
+                    # No more submissions once only clean completed
                     # receipts remain. close() joins already-started RPCs,
                     # cancels queued futures and records the remaining bytes.
                     release = scope(pbs_part)
-                    if release is not None and not self.pending(handoff=True):
+                    if release is not None and not self.pending(handoff=release):
                         self._prepared_q3_handoff = release
                         break
                 if self.stop.is_set():

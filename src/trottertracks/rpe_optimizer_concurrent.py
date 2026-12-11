@@ -10795,8 +10795,9 @@ class DistributedExecutor(ConcurrentExecutor):
             selected = getattr(self, '_pending_q3_deliveries', {}).get(job_id)
             if selected is not None:
                 from .rpe_pbs_pending_q3 import verify as verify_pending_handoff
-                if host != 'local' or preparation or local_manifest is None or 'files' in value:
-                    raise ValueError('Pending Q3 handoff requires the original local completion')
+                if (host != 'local' or bool(preparation) != ('files' in value)
+                        or bool(preparation) == (local_manifest is not None)):
+                    raise ValueError('Pending handoff requires the original local completion')
                 try:
                     handoff = verify_pending_handoff(self.run_dir, row, successor=self.controller_source)
                     if any(handoff.get(k) != v for k,v in selected.items()):
@@ -10832,10 +10833,12 @@ class DistributedExecutor(ConcurrentExecutor):
                 files = None
             else:
                 files = value['files']
-                if preparation and row['state'] != 'ACCEPTED':
+                if preparation and (row['state'] != 'ACCEPTED' or handoff is not None):
                     files = keep_staged_transfer_timing(files, transfer/'TRANSPORT_TIMING.jsonl')
                 completion_sha = Q.digest(files)
                 transfer_bytes = sum(len(x)*3//4-x.count('=') for x in files.values())
+                if handoff is not None and completion_sha != handoff['completion_sha256']:
+                    raise ValueError('Pending preparation completion hash differs')
             if row['state'] == 'ACCEPTED':
                 if row['completion_sha256'] != completion_sha and not (
                         files is not None and preparation_transfer_retry_matches(
@@ -10874,7 +10877,9 @@ class DistributedExecutor(ConcurrentExecutor):
             if preparation:
                 try:
                     live_binding = None
-                    if self._independent_local_host(host) and row['detail'].get(AuditPilot.UNIFIED) is True:
+                    if handoff is not None:
+                        live_binding = handoff.get('preparation_live_binding')
+                    elif self._independent_local_host(host) and row['detail'].get(AuditPilot.UNIFIED) is True:
                         live_binding = AuditPilot.unified_binding(self._configured_preparation_profile(host))
                     validate_preparation_result(row, receipt, outcome, self.artifact_cache,
                                                 legacy_live_binding=live_binding)
@@ -10882,6 +10887,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     raise  # Keep the original uploader able to supply missing blobs.
                 except ValueError as error:
                     rejection = str(error)
+                if handoff is not None and (rejection is not None or outcome['status'] != handoff['outcome_status']):
+                    raise ValueError('Pending preparation result validation differs: '+str(rejection))
             else:
                 success = outcome['status'] in (O.PASS, O.FAIL, 'INCONCLUSIVE')
                 if success and (receipt.get('returncode') != 0 or receipt.get('signal') is not None):
@@ -10898,15 +10905,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     if handoff is not None and (rejection is not None
                             or validation['status'] != handoff['outcome_status']):
                         raise ValueError('Pending Q3 fixed ingest differs')
-                    if handoff is not None:
-                        # Refuse a conflicting immutable publication before
-                        # committing acceptance, as in stopped-Q3 recovery.
-                        for name, source in local_files.items():
-                            target = job/name
-                            if (target.exists() or target.is_symlink()) and not Q._same_artifact(source, target):
-                                raise ValueError('Pending Q3 existing publication differs: '+name)
                     if success and rejection is None and task is not None:
                         validation_key = owner._transfer_validation_key(proposal, row['request'])
+            if handoff is not None:
+                # Refuse conflicting immutable publication before acceptance.
+                for name in files if preparation else local_files:
+                    source = transfer/name if preparation else local_files[name]
+                    target = job/name
+                    if (target.exists() or target.is_symlink()) and not Q._same_artifact(source, target):
+                        raise ValueError('Pending handoff existing publication differs: '+name)
             verified = time.monotonic()
             with self._defer_progress(), self.state.cv:
                 lock_acquired = time.monotonic()

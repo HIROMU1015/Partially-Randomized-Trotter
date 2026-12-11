@@ -1296,7 +1296,9 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                             from trottertracks.rpe_pbs_pending_q3 import verify
                             db.row_factory = sqlite3.Row
                             for pending in list(record['unresolved']):
-                                if pending['state'] not in ('RUNNING','COMPLETED_PENDING_TRANSFER') or pending['method'].startswith('PREPARATION:'):
+                                if (pending['state'] not in ('RUNNING','COMPLETED_PENDING_TRANSFER')
+                                        or pending['method'].startswith('PREPARATION:')
+                                        and update.get('handoff_completed_preparations') is not True):
                                     continue
                                 try:
                                     row = dict(db.execute('SELECT * FROM jobs WHERE job_id=?',
@@ -1411,7 +1413,8 @@ def validate_release_update(update):
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
                               'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter', 'shadow_determination',
-                              'handoff_completed_q3', 'keep_common_preparation_adapter'}
+                              'handoff_completed_q3', 'handoff_completed_preparations',
+                              'keep_common_preparation_adapter'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1422,6 +1425,9 @@ def validate_release_update(update):
     if 'handoff_completed_q3' in update and (
             update['handoff_completed_q3'] is not True or update.get('q3_storage_adapter')):
         raise ValueError('Completed Q3 handoff requires a same-reservation release with unchanged Q3 storage')
+    if 'handoff_completed_preparations' in update and (
+            update['handoff_completed_preparations'] is not True or update.get('handoff_completed_q3') is not True):
+        raise ValueError('Completed preparation handoff requires the ordinary completed Q3 release protocol')
     if 'use_common_preparation_adapter' in update and (
             (update['use_common_preparation_adapter'] is not True
              and update['use_common_preparation_adapter'] not in ('compile_audit', 'compile_audit_signal_mapper')) or 'q3_storage_adapter' in update):
