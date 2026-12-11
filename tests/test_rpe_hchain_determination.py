@@ -128,6 +128,27 @@ def test_independent_closure_propagates_two_vectors(monkeypatch):
     assert recorded_closure(wrong)['status']=='OUTSIDE_TOLERANCE'
 
 
+def test_deterministic_phase2_closure_checks_saved_mean():
+    import numpy as np
+    import pytest
+    from types import SimpleNamespace
+    from trottertracks import rpe_phase2_closure as closure
+    from trottertracks.rpe_df_closure_screening import recorded_closure
+
+    state=SimpleNamespace(state=np.array([1.,0.]),
+                          helpers={'core':SimpleNamespace(weights=lambda _: [1.])})
+    for method,scalar in (('FULL',.2),('B0I',.6)):
+        cell=dict(id='test',q=13,T=.25,R_outer=None,prefix=1,method=method,formula='2nd')
+        def blocks(_,interval):
+            step=np.diag(np.exp(-.5j*interval*np.array([1.,2.])))
+            return step,step
+        expected=np.exp(-1j*cell['T']*(1.+scalar))
+        value=closure.evaluate(state,cell,blocks,lambda _:scalar,raw_expected=expected,tolerance=1e-12)
+        assert recorded_closure(value)['status']=='WITHIN_STRICT_TOLERANCE'
+        with pytest.raises(ValueError,match='fixed Q3 input'):
+            closure.evaluate(state,cell,blocks,lambda _:scalar,raw_expected=1.+0j,tolerance=1e-12)
+
+
 def test_native_phase2_packet_through_worker_and_collection(tmp_path):
     from types import SimpleNamespace
     import base64

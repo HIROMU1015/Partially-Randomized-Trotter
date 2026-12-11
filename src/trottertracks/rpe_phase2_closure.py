@@ -1,4 +1,4 @@
-"""Independent corrected/raw vector closure on the fixed PR-DF dense operators."""
+"""Independent corrected/raw vector closure on the fixed H-chain operators."""
 import math
 import numpy as np
 
@@ -22,10 +22,13 @@ def strict_vectors(raw, corrected, log_normalizer):
 
 
 def evaluate(state, cell, head_blocks, scalar, *, raw_expected, tolerance, taylor=None):
-    if taylor is None:
+    deterministic=cell['method'] in ('FULL','B0I')
+    if ((not deterministic and cell['method']!='PR')
+            or (deterministic and cell['R_outer'] is not None)
+            or cell['q']<=0 or not math.isfinite(tolerance) or tolerance<0):
+        raise ValueError('Expected a fixed H-chain cell and signal tolerance')
+    if not deterministic and taylor is None:
         from trotterlib.rte import finite_taylor_operator as taylor
-    if cell['method']!='PR' or cell['q']<=0 or not math.isfinite(tolerance) or tolerance<0:
-        raise ValueError('Expected a fixed PR-DF cell and signal tolerance')
     prefix,q,T=cell['prefix'],cell['q'],float(cell['T'])
     psi=np.asarray(state.state)
     corrected=np.eye(len(psi),dtype=complex)
@@ -48,7 +51,15 @@ def evaluate(state, cell, head_blocks, scalar, *, raw_expected, tolerance, taylo
         corrected=(reverse@cpart)@corrected
     phase=np.exp(-1j*T*scalar(cell))
     raw=phase*(np.linalg.matrix_power(raw,q)@psi)
-    corrected=phase*(np.linalg.matrix_power(corrected,q)@psi)
+    if deterministic:
+        # PF normalization is one. Compare the saved matrix-power route with
+        # sequential application to the same state.
+        vector=psi.copy()
+        for _ in range(q):
+            vector=corrected@vector
+        corrected=phase*vector
+    else:
+        corrected=phase*(np.linalg.matrix_power(corrected,q)@psi)
     result=strict_vectors(raw,corrected,q*log_factor)
     mean=complex(np.vdot(psi,raw))
     if abs(mean-raw_expected)>tolerance:
