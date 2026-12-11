@@ -1,0 +1,502 @@
+"""Faults in common PBS preparation and release paths, with artificial inputs only."""
+from base64 import b64encode
+from contextlib import nullcontext
+from copy import deepcopy
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from threading import Event
+from time import monotonic
+import tracemalloc
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import rpe_pbs_file_assignment as assignment
+import test_rpe_hchain_leaf_reuse as leaf_fixtures
+import test_rpe_pbs_file_assignment as release_fixtures
+from rpe_hchain_preparation_reuse import reuse_prior_leaves
+from run_rpe_hchain_preparation import publish_preparation
+from test_rpe_hchain_price_reissue import fixture as price_queue
+from test_rpe_hchain_price_reissue import CAPABILITY_FAILURE
+from test_rpe_pbs_settle_preparations import attempt as compile_attempt
+from trottertracks import rpe_hchain_science_versions as science_versions
+from trottertracks import rpe_local_audit_pilot as pressure
+from trottertracks import rpe_pbs_pending_q3 as handoff
+from trottertracks import rpe_q3_worker as worker
+from trottertracks.rpe_hchain_price_lowering import price_fixed_pr
+from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+from trottertracks.rpe_preparation_queue import normalize_preparation_request
+from trottertracks.rpe_preparation_worker import check_required_adapter, select_preparation_profile
+from trottertracks.rpe_q3_store import JobStore, digest
+
+
+class MissingMarginBehavior(AssertionError):
+    """A known gap, after checking the setup and all current safety guarantees."""
+
+
+@pytest.fixture
+def published_bytes(tmp_path):
+    path = tmp_path / 'already-published.json'
+    saved = b'{"source":"fixed","result":[1,2]}\n'
+    path.write_bytes(saved)
+    yield path
+    assert path.read_bytes() == saved
+
+
+def count_events(store, job, event):
+    return sum(e['job_id'] == job and e['event'] == event for e in store.events())
+
+
+def complete_price(fixture, job, store_request):
+    fixture.finish(job)
+    raw = (fixture.run / 'jobs/PREPARATION:compile' / job / 'OUTCOME.json').read_bytes()
+    publish_preparation(fixture.executor, job, fixture.run)
+    leaf = fixture.run / 'prices/physical-0.json'
+    assert leaf.read_bytes() == b'synthetic-price'
+    publish_preparation(fixture.executor, job, fixture.run)
+    assert leaf.read_bytes() == b'synthetic-price'
+    assert count_events(fixture.store, job, 'ACCEPT') == count_events(fixture.store, job, 'ADOPT') == 1
+    saved = fixture.store.row(job)
+    assert saved['request'] == store_request
+    assert (fixture.run / 'jobs/PREPARATION:compile' / job / 'OUTCOME.json').read_bytes() == raw
+
+
+def check_price_adapter(fixture, request):
+    base = fixture.executor.distributed['local_worker']
+    profile = select_preparation_profile(base, request)
+    check_required_adapter(request['preparation'], profile.get('preparation_adapter_manifest'), base)
+
+
+def test_pending_price_adapter_change_preserves_request_identity(price_queue, published_bytes):
+    f = price_queue
+    current = f.make()
+    old = deepcopy(current)
+    old.pop('request_id')
+    adapter_file = 'src/trottertracks/rpe_hchain_price_lowering.py'
+    old['preparation']['required_adapter_files'][adapter_file] = 'c'*64
+    job = f.reserve(old)
+    assert job != current['request_id']
+    row = f.store.row(job)
+    request = row['request']
+    assert request['preparation']['scientific_job_sha256'] == current['preparation']['scientific_job_sha256']
+    assert request['original_contract'] == current['original_contract']
+    assert request['preparation']['source'] == current['preparation']['source']
+    assert f.store.preparation_science_owner(current, row['contract']) == job
+    check_price_adapter(f, request)
+    complete_price(f, job, request)
+    assert f.store.preparation_science_owner(current, row['contract']) == job
+    assert sum(e['event'] == 'ADOPT' for e in f.store.events()) == 1
+
+
+def test_changed_scientific_output_reissues_with_append_only_lineage(price_queue, tmp_path, published_bytes):
+    f = price_queue
+    old = f.make()
+    job = old['request_id']
+    check_price_adapter(f, old)
+    profile = f.executor.distributed['local_worker']['common_preparation_adapter']
+    original_root = Path(profile['preparation_adapter_root'])
+    next_root = tmp_path/'synthetic-adapter'
+    old_files = old['preparation']['required_adapter_files']
+    versions = dict(science_versions.OUTPUT_VERSIONS, compile=old['preparation']['output_versions']['compile']+1)
+    # Make a self-consistent release containing a new science declaration
+    # and fresh file hashes, just as an ordinary version change would.
+    files = {}
+    for relative in old_files:
+        contents = ((original_root/relative).read_bytes() if relative != science_versions.VERSION_SOURCE
+                    else f'OUTPUT_VERSIONS = {versions!r}\n'.encode())
+        dest = next_root/relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(contents)
+        files[relative] = hashlib.sha256(contents).hexdigest()
+    profile.update(preparation_adapter_root=str(next_root),
+                   preparation_adapter_manifest=dict(commit='d'*40, files=files, output_versions=versions))
+    current = f.make()
+    check_price_adapter(f, current)
+    assert old_files != current['preparation']['required_adapter_files']
+    assert old['preparation']['scientific_job_sha256'] != current['preparation']['scientific_job_sha256']
+    with pytest.raises(ValueError, match='requested common capability'):
+        check_price_adapter(f, old)
+    record = dict(request=old, decision={'eligible_host_ids': []}, failures={'local': CAPABILITY_FAILURE})
+    saved = deepcopy(record)
+    f.pending[job] = record
+    f.initialize()
+    f.wave()
+    f.wave()
+    assert count_events(f.store, job, 'ASSIGN') == count_events(f.store, job, 'ADOPT') == 0
+    assert record == saved
+    new, = f.submitted
+    assert new != job
+    request = f.store.row(new)['request']
+    assert request['original_contract'] == old['original_contract']
+    assert request['preparation']['source'] == old['preparation']['source']
+    assert request['preparation']['output_versions'] == current['preparation']['output_versions']
+    assert any(link['job_id'] == job for link in request['preparation']['reissued_preparation'])
+    archived, = [event for event in f.events if event['event'] == 'HCHAIN_PRICE_PREPARATION_RETIRED_READINESS']
+    assert archived['saved_readiness'] == saved
+    complete_price(f, new, request)
+    assert sum(e['event'] == 'ADOPT' for e in f.store.events()) == 1
+
+
+@pytest.mark.parametrize('roundoff', [True, False], ids=['two-ulps', 'material-difference'])
+def test_price_lambda_fault_preserves_fixed_inputs(roundoff, published_bytes):
+    reference = 4.25
+    observed = math.nextafter(math.nextafter(reference, math.inf), math.inf) if roundoff else reference + 1e-8
+    rebuilt = SimpleNamespace(rte_preparation=SimpleNamespace(symbolic_tail=SimpleNamespace(lambda_r=observed)),
+                              extracted_identity_coefficient=.5)
+    state = SimpleNamespace(preparations={1: rebuilt}, tails={'1': {'lambda_R': reference, 'scalar': .5}},
+                            prices={'1': 'fixed'}, ham=SimpleNamespace(constant=1.))
+    cell = dict(id='fixed', prefix=1, method='PR')
+    fixed = deepcopy((state, cell))
+    calls = []
+
+    def compile_stub(state, cell, index, cohort, scalar):
+        calls.append((cell['id'], index, cohort, scalar))
+        return {'counts': {'rz': 14}}
+
+    def price():
+        return price_fixed_pr(state, cell, 0, 'fixed-cohort', native_price=compile_stub, lowering=nullcontext())
+
+    if roundoff:
+        assert price() == {'counts': {'rz': 14}, 'price_input_source': 'fixed'}
+        assert calls == [('fixed', 0, 'fixed-cohort', 1.5)]
+    else:
+        with pytest.raises(ValueError, match='tail differs from the fixed signal/price input'):
+            price()
+        assert calls == []
+    assert (state, cell) == fixed
+
+
+def test_handoff_retarget_preserves_stop_and_existing_owner(tmp_path, monkeypatch, published_bytes):
+    # Exercise the actual assignment command with its existing synthetic keeper.
+    # The fixture checks the original STOP, existing PBS reservation, and the
+    # idempotence of retarget retries through successor attachment.
+    release_fixtures._check_release_update(tmp_path, monkeypatch, ['local'], False, retarget=True)
+
+
+def test_foreign_owner_and_changed_receipt_are_rejected(compile_attempt, published_bytes):
+    store, job, attempt, sha, request, _, _, _ = compile_attempt
+    accepted = hashlib.sha256(published_bytes.read_bytes()).hexdigest()
+    changed = hashlib.sha256(b'changed retransmission').hexdigest()
+    complete = dict(outcome_status='PREPARATION_COMPLETE')
+    with pytest.raises(ValueError, match='different execution host/attempt'):
+        store.complete_hashed('other-owner', job, attempt, sha, accepted, **complete)
+    with pytest.raises(ValueError, match='request hash mismatch'):
+        store.complete_hashed('local', job, attempt, '0' * 64, accepted, **complete)
+    store.update('local', job, attempt, 'RUNNING')
+    assert store.complete_hashed('local', job, attempt, sha, accepted, **complete)
+    assert store.adopt(job)
+    with pytest.raises(ValueError, match='Duplicate completion changed artifacts'):
+        store.complete_hashed('local', job, attempt, sha, changed, **complete)
+    _, duplicate = store.complete_hashed('local', job, attempt, sha, accepted, **complete)
+    assert duplicate
+    assert not store.adopt(job)
+    assert count_events(store, job, 'ACCEPT') == count_events(store, job, 'ADOPT') == 1
+    row = store.row(job)
+    assert row['request'] == request and row['request_sha256'] == sha and row['completion_sha256'] == accepted
+    assert row['attempt_id'] == attempt and row['host_id'] == 'local'
+
+
+@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M1: demanded readiness copies all 30,000 HOLD records')
+def test_demanded_preparation_readiness_is_bounded(tmp_path, published_bytes):
+    ex = object.__new__(DistributedExecutor)
+    ex.store = JobStore(tmp_path / 'queue.sqlite3')
+    pending = {}
+    for i in range(30_000):
+        job = f'held-{i:05}'
+        request = dict(request_id=job, preparation=dict(stage='audit', source={'commit': 'fixed'}))
+        pending[job] = dict(request=request, decision={'request_sha256': digest(request), 'eligible_host_ids': []},
+                            failures={'local': 'old profile mismatch'})
+    ex.store.save_preparation_readiness(pending)
+    demand = list(pending)[-100:]
+    ex.preparation_pending = pending
+    ex.preparation_probe_offsets = {'local': len(pending) - len(demand)}
+    ex.state = SimpleNamespace(queue_feedback={'local': {'audit_prefetch_jobs': demand}})
+    ex.distributed = {}
+    ex._preparation_probe_targets = lambda: {'local'}
+    ex._native_readiness_enabled = lambda host: False
+    ex._host_supports_stage = lambda host, request: True
+    ex._pending_preparation_assignment = lambda record, host: record['request']
+    tracemalloc.start()
+    try:
+        started = monotonic()
+        ready = ex._pending_preparation_challenges('local', len(demand), max_challenges=len(demand))
+        seconds = monotonic() - started
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert [row['request_id'] for row in ready] == demand
+    assert all(digest(row) == pending[row['request_id']]['decision']['request_sha256'] for row in ready)
+    assert len(ex.preparation_pending) == 30_000
+    assert not ex.store.events()
+    if seconds > 3 or peak > 2 * 1024**2:
+        raise MissingMarginBehavior(f'100 demanded among 30,000 HOLD: {seconds:.3f}s, {peak / 1024**2:.2f} MiB')
+
+
+@pytest.fixture
+def draining_compile(tmp_path, monkeypatch):
+    run, output, prepared = release_fixtures.prepare(tmp_path, monkeypatch)
+    plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
+    _, _, packets = assignment.selected_packets(output)
+    monkeypatch.setattr(assignment, 'on_compute_node', lambda: None)
+    put = release_fixtures.put
+    update = dict(worker_source='b'*40, worker_root='/fixed/next', handoff_completed_q3=True,
+                  handoff_completed_preparations=True)
+    for i, (host, _, _, spec, root) in enumerate(packets):
+        allocation = root/'allocations'/spec['token']
+        put(allocation/'SPEC.json', spec)
+        put(allocation/'PILOT.json', dict(managed_host=host, token=str(i)*32))
+        put(allocation/'SESSION_START.json', dict(job_id=f'{i}.fixture'))
+        put(allocation/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0))
+        put(allocation/'CONTROL.json', dict(stop=True, transport_release_update=update))
+        put(allocation/'STATE.json', dict(state='EXITED', exit_reason='CONTROLLER_STOP_DRAIN',
+                                            source_sha='a'*40, clock_id='clock', job_id=f'{i}.fixture'))
+        if i == 0:
+            first = allocation
+    plan_path = Path(spec['profile']['pbs']['offline_plan']['path'])
+    put(plan_path, plan)
+    fixed_plan = plan_path.read_bytes()
+    part = root/'independent-search'/'parts'/plan['packages'][0]['id']
+    part.mkdir(parents=True)
+    (part/'OWNER.lock').touch()
+    (part/'FAST_DRIVER.lock').touch()
+    put(part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF', release_update=dict(source='b'*40)))
+    put(part/'distributed/ENDPOINT.json', dict(pid=123))
+    put(part/'distributed/LOCAL_WORKER_EXIT.json',
+        dict(reason='RELEASE_PENDING_Q3_HANDOFF', returncode=0, controller_pid=123))
+
+    store = JobStore(part/'distributed/QUEUE.sqlite3')
+    request = normalize_preparation_request(dict(route={'kind': 'preparation'}, method='ARTIFICIAL',
+        preparation=dict(stage='compile', provider='ARTIFICIAL', artificial=True, source={'commit': 'c'*40, 'files': {}})))
+    job = request['request_id']
+    assert store.reserve('PREPARATION:compile', job, request, 'UNLIMITED', True)
+    row, = store.claim('local', 1)
+    token, sha = row['attempt_id'], row['request_sha256']
+    store.update('local', job, token, 'RUNNING')
+    request_path = part/'jobs/PREPARATION:compile'/job/'REQUEST.json'
+    put(request_path, request)
+    leaf = part/'worker'/job/token
+    identity = dict(job_id=job, attempt_id=token, request_sha256=sha)
+    work = dict(identity, request=request)
+    release = dict(allocation=str(first), token=first.name, pbs_job_id='0.fixture',
+                   clock_id='clock', source='a'*40, successor='b'*40, preparations=True)
+    put(leaf/'ASSIGNMENT.json', work)
+    put(leaf/'WORKER_PROFILE.json', dict(host_id='local', local_result_manifest=True))
+    (part/'worker/WORKER.lock').touch()
+    put(leaf/'PBS_ATTEMPT_OWNER.json', dict(identity, allocation_dir=str(first), token=first.name,
+                                          pbs_job_id='0.fixture', clock_id='clock'))
+    monkeypatch.setattr(worker, 'supervisor_session_ended', lambda _: True)
+
+    def completed():
+        store.update('local', job, token, 'COMPLETED_PENDING_TRANSFER')
+        put(leaf/'WORKER_STATE.json', dict(state='COMPLETED_PENDING_TRANSFER', detail={}))
+        put(leaf/'PROCESS_RETURN.json', dict(returncode=0, signal=None))
+        put(leaf/'PREPARATION_RECEIPT.json', dict(returncode=0, signal=None, source=request['preparation']['source']))
+        put(leaf/'ARTIFACT_MANIFEST.json', {})
+        put(leaf/'OUTCOME.json', dict(request_id=job, request_sha256=sha, stage='compile',
+            source_manifest=request['preparation']['source'], status='PREPARATION_COMPLETE', artifacts={}))
+
+    spool = object.__new__(worker.Worker)
+    spool.records = {leaf: work}
+    spool._terminal_resources = {}
+
+    def inventory():
+        return assignment.ended_inventory(plan_path, prepared['sessions'])
+
+    yield SimpleNamespace(**locals())
+    assert plan_path.read_bytes() == fixed_plan
+    assert assignment.read(request_path) == request
+    assert store.row(job)['request'] == request
+    assert count_events(store, job, 'ADOPT') <= 1
+
+
+def test_completed_compile_can_leave_old_worker_and_be_adopted_once(draining_compile, monkeypatch, published_bytes):
+    f = draining_compile
+    f.completed()
+    original = (f.leaf/'OUTCOME.json').read_bytes()
+    start = monotonic()
+    assert f.spool.pending()
+    assert not f.spool.pending(handoff=f.release)
+    monkeypatch.setenv('PBS_JOBID', f.release['pbs_job_id'])
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', f.release['allocation'])
+    monkeypatch.setattr(worker.PBSAttempt, 'independent_worker_part', lambda _: f.part)
+    monkeypatch.setattr(worker, 'event', lambda *args, **kwargs: None)
+    closed = []
+    ticks = []
+
+    def tick(*, acquire):
+        ticks.append(acquire)
+        assert ticks == [False], 'old worker kept polling while a clean receipt could be handed off'
+
+    f.spool.tick = tick
+    f.spool.work = f.part/'worker'
+    f.spool.host_id = 'local'
+    f.spool.profile = dict(host_id='local', local_result_manifest=True)
+    f.spool.stop = Event()
+    f.spool.poll_seconds = .001
+    f.spool.lock = SimpleNamespace(close=lambda: closed.append(True))
+    f.spool._reap_supervisors = lambda: None
+    f.spool.run(drain=True)
+    assert closed == [True] and ticks == [False]
+    receipt = worker.read(f.leaf/handoff.MARKER)
+    report = f.inventory()
+    assert report['status'] == 'PASS'
+    delivery, = assignment.pending_q3_deliveries(report)[f.part.name]
+    assert delivery['completion_sha256'] == receipt['completion_sha256']
+    assert monotonic() - start < 3
+
+    # The successor verifies and adopts the original receipt under the same
+    # owner, without replacing the old result or claiming the work again.
+    proof = handoff.verify(f.part, f.store.row(f.job), sessions={f.release['token']}, update=f.update)
+    assert proof['completion_sha256'] == delivery['completion_sha256']
+    args = ('local', f.job, f.token, f.sha, proof['completion_sha256'])
+    _, repeated = f.store.complete_hashed(*args, outcome_status='PREPARATION_COMPLETE')
+    assert not repeated and f.store.adopt(f.job)
+    _, repeated = f.store.complete_hashed(*args, outcome_status='PREPARATION_COMPLETE')
+    assert repeated and not f.store.adopt(f.job)
+    assert f.store.row(f.job)['attempt_id'] == f.token
+    assert all(count_events(f.store, f.job, event) == 1 for event in ('ASSIGN', 'ACCEPT', 'ADOPT'))
+    assert (f.leaf/'OUTCOME.json').read_bytes() == original
+
+
+def assert_reissued_after_drain(f):
+    started = monotonic()
+    report = f.inventory()
+    assert monotonic() - started < 3
+    package = report['packages'][f.part.name]
+    assert not package.get('successor_q3_deliveries')
+    assert count_events(f.store, f.job, 'ACCEPT') == count_events(f.store, f.job, 'ADOPT') == 0
+    if report['status'] == 'HOLD':
+        assert any(row['attempt_id'] == f.token for row in package['unresolved'])
+        raise MissingMarginBehavior(f'ended session still blocks release for attempt {f.token}')
+    assert report['status'] == 'PASS'
+    # Once resumed normally, the next claim is a new attempt with the same
+    # fixed input. An old owner cannot claim or complete it.
+    reissued, = f.store.claim('local', 1, allowed_jobs=[f.job])
+    assert reissued['attempt_id'] != f.token and reissued['request_sha256'] == f.sha
+    with pytest.raises(ValueError, match='different execution host/attempt'):
+        f.store.complete_hashed('local', f.job, f.token, f.sha, 'e'*64)
+
+
+@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M3: release still holds a mismatched compile')
+def test_damaged_completion_is_not_delivered_and_is_reissued(draining_compile, monkeypatch, published_bytes):
+    f = draining_compile
+    f.completed()
+    handoff.publish(f.leaf, f.work, f.release)
+    evidence = f.leaf/'OUTCOME.json'
+    original = evidence.read_bytes()
+    original_files = handoff.preparation_files
+
+    def damaged_transfer(*args):
+        files = original_files(*args)
+        tampered = dict(json.loads(original), source_manifest={'commit': 'd'*40})
+        return dict(files, **{'OUTCOME.json': b64encode(json.dumps(tampered).encode()).decode()})
+
+    monkeypatch.setattr(handoff, 'preparation_files', damaged_transfer)
+    with pytest.raises(ValueError, match='result hash differs'):
+        handoff.verify(f.part, f.store.row(f.job), sessions={f.release['token']}, update=f.update)
+    try:
+        assert_reissued_after_drain(f)
+    finally:
+        assert evidence.read_bytes() == original
+
+
+@pytest.mark.parametrize('evidence', ['memory-released', 'stale-incomplete'])
+@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M3: ended preparation remains owned without a result')
+def test_unfinished_preparation_from_ended_session_is_reissued(draining_compile, published_bytes, evidence):
+    f = draining_compile
+    detail = {}
+    if evidence == 'memory-released':
+        proof = dict(f.identity, drained=True, pbs_job_id='0.fixture', live_headroom=True)
+        detail = dict(resource_released=True, **{pressure.ENDED: proof, pressure.ASSIGNED: True})
+        f.put(f.leaf/'PROCESS_RETURN.json', dict(signal=15, automatic_retry=False, **{pressure.ENDED: proof}))
+        f.store.update('local', f.job, f.token, 'UNKNOWN', detail)
+        f.put(f.leaf/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
+        assert not f.spool.pending(handoff=f.release)
+    else:
+        # Even the compile maximum in M3 has elapsed, with exact ended-owner
+        # evidence. A recent incomplete attempt is not the injected fault.
+        with f.store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET enqueued_epoch=1, updated_epoch=1 WHERE job_id=?", (f.job,))
+        f.put(f.leaf/'WORKER_STATE.json', dict(state='RUNNING', detail=detail, epoch=1))
+    assert not (f.leaf/'OUTCOME.json').exists()
+    assert not (f.leaf/'PREPARATION_RECEIPT.json').exists()
+    assert_reissued_after_drain(f)
+
+
+@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='M3: consecutive transfer retries have backoff but no terminal deadline')
+def test_transfer_retries_stop_after_deadline(draining_compile, monkeypatch, published_bytes):
+    f = draining_compile
+    f.completed()
+    raw = (f.leaf/'OUTCOME.json').read_bytes()
+    s = f.spool
+    s.reported = {}
+    s.profile = {'host_id': 'local'}
+    s._reconcile = lambda attempt, work: worker.read(attempt/'WORKER_STATE.json')
+    s._upload_artifacts = lambda *args: None
+    s._outside_attempt = lambda *args, **kwargs: False
+    sends = []
+
+    def offline(endpoint, payload):
+        if endpoint == '/v1/complete':
+            sends.append((clock.now, payload['request_sha256']))
+            raise OSError('injected transfer outage')
+        return {'ok': True}
+
+    s._post = offline
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(worker, 'event', lambda *args, **kwargs: None)
+    for elapsed in (0, 2, 9, 3600, 13*3600, 14*3600):
+        clock.now = elapsed
+        s._service_attempt(f.leaf, f.work)
+    assert len(sends) >= 2
+    assert {digest for _, digest in sends} == {f.sha}
+    assert (f.leaf/'OUTCOME.json').read_bytes() == raw
+    assert count_events(f.store, f.job, 'ADOPT') == 0
+    if any(elapsed >= 13*3600 for elapsed, _ in sends):
+        raise MissingMarginBehavior('completion attempts still sent at 13–14 hours into the same outage')
+    assert not s.pending() or (f.leaf/handoff.MARKER).is_file()
+
+
+@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='§5: there is no independent sampled check before further cross-version reuse')
+def test_reuse_sample_mismatch_disables_only_the_affected_stage(tmp_path, published_bytes):
+    signal_dir, price_dir = tmp_path/'signal', tmp_path/'price'
+    signal_dir.mkdir()
+    price_dir.mkdir()
+    es, plan, settings, run, _, name, signal_manifest, signal_cas, _ = leaf_fixtures.fixture(
+        signal_dir, extra_leaf=True, split_batches=True, signal_adapter=('primitives', 'diagnostic_predecessor'),
+        leaf_override={'signal': {'raw': {'real': .5, 'imag': 0}}})
+    _, price_plan, price_settings, _, price_prior, price_name, prices, price_cas, _ = leaf_fixtures.fixture(
+        price_dir, stage='compile')
+    assert reuse_prior_leaves(es, plan, settings, {'signal': 1}, run) == 2
+    assert (run/name).samefile(signal_cas.path(signal_manifest[name]))
+    saved = {leaf: (run/leaf).read_bytes() for leaf in signal_manifest}
+    calls = []
+
+    def compare_sample(stage, name, saved):
+        calls.append((stage, name))
+        return saved if stage == 'compile' else dict(saved, signal={'raw': {'real': .51, 'imag': 0}})
+
+    # Synthetic independent output at the integration seam proposed for §5.
+    # The affected stage must suppress subsequent fresh imports, while
+    # keeping its previously published sample and the independent stage.
+    es.prior_run_dirs.append(price_prior)
+    es.verify_reused_preparation_sample = compare_sample
+    target = tmp_path/'next'
+    target.mkdir()
+    signal_reused = reuse_prior_leaves(es, plan, settings, {'signal': 1}, target)
+    assert reuse_prior_leaves(es, price_plan, price_settings, {'compile': 1}, target) == 1
+    assert (target/price_name).samefile(price_cas.path(prices[price_name]))
+    assert {leaf: (run/leaf).read_bytes() for leaf in signal_manifest} == saved
+    assert not (target/'distributed/QUEUE.sqlite3').exists()
+    assert not (target/'STOP_REQUESTED.json').exists()
+    if signal_reused == 2 and not calls:
+        raise MissingMarginBehavior('cross-version signals were reused without sampling the numerical output')
+    assert any(stage == 'signal' for stage, _ in calls)
+    assert signal_reused < 2
+    assert not (target/'signals/other.json').is_file()
