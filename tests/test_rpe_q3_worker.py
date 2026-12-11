@@ -2598,6 +2598,58 @@ def test_legacy_submit_batch_uses_existing_terminal_metadata(tmp_path,monkeypatc
     assert W.mailbox_submit_batch(profile,[])==[]
 
 
+def test_terminal_resource_offer_reads_decimal_outcome_once_through_transfer(tmp_path, monkeypatch):
+    profile, assignment = fixture(str(tmp_path))
+    profile['slot_policy'] = dict(mode='auto')
+    attempt = Path(profile['work_dir']) / assignment['job_id'] / assignment['attempt_id']
+    attempt.mkdir(parents=True)
+    outcome = attempt / 'OUTCOME.json'
+    raw = ('{"request_id":"' + assignment['job_id'] +
+           '","status":"MODEL_BOUND_MEETS_ADOPTED_THRESHOLD","proof":' + '9' * 237369 + '}')
+    outcome.write_text(raw)
+    W.atomic(attempt / 'ASSIGNMENT.json', assignment)
+    W.atomic(attempt / 'WORKER_PROFILE.json', profile)
+    W.atomic(attempt / 'PROCESS_RETURN.json', dict(returncode=0, signal=None))
+    W.atomic(attempt / 'Q3_EXECUTION_RESOURCES.json', {})
+    W.save_state(attempt, 'COMPLETED_PENDING_TRANSFER')
+
+    opened = []
+    original_open = Path.open
+    def count_open(path, *args, **kwargs):
+        if path == outcome:
+            opened.append(path)
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', count_open)
+    worker = W.Worker(profile, 'http://unused')
+    try:
+        worker._resource_offer()
+        worker._resource_offer()
+        W.save_state(attempt, 'TRANSFERRED')
+        worker._resource_offer()
+        assert worker._terminal_resources[attempt]['terminal_success'] is True
+        assert attempt not in worker._pending_terminal_outcomes
+        assert opened == [outcome]
+    finally:
+        worker.close()
+    assert outcome.read_text() == raw
+
+
+def test_terminal_resource_fields_follow_replacement_and_preserve_string_ids(tmp_path):
+    from trottertracks import rpe_q3_resources as R
+    path = tmp_path / 'OUTCOME.json'
+    cache = {}
+    assert R.terminal_outcome_fields(tmp_path, cache) == {}
+    path.write_text('{')
+    assert R.terminal_outcome_fields(tmp_path, cache) == {}
+    assert not cache
+    W.atomic(path, dict(request_id=123, status='INCONCLUSIVE'))
+    assert R.terminal_outcome_fields(tmp_path, cache) == {'status': 'INCONCLUSIVE'}
+    W.atomic(path, dict(request_id='123', status='PREPARATION_COMPLETE', proof='0xabc'))
+    assert R.terminal_outcome_fields(tmp_path, cache) == {'request_id': '123', 'status': 'PREPARATION_COMPLETE'}
+    path.unlink()
+    assert R.terminal_outcome_fields(tmp_path, cache) == {}
+
+
 def test_inconclusive_resource_receipts_rebuild_old_terminal_indexes(tmp_path):
     """An operational sample is not a scientific PASS or a retry."""
     from trottertracks import rpe_q3_resources as R

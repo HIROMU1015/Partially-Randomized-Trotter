@@ -682,11 +682,41 @@ def valid_q3_execution_receipt(sample, request, receipt, outcome, *, policy_host
         return False
 
 
-def successful_terminal_sample(attempt, *, validated_q3_peak=0):
+def _outcome_file_version(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def terminal_outcome_fields(attempt, cache=None):
+    """Extract the two strings used by resource accounting for a completed attempt."""
+    path = Path(attempt) / 'OUTCOME.json'
+    try:
+        if cache is not None and attempt in cache:
+            previous, fields = cache[attempt]
+            if _outcome_file_version(path.stat()) == previous:
+                return fields
+        with path.open('rb') as stream:
+            if cache is not None:
+                version = _outcome_file_version(os.fstat(stream.fileno()))
+            # Decimal proof integers can have hundreds of thousands of digits.
+            # Ignoring numeric tokens also keeps a numeric request_id distinct from a string.
+            outcome = json.load(stream, parse_int=lambda _: None)
+            if not isinstance(outcome, dict):
+                return {}
+            fields = {key: outcome[key] for key in ('request_id', 'status')
+                      if isinstance(outcome.get(key), str)}
+            if cache is not None:
+                cache[attempt] = (version, fields)
+            return fields
+    except (OSError, ValueError):
+        return {}  # Unavailable or incomplete evidence can be read again on the next poll.
+
+
+def successful_terminal_sample(attempt, *, validated_q3_peak=0, outcome=None):
     """Count completed workloads, including receipt-bound inconclusive Q3."""
     try:
         receipt=json.loads((Path(attempt)/'PROCESS_RETURN.json').read_bytes())
-        outcome=json.loads((Path(attempt)/'OUTCOME.json').read_bytes())
+        if outcome is None:
+            outcome = terminal_outcome_fields(attempt)
         return (receipt.get('returncode')==0 and receipt.get('signal') is None
                 and (outcome.get('status') in ('PREPARATION_COMPLETE',
                     'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD','MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD')
@@ -695,11 +725,13 @@ def successful_terminal_sample(attempt, *, validated_q3_peak=0):
         return False
 
 
-def terminal_q3_resources(attempt,assignment,profile):
+def terminal_q3_resources(attempt,assignment,profile, *, outcome=None):
     """Use finer supervisor resources only with the exact successful receipt."""
     try:
         def read(name):return json.loads((attempt/name).read_bytes())
-        sample=read('Q3_EXECUTION_RESOURCES.json');receipt=read('PROCESS_RETURN.json');outcome=read('OUTCOME.json')
+        sample=read('Q3_EXECUTION_RESOURCES.json');receipt=read('PROCESS_RETURN.json')
+        if outcome is None:
+            outcome = terminal_outcome_fields(attempt)
         try:
             from ._pipeline_host_profiles import q3_measurement_host
         except ImportError:

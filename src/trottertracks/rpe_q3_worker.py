@@ -907,6 +907,7 @@ class Worker:
         self.resource_report = None
         self.mixed_task_class_quotas = False
         self._terminal_resources = {}
+        self._pending_terminal_outcomes = {}
         self._terminal_prefixes = set()
         self._terminal_preparation_observations = {}
         self._resource_host = (Resources.physical_resource_host()
@@ -1271,7 +1272,7 @@ class Worker:
         """A TRANSFERRED attempt cannot consume resources again in this spool."""
         if attempt in self._terminal_resources:
             return
-        job, observation = self._terminal_summary(attempt, assignment)
+        job, observation = self._terminal_summary(attempt, assignment, outcome_cache=self._pending_terminal_outcomes)
         prefix = assignment.get('prefix_key')
         self._cache_terminal_summary(attempt,job,prefix,observation)
         self._append_terminal_index(attempt,job,prefix,observation)
@@ -1280,7 +1281,7 @@ class Worker:
             if persist_index:
                 self._save_indexed_spool(required=False)
 
-    def _terminal_summary(self, attempt, assignment):
+    def _terminal_summary(self, attempt, assignment, *, outcome_cache=None):
         """Read advisory resource facts without changing the spool or accounting."""
         job = dict(state='TRANSFERRED')
         observation = None
@@ -1288,9 +1289,10 @@ class Worker:
             saved = read(attempt/'WORKER_PROFILE.json')
             path = attempt/'OWNED_RESOURCES.json'
             previous = read(path) if path.is_file() else {}
-            q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved)
+            outcome = Resources.terminal_outcome_fields(attempt, outcome_cache)
+            q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved, outcome=outcome)
             q3_peak = q3_sample.get('peak_rss_bytes', 0)
-            job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
+            job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak, outcome=outcome)
             if getattr(self,'_resource_host',None) is not None and job['terminal_success']:
                 job['measurement_host']=Resources.terminal_execution_host(attempt/'TRANSPORT_TIMING.jsonl',
                     assignment['job_id'],assignment['attempt_id'])
@@ -1368,6 +1370,7 @@ class Worker:
             observation['resource_node_type']=node
 
     def _cache_terminal_summary(self,attempt,job,prefix,observation):
+        self._pending_terminal_outcomes.pop(attempt, None)
         self._terminal_resources[attempt] = job
         if observation is not None:self._terminal_preparation_observations[attempt]=observation
         classes=getattr(self,'_terminal_class_resources',None)
@@ -1552,6 +1555,7 @@ class Worker:
                 self._remember_terminal(attempt, assignment)
                 continue
             if state == 'SUPERSEDED':
+                self._pending_terminal_outcomes.pop(attempt, None)
                 if background_pss and attempt in self._native_pss_samples:
                     self._native_pss_samples.pop(attempt)[1].cancel()
                 continue
@@ -1569,7 +1573,11 @@ class Worker:
             if measure and 'pss_bytes' not in sample:
                 sample['pss_bytes']=None
             peak = max(previous.get('peak_rss_bytes', 0), sample['rss_bytes'])
-            q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved) if state == 'COMPLETED_PENDING_TRANSFER' else {}
+            outcome = None
+            q3_sample = {}
+            if state == 'COMPLETED_PENDING_TRANSFER':
+                outcome = Resources.terminal_outcome_fields(attempt, self._pending_terminal_outcomes)
+                q3_sample = Resources.terminal_q3_resources(attempt, assignment, saved, outcome=outcome)
             q3_peak = q3_sample.get('peak_rss_bytes',0)
             peak = max(peak, q3_peak)
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
@@ -1632,7 +1640,7 @@ class Worker:
                                 'TECHNICAL_ERRNO_5','TECHNICAL_ERRNO_28','TECHNICAL_ERRNO_122'))):
                         job['external_trial_interruption'] = True
             if resource in ('COMPLETED_PENDING_TRANSFER','TRANSFERRED'):
-                job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak)
+                job['terminal_success'] = Resources.successful_terminal_sample(attempt, validated_q3_peak=q3_peak, outcome=outcome)
                 if getattr(self,'_resource_host',None) is not None and job['terminal_success']:
                     job['measurement_host']=Resources.terminal_execution_host(attempt/'TRANSPORT_TIMING.jsonl',
                         assignment['job_id'],assignment['attempt_id'])
