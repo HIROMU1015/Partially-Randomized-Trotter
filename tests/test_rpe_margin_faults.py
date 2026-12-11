@@ -35,10 +35,6 @@ from trottertracks.rpe_preparation_worker import check_required_adapter, select_
 from trottertracks.rpe_q3_store import JobStore, digest
 
 
-class MissingMarginBehavior(AssertionError):
-    """A known gap, after checking the setup and all current safety guarantees."""
-
-
 @pytest.fixture
 def published_bytes(tmp_path):
     path = tmp_path / 'already-published.json'
@@ -394,10 +390,7 @@ def assert_reissued_after_drain(f):
     package = report['packages'][f.part.name]
     assert not package.get('successor_q3_deliveries')
     assert count_events(f.store, f.job, 'ACCEPT') == count_events(f.store, f.job, 'ADOPT') == 0
-    if report['status'] == 'HOLD':
-        assert any(row['attempt_id'] == f.token for row in package['unresolved'])
-        raise MissingMarginBehavior(f'ended session still blocks release for attempt {f.token}')
-    assert report['status'] == 'PASS'
+    assert report['status'] == 'PASS', package.get('unresolved')
     # Once resumed normally, the next claim is a new attempt with the same
     # fixed input. An old owner cannot claim or complete it.
     reissued, = f.store.claim('local', 1, allowed_jobs=[f.job])
@@ -531,8 +524,10 @@ def test_transfer_retries_stop_after_deadline(draining_compile, monkeypatch, pub
                           update=f.update)['completion_sha256']
 
 
-@pytest.mark.xfail(strict=True, raises=MissingMarginBehavior, reason='§5: there is no independent sampled check before further cross-version reuse')
 def test_reuse_sample_mismatch_disables_only_the_affected_stage(tmp_path, published_bytes):
+    from trottertracks.rpe_hchain_science_samples import ScienceSamples
+    from trottertracks.rpe_pbs_offline import common_preparation_adapter
+
     signal_dir, price_dir = tmp_path/'signal', tmp_path/'price'
     signal_dir.mkdir()
     price_dir.mkdir()
@@ -541,30 +536,49 @@ def test_reuse_sample_mismatch_disables_only_the_affected_stage(tmp_path, publis
         leaf_override={'signal': {'raw': {'real': .5, 'imag': 0}}})
     _, price_plan, price_settings, _, price_prior, price_name, prices, price_cas, _ = leaf_fixtures.fixture(
         price_dir, stage='compile')
-    assert reuse_prior_leaves(es, plan, settings, {'signal': 1}, run) == 2
+    es.store = JobStore(tmp_path/'current-queue/QUEUE.sqlite3')
+    es.distributed = {'local_worker':{'host_id':'local'}}
+    es._user_stop_requested = lambda: False
+    source = Path(__file__).resolve().parents[1]
+    option = common_preparation_adapter(source, 'd'*40, True)
+    es._configured_preparation_profile = lambda host: {'common_preparation_adapter':option}
+    outcomes, comparisons = {}, []
+    es.log = lambda **entry: comparisons.append(entry)
+    es.preparation_result = lambda job, **kw: outcomes.get(job)
+
+    def submit_sample(request, **kwargs):
+        assert request['preparation']['comparison_of']['completion_sha256']
+        assert kwargs['budget'] == 'UNLIMITED' and kwargs['approved']
+        artifacts = {}
+        for leaf in request['preparation']['outputs']:
+            raw = json.loads(signal_cas.read_verified_bytes(signal_manifest[leaf]))
+            raw['signal']['raw']['real'] = .51
+            changed = json.dumps(raw).encode()
+            sha = hashlib.sha256(changed).hexdigest()
+            es.artifact_cache.put({sha:b64encode(changed).decode()})
+            artifacts[leaf] = sha
+        job = request['request_id']
+        outcomes[job] = dict(status='PREPARATION_COMPLETE',artifacts=artifacts)
+        return job
+
+    es.submit_preparation = submit_sample
+    samples = es.science_version_samples = ScienceSamples(es,run,{'signal':'UNLIMITED'})
+    assert reuse_prior_leaves(es, plan, settings, {'signal':'UNLIMITED'}, run) == 2
     assert (run/name).samefile(signal_cas.path(signal_manifest[name]))
     saved = {leaf: (run/leaf).read_bytes() for leaf in signal_manifest}
-    calls = []
+    assert samples.saved['imports']
+    samples.tick()
+    samples.tick()
+    assert es.store.preparation_exact_stages == {'signal'}
+    assert any(row['event']=='HCHAIN_SCIENTIFIC_SAMPLE_DIFFERENCE' and row['stage']=='signal' for row in comparisons)
 
-    def compare_sample(stage, name, saved):
-        calls.append((stage, name))
-        return saved if stage == 'compile' else dict(saved, signal={'raw': {'real': .51, 'imag': 0}})
-
-    # Synthetic independent output at the integration seam proposed for §5.
-    # The affected stage must suppress subsequent fresh imports, while
-    # keeping its previously published sample and the independent stage.
     es.prior_run_dirs.append(price_prior)
-    es.verify_reused_preparation_sample = compare_sample
     target = tmp_path/'next'
     target.mkdir()
-    signal_reused = reuse_prior_leaves(es, plan, settings, {'signal': 1}, target)
+    assert reuse_prior_leaves(es, plan, settings, {'signal': 1}, target) == 0
     assert reuse_prior_leaves(es, price_plan, price_settings, {'compile': 1}, target) == 1
     assert (target/price_name).samefile(price_cas.path(prices[price_name]))
     assert {leaf: (run/leaf).read_bytes() for leaf in signal_manifest} == saved
     assert not (target/'distributed/QUEUE.sqlite3').exists()
     assert not (target/'STOP_REQUESTED.json').exists()
-    if signal_reused == 2 and not calls:
-        raise MissingMarginBehavior('cross-version signals were reused without sampling the numerical output')
-    assert any(stage == 'signal' for stage, _ in calls)
-    assert signal_reused < 2
     assert not (target/'signals/other.json').is_file()

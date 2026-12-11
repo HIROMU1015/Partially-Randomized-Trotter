@@ -2681,6 +2681,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             preparation_plan = provider.select_cases(preparation_plan,[case for case in preparation_plan['cases']
                                                           if not rows[case['id']]['ready']])
         graph_plan = dict(preparation_plan, designs=[]) if exploratory else preparation_plan
+        science_samples = None
+        if independent_round and distributed.get('hchain_scientific_version_samples') is True:
+            from trottertracks.rpe_hchain_science_samples import ScienceSamples
+            try:
+                science_samples = ScienceSamples(executor, run, budgets)
+                executor.science_version_samples = science_samples
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+                executor.log(event='HCHAIN_SCIENTIFIC_SAMPLING_UNAVAILABLE', reason=str(error))
+        next_science_sample = 0.
         if not graph_path.exists() and settings.get("reuse_preparation_leaves") is True:
             from rpe_hchain_preparation_reuse import reuse_prior_leaves
             reuse_plan = (provider.select_cases(plan,[c for c in plan['cases'] if not rows[c['id']]['ready']])
@@ -3048,6 +3057,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         executor.log(event='HCHAIN_LIVE_SIGNALS_PUBLISHED', signals=len(published))
                         signals_arrived = True
                         refresh = priority_dirty = True
+                if science_samples is not None and now >= next_science_sample:
+                    science_samples.tick()
+                    next_science_sample = now + 2
                 if (reissues := getattr(executor,'hchain_price_reissues',None)) is not None and reissues.retired:
                     pending.difference_update(reissues.retired)
                     for job in reissues.retired:

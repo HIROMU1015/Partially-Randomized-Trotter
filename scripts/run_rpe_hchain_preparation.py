@@ -528,8 +528,8 @@ def publish_preparation(executor, job_id, directory, *, wait=False):
     if result is None or result["status"] != "PREPARATION_COMPLETE":
         return result
     spec = executor.store.row(job_id)["request"]["preparation"]
-    if spec["provider"] != "HCHAIN_SCOPED":
-        raise ValueError("Expected an H-chain preparation batch")
+    if spec["provider"] != "HCHAIN_SCOPED" or spec.get("comparison_of"):
+        raise ValueError("Expected an ordinary H-chain preparation batch")
     artifacts = result["artifacts"]
     if set(artifacts) != set(spec["outputs"]):
         raise ValueError("Accepted H-chain output names differ from the batch")

@@ -66,7 +66,8 @@ def check_required_adapter(spec, adapter, base_profile):
         and pinned_fixed_signal_transport(spec, option)
         for option in (base_profile.get('common_signal_adapter'),
                        *base_profile.get('previous_common_signal_adapters', ())))
-    if not compatible_preparation(spec, adapter) and (not common_runner or spec.get('output_versions')):
+    exact = spec.get('stage') in base_profile.get('preparation_exact_stages', ())
+    if not compatible_preparation(spec, adapter, exact=exact) and (not common_runner or spec.get('output_versions')):
         raise ValueError('Selected preparation adapter does not provide the requested common capability')
 
 
@@ -262,9 +263,11 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
     adapter = None
     scoped_signal = spec.get('provider') == 'HCHAIN_SCOPED' and spec.get('stage') == 'signal'
     legacy_spectral = scoped_signal and '--spectral-signals' in spec.get('command', ())
+    exact = spec.get('stage') in base.get('preparation_exact_stages', ())
+    selected.pop('preparation_exact_stages', None)
     def usable(option):
         if spec.get('output_versions'):
-            return compatible_preparation(spec, option.get('preparation_adapter_manifest'))
+            return compatible_preparation(spec, option.get('preparation_adapter_manifest'), exact=exact)
         return not spec.get('required_adapter_files') or pinned_fixed_signal_transport(spec, option)
 
     if common_signal and legacy_spectral and not spec.get('required_adapter_commit'):
@@ -282,7 +285,7 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
         options = [base['common_preparation_adapter']]
         if assigned:
             options.extend(base.get('previous_common_preparation_adapters', ()))
-        else:
+        elif not exact:
             # An unowned request can select any configured historical adapter
             # that supplies its exact required bytes. Fresh request-specific
             # fingerprint validation is still mandatory before assignment.
@@ -294,7 +297,7 @@ def select_preparation_profile(base, assignment, *, artifact_cache=None):
         missing_historical = False
         for option in options:
             manifest = option['preparation_adapter_manifest']
-            if (compatible_preparation(spec, manifest)
+            if (compatible_preparation(spec, manifest, exact=exact)
                     and (bound is None or all(bound.get(k) == v for k, v in option.items()))):
                 if not assigned and option != base['common_preparation_adapter']:
                     # Check actual fixed files in normal fingerprint validation

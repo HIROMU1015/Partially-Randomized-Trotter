@@ -68,7 +68,7 @@ def preparation_science_id(request):
     return digest(dict({k:v for k,v in request.items() if k != 'request_id'}, preparation=spec))
 
 
-def compatible_preparation(spec, manifest):
+def compatible_preparation(spec, manifest, *, exact=False):
     """Match explicitly versioned requirements and preserve legacy pins."""
     manifest = manifest or {}
     required = spec.get('required_adapter_files') or {}
@@ -80,6 +80,6 @@ def compatible_preparation(spec, manifest):
         if (VERSION_SOURCE not in files or not required.keys() <= files.keys()
                 or any(have.get(stage) != version for stage,version in want.items())):
             return False
-        if 'required_adapter_commit' not in spec:
+        if not exact and 'required_adapter_commit' not in spec:
             return True
     return all(files.get(name) == sha for name,sha in required.items())

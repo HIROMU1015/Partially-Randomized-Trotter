@@ -931,6 +931,16 @@ class JobStore:
                     f'SELECT * FROM {self._read_jobs} WHERE job_id IN ({what})',group))
             return current,changed,result
 
+    def preparation_adoptions_after(self, sequence):
+        """Follow only the new preparation adoptions, using the event sequence."""
+        with self._connection(short=True) as db:
+            return [tuple(row) for row in db.execute("""
+                SELECT e.sequence,j.job_id
+                FROM (SELECT sequence,job_id,event FROM events WHERE sequence>? ORDER BY sequence LIMIT 256) AS e
+                LEFT JOIN jobs AS j ON e.event='ADOPT' AND j.job_id=e.job_id
+                  AND j.method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                ORDER BY e.sequence""", (sequence,))]
+
     def accepted_host(self, job_id, method):
         """Read the host for reuse telemetry without opening the saved request."""
         with self._connection(short=True) as db:
@@ -974,6 +984,7 @@ class JobStore:
             return [row[0] for row in db.execute(f"""
                 SELECT job_id FROM jobs
                 WHERE method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                  AND json_extract(request,'$.preparation.comparison_of') IS NULL
                   AND (state IN ('QUEUED','ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
                     OR (state='ACCEPTED' AND adopted_epoch IS NULL
                         AND json_extract(detail,'$.outcome_status')='PREPARATION_COMPLETE')
@@ -988,6 +999,7 @@ class JobStore:
                 SELECT job_id,json_extract(request,'$.preparation.outputs'),state,
                        json_extract(detail,'$.outcome_status'),json_extract(request,'$.preparation.reissued_preparation')
                 FROM jobs WHERE method IN ('PREPARATION:compile','PREPARATION:audit')
+                  AND json_extract(request,'$.preparation.comparison_of') IS NULL
                   AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'
                   AND json_extract(request,'$.original_contract.scope_owner')=?
                   AND json_extract(request,'$.original_contract.fixed_plan_sha256')=?
@@ -1961,6 +1973,13 @@ class JobStore:
                     continue
                 if not self.eligible(row['request'], row['eligibility'], host_id, host_fingerprints, job_id):
                     continue
+                exact = getattr(self, 'preparation_exact_stages', ())
+                if exact and (spec := row['request'].get('preparation')) and spec.get('stage') in exact:
+                    from .rpe_hchain_science_versions import compatible_preparation
+                    profiles = (row['eligibility'] or {}).get('execution_profiles') or {}
+                    if spec.get('output_versions') and not compatible_preparation(
+                            spec, profiles.get(host_id, {}).get('preparation_adapter_manifest'), exact=True):
+                        continue
                 now, attempt = time.time(), uuid.uuid4().hex
                 detail = dict(row['detail'])
                 detail.pop('pbs_launch_resources',None)  # a new attempt never inherits an old launch envelope

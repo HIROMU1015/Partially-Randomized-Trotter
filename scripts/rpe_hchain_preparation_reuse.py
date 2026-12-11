@@ -206,7 +206,8 @@ def _accepted_rows(db, stages, *, terminal_pbs=False):
             yield from connection.execute("""SELECT job_id,attempt_id,host_id,request,contract,request_sha256,
                 completion_sha256,eligibility FROM jobs WHERE state='ACCEPTED'""" + adopted +
                 f" AND method IN ({placeholders})"
-                " AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED' ORDER BY rowid", methods)
+                " AND json_extract(request,'$.preparation.provider')='HCHAIN_SCOPED'"
+                " AND json_extract(request,'$.preparation.comparison_of') IS NULL ORDER BY rowid", methods)
     except (OSError,sqlite3.Error):
         return  # optional reuse cannot prevent a normal fresh graph
 
@@ -748,6 +749,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
     staged = {}
     provenance = run/'distributed/HCHAIN_PREPARATION_REUSE.jsonl'
     stopped = getattr(executor, '_user_stop_requested', lambda: False)
+    samples = getattr(executor, 'science_version_samples', None)
     current_fixed = None
 
     def predecessor_upgrade(prior):
@@ -885,6 +887,11 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                         name, prior_adapter_files.get(name), adapter_files[name]) for name in signal_files):
                     rejected['SIGNAL_ADAPTER_DIFFERS'] += 1
                     continue
+                cross_version = stage == 'signal' and any(
+                    prior_adapter_files.get(name) != adapter_files[name] for name in signal_files if name in adapter_files)
+                if cross_version and stage in getattr(store, 'preparation_exact_stages', ()):
+                    rejected['SCIENTIFIC_SAMPLE_DISABLED_STAGE'] += 1
+                    continue
                 # These additional imports are metadata/readiness probes,
                 # not changes in the fixed provider or scientific command.
                 old_runtime=dict(prep['runtime_requirements']);new_runtime=dict(expected['runtime_requirements'])
@@ -963,6 +970,12 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
                                        job_id=row['job_id'], attempt_id=row['attempt_id'],
                                        request_sha256=row['request_sha256'], completion_sha256=row['completion_sha256'],
                                        artifacts=manifest)
+                if (samples is not None and cross_version and not failed
+                        and any(staged.get(key, {}).get('job_id') == row['job_id'] for key,_,_ in matching)):
+                    try:
+                        samples.register_import(prior, row, artifacts)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        rejected['SCIENTIFIC_SAMPLE_UNAVAILABLE'] += 1
                 if len(staged) >= 64:
                     publish_staged(old)
             except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,sqlite3.Error):

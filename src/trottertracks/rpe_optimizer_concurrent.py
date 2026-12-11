@@ -6440,6 +6440,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     cache[path] = (before, deepcopy(configured))
         if not isinstance(configured, dict) or configured.get('host_id') != host:
             raise ValueError('No configured preparation stage profiles for host: '+host)
+        if exact := getattr(self.store, 'preparation_exact_stages', ()):
+            return dict(configured, preparation_exact_stages=tuple(sorted(exact)))
         return configured
 
     def _save_preparation_pending(self, jobs):
@@ -7791,7 +7793,7 @@ class DistributedExecutor(ConcurrentExecutor):
         from .rpe_preparation_queue import normalize_preparation_request
         request = normalize_preparation_request(request,source_manifest=self.source_manifest,dependencies=dependencies)
         preparation = request['preparation']
-        optional = preparation.get('optional_price_validation') is True
+        optional = bool(preparation.get('optional_price_validation') or preparation.get('comparison_of'))
         job_id = request['request_id']
         if expected_job_id is not None and job_id != expected_job_id:
             from .pr_candidate_completion import Held
@@ -7920,7 +7922,7 @@ class DistributedExecutor(ConcurrentExecutor):
         """Restore a committed queue row (or preserve its existing budget hold)."""
         job_id, method = item['job_id'], item['method']
         preparation = item['request']['preparation']
-        optional = preparation.get('optional_price_validation') is True
+        optional = bool(preparation.get('optional_price_validation') or preparation.get('comparison_of'))
         stage = preparation['stage']
         if row is None:
             hold = dict(status='PREPARATION_BUDGET_OR_PERMISSION_HOLD',
@@ -8230,7 +8232,8 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _restore_task(self, row, proposal=None, demand=False, *, request_saved=False):
         request = row['request']; method = row['method']
-        optional = bool((self._preparation_request(request) or {}).get('optional_price_validation'))
+        preparation = self._preparation_request(request) or {}
+        optional = bool(preparation.get('optional_price_validation') or preparation.get('comparison_of'))
         if optional: demand = False
         job = self.run_dir/'jobs'/method/row['job_id']
         old = self.state.tasks.get(job)
@@ -11861,7 +11864,8 @@ class DistributedExecutor(ConcurrentExecutor):
         with self.store._connection() as db:
             return db.execute("SELECT count(*) FROM jobs WHERE state='QUEUED' "
                               "AND method LIKE 'PREPARATION:%' "
-                              "AND NOT coalesce(json_extract(request,'$.preparation.optional_price_validation'),0)").fetchone()[0]
+                              "AND NOT coalesce(json_extract(request,'$.preparation.optional_price_validation'),0) "
+                              "AND json_extract(request,'$.preparation.comparison_of') IS NULL").fetchone()[0]
 
     def await_dispatchable_preparation(self):
         policy, error = self._host_admission_policy()

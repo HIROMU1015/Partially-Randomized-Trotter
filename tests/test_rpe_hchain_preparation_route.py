@@ -1996,3 +1996,75 @@ def test_obsolete_preparation_is_reissued_once_only_when_demanded(tmp_path, stag
     else:
         assert rebuilt['preparation']['reissued_preparation'][0]['job_id'] == job
         assert executor.preparation_pending[new]['budget'] == original['budget']
+
+
+def test_cross_version_sample_disables_only_its_stage(tmp_path):
+    import hashlib
+    from trottertracks.rpe_hchain_science_samples import ScienceSamples, first_difference, recheck_limit
+    from trottertracks.rpe_hchain_science_versions import OUTPUT_VERSIONS, VERSION_SOURCE, stage_versions
+    from trottertracks.rpe_q3_store import JobStore
+
+    store = JobStore(tmp_path/'distributed/QUEUE.sqlite3')
+    manifest = dict(output_versions=OUTPUT_VERSIONS, files={'runner':'f'*64, VERSION_SOURCE:'e'*64})
+    leaves = {}
+
+    def artifact(stage, value):
+        name = 'signals/physical.json' if stage == 'signal' else 'prices/physical-0.json'
+        output = dict(candidate='fixed', signal=dict(raw=dict(real=value, imag=0.))) if stage == 'signal' else dict(rz=value)
+        raw = json.dumps(output).encode()
+        sha = hashlib.sha256(raw).hexdigest()
+        leaves[sha] = raw
+        return {name:sha}
+
+    original = dict(signal=artifact('signal', .5), audit=artifact('audit', 15))
+    rechecked = dict(signal=artifact('signal', .51), audit=artifact('audit', 15))
+    rounded = artifact('signal', .5000000000000001)
+    cached = SimpleNamespace(read_verified_bytes=leaves.__getitem__)
+    assert first_difference('signal', original['signal'], rounded, cached) is None
+    assert first_difference('audit', original['audit'], artifact('audit', 16), cached)
+    assert [recheck_limit(x) for x in (1, 50, 500, 501, 1000)] == [10,10,10,11,20]
+
+    stage_by_job, outcomes, logs = {}, {}, []
+    def submit(sample, **kw):
+        assert kw == {'budget':'UNLIMITED','approved':True,'contract':{'scope':'fixed'}}
+        stage = sample['preparation']['stage']
+        job = sample['request_id']
+        assert sample['preparation']['comparison_of']['job_id'] in stage_by_job
+        assert sample['original_contract']['fixed_plan_sha256'] == 'b'*64
+        assert sample['preparation']['required_adapter_files']['runner'] == 'f'*64
+        outcomes[job] = dict(status='PREPARATION_COMPLETE', artifacts=rechecked[stage])
+        return job
+
+    executor = SimpleNamespace(store=store, artifact_cache=cached,
+        _configured_preparation_profile=lambda _: dict(common_preparation_adapter=dict(preparation_adapter_manifest=manifest)),
+        _user_stop_requested=lambda: False, prepare_stop=False,
+        submit_preparation=submit, preparation_result=lambda job, **kw: outcomes.get(job), log=lambda **kw: logs.append(kw))
+    samples = ScienceSamples(executor,tmp_path,dict(signal='UNLIMITED', audit='UNLIMITED'))
+
+    for stage in ('signal','audit'):
+        task = normalize_preparation_request(dict(method='HCHAIN', route={'kind':'preparation'},
+            original_contract={'fixed_plan_sha256':'b'*64}, preparation=dict(stage=stage,
+                provider='HCHAIN_SCOPED', artificial=True, command=[],
+                source={'commit':'a'*40,'files':{}}, required_adapter_files={'runner':'d'*64},
+                output_versions=stage_versions(OUTPUT_VERSIONS,stage))))
+        job = task['request_id']
+        stage_by_job[job] = stage
+        from trottertracks.rpe_q3_coordinator import digest
+        eligibility = dict(request_sha256=digest(task), eligible_host_ids=['local'], host_fingerprints={'local':digest({})},
+            execution_profiles={'local':{'preparation_adapter_manifest':manifest}})
+        assert store.reserve('PREPARATION:'+stage,job,task,'UNLIMITED',True,
+                              contract={'evaluation':{'scope':'fixed'}},eligibility=eligibility)
+        owner, = store.claim('local',1,allowed_jobs=[job],host_fingerprints={job:{}})
+        store.complete_hashed('local',job,owner['attempt_id'],owner['request_sha256'],'a'*64,
+                              outcome_status='PREPARATION_COMPLETE')
+        assert store.adopt(job)
+        outcomes[job] = dict(status='PREPARATION_COMPLETE', artifacts=original[stage])
+    samples.tick()
+    assert len(samples.saved['pending']) == 2
+    samples.tick()
+    assert store.preparation_exact_stages == {'signal'}
+    assert {log['stage'] for log in logs if log['event']=='HCHAIN_SCIENTIFIC_SAMPLE_DIFFERENCE'} == {'signal'}
+    assert not (tmp_path/'STOP_REQUESTED.json').exists()
+    assert all(store.row(job)['completion_sha256'] == 'a'*64 for job in stage_by_job)
+    ScienceSamples(executor,tmp_path,dict(signal='UNLIMITED', audit='UNLIMITED'))
+    assert store.preparation_exact_stages == {'signal'}
