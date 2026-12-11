@@ -10646,9 +10646,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 from .rpe_pbs_pending_q3 import verify as verify_pending_handoff
                 if host != 'local' or preparation or local_manifest is None or 'files' in value:
                     raise ValueError('Pending Q3 handoff requires the original local completion')
-                handoff = verify_pending_handoff(self.run_dir, row, successor=self.controller_source)
-                if any(handoff.get(k) != v for k,v in selected.items()):
-                    raise ValueError('Pending Q3 differs from the selected handoff')
+                try:
+                    handoff = verify_pending_handoff(self.run_dir, row, successor=self.controller_source)
+                    if any(handoff.get(k) != v for k,v in selected.items()):
+                        raise ValueError('Pending Q3 differs from the selected handoff')
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    self.log(event='Q3_PENDING_TRANSFER_HANDOFF_HOLD', job=job_id, attempt_id=attempt,
+                             reason=str(error))
+                    raise
             if local_manifest is not None:
                 if preparation or 'files' in value or self.distributed.get('local_result_manifest') is not True:
                     raise ValueError('Local completion transport is not configured for this job')
