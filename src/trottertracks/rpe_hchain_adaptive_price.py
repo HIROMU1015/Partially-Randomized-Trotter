@@ -65,7 +65,7 @@ def allowed_designs(cases, worker):
     return result
 
 
-def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False):
+def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False, domain_validation=False):
     """Exact-step PR campaigns for each target R beyond the low-R anchors."""
     mapper = import_module(worker.calibration_design.__module__)
     all_cells = {cell['id']: cell for case in (fixed_cases if fixed_cases is not None else cases)
@@ -93,6 +93,16 @@ def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False):
             q9, q14 = probe(9, target), probe(14, target)
             anchors = [probe(1, minimum), probe(2, minimum), probe(1, minimum+1),
                        probe(4, minimum+1), probe(4, target)]
+            if domain_validation:
+                # Powers of two preserve a representable binary64 step. Each
+                # pair tests R interpolation and q extrapolation separately.
+                middle = (minimum + target) // 2
+                interior = [probe(q, middle) for q in (8, 16, 32)]
+                distant = [probe(q, target) for q in (16, 32, 64)]
+                if all(anchors + interior + distant):
+                    result[key, target] = dict(matched_R=target, anchors=anchors, holdout=distant[0],
+                        adaptive_holdouts=interior + distant, domain_checks=[interior, distant])
+                continue
             if q9 is not None and all(anchors):
                 result[key, target] = dict(matched_R=target, anchors=anchors, holdout=q9,
                                            adaptive_holdouts=[point for point in (q9, q14) if point is not None])

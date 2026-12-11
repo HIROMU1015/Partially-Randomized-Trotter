@@ -19,6 +19,7 @@ class PriceModels(dict):
 
     def __init__(self, models, errors):
         super().__init__(models)
+        self.r_bounds = {}
         self.errors = {key: ('CALIBRATION_UNAVAILABLE', reason)
                        for key, reason in (errors or {}).items()}
 
@@ -171,6 +172,30 @@ def _saved_direct_price(provider, plan, run, cell, axis):
         return None  # Complete cohorts, including every PR path, are required.
 
 
+def _registered_matched_price(provider, plan, run, cell, axis, registered):
+    evidence = registered['price_evidence']
+    recorded = Path(evidence['path'])
+    decision_path = run/'matched_price_models'/recorded.parent.name/recorded.name
+    if provider.sha(decision_path) != evidence['sha256']:
+        raise ValueError('Registered matched price decision changed')
+    decision = provider.read(decision_path)
+    forecast_path = decision_path.with_name(Path(decision['prediction']).name)
+    if decision['status'] != 'VALIDATED' or provider.sha(forecast_path) != decision['prediction_sha256']:
+        raise ValueError('Registered matched price forecast changed')
+    forecast = provider.read(forecast_path)
+    model = forecast['models'][axis]
+    domain = model['domain']
+    reference = forecast['checks'][-1]['cell']
+    lower, upper = model['design_source']['R_endpoints']
+    price = linear.predict(model, features(cell))
+    if (provider.group_key(reference) != provider.group_key(cell) or not lower <= cell['R_outer'] <= upper
+            or domain['axis'] != axis or domain['route']['binding'] != plan['binding']
+            or domain['profile']['compiler'] != plan['compiler'] or registered['physical_id'] != cell['id']
+            or evidence['target_step'] != cell['actual_step'] or price != provider.exact(registered['unit_price_RZ'])):
+        raise ValueError('Registered matched price differs from its physical round')
+    return price
+
+
 def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matched_recovery=None,
                registered_axes=()):
     if nonpositive is None:
@@ -187,6 +212,22 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                 return 'MATCHED_MODEL'
         return row.get('kind')
 
+    def outside_domain(cell):
+        bounds = getattr(models, 'r_bounds', {}).get(provider.group_key(cell))
+        return bounds is not None and not bounds[0] <= cell['R_outer'] <= bounds[1]
+
+    def failure_signature(cell, estimate):
+        signature = estimate['features'], estimate['coefficients']
+        if outside_domain(cell):
+            return (*signature, models.r_bounds[provider.group_key(cell)])
+        return signature
+
+    def hold_reason(cell, axis, outside):
+        if outside:
+            return PriceModelHold('OUTSIDE_CALIBRATED_R',
+                                  f"PR price outside calibrated R at {cell['m']}/{axis} (R={cell['R_outer']})")
+        return ValueError(f"Nonpositive H-chain price prediction at {cell['m']}/{axis}")
+
     # A held case can share most of its axes and model files with other cases.
     # Test its known failed axes first, before reconstructing positive evidence.
     if nonpositive:
@@ -197,14 +238,16 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                     continue
                 model = models.get((provider.group_key(cell), axis))
                 estimate = (model or {}).get('estimate')
-                if (not estimate or (estimate['features'], estimate['coefficients']) != nonpositive[key]
+                if (not estimate or failure_signature(cell, estimate) != nonpositive[key]
                         or estimate['domain']['route']['actual_step'] != cell['actual_step']
                         or cell['id'] in model['direct']):
                     continue
                 preferred = previous_kind(cell, axis)
-                saved = None if preferred == 'MATCHED_MODEL' else _saved_direct_price(provider, plan, run, cell, axis)
+                if preferred in ('MATCHED_MODEL', 'CONDITIONAL_COMPILED_PRICE_MODEL'):
+                    continue
+                saved = _saved_direct_price(provider, plan, run, cell, axis)
                 if saved is None and (cell['id'] not in matched_recovery or preferred == 'DIRECT_COMPILED_RZ'):
-                    raise ValueError(f"Nonpositive H-chain price prediction at {cell['m']}/{axis}")
+                    raise hold_reason(cell, axis, outside_domain(cell))
                 if saved is not None:
                     recovered[key] = saved
     axes = []
@@ -226,6 +269,11 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                     raise ValueError(f"Registered direct H-chain price unavailable at {m}/{axis}")
                 price, evidence = saved
                 kind = "DIRECT_COMPILED_RZ"
+            elif preferred == 'MATCHED_MODEL' and Path(previous[m, axis]['price_evidence']['path']).parent.name.startswith('domain-v1-'):
+                registered = previous[m, axis]
+                evidence = registered['price_evidence']
+                price = _registered_matched_price(provider, plan, run, cell, axis, registered)
+                kind = registered['kind']
             elif cell['id'] in matched_recovery and preferred in (None, 'MATCHED_MODEL'):
                 proof = matched_recovery[cell['id']]
                 price = linear.predict(proof['models'][axis], features(cell))
@@ -245,13 +293,14 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                 if step != cell["actual_step"]:
                     raise ValueError(f"H-chain price model step differs from the physical step at {m}/{axis}")
                 price = linear.predict(estimate, features(cell))
-                if price <= 0:
-                    nonpositive[cell['id'], axis] = estimate['features'], estimate['coefficients']
+                outside = preferred is None and outside_domain(cell)
+                if price <= 0 or outside:
+                    nonpositive[cell['id'], axis] = failure_signature(cell, estimate)
                     # Reconstruct the original registration on Resume, even
                     # if a different price receipt has since been published.
                     saved = None if preferred == 'MATCHED_MODEL' else _saved_direct_price(provider, plan, run, cell, axis)
                     if saved is None:
-                        raise ValueError(f"Nonpositive H-chain price prediction at {m}/{axis}")
+                        raise hold_reason(cell, axis, outside)
                     price, evidence = saved
                     kind = "DIRECT_COMPILED_RZ"
                 else:

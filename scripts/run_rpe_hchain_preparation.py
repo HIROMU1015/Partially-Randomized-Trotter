@@ -992,7 +992,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
             restored_plan["designs"] = pricing.allowed_designs(state.cases, provider)
             if plan.get('matched_pr_price') is True:
                 for design in pricing.matched_designs(restored_plan['cases'], provider,
-                        all_formulas=plan.get('matched_pr_all_formulas') is True).values():
+                        all_formulas=plan.get('matched_pr_all_formulas') is True,
+                        domain_validation=plan.get('pr_price_domain_validation') is True).values():
                     restored_plan['designs'].append(dict(anchors=design['anchors'], holdout=None))
                     restored_plan['designs'].extend(dict(anchors=[], holdout=point)
                                                      for point in design['adaptive_holdouts'])

@@ -257,6 +257,13 @@ def test_bounded_same_step_price_probes_and_independent_refinement(monkeypatch, 
             run(packet, 'audit', [[audit['id'], 1]], None, None, worker, check_startup=True)
         packet['matched_pr_all_formulas'] = True
         assert run(packet, 'audit', [[audit['id'], 1]], None, None, worker, check_startup=True)['leaf_calls'] == 0
+        domain, = A.matched_designs(state.cases, worker, all_formulas=True, domain_validation=True).values()
+        for alternatives in domain['domain_checks']:
+            for probe in alternatives:
+                packet.update(pr_price_domain_validation=True, designs=[dict(anchors=[], holdout=probe)])
+                assert run(packet, 'audit', [[probe['id'], 0]], None, None, worker,
+                           check_startup=True)['leaf_calls'] == 0
+
 
 
 def test_common_hchain_price_order_uses_observed_duration_not_only_size():
@@ -426,3 +433,71 @@ def test_matched_r_price_chooses_the_next_independent_look(tmp_path, outcome):
     result, work = matched.progress(provider, plan, tmp_path, design)
     assert result['status'] in ('VALIDATED', 'HOLD') and work == []
     assert matched.progress(provider, plan, tmp_path, design) == (result, work)
+
+
+def test_endpoint_price_checks_require_both_independent_points_and_replay(tmp_path):
+    from trottertracks import rpe_hchain_matched_price as matched
+    from trottertracks import rpe_hchain_schedule as schedule, rpe_hchain_prices as prices
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    def cell(q, r):
+        return dict(id=f'{q}-{r}', q=q, R_outer=r, K=2, actual_step='same')
+
+    anchors = [cell(q, r) for q, r in [(1, 1), (2, 1), (1, 2), (4, 2), (4, 32)]]
+    checks = [[cell(8, 16), cell(16, 16)], [cell(16, 32), cell(32, 32)]]
+    design = dict(anchors=anchors, matched_R=32, domain_checks=checks)
+    plan = dict(binding={'system': 'test'}, compiler='test')
+    def retain(path, data):
+        if path.exists():
+            assert json.loads(path.read_text()) == data
+        else:
+            path.write_text(json.dumps(data))
+
+    provider = SimpleNamespace(group_key=lambda c: 'group', read=schedule.read, enc=schedule.enc, exact=schedule.exact, retain=retain,
+        sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(), path_count=lambda *_: 4,
+        features=lambda c: dict(one=1, q=c['q'], qR=c['q']*c['R_outer']),
+        receipt_counts=lambda plan, c, path, i: json.loads(path.read_text()))
+    (tmp_path/'prices').mkdir()
+
+    def save(c, i, y_offset=0):
+        rz = 10 + c['q']*(5+c['R_outer'])
+        retain(tmp_path/'prices'/f"{c['id']}-{i}.json", dict(X=rz, Y=rz+y_offset))
+
+    for i in range(4):
+        save(checks[0][0], i)  # observed before any forecast; choose the independent alternative
+    state, work = matched.progress(provider, plan, tmp_path, design)
+    assert state['status'] == 'WAITING_FOR_CALIBRATION'
+    for stage, c, i in work:
+        assert stage == 'compile'
+        save(c, i)
+    state, work = matched.progress(provider, plan, tmp_path, design)
+    assert state['status'] == 'WAITING_FOR_VALIDATION'
+    assert {c['id'] for _, c, _ in work} == {'16-16', '16-32'}
+    for stage, c, i in work:
+        if c['R_outer'] == 32:
+            save(c, i)
+    state, work = matched.progress(provider, plan, tmp_path, design)
+    assert {c['id'] for _, c, _ in work} == {'16-16'}
+    for _, c, i in work:
+        save(c, i)
+    result, work = matched.progress(provider, plan, tmp_path, design)
+    assert result['status'] == 'VALIDATED' and not work
+    assert matched.progress(provider, plan, tmp_path, design) == (result, work)
+    target = dict(cell(64, 21), m=0)
+    case = dict(rounds=[target])
+    base = dict(features=['one'], coefficients={'one': schedule.enc(100)}, domain=dict(route=dict(actual_step='same')))
+    models = prices.PriceModels({('group', ax): dict(direct={}, estimate=base) for ax in ('X','Y')}, {})
+    models.r_bounds['group'] = (1, 2)
+    holds = {}
+    for _ in range(2):
+        with pytest.raises(prices.PriceModelHold, match='outside calibrated R'):
+            prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=holds)
+    recovered = prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=holds,
+                                  matched_recovery={target['id']: result})
+    assert all(schedule.exact(row['unit_price_RZ']) == 10+64*(5+21) for row in recovered)
+    assert prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=holds,
+                             registered_axes=recovered) == recovered
+    assert matched.precision_check(100, 0, [80, 80])['grade'] == 'FAIL'
+    assert matched.precision_check(100, 9, [100, 100])['grade'] == 'HOLD'

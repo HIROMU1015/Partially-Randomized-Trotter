@@ -2261,7 +2261,8 @@ def test_matched_price_work_can_queue_before_selector_finishes(tmp_path, monkeyp
     assert rows == before
 
 
-def test_nonpositive_price_hold_enters_existing_matched_validation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('domain_hold', [False, True], ids=['nonpositive', 'outside-R'])
+def test_price_hold_enters_matched_validation(tmp_path, monkeypatch, domain_hold):
     import run_rpe_hchain_round as runner
     from trottertracks import rpe_hchain_adaptive_price as pricing, rpe_hchain_matched_price as matched
     from trottertracks import rpe_hchain_prices as prices
@@ -2270,11 +2271,14 @@ def test_nonpositive_price_hold_enters_existing_matched_validation(tmp_path, mon
     audit = dict(cell, id='audit')
     case = dict(id='candidate', rounds=[cell])
     plan = dict(cases=[case], exploratory_price_cases={'candidate'}, matched_pr_all_formulas=True)
-    row = dict(M=0, prices=None, preparation_hold='Nonpositive H-chain price prediction at 0/X')
+    row = dict(M=0, prices=None)
     rows = {'candidate': row}
-    negative_model = dict(features=['one'], coefficients={'one': dict(numerator=-1, denominator=1)},
-                          domain=dict(route=dict(actual_step='1')))
-    nonpositive = {('target', 'X'): (negative_model['features'], negative_model['coefficients'])}
+    estimate = dict(features=['one'], coefficients={'one': dict(numerator=2 if domain_hold else -1, denominator=1)},
+                    domain=dict(route=dict(actual_step='1')))
+    models = prices.PriceModels({('circuit', axis): dict(estimate=estimate, direct={}) for axis in ('X', 'Y')}, {})
+    if domain_hold:
+        models.r_bounds['circuit'] = (1, 2)
+    nonpositive = {}
     recovery = {}
     monkeypatch.setattr(pricing, 'matched_designs', lambda *a, **k: {('circuit', 4):
                         dict(holdout=audit, matched_R=4)})
@@ -2288,13 +2292,16 @@ def test_nonpositive_price_hold_enters_existing_matched_validation(tmp_path, mon
     executor = SimpleNamespace(_user_stop_requested=lambda: False,
                                submit_preparation=lambda request, **_: request['stage'])
     provider = SimpleNamespace(group_key=lambda _: 'circuit', features=prices.features, enc=str)
+    with pytest.raises(ValueError) as held:
+        prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=nonpositive)
+    row['preparation_hold'] = str(held.value)
+    assert runner.price_hold_kind(held.value) == ('OUTSIDE_CALIBRATED_R' if domain_hold else 'NONPOSITIVE_PRICE')
     seen, pending, requests, cache = set(), set(), {}, {}
     for expected in (False, True, False):
         assert runner.matched_price_wave(executor, plan, plan, tmp_path, provider, provider, {},
             {'audit': 'UNLIMITED'}, {}, rows, seen, pending, requests, cache,
             prepare_only=True, nonpositive=nonpositive, matched_recovery=recovery) is expected
     assert pending == {'audit'} and recovery == {'target': proof}
-    models = {('circuit', axis): dict(estimate=negative_model, direct={}) for axis in ('X', 'Y')}
     axes = prices.price_axes(provider, tmp_path, case, models, plan=plan,
                              nonpositive=nonpositive, matched_recovery=recovery)
     assert [axis['unit_price_RZ'] for axis in axes] == ['10', '10']

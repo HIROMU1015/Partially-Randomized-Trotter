@@ -292,7 +292,7 @@ def batch_definition(executor, plan, batch, settings, budgets):
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations",
         "saved_preparation_export", "provider_contract", "signal_backend",
-        "adaptive_price_calibration", "matched_pr_price", "matched_pr_all_formulas",
+        "adaptive_price_calibration", "matched_pr_price", "matched_pr_all_formulas", "pr_price_domain_validation",
         "pr_df_price_lowering",
         "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
@@ -459,7 +459,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     if nonpositive:
         recovery_ids = {cid for cid in plan.get('exploratory_price_cases', ())
                         if rows[cid].get('prices') is None and
-                        rows[cid].get('preparation_hold', '').startswith('Nonpositive H-chain price prediction')}
+                        rows[cid].get('preparation_hold', '').startswith(('Nonpositive H-chain price prediction',
+                                                                       'PR price outside calibrated R'))}
     if not (winners or recovery_ids) or executor._user_stop_requested():
         return False
     original_ids = {case['id'] for case in fixed_plan['cases']}
@@ -470,6 +471,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     # Every package has the same fixed probe mapper. Include adaptive cases
     # introduced in this package so their physical probes can be rederived.
     changed = False
+    work_in_flight = {}
     for case in selected:
         cid = case['id']
         row = rows[cid]
@@ -480,26 +482,34 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         extra = [case] if cid not in original_ids else []
         packet = dict(plan, matched_pr_price=True, adaptive_case_definitions=extra)
         accepted, matches = {}, []
-        for key, design in matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra],
-                                           all_formulas=plan.get('matched_pr_all_formulas') is True).items():
-            # There is no model price to refine if all requested axes at
-            # this exact step and R already have compiled prices.
+        campaigns = matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra],
+                                    all_formulas=plan.get('matched_pr_all_formulas') is True,
+                                    domain_validation=bool(plan.get('pr_price_domain_validation')))
+        # One endpoint fit can cover every affected R in this case's group.
+        # Keep the legacy campaign tied to its exact R.
+        covered = set()
+        for key, design in sorted(campaigns.items(), key=lambda item: -item[0][1]):
+            group, target = key
+            domain = 'domain_checks' in design
+            if domain and group in covered:
+                continue
+            keys = {k for k in campaigns if k[0] == group and k[1] <= target} if domain else {key}
+            cells = [cell for cell in case['rounds'] if (worker.group_key(cell), cell['R_outer']) in keys]
             if recovering:
-                cells = [cell for cell in case['rounds'] if (worker.group_key(cell), cell['R_outer']) == key
-                         and any((cell['id'], axis) in nonpositive for axis in ('X', 'Y'))
-                         and cell['id'] not in matched_recovery]
-                if not cells:
+                if not any((cell['id'], axis) in nonpositive and cell['id'] not in matched_recovery
+                           for cell in cells for axis in ('X', 'Y')):
                     continue
-            elif not any(axis['kind'] != 'DIRECT_COMPILED_RZ'
-                         and (worker.group_key(case['rounds'][axis['m']]), case['rounds'][axis['m']]['R_outer']) == key
+            elif not any(axis['kind'] != 'DIRECT_COMPILED_RZ' and case['rounds'][axis['m']] in cells
                          for axis in row['price_axes']):
                 continue
             probe = design['holdout']['id']
             try:
-                result = cache.get(probe)
+                result = cache.get(probe) or work_in_flight.get(probe)
                 if result is None or (result.get('refinement_deferred') and allow_extra):
                     result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
-                    if not work:
+                    if work:
+                        work_in_flight[probe] = result
+                    else:
                         cache[probe] = result
                     for stage, cell, index in work:
                         identity = stage, cell['id'], index
@@ -516,10 +526,14 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                         if finish_small and dynamic_ranks is not None:
                             dynamic_ranks[job] = (row['M'], *dispatch_preparation_order('price', cell, (0, 1)))
                 state = {k: v for k, v in result.items() if k in ('status', 'path', 'sha256', 'refinement_deferred')}
+                if domain and (result['status'].startswith('WAITING_') or result['status'] == 'VALIDATED'):
+                    covered.add(group)
                 if result['status'] == 'VALIDATED':
-                    accepted[key] = result
+                    accepted.update(dict.fromkeys(keys, result))
                     if recovering:
                         for cell in cells:
+                            if cell['id'] in matched_recovery:
+                                continue
                             if all(linear.predict(result['models'][axis], provider.features(cell)) > 0
                                    for axis in ('X', 'Y')):
                                 matched_recovery[cell['id']] = result
@@ -528,6 +542,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                 state = dict(status='MATCHED_PRICE_INPUT_HOLD', reason=str(error))
             matches.append(dict(state, R_outer=design['matched_R'],
                                 actual_step=design['holdout']['actual_step']))
+        if matches and recovering:
+            row['matched_pr_price'] = matches
         if prepare_only or recovering:
             continue  # Keep the current selector's price evidence fixed.
         if matches:
@@ -1250,6 +1266,13 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                            if d.get('adaptive_status') in ('DIRECT', 'VALIDATED')])
         fitted, errors = provider.price_models(subset, run, require_holdout=not final)
         models = PriceModels(fitted, errors)
+        if subset.get('pr_price_domain_validation'):
+            for design in subset['designs']:
+                anchors = design['anchors']
+                if design['mode'] == 'AFFINE_QR' and anchors and anchors[0]['K'] == 2 and (
+                        subset.get('matched_pr_all_formulas') or anchors[0]['formula'] == '2nd'):
+                    values = [cell['R_outer'] for cell in anchors]
+                    models.r_bounds[provider.group_key(anchors[0])] = min(values), max(values)
         for key,model in list(models.items()):
             try:
                 if model['estimate'] is not None:
@@ -1999,6 +2022,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     if settings.get('adaptive_price_calibration') is True:
         from trottertracks.rpe_hchain_adaptive_price import designs
         plan = dict(plan, adaptive_price_calibration=True, designs=designs(plan['cases'], worker))
+        if all(settings.get(k) is True for k in ('exploratory_cost', 'matched_pr_price', 'common_price_registration')):
+            plan['pr_price_domain_validation'] = True
     seed_plan = provider.select_cases(plan, [c for c in seed_cases if adaptive is None or c['id'] not in adaptive.aliases])
     plan = provider.select_cases(plan, cases)
     if adaptive is not None and plan.get('exploration_priority'):

@@ -8,6 +8,7 @@ from .rpe_hchain_adaptive_price import VALIDATION_TOLERANCE
 
 
 AXES = ('X', 'Y')
+DOMAIN_RELATIVE_SE = Fraction(1, 50)
 FEATURES = ('one', 'q', 'qR')
 
 
@@ -58,12 +59,120 @@ def next_step(checks, matched_variance):
     return grade, calibrate
 
 
+def _samples(provider, plan, run, cell, indices):
+    counts, sources = [], []
+    for i in indices:
+        path = run/'prices'/f"{cell['id']}-{i}.json"
+        counts.append(provider.receipt_counts(plan, cell, path, i))
+        sources.append(dict(path=str(path), index=i, sha256=provider.sha(path)))
+    return {ax: [row[ax] for row in counts] for ax in AXES}, sources
+
+
+def precision_check(predicted, calibration_variance, samples):
+    """Pointwise accuracy and precision of the difference of two independent means."""
+    observed = Fraction(sum(samples), len(samples))
+    validation_variance = variance([Fraction(v) for v in samples], xbar=observed) / len(samples)
+    relative_error = (predicted - observed) / observed
+    relative_variance = (calibration_variance + validation_variance) / observed**2
+    precise = relative_variance <= DOMAIN_RELATIVE_SE**2
+    grade = 'HOLD' if not precise else 'PASS' if abs(relative_error) <= VALIDATION_TOLERANCE else 'FAIL'
+    return dict(grade=grade, paths=len(samples), relative_error=float(relative_error),
+                relative_standard_error=float(relative_variance)**.5,
+                calibration_variance=float(calibration_variance), validation_variance=float(validation_variance))
+
+
+def domain_progress(provider, plan, run, design):
+    """Freeze an endpoint fit before testing an interior R and a distant q."""
+    anchors = design['anchors']
+    cap = provider.path_count(plan, anchors[-1])
+    if cap < 2:
+        return dict(status='WAITING_FOR_PATH_BUDGET'), []
+    directory = run/'matched_price_models'/('domain-v1-' + anchors[-1]['id'])
+    directory.mkdir(exist_ok=True, parents=True)
+    forecast = directory/'forecast.json'
+
+    def receipt(cell, i):
+        return run/'prices'/f"{cell['id']}-{i}.json"
+
+    missing = [('compile', cell, i) for cell in anchors for i in range(cap) if not receipt(cell, i).is_file()]
+    if missing:
+        return dict(status='WAITING_FOR_CALIBRATION'), missing
+
+    observed = [_samples(provider, plan, run, cell, range(cap)) for cell in anchors]
+    matrix = [[Fraction(provider.features(cell)[f]) for f in FEATURES] for cell in anchors]
+    models = {}
+    for ax in AXES:
+        records = [linear.record(cell_id=cell['id'], role='CALIBRATION', axis=ax,
+                   route=dict(binding=plan['binding'], actual_step=cell['actual_step'], matched_R=design['matched_R']),
+                   features=provider.features(cell), rz_count=Fraction(sum(counts[ax]), cap),
+                   kind='DIRECT_COMPILED_FINITE_SAMPLE', source=sources,
+                   implementation={'lowering_id': 'symmetric_directional'}, profile={'compiler': plan['compiler']},
+                   n_paths=cap, law=dict(model='ideal_finite_RTE_law', K=cell['K']))
+                   for cell, (counts, sources) in zip(anchors, observed, strict=True)]
+        models[ax] = linear.fit(records, features=FEATURES, design_source=dict(
+            R_endpoints=[anchors[0]['R_outer'], design['matched_R']]))
+    # Select using receipt presence only. Both checks and all paths are
+    # frozen together, so replay never selects a new point after seeing a miss.
+    prior = provider.read(forecast)['checks'] if forecast.is_file() else None
+    checks = []
+    for position, alternatives in enumerate(design['domain_checks']):
+        if prior is None:
+            choices = [(cell, [i for i in range(cap) if not receipt(cell, i).exists()]) for cell in alternatives]
+            choice = next(((cell, ids) for cell, ids in choices if len(ids) == cap), None)
+            cell, indices = choice or max(choices, key=lambda pair: len(pair[1]))
+            if len(indices) < 2:
+                return dict(status='HOLD_NO_INDEPENDENT_VALIDATION_PATHS'), []
+        else:
+            saved = prior[position]
+            cell, = [c for c in alternatives if c == saved['cell']]
+            indices = saved['indices']
+            if len(set(indices)) != len(indices) or len(indices) < 2 or not set(indices) <= set(range(cap)):
+                raise ValueError('Invalid frozen domain validation indices')
+        rhs = [Fraction(provider.features(cell)[f]) for f in FEATURES]
+        weights = prediction_weights(matrix, rhs)
+        predictions = {ax: provider.enc(linear.predict(models[ax], provider.features(cell))) for ax in AXES}
+        variances = {ax: provider.enc(sum(w**2 * variance([Fraction(v) for v in counts[ax]]) / cap
+                     for w, (counts, _) in zip(weights, observed, strict=True))) for ax in AXES}
+        checks.append(dict(cell=cell, indices=indices, predictions=predictions, calibration_variances=variances))
+    provider.retain(forecast, dict(models=models, checks=checks, rule=dict(
+        relative_error=str(VALIDATION_TOLERANCE), combined_relative_standard_error=str(DOMAIN_RELATIVE_SE),
+        axes=list(AXES), first_paths=4, extend='double only a point held for precision, up to frozen cohort')))
+    outcomes, work = [], []
+    for check in checks:
+        cell, indices = check['cell'], check['indices']
+        n = min(4, len(indices))
+        while True:
+            selected = indices[:n]
+            missing = [('audit', cell, i) for i in selected if not receipt(cell, i).is_file()]
+            if missing:
+                work.extend(missing)
+                break
+            values, sources = _samples(provider, plan, run, cell, selected)
+            axes = {ax: precision_check(provider.exact(check['predictions'][ax]),
+                                        provider.exact(check['calibration_variances'][ax]), values[ax]) for ax in AXES}
+            grades = {row['grade'] for row in axes.values()}
+            if 'FAIL' in grades or 'HOLD' not in grades or n == len(indices):
+                outcomes.append(dict(cell=cell['id'], axes=axes, sources=sources))
+                break
+            n = min(n*2, len(indices))
+    if work:
+        return dict(status='WAITING_FOR_VALIDATION'), work
+    grades = {row['grade'] for point in outcomes for row in point['axes'].values()}
+    status = 'FAIL' if 'FAIL' in grades else 'HOLD' if 'HOLD' in grades else 'VALIDATED'
+    path = directory/'decision.json'
+    provider.retain(path, dict(status=status, checks=outcomes, prediction=str(forecast),
+                               prediction_sha256=provider.sha(forecast)))
+    return dict(status=status, models=models, path=str(path), sha256=provider.sha(path)), []
+
+
 def progress(provider, plan, run, design, *, allow_extra=True):
     """Request only the next independent look within the frozen path count.
 
     Each look freezes its model before submitting validation indices. After
     extending a calibration cohort, the next estimate uses fresh q=9 paths.
     """
+    if 'domain_checks' in design:
+        return domain_progress(provider, plan, run, design)
     anchors = design['anchors']
     match = anchors[-1]
     q9, *subsequent = design['adaptive_holdouts']
@@ -82,18 +191,7 @@ def progress(provider, plan, run, design, *, allow_extra=True):
         missing = [(stage, cell, i) for cell, indices in specs for i in indices if not raw_path(cell, i).is_file()]
         if missing:
             return None, missing
-        observations = []
-        for cell, indices in specs:
-            samples = {axis: [] for axis in AXES}
-            sources = []
-            for i in indices:
-                path = raw_path(cell, i)
-                counts = provider.receipt_counts(plan, cell, path, i)
-                for axis in AXES:
-                    samples[axis].append(counts[axis])
-                sources.append(dict(index=i, path=str(path), sha256=provider.sha(path)))
-            observations.append((cell, samples, sources))
-        return observations, []
+        return [(cell, *_samples(provider, plan, run, cell, indices)) for cell, indices in specs], []
 
     def look(calibration, holdout, indices, label):
         observed, work = acquire(calibration, 'compile')
