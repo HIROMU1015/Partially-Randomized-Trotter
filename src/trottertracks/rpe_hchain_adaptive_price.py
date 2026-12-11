@@ -106,7 +106,14 @@ def matched_designs(cases, worker, *, fixed_cases=None, all_formulas=False, doma
                 if not r_points:
                     r_points = [(minimum + target) // 2]
                 checks = [[probe(q, r) for q in interior_q] for r in r_points]
-                distant = [probe(q, target) for q in distant_q if q >= q_min]
+                if selected and selected.decision_form == 'INTERVAL_WELCH90_HOLD_V1':
+                    max_q = max(c['q'] for c in cells.values() if c['R_outer'] <= target)
+                    distant = ([probe(max_q,target)] if max_q < q_min else
+                               [probe(q,target) for q in distant_q if q_min <= q <= max_q])
+                    if not distant:
+                        distant = [probe(max_q,target)]
+                else:
+                    distant = [probe(q, target) for q in distant_q if q >= q_min]
                 per_r = selected and selected.R_model == 'PER_R'
                 if per_r:
                     anchors = [probe(1,target),probe(2,target),probe(4,target)]

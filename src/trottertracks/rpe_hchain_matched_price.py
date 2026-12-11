@@ -1,11 +1,12 @@
 """Replay matched-R price validation from the scoped provider's receipts."""
 from fractions import Fraction
+import math
 from functools import lru_cache
 from statistics import variance
 
 from . import price_model_validation as linear
 from .rpe_hchain_adaptive_price import VALIDATION_TOLERANCE
-from .rpe_price_policy import PricePolicy, fraction, upper_sqrt
+from .rpe_price_policy import PricePolicy, WELCH90_HOLD, fraction, upper_sqrt
 
 
 AXES = ('X', 'Y')
@@ -69,7 +70,7 @@ def _samples(provider, plan, run, cell, indices):
     return {ax: [row[ax] for row in counts] for ax in AXES}, sources
 
 
-def precision_check(predicted, calibration_variance, samples, policy=None):
+def precision_check(predicted, calibration_variance, samples, policy=None, *, calibration_components=None):
     """Pointwise accuracy and precision of the difference of two independent means."""
     observed = Fraction(sum(samples), len(samples))
     validation_variance = variance([Fraction(v) for v in samples], xbar=observed) / len(samples)
@@ -79,7 +80,31 @@ def precision_check(predicted, calibration_variance, samples, policy=None):
     precision = fraction(policy.max_relative_se) if policy else DOMAIN_RELATIVE_SE
     precise = relative_variance <= precision**2
     error = abs(relative_error)
-    if policy and policy.decision_form == 'INTERVAL':
+    extra = {}
+    if policy and policy.decision_form == WELCH90_HOLD:
+        if calibration_components is None:
+            grade = 'HOLD'
+            extra = dict(reason='MISSING_WELCH_CALIBRATION_COMPONENTS')
+        else:
+            components = [(fraction(v), n) for v,n in calibration_components]
+            if (any(v < 0 or type(n) is not int or n < 2 for v,n in components)
+                    or sum(v for v,_ in components) != calibration_variance):
+                raise ValueError('Welch components differ from the frozen calibration variance')
+            total = calibration_variance + validation_variance
+            denominator = (sum(v*v/(n-1) for v,n in components)
+                           + validation_variance**2/(len(samples)-1))
+            df = None if denominator == 0 else total**2/denominator
+            if total == 0:
+                radius = Fraction(0)
+            else:
+                from scipy.stats import t
+                critical = float(t.ppf(.95, math.inf if df is None else float(df)))
+                radius = upper_sqrt(relative_variance)*Fraction(math.ceil(critical*10**10),10**10)
+            grade = ('PASS' if error+radius <= tolerance else
+                     'FAIL' if error-radius > tolerance else 'HOLD')
+            extra = dict(interval_rule=WELCH90_HOLD, welch_df=None if df is None else str(df),
+                         ci90=[str(relative_error-radius),str(relative_error+radius)])
+    elif policy and policy.decision_form == 'INTERVAL':
         radius = upper_sqrt(relative_variance) * fraction(str(critical_value(len(samples))))
         grade = 'PASS' if error+radius <= tolerance else 'FAIL'
     else:
@@ -88,13 +113,15 @@ def precision_check(predicted, calibration_variance, samples, policy=None):
         grade = 'HOLD'
     return dict(grade=grade, paths=len(samples), relative_error=float(relative_error),
                 relative_standard_error=float(relative_variance)**.5,
-                calibration_variance=float(calibration_variance), validation_variance=float(validation_variance))
+                calibration_variance=float(calibration_variance), validation_variance=float(validation_variance), **extra)
 
 
 def domain_progress(provider, plan, run, design, *, saved_decisions=None):
     """Freeze an endpoint fit before testing an interior R and a distant q."""
     anchors = design['anchors']
     policy = PricePolicy(**plan['price_policy']).for_cell(anchors[-1]) if plan.get('price_policy') else None
+    if policy and policy.decision_form == WELCH90_HOLD and anchors[-1].get('system') != 'H2':
+        raise ValueError('Welch measured-domain V1 is scoped to H2 SHADOW')
     cap = provider.path_count(plan, anchors[-1])
     if policy and policy.max_paths is not None:
         cap = min(cap, policy.max_paths)
@@ -170,7 +197,12 @@ def domain_progress(provider, plan, run, design, *, saved_decisions=None):
         predictions = {ax: provider.enc(linear.predict(models[ax], provider.features(cell))) for ax in AXES}
         variances = {ax: provider.enc(sum(w**2 * variance([Fraction(v) for v in counts[ax]]) / cap
                      for w, (counts, _) in zip(weights, observed, strict=True))) for ax in AXES}
-        checks.append(dict(cell=cell, indices=indices, predictions=predictions, calibration_variances=variances))
+        check = dict(cell=cell, indices=indices, predictions=predictions, calibration_variances=variances)
+        if policy and policy.decision_form == WELCH90_HOLD:
+            check['calibration_components'] = {ax:[
+                dict(variance=provider.enc(w**2 * variance([Fraction(v) for v in counts[ax]]) / cap),paths=cap)
+                for w,(counts,_) in zip(weights,observed,strict=True)] for ax in AXES}
+        checks.append(check)
     version = dict(policy_sha256=policy.sha256) if policy else {}
     provider.retain(forecast, dict(models=models, checks=checks, **version, rule=dict(
         relative_error=policy.tolerance if policy else str(VALIDATION_TOLERANCE),
@@ -187,8 +219,12 @@ def domain_progress(provider, plan, run, design, *, saved_decisions=None):
                 work.extend(missing)
                 break
             values, sources = _samples(provider, plan, run, cell, selected)
+            components = check.get('calibration_components')
             axes = {ax: precision_check(provider.exact(check['predictions'][ax]),
-                                        provider.exact(check['calibration_variances'][ax]), values[ax], policy) for ax in AXES}
+                                        provider.exact(check['calibration_variances'][ax]), values[ax], policy,
+                                        calibration_components=None if components is None else
+                                            [(provider.exact(c['variance']),c['paths']) for c in components[ax]])
+                    for ax in AXES}
             grades = {row['grade'] for row in axes.values()}
             if 'FAIL' in grades or 'HOLD' not in grades or n == len(indices):
                 outcomes.append(dict(cell=cell['id'], axes=axes, sources=sources))

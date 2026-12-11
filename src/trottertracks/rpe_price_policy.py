@@ -8,6 +8,9 @@ import math
 from statistics import variance
 
 
+WELCH90_HOLD = 'INTERVAL_WELCH90_HOLD_V1'
+
+
 def fraction(value):
     if isinstance(value, dict):
         return Fraction(value['numerator'], value['denominator'])
@@ -63,8 +66,10 @@ class PricePolicy:
                 raise ValueError(f'Invalid price policy {key}')
         if self.max_paths is not None and (type(self.max_paths) is not int or self.max_paths < self.initial_paths):
             raise ValueError('Invalid maximum validation cohort')
-        if self.decision_form not in ('POINT','INTERVAL') or self.revision_mode not in ('OFF','SHADOW','APPLY'):
+        if self.decision_form not in ('POINT','INTERVAL',WELCH90_HOLD) or self.revision_mode not in ('OFF','SHADOW','APPLY'):
             raise ValueError('Invalid price decision form or revision mode')
+        if self.decision_form == WELCH90_HOLD and self.revision_mode != 'SHADOW':
+            raise ValueError('The measured-domain Welch policy is SHADOW-only')
         if self.R_model not in ('LINEAR','PIECEWISE','PER_R') or self.distant_q[-1] < self.distant_q_min:
             raise ValueError('Invalid R model or distant q cohort')
 
@@ -87,6 +92,8 @@ class PricePolicy:
             return None
         if min(q, validated_q) <= 0:
             raise ValueError('Expected positive q')
+        if self.decision_form == WELCH90_HOLD and stage == 'P2' and q > validated_q:
+            return None  # V1 admits measured q only; no extrapolated price bound.
         # Count the doublings needed to cover the extrapolation, exactly.
         ratio_ceiling = (q + validated_q - 1) // validated_q
         return fraction(base) + (ratio_ceiling - 1).bit_length() * fraction(self.extrapolation_delta_per_doubling)

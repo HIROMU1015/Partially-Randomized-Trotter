@@ -187,6 +187,9 @@ class RevisionWave:
                 lo,hi = model['design_source']['R_endpoints']
                 if not lo<=cell['R_outer']<=hi or provider.group_key(cell)!=provider.group_key(forecast['checks'][-1]['cell']):
                     continue
+                if (policy.decision_form == 'INTERVAL_WELCH90_HOLD_V1'
+                        and (cell.get('system') != 'H2' or cell['q'] > max_q)):
+                    continue
                 point = linear.predict(model,provider.features(cell))
                 if point > 0:
                     records.append(price_record(cell,ax,'P2',policy,[dict(path=str(decision),sha256=proof['sha256'])],

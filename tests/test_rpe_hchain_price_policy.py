@@ -224,3 +224,25 @@ def test_shadow_matched_wave_auxiliary_error_leaves_legacy_route_available(tmp_p
     assert matched_price_wave(*args) is False
     assert guard.failure['stage']=='matched_price_wave'
     assert not (tmp_path/'STOP_REQUESTED.json').exists()
+
+
+def test_versioned_welch90_hold_keeps_legacy_policy():
+    from trottertracks.rpe_price_policy import WELCH90_HOLD
+    p=PricePolicy(decision_form=WELCH90_HOLD,revision_mode='SHADOW',delta_P2='2/25',
+                  extrapolation_delta_per_doubling='1/100')
+    old=PricePolicy(decision_form='INTERVAL')
+    assert p.relative_width('P2',64,64)==F(2,25)
+    assert p.relative_width('P2',65,64) is None
+    # Narrow precise interval clearly inside/outside, boundary overlap HOLD.
+    samples=[99,100,100,101]
+    components=[(F(1,4),8),(F(1,4),8)]
+    assert precision_check(F(100),F(1,2),samples,p,calibration_components=components)['grade']=='PASS'
+    assert precision_check(F(110),F(1,2),samples,p,calibration_components=components)['grade']=='FAIL'
+    assert precision_check(F(105),F(1,2),samples,p,calibration_components=components)['grade']=='HOLD'
+    assert precision_check(F(105),F(1,2),samples,old)['grade']=='FAIL'
+    assert precision_check(F(100),F(1,2),samples,p)['grade']=='HOLD'
+    import pytest
+    with pytest.raises(ValueError):
+        PricePolicy(decision_form=WELCH90_HOLD,revision_mode='APPLY')
+    with pytest.raises(ValueError):
+        precision_check(F(100),F(1,2),samples,p,calibration_components=[(F(1,4),8)])
