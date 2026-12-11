@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 
 from .rpe_q3_store import digest
 from .rpe_q3_worker import atomic
@@ -43,7 +44,10 @@ def decode_answer(answer):
 class SelectorReplayIndex:
     def __init__(self, part, plan_sha256, validator, on_failure):
         part = Path(part).resolve()
-        run = part.parents[2] if part.parent.name == 'parts' and part.parent.parent.name == 'independent-search' else part
+        independent = part.parent.name == 'parts' and part.parent.parent.name == 'independent-search'
+        run = part.parents[2] if independent else part
+        self.shared_stop_path = part.parent.parent/'STOP_REQUESTED.json' if independent else None
+        self.cache_available = validator is not None
         self.context = dict(version=VERSION, run=str(run), part=str(part),
                             plan_sha256=plan_sha256, validator=validator)
         self.context_key = digest(self.context)
@@ -109,7 +113,7 @@ class SelectorReplayIndex:
             return records
 
     def lookup(self, method, job, identity):
-        if self.disabled:
+        if self.disabled or not self.cache_available:
             return None
         records = self._method(method)
         with self.lock:
@@ -119,7 +123,7 @@ class SelectorReplayIndex:
         return None
 
     def remember(self, method, entry):
-        if self.disabled:
+        if self.disabled or not self.cache_available:
             return
         records = self._method(method)
         with self.lock:
@@ -152,6 +156,26 @@ class SelectorReplayIndex:
                     pass
 
     def check_external_failure(self):
+        if self.error is not None:
+            return
+        # A new or previously inactive part must also respect an uncleared
+        # scientific STOP. After explicit review clears that STOP, the
+        # persistent failure record continues disabling the cache.
+        if self.shared_stop_path is not None:
+            try:
+                marker = json.loads(self.shared_stop_path.read_text())
+                stopped = marker.get('reason') == 'Q3_SELECTOR_REPLAY_INDEX_MISMATCH'
+            except FileNotFoundError:
+                stopped = False
+            except (OSError, ValueError, AttributeError):
+                marker = {}
+                stopped = self.disabled_path.exists()
+            if stopped:
+                report = dict(reason='Same RUN has an unresolved selector index STOP',
+                              origin=marker.get('index_context'),
+                              index_failure=marker.get('index_failure'))
+                self.fail(report, publish=not self.disabled_path.exists())
+                return
         if not self.disabled and self.disabled_path.exists():
             self.fail(dict(reason='A peer part disabled the same RUN index'), publish=False)
 
@@ -161,6 +185,13 @@ class SelectorReplayIndex:
                 return
             self.disabled = True
             self.error = RuntimeError('Q3 selector replay index mismatch; review required')
+        if self.shared_stop_path is not None:
+            try:
+                atomic(self.shared_stop_path, dict(reason='Q3_SELECTOR_REPLAY_INDEX_MISMATCH',
+                       requested_epoch=time.time(), index_context=self.context, index_failure=report),
+                       publish_once=True)
+            except OSError:
+                pass  # Keep any earlier STOP and still stop this controller.
         if publish:
             try:
                 atomic(self.disabled_path, dict(context=self.context, **report), publish_once=True)
@@ -168,9 +199,12 @@ class SelectorReplayIndex:
                 pass
         self.on_failure(report, self.error)
 
-    def _schedule(self, method, entry, verification):
-        key = (method, entry['job'], tuple(entry['identity']), entry['validation'], entry['route'])
-        self.scheduled.add(key)
+    @staticmethod
+    def _audit_key(method, entry, checksum):
+        return (method, entry['job'], tuple(entry['identity']), entry['validation'], entry['route'], checksum)
+
+    def _schedule(self, method, entry, checksum, verification):
+        self.scheduled.add(self._audit_key(method, entry, checksum))
 
         def audit():
             try:
@@ -184,13 +218,16 @@ class SelectorReplayIndex:
         self.pending.append(self.pool.submit(audit))
 
     def verify_later(self, method, entry, verification):
-        key = (method, entry['job'], tuple(entry['identity']), entry['validation'], entry['route'])
         with self.lock:
-            if self.disabled:
+            if self.disabled or not self.cache_available:
                 return False
-            if key in self.scheduled:
-                return True
             try:
+                if self.entries[method].get(entry['job']) is not entry:
+                    return False
+                offset, checksum = self.references[method, entry['job']]
+                key = self._audit_key(method, entry, checksum)
+                if key in self.scheduled:
+                    return True
                 # Reference the append-only record, not a second copy of the
                 # potentially very large exact fractions. Flush before yield,
                 # so abnormal controller exit cannot lose an outstanding audit.
@@ -200,15 +237,12 @@ class SelectorReplayIndex:
                     self.directory.mkdir(parents=True, exist_ok=True)
                     self.pending_stream = self.pending_path.open('ab')
                     self.pending_stream.write(b'\n')
-                if self.entries[method].get(entry['job']) is not entry:
-                    return False
-                offset, checksum = self.references[method, entry['job']]
                 reference = dict(method=method, offset=offset, sha256=checksum)
                 self.pending_stream.write(json.dumps(reference).encode()+b'\n')
                 self.pending_stream.flush()
             except (OSError, KeyError, ValueError):
                 return False  # No untracked indexed answer may be yielded.
-            self._schedule(method, entry, verification)
+            self._schedule(method, entry, checksum, verification)
             return True
 
     def recover_pending(self, verification):
@@ -216,23 +250,33 @@ class SelectorReplayIndex:
         if self.disabled:
             return
         try:
-            with self.pending_path.open('rb') as stream:
-                for line in stream:
-                    try:
-                        reference = json.loads(line)
-                    except ValueError:
-                        continue  # A torn reference was never flushed before yield.
+            with self.pending_path.open('r+b') as stream:
+                while True:
+                    offset = stream.tell()
+                    line = stream.readline()
+                    if not line:
+                        break
+                    if not line.endswith(b'\n'):
+                        # Publication is flushed with its terminating newline
+                        # before the selector can use the answer. Discard only
+                        # this unpublished tail, so later appends remain valid.
+                        stream.truncate(offset)
+                        break
+                    if not line.strip():
+                        continue
+                    reference = json.loads(line)
                     method = reference['method']
                     with self._path(method).open('rb') as records:
                         records.seek(reference['offset'])
                         envelope = json.loads(records.readline())
                     entry = envelope['entry']
-                    if envelope['sha256'] != reference['sha256'] or digest(entry) != reference['sha256']:
+                    checksum = reference['sha256']
+                    if envelope['sha256'] != checksum or digest(entry) != checksum:
                         raise ValueError('Outstanding audit record changed')
-                    key = (method, entry['job'], tuple(entry['identity']), entry['validation'], entry['route'])
+                    key = self._audit_key(method, entry, checksum)
                     with self.lock:
                         if key not in self.scheduled:
-                            self._schedule(method, entry, lambda m=method, e=entry: verification(m, e))
+                            self._schedule(method, entry, checksum, lambda m=method, e=entry: verification(m, e))
         except FileNotFoundError as exc:
             if Path(exc.filename) != self.pending_path:
                 self.fail(dict(reason='Outstanding audit record missing'))
@@ -252,10 +296,15 @@ class SelectorReplayIndex:
                 pass  # A duplicate audit after restart is safe.
 
     def verify_all(self):
-        with self.lock:
-            pending = tuple(self.pending)
-        for future in pending:
-            future.result()
+        checked = 0
+        while True:
+            with self.lock:
+                pending = tuple(self.pending[checked:])
+                if not pending:
+                    break
+                checked += len(pending)
+            for future in pending:
+                future.result()
         self.check_external_failure()
         self.flush()
         if self.error is not None:
