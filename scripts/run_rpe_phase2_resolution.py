@@ -1,4 +1,4 @@
-"""Independent SHADOW-only batch: rank, compare V1/V2, or resume strict V2.
+"""Independent SHADOW-only batch for ranking and exact MSE bounds.
 
 Inputs are saved, resolved H-chain jobs. Output is outside the original run.
 No controller or production ledger writes. The caller supplies the frozen
@@ -25,6 +25,7 @@ trottertracks.__path__.insert(0, str(Path(__file__).resolve().parents[1]/'src/tr
 from trottertracks.rpe_phase2_decision import allocation_id
 from trottertracks.rpe_phase2_risk import compute as v1
 from trottertracks.rpe_phase2_risk_v2 import compute as v2, rank_estimate, VERSION
+from trottertracks.rpe_phase2_terminal_bound import lower_bound, VERSION as TERMINAL_VERSION
 from trottertracks.rpe_price_policy import fraction
 
 _FIXED = None
@@ -100,8 +101,10 @@ def task(params):
     job = name,rows,shots,source,1,h,target
     threshold = Fraction(phase1.EPSILON)**2
     options = dict(frontier=entry.get('frontier',8192),pairs=entry.get('pairs',16384))
-    binding = dict(version=VERSION,mode=mode,request=req['request_id'],allocation=aid,
-                   source=source,**options)
+    binding = dict(version=TERMINAL_VERSION if mode=='terminal' else VERSION,
+                   mode=mode,request=req['request_id'],allocation=aid,source=source)
+    if mode!='terminal':
+        binding.update(options)
     tag = entry.get('tag',aid)
     resultpath = out/(tag+'.json.gz')
     if resultpath.exists():
@@ -115,6 +118,17 @@ def task(params):
         if mode=='rank':
             report['rank'] = rank_estimate(job,allocation=aid,threshold=threshold,risk=risk,total=total)
             summary.update(report['rank'])
+        elif mode=='terminal':
+            terminal = lower_bound(job,risk=risk,total=total)
+            lower = max(fraction(prior['MSE_lower']),fraction(terminal['MSE_lower']))
+            upper = fraction(prior['MSE_upper'])
+            if lower > upper:
+                raise ValueError('Terminal lower bound contradicts the saved interval')
+            report['terminal'] = terminal
+            report['bounds'] = [str(lower),str(upper)]
+            summary.update(status=('MODEL_BOUND_EXCEEDS_ADOPTED_THRESHOLD' if lower>threshold else
+                                   'MODEL_BOUND_MEETS_ADOPTED_THRESHOLD' if upper<=threshold else 'INCONCLUSIVE'),
+                           lower_float=float(lower),upper_float=float(upper))
         else:
             previous = [(fraction(prior['MSE_lower']),fraction(prior['MSE_upper']))]
             kw = dict(**options,previous_bounds=previous,threshold=threshold,risk=risk,total=total)
@@ -155,7 +169,7 @@ def task(params):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode',choices=('rank','compare','exact'))
+    p.add_argument('mode',choices=('rank','compare','exact','terminal'))
     p.add_argument('run',type=Path)
     p.add_argument('tasks',type=Path)
     p.add_argument('out',type=Path)

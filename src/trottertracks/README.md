@@ -2,6 +2,8 @@
 
 [`rpe_phase2_risk_v2.py`](rpe_phase2_risk_v2.py)：固定decoderの決定フェーズV1と同じ整数遷移質量・厳密区間を、上限下限一致による高速重み計算と共通分母で評価する独立SHADOW版。順位専用MCとround checkpoint対応。通常V1を置き換えない。
 
+[`rpe_phase2_terminal_bound.py`](rpe_phase2_terminal_bound.py) は最終ラウンドの全分枝から厳密MSE下限を計算し、全ラウンドの厳密評価が必要な配分を絞る。
+
 [PBS通常入口統合](../../docs/research/rpe_pbs_current_integration_20261118/HANDOFF.md)：`rpe_pbs`/`rpe_pbs_worker`と既存release部署・共通操作を接続し、SOURCE95で人工PBSと保存exact成果回収を検査。
 
 [価格検証統合・4環境配置](../../docs/research/rpe_price_release_integration_20261118/HANDOFF.md)：`rpe_release_deployment` が既存registry/profile/runtimeを照合し、`rpe_operation_client` が共通操作をRomuTailへ送る。共有価格storeを通常入口で再利用する。
