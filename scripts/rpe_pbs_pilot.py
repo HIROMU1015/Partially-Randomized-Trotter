@@ -622,12 +622,13 @@ def bind_reserved_node(root, local_pool, pool, spec, *, stopped_previous=None, e
     origin=current_managed_pool(root,local_pool.name)
     if (local_pool/'CURRENT.json').exists():
         raise ValueError('Run host already has a direct managed PBS reservation')
+    retained = False
     if stopped_previous is None:
         if origin not in (local_pool,pool):
             raise ValueError('Run host already has a different PBS reservation')
     else:
-        # Called while holding the old, local and new pool locks. A reused
-        # slot still needs positive end evidence for its original generation.
+        # Both pool bindings are locked. The exact retained keeper needs
+        # a clean worker end; a replacement still needs scheduler end evidence.
         predecessor=root/'allocations'/safe_id(stopped_previous)
         old_binding=read(predecessor/'PILOT.json')
         old_pool=session_pool(root,old_binding)
@@ -643,23 +644,35 @@ def bind_reserved_node(root, local_pool, pool, spec, *, stopped_previous=None, e
                 or not (scheduler_ended or (ended.get('reason')=='WORKER_EXIT' and ended.get('returncode')==0))):
             raise ValueError('Original named reservation session is not a stopped predecessor')
         old_generation=old_pool/'allocations'/safe_id(old_binding['token'])
-        if not scheduler_ended and not (old_generation/'RELEASE.json').exists():
-            raise ValueError('Original named reservation has not been released')
-        terminal=physical(old_pool,old_binding['token'],force=True,commit_loss=not scheduler_ended)
-        ended_scheduler=(terminal.get('status') in ('F','X')
-                and (terminal.get('scheduler') or {}).get('Job_Name')=='RPE'+old_binding['token'][:12])
-        expired=(terminal.get('status')=='HISTORY_ABSENT_NODE_LOCK_FREE'
-                 and read(old_generation/'HISTORY_ABSENT.json',{}).get('job_id')==started.get('job_id'))
-        previously_observed = scheduler_ended and terminal.get('status')=='HISTORY_MISSING_RECONCILE_SPOOL'
-        if (terminal.get('job_id')==started.get('job_id')
-                and (terminal.get('scheduler') or {}).get('Job_Name')=='RPE'+old_binding['token'][:12]
-                and terminal.get('status') in ('R','E')):
-            # The exact original keeper has ended its session and has a
-            # release request, but PBS has not finished releasing it yet.
-            # Let the existing keeper inbox retry (no qdel/new submission).
-            raise BlockingIOError('Original named reservation is still releasing')
-        if terminal.get('job_id')!=started.get('job_id') or not (ended_scheduler or expired or previously_observed):
-            raise ValueError('Original named reservation has no scheduler end evidence')
+        retained = (old_pool == pool and expected_generation == old_binding['token']
+                    and origin == pool)
+        if retained:
+            old_owner = dict(namespace=root.name, session=stopped_previous, reservation=slot,
+                             logical_host=local_pool.name)
+            successor_owner = dict(old_owner, session=session)
+            if (scheduler_ended or os.environ.get('PBS_JOBID') != started.get('job_id')
+                    or (old_generation/'RELEASE.json').exists()
+                    or owner not in (old_owner, successor_owner)
+                    or predecessor not in set(sessions(old_generation))):
+                raise ValueError('Original named reservation is not a retained stopped session')
+        else:
+            if not scheduler_ended and not (old_generation/'RELEASE.json').exists():
+                raise ValueError('Original named reservation has not been released')
+            terminal=physical(old_pool,old_binding['token'],force=True,commit_loss=not scheduler_ended)
+            ended_scheduler=(terminal.get('status') in ('F','X')
+                    and (terminal.get('scheduler') or {}).get('Job_Name')=='RPE'+old_binding['token'][:12])
+            expired=(terminal.get('status')=='HISTORY_ABSENT_NODE_LOCK_FREE'
+                     and read(old_generation/'HISTORY_ABSENT.json',{}).get('job_id')==started.get('job_id'))
+            previously_observed = scheduler_ended and terminal.get('status')=='HISTORY_MISSING_RECONCILE_SPOOL'
+            if (terminal.get('job_id')==started.get('job_id')
+                    and (terminal.get('scheduler') or {}).get('Job_Name')=='RPE'+old_binding['token'][:12]
+                    and terminal.get('status') in ('R','E')):
+                # The exact original keeper has ended its session and has a
+                # release request, but PBS has not finished releasing it yet.
+                # Let the existing keeper inbox retry (no qdel/new submission).
+                raise BlockingIOError('Original named reservation is still releasing')
+            if terminal.get('job_id')!=started.get('job_id') or not (ended_scheduler or expired or previously_observed):
+                raise ValueError('Original named reservation has no scheduler end evidence')
     current = read(pool/'CURRENT.json', {}).get('token')
     if expected_generation is not None and current!=expected_generation:
         raise ValueError('Selected replacement keeper generation changed')
@@ -669,7 +682,7 @@ def bind_reserved_node(root, local_pool, pool, spec, *, stopped_previous=None, e
     generation = pool/'allocations'/safe_id(current)
     target = dict(namespace=root.name, session=session, reservation=slot,
                   logical_host=local_pool.name)
-    if owner == target:
+    if owner == target and not retained:
         return binding  # The ownership write committed before the session intent.
     if owner['namespace'] == root.name:
         if current_managed_pool(root, local_pool.name) != pool:
@@ -681,7 +694,8 @@ def bind_reserved_node(root, local_pool, pool, spec, *, stopped_previous=None, e
     if (generation/'RELEASE.json').exists() or any(
             not (directory/'SESSION_END.json').exists() for directory in sessions(generation)):
         raise ValueError('Named PBS reservation is released or has an active worker session')
-    if owner['namespace'] == root.name and not (generation/'sessions'/(owner['session']+'.json')).is_file():
+    if (owner != target and owner['namespace'] == root.name
+            and not (generation/'sessions'/(owner['session']+'.json')).is_file()):
         previous = root/'allocations'/safe_id(owner['session'])
         if ((previous/'SESSION_START.json').exists()
                 or not read(previous/'CONTROL.json', {}).get('stop')):
@@ -691,6 +705,8 @@ def bind_reserved_node(root, local_pool, pool, spec, *, stopped_previous=None, e
     if (row['status'] not in ('Q','H','W','R') or not row.get('job_id')
             or row['scheduler'].get('Job_Name') != 'RPE'+current[:12]):
         raise ValueError('Named PBS reservation is unavailable')
+    if retained and (row['status'] != 'R' or row['job_id'] != started['job_id']):
+        raise ValueError('Original named reservation is no longer the same running PBS job')
     replay = (spec.get('reason') or {}).get('replay_pilot')
     if replay and (row['status'] != 'R' or (current, row['job_id']) != (replay['token'], replay['job_id'])):
         raise ValueError('Original named PBS reservation is unavailable for replay')
@@ -989,6 +1005,8 @@ def attach_managed(root, spec, *, stopped_previous=None, expected_generation=Non
             raise ValueError('Existing allocation belongs to a different managed pool')
         if binding is not None and session_pool(root, binding) != pool:
             raise ValueError('Existing allocation belongs to a different physical pool')
+        if binding is not None and expected_generation is not None and binding['token'] != expected_generation:
+            raise ValueError('Existing allocation belongs to a different physical generation')
         if (named and not (directory/'SESSION_START.json').exists()
                 and read(directory/'CONTROL.json', {}).get('stop')):
             stop_session(directory)

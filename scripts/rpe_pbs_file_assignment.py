@@ -433,6 +433,9 @@ def apply(directory, *, generation=None):
             raise ValueError('Stopped RUN resume requires the selected keeper inbox')
         cancelled=stopped_resume_has_stop(root,spec,stopped_resume)
         if not cancelled:
+            fixed = Path(spec['profile']['pbs']['offline_plan']['path'])
+            if (directory/'OFFLINE_PLAN.json').read_bytes() != fixed.read_bytes():
+                raise ValueError('Stopped resume OFFLINE_PLAN bytes differ')
             try:
                 verify_stopped_attachment(root,spec,plan,stopped_resume,generation,launcher=launcher)
             except StoppedResumeCancelled:
@@ -1228,9 +1231,18 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
         elif part.is_dir():
             with (part/'OWNER.lock').open('rb') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if ownership_only:
+                    from trottertracks.rpe_pbs_file_pack import local_live_owner
+                    from trottertracks.rpe_pbs_offline import poller_lock_held
+                    if local_live_owner(part):
+                        raise ValueError('Stopped resume controller still exists: '+package)
+                    for name in ('FAST_DRIVER.lock', 'worker/WORKER.lock'):
+                        if poller_lock_held(part/name):
+                            raise BlockingIOError('Stopped resume lock still held: '+str(part/name))
                 queue = part/'distributed'/'QUEUE.sqlite3'
                 if queue.is_file():
                     with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
+                        db.execute('PRAGMA query_only=ON')
                         for method, state, count in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
                             record['counts'].setdefault(method, {})[state] = count
                         if not ownership_only and plan['round'].get('hchain') and len(plan['packages']) > 1:
@@ -2101,7 +2113,7 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
 
 
 def stopped_resume_spec(before, token, slot, update, *, plan=None):
-    """Replace only the ended reservation and operational transport."""
+    """Resume on a selected reservation, preserving the fixed plan."""
     before = interrupted_worker_spec(before)
     if (before.get('reason') or {}).get('replay_pilot'):
         raise ValueError('Fixed reservation fence does not permit stopped RUN resume')
@@ -2277,7 +2289,11 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
         if saved is not None and saved.get('resume',saved)!=resume:
             raise ValueError('A different successor fleet already owns this RUN')
         check_stop(archived,saved)
-        if not record.exists():
+        if saved is None or not any((root/'allocations'/token/'SESSION_START.json').exists()
+                                    for token in selected.values()):
+            # Recheck an already verified but never started fleet after a
+            # failed attachment. Once any successor starts, the original
+            # fleet-wide ownership reconciliation is the durable fence.
             # All package OWNER locks and immutable old session receipts are
             # checked, but accepted Q3 and price history stays in its original
             # queue: no predecessor import/rehashing or new scientific call.
@@ -2429,6 +2445,8 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--prepare', type=Path, metavar='RUN')
     mode.add_argument('--apply', '--apply-assignment', type=Path, metavar='PACKET')
+    mode.add_argument('--apply-stopped-inbox', type=Path, metavar='PACKET',
+                      help='Apply an explicitly selected stopped-resume packet on its keeper allocation')
     mode.add_argument('--prepare-interrupted-resume', type=Path, metavar='PREVIOUS_PACKET')
     mode.add_argument('--prepare-release-update', type=Path, metavar='PREVIOUS_PACKET')
     mode.add_argument('--prepare-stopped-resume', type=Path, metavar='PREVIOUS_PACKET')
@@ -2476,6 +2494,11 @@ def main():
             parser.error('Release update requires --release-file')
     if args.apply:
         apply_command(args.apply)
+    elif args.apply_stopped_inbox:
+        packet = args.apply_stopped_inbox.resolve()
+        if packet.parent.name != 'assignments':
+            parser.error('Stopped resume requires the selected keeper inbox')
+        apply(packet, generation=packet.parent.parent)
     elif args.drain_for_release_update or args.drain_and_inventory_for_release_update:
         if not args.session:
             parser.error('Release drain requires every --session HOST=TOKEN')
@@ -2501,7 +2524,7 @@ def main():
         print(json.dumps(result))
     elif args.prepare_stopped_resume:
         if not all((args.output,args.reservation,args.remote_packet,args.remote_script)) or args.inventory_file or args.legacy_submit:
-            parser.error('Stopped resume needs new reservations, exact keeper inboxes, output and release; no predecessor inventory')
+            parser.error('Stopped resume needs selected reservations, exact keeper inboxes, output and release; no predecessor inventory')
         sys.path.insert(0,str(ROOT/'src'))
         slots = dict(item.split('=',1) for item in args.reservation)
         if len(slots)!=len(args.reservation):
