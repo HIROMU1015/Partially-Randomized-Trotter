@@ -2388,6 +2388,7 @@ class Worker:
     def _outside_attempt(self, attempt, assignment, state, response, *, owner_checked):
         if (response or {}).get('disposition') != 'STATE_OUTSIDE_CURRENT_RUN':
             return False
+        getattr(self, '_pressure_report_after', {}).pop(attempt, None)
         proof = response.get('retired_attempt') or {}
         if (state == 'UNKNOWN' and (proof.get('resultless_release') is True
                 or assignment.get(AuditPilot.ASSIGNED) is True and (proof.get('event') == AuditPilot.REQUEUE
@@ -2490,10 +2491,18 @@ class Worker:
         # attempt in one durable transaction. Retry the ordinary state report
         # if receipt delivery failed or the controller has not seen its start.
         if (not direct_completion and state['state'] != 'TRANSFERRED'
+                and (state['state'] != 'UNKNOWN'
+                     or time.monotonic() >= getattr(self, '_pressure_report_after', {}).get(attempt, 0))
                 and (previous.get('state'),previous.get('detail')) != (state['state'],state['detail'])):
             state_report_started = time.monotonic()
             try:
                 response=self._post('/v1/state', payload)
+                if (response or {}).get('pressure_recovery_pending'):
+                    if not hasattr(self, '_pressure_report_after'):
+                        self._pressure_report_after = {}
+                    self._pressure_report_after[attempt] = time.monotonic()+1
+                    return
+                getattr(self, '_pressure_report_after', {}).pop(attempt, None)
                 self.reported[attempt] = state
                 already_accepted = (response or {}).get('disposition')=='STATE_ALREADY_ACCEPTED'
                 if self._outside_attempt(attempt, assignment, state['state'], response, owner_checked=False):
@@ -2800,6 +2809,8 @@ class Worker:
                     continue
                 now = time.monotonic()
                 if (now < getattr(self,'outside_current_run',{}).get(attempt,0) or
+                        (state['state'] == 'UNKNOWN' and
+                         now < getattr(self, '_pressure_report_after', {}).get(attempt, 0)) or
                         (state['state'] == 'COMPLETED_PENDING_TRANSFER' and
                          now < getattr(self,'_transfer_backoff',{}).get(attempt,(0,1))[0])):
                     continue

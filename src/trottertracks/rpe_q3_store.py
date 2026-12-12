@@ -1360,6 +1360,16 @@ class JobStore:
             return False
         return self._commit_attempt_retry(plan,budget,directory,event=event)
 
+    def released_memory_preparation_candidates(self, after=(0., '')):
+        """A bounded lookup of held local owners, including holds from older controllers."""
+        with self._connection(short=True) as db:
+            return [dict(row, detail=json.loads(row['detail'])) for row in db.execute("""
+                SELECT job_id,attempt_id,request_sha256,host_id,method,state,detail,enqueued_epoch
+                FROM jobs WHERE host_id='local' AND state='UNKNOWN' AND (enqueued_epoch,job_id)>(?,?)
+                  AND method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                  AND json_extract(detail,'$.resource_released')=1 AND json_type(detail,?)='object'
+                ORDER BY enqueued_epoch,job_id LIMIT 64""", (*after,'$.'+AuditPilot.ENDED))]
+
     def pending_preparation_failure_retries(self):
         with self._connection() as db:
             return [self._decoded(row) for row in db.execute(f"""SELECT * FROM {self._read_jobs}
@@ -1405,6 +1415,8 @@ class JobStore:
             return False
         cause = AuditPilot.STALLED if proof.get('reason') == AuditPilot.STALLED else 'PBS_LIVE_MEMORY_PRESSURE'
         reason = dict(proof, reason=cause, scientific_execution_started=True)
+        if row['method'].startswith('PREPARATION:'):
+            reason['terminal_status'] = 'RESULTLESS'
         return self._commit_attempt_retry((row, reason, 0, versions), budget, directory, event=event)
 
     def hold_preparation_failure_retry(self, job_id, attempt_id, reason):

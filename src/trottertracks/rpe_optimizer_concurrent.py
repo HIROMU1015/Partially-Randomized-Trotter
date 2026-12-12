@@ -7343,6 +7343,77 @@ class DistributedExecutor(ConcurrentExecutor):
             return budget == 'UNLIMITED'
         return budget in (None, 'UNLIMITED')
 
+    def _recover_live_preparation_pressure(self, summary):
+        """Retire one released attempt without waiting for a keeper handoff."""
+        from .rpe_q3_recovery import released_memory_preparation, released_memory_preparation_evidence
+        from .rpe_q3_worker import supervisor_session_ended
+
+        s = self.state
+        if (not released_memory_preparation(summary) or not self._independent_local_host('local')
+                or not s.approved or s.failure or s.closed or self._user_stop_requested()):
+            return None
+        profile = self.distributed['local_worker']
+        job_id, attempt = summary['job_id'], summary['attempt_id']
+        if not all(isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9_-]+',name) for name in (job_id,attempt)):
+            return None
+        row = self.store.row(job_id)
+        if (not row or not released_memory_preparation(row)
+                or any(row[key] != summary[key] for key in AuditPilot.IDENTITY)):
+            return None
+        budget = self._live_pressure_budget(row)
+        if budget != 'UNLIMITED':
+            return None  # maintain the fixed live pressure retry contract
+        worker = Path(profile['work_dir'])/job_id/attempt
+        lock_path = worker/'WORKER_PROCESS.lock'
+        job = self.run_dir/'jobs'/row['method']/job_id
+        transfer = self.run_dir/'distributed/transfers'/job_id/attempt
+        guard = self.transfer_locks[hash((job_id,attempt)) % len(self.transfer_locks)]
+        if not guard.acquire(blocking=False):
+            return None
+        try:
+            if (worker.resolve() != worker or lock_path.is_symlink() or not lock_path.is_file()
+                    or not supervisor_session_ended(worker)):
+                return None
+            with lock_path.open('rb') as process_lock:
+                fcntl.flock(process_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                verified = released_memory_preparation_evidence(row,worker,job,transfer,profile)
+                if verified is None:
+                    return None  # saved outcome or incomplete evidence remains with the old owner
+                proof, versions = verified
+                event = 'PREPARATION_RELEASE_REQUEUED'
+                with self._rpc_queue_lock('/v1/state', 'local', phase='released_preparation'):
+                    if not s.approved or s.closed or s.failure or self._user_stop_requested():
+                        return None
+                    if not self.store.requeue_live_memory_task(row,proof,versions,budget,job,event=event):
+                        return None
+                    task = s.tasks.get(job)
+                    if task is not None and task.status == 'RUNNING':
+                        transition_task(s,task,'QUEUED')
+                        task.started,task.error=False,None
+                        s.active -= 1
+                    else:
+                        s.tasks.pop(job,None)
+                        self._restore_task(dict(row,state='QUEUED'),demand=True,request_saved=True)
+                    self.uncounted.discard(job)
+                    self.preparation_holds.pop(job_id,None)
+                    s.cv.notify_all()
+                self.log(event=event,job=job_id,attempt_id=attempt,pressure=proof)
+                return dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN',
+                    retired_attempt=dict({key:row[key] for key in AuditPilot.IDENTITY},host_id='local',event=event))
+        except (OSError, KeyError, TypeError, ValueError):
+            return None  # NFS/spool/SQLite observations can be retried on the next ordinary poll
+        finally:
+            guard.release()
+
+    def _recover_released_memory_preparations(self):
+        if not self._independent_local_host('local') or self._user_stop_requested():
+            return
+        cursor = getattr(self, '_memory_preparation_cursor', (0., ''))
+        rows = self.store.released_memory_preparation_candidates(cursor)
+        for row in rows:
+            self._recover_live_preparation_pressure(row)
+        self._memory_preparation_cursor = (rows[-1]['enqueued_epoch'],rows[-1]['job_id']) if len(rows) == 64 else (0., '')
+
     def _recover_local_pressure_audit(self, summary, job, task):
         """Return the exact drained task to the shared queue."""
         state = self.state
@@ -7571,6 +7642,7 @@ class DistributedExecutor(ConcurrentExecutor):
     def _run_local_technical_q3_recovery(self):
         began = time.monotonic()
         try:
+            self._recover_released_memory_preparations()
             self._recover_technical_q3()
         except Exception as error:
             # A scan-level failure is retryable on a later ordinary poll;
@@ -9569,10 +9641,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 response['artifact_inventory_ack']=revision
             return response
         if path == '/v1/state':
-            # UNKNOWN reports retain the original immediate reconciliation path.
+            from .rpe_q3_recovery import released_memory_preparation
+
+            # Ready preparations can reclaim their exact old owner after
+            # the queue transaction releases the shared optimizer condition.
             if (host == (self.distributed.get('local_worker') or {}).get('host_id')
                     and value.get('state') in ('STARTING', 'RUNNING', 'COMPLETED_PENDING_TRANSFER')):
                 return self._batch_local_worker_state(host, value)
+            pressure_row = None
             with self._rpc_queue_lock(path, host):
                 row = self.store.report_worker_state(host, value)
                 if row is None:
@@ -9585,7 +9661,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     return reply
                 if row['state'] == 'ACCEPTED' and 'request_sha256' in value:
                     return dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256=row['completion_sha256'])
-                if row['state'] == 'UNKNOWN':
+                if released_memory_preparation(row) and self._independent_local_host(host):
+                    pressure_row = row
+                elif row['state'] == 'UNKNOWN':
                     job = self.run_dir/'jobs'/row['method']/row['job_id']
                     task = s.tasks.get(job)
                     detail = row['detail']
@@ -9611,7 +9689,12 @@ class DistributedExecutor(ConcurrentExecutor):
                     if task and task.status == 'RUNNING':
                         task.error = 'WORKER_UNKNOWN:'+str(value.get('detail'))
                         self._finished(task, None, row['assigned_epoch'])
-                return dict(ok=True)
+            if pressure_row is not None:
+                recovered = self._recover_live_preparation_pressure(pressure_row)
+                if recovered is not None:
+                    return recovered
+                return dict(ok=True, pressure_recovery_pending=True)
+            return dict(ok=True)
         raise ValueError('Unknown Q3 RPC endpoint')
 
     def _native_readiness_enabled(self, host):

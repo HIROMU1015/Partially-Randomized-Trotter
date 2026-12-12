@@ -582,3 +582,102 @@ def test_reuse_sample_mismatch_disables_only_the_affected_stage(tmp_path, publis
     assert not (target/'distributed/QUEUE.sqlite3').exists()
     assert not (target/'STOP_REQUESTED.json').exists()
     assert not (target/'signals/other.json').is_file()
+
+
+@pytest.mark.parametrize('stage', ['compile','audit','signal'])
+@pytest.mark.parametrize('notification', ['new','old-hold'])
+def test_live_releases_all_preparation_stages_without_a_keeper_handoff(tmp_path, monkeypatch, stage, notification):
+    import fcntl
+    from threading import Condition, Lock
+
+    from trottertracks.rpe_pbs_attempt_control import OWNER
+    from trottertracks.rpe_q3_timing import stamp
+
+    part = tmp_path/'independent-search/parts/fixture'
+    queue = JobStore(part/'distributed/QUEUE.sqlite3')
+    budget = 'UNLIMITED'
+    request = normalize_preparation_request(dict(method='HCHAIN',route={'kind':'preparation'},
+        original_contract={'scope_owner':'fixture'},preparation=dict(provider='HCHAIN_SCOPED',stage=stage,
+            source={'commit':'a'*40,'files':{}},artificial=True,outputs=['leaf.json'])))
+    job_id = request['request_id']
+    method = 'PREPARATION:'+stage
+    assert queue.reserve(method,job_id,request,budget,True)
+    fields = {pressure.ASSIGNED:True,pressure.UNIFIED:True,pressure.LIVE_LAUNCH:dict(free_bytes=512,occupied=12)}
+    row, = queue.claim('local',1,allowed_jobs=[job_id],assignment_detail=fields)
+    attempt = row['attempt_id']
+    queue.update('local',job_id,attempt,'RUNNING')
+
+    allocation = tmp_path/'allocations'/('a'*32)
+    mock_job_id = '0.fixture'
+    monkeypatch.setenv('PBS_JOBID',mock_job_id)
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR',str(allocation))
+    clock = stamp()
+    identity = {key:row[key] for key in pressure.IDENTITY}
+    owner = dict(identity,pbs_job_id=mock_job_id,allocation_dir=str(allocation),token=allocation.name,
+                 clock_id=clock['clock_id'],supervisor_pid=999999)
+    proof = dict(identity,drained=True,pbs_job_id=mock_job_id,live_headroom=True)
+    detail = dict(reason='LOCAL_AUDIT_MEMORY_PRESSURE',resource_released=True,automatic_retry=False,
+                  **{pressure.ENDED:proof})
+    local = dict(host_id='local',work_dir=str(part/'worker'),**{pressure.UNIFIED:True,
+        pressure.PBS_POLICY:dict(job_id=mock_job_id,allocation_dir=str(allocation),memory_bytes=1024)})
+    job = part/'jobs'/method/job_id
+    spool = part/'worker'/job_id/attempt
+    put = release_fixtures.put
+    put(job/'REQUEST.json',request)
+    put(spool/'ASSIGNMENT.json',dict(identity,method=method,request=request,**fields))
+    put(spool/'WORKER_PROFILE.json',local)
+    put(spool/'WORKER_STATE.json',dict(state='UNKNOWN',detail=detail))
+    put(spool/'PROCESS_RETURN.json',dict(returncode=None,signal=15,automatic_retry=False,**{pressure.ENDED:proof}))
+    put(spool/OWNER,owner)
+    put(spool/'SUPERVISOR_STARTED.json',{'pid':999999})
+    put(spool/'SUPERVISOR_LAUNCH.json',{'pid':999999})
+    (spool/'TRANSPORT_TIMING.jsonl').write_text(json.dumps(clock)+'\n')
+    (spool/'WORKER_PROCESS.lock').touch()
+    put(part/'ROUND.json',dict(executor=dict(distributed=dict(preparation=dict(budgets={stage:budget})))))
+
+    ex = object.__new__(DistributedExecutor)
+    ex.store, ex.run_dir = queue, part
+    # Controller-only upgrades can change the guard's memory accounting;
+    # the original supervisor still belongs to this same allocation.
+    current_local = dict(local, **{pressure.PBS_POLICY:dict(local[pressure.PBS_POLICY],memory_bytes=2048)})
+    ex.distributed = dict(independent_local_search=True,execution_hosts=['local'],local_worker=current_local)
+    ex.state = SimpleNamespace(cv=Condition(), tasks={}, approved=True, failure=None, closed=False)
+    ex.transfer_locks = [Lock()]
+    ex.worker_contact_lock, ex.worker_contact = Lock(), {}
+    ex._user_stop_requested = lambda: False
+    ex._restore_task = lambda row, **kw: restored.append((row['job_id'],row['state']))
+    ex.uncounted, ex.preparation_holds = set(), {}
+    restored = []
+    ex.log = lambda **kw: None
+
+    payload = dict(identity,host_id='local',state='UNKNOWN',detail=detail)
+    if notification == 'old-hold':
+        queue.report_worker_state('local',payload)
+        assert queue.hold_preparation_failure_retry(job_id,attempt,'LOCAL_AUDIT_PRESSURE_EVIDENCE_HELD')
+        ex._recover_released_memory_preparations()
+    else:
+        result = spool/'leaf.json'
+        result.write_bytes(b'previous output')
+        assert ex.rpc('/v1/state',payload).get('pressure_recovery_pending')
+        assert queue.row(job_id)['attempt_id'] == attempt
+        assert result.read_bytes() == b'previous output'
+        result.unlink()
+        with (spool/'WORKER_PROCESS.lock').open('rb') as locked:
+            fcntl.flock(locked,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            assert ex.rpc('/v1/state',payload).get('pressure_recovery_pending')
+            assert queue.row(job_id)['attempt_id'] == attempt
+        reply = ex.rpc('/v1/state',payload)
+        assert reply['retired_attempt']['attempt_id'] == attempt
+    assert restored == [(job_id,'QUEUED')]
+    assert queue.row(job_id)['request'] == request
+    with pytest.raises(ValueError,match='Different execution host/attempt'):
+        ex.rpc('/v1/complete',dict(identity,host_id='local',files={}))
+    new, = queue.claim('local',1,allowed_jobs=[job_id])
+    assert new['attempt_id'] != attempt and new['request_sha256'] == row['request_sha256']
+    queue.complete_hashed('local',job_id,new['attempt_id'],new['request_sha256'],'d'*64)
+    assert queue.adopt(job_id) and not queue.adopt(job_id)
+    event, = [e for e in queue.events() if e['event']=='PREPARATION_RELEASE_REQUEUED']
+    assert event['detail']['retry']['terminal_status'] == 'RESULTLESS'
+    assert count_events(queue,job_id,'ACCEPT') == count_events(queue,job_id,'ADOPT') == 1
+    assert not (allocation/'SESSION_END.json').exists()
+    assert worker.read(spool/'PROCESS_RETURN.json')[pressure.ENDED] == proof

@@ -86,6 +86,82 @@ def preparation_failure_retry_reason(row, directory):
     return None
 
 
+MEMORY_PREPARATION_STAGES = ('PREPARATION:signal', 'PREPARATION:compile', 'PREPARATION:audit')
+
+
+def released_memory_preparation(row):
+    """Use the worker's existing resource-release protocol for all preparation stages."""
+    from . import rpe_local_audit_pilot as pressure
+    detail = row.get('detail') or {}
+    proof = detail.get(pressure.ENDED)
+    return (row.get('method') in MEMORY_PREPARATION_STAGES and row.get('state') == 'UNKNOWN'
+            and row.get('host_id') == 'local' and bool(row.get('attempt_id'))
+            and detail.get(pressure.UNIFIED) is True and detail.get(pressure.ASSIGNED) is True
+            and detail.get('resource_released') is True and isinstance(proof, dict)
+            and proof.get('drained') is True and proof.get('live_headroom') is True
+            and not proof.get('operator_stop')
+            and all(proof.get(k) == row.get(k) for k in IDENTITY)
+            and not retry_blocked_by_detail(detail))
+
+
+def released_memory_preparation_evidence(row, worker, job, transfer, profile):
+    """Verify only the immutable stopped attempt under its process/spool locks."""
+    from . import rpe_local_audit_pilot as pressure
+    from .rpe_q3_store import digest
+
+    if not released_memory_preparation(row):
+        return None
+    request = row['request']
+    spec = request['preparation']
+    if (row['method'] != 'PREPARATION:'+spec['stage'] or spec['provider'] != 'HCHAIN_SCOPED'
+            or not pressure.request_allows_pressure_stop(request, row['contract'])
+            or not pressure.request_allows_pressure_stop(request, (row['contract'] or {}).get('evaluation'))
+            or row.get('completion_sha256') is not None or row.get('adopted_epoch') is not None):
+        return None
+    for directory in (worker, job, transfer):
+        if directory.resolve() != directory:
+            return None
+    proof = row['detail'][pressure.ENDED]
+    recorded = [worker/name for name in ('ASSIGNMENT.json','WORKER_PROFILE.json','WORKER_STATE.json',
+                                         'PROCESS_RETURN.json',pressure.PBS.OWNER,'SUPERVISOR_STARTED.json')]
+    absent = [directory/name for directory in (worker,job,transfer)
+              for name in ('OUTCOME.json','PREPARATION_RECEIPT.json','COLLECTED_OUTCOME.json','API_RETURN.json',
+                           'RESULT.json','STOP','STOP.json')]
+    absent.extend(preparation_output_paths(row, worker))
+    if not proof.get('provider_memory_failure'):
+        absent.extend(worker/name for name in (pressure.PBS.REQUEST, pressure.PBS.INTERRUPTED))
+    else:
+        recorded.extend(worker/name for name in (pressure.MEMORY_FAILURE_STOP, pressure.BODY_LOG,
+                                               pressure.PBS.REQUEST, pressure.PBS.INTERRUPTED))
+    if any(path.is_symlink() for path in [*recorded,*absent,job/'REQUEST.json']):
+        return None
+    versions = {path:evidence_version(path) for path in (worker,job,transfer,job/'REQUEST.json',*recorded,*absent)}
+    assignment, saved_profile, status, receipt, owner, supervisor = (
+        read(worker/name) or {} for name in ('ASSIGNMENT.json','WORKER_PROFILE.json','WORKER_STATE.json',
+                                             'PROCESS_RETURN.json',pressure.PBS.OWNER,'SUPERVISOR_STARTED.json'))
+    binding = saved_profile.get(pressure.PBS_POLICY) or pressure.unified_binding(saved_profile)
+    current = pressure.unified_binding(profile)
+    if (not binding or not current or saved_profile.get('host_id') != 'local'
+            or any(owner.get(k) != binding.get(b) or owner.get(k) != current.get(b)
+                   for k,b in (('pbs_job_id','job_id'),('allocation_dir','allocation_dir')))
+            or owner.get('token') != Path(owner['allocation_dir']).name
+            or owner.get('supervisor_pid') != supervisor.get('pid')
+            or any(assignment.get(k) != row[k] or owner.get(k) != row[k] for k in IDENTITY)
+            or assignment.get(pressure.UNIFIED) is not True or assignment.get(pressure.ASSIGNED) is not True
+            or assignment.get('request') != request or read(job/'REQUEST.json') != request
+            or digest(request) != row['request_sha256'] or proof.get('pbs_job_id') != owner.get('pbs_job_id')
+            or status.get('state') != 'UNKNOWN' or (status.get('detail') or {}).get('resource_released') is not True
+            or status['detail'].get(pressure.ENDED) != proof or receipt.get('signal') not in (9,15)
+            or receipt.get('automatic_retry') is not False or any(versions[p] is not None for p in absent)):
+        return None
+    ended = receipt.get(pressure.ENDED)
+    if 'provider_memory_failure' in proof:
+        ended = pressure.completed_logged_pbs_memory_failure(worker, assignment, saved_profile, owner, receipt)
+    if ended != proof:
+        return None
+    return proof, versions
+
+
 def interrupted_preparation_candidate(row):
     detail=row.get('detail') or {};proof=detail.get('pbs_attempt_exit') or {}
     return (isinstance(proof,dict) and row.get('state')=='UNKNOWN' and row.get('host_id')=='local' and row.get('attempt_id')
