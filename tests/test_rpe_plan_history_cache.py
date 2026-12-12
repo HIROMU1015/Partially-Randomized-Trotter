@@ -214,6 +214,31 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertEqual(again, self.executor.prior_records(self.candidates)[0])
         self.assertEqual(next(iter(again.values()))['job'], str(job))
 
+    def test_independent_history_uses_only_the_prepared_cache_of_this_pbs_job(self):
+        from trottertracks.rpe_plan_history_cache import optimizer_history_directory, pbs_local_history_path
+        part = self.root/'molecules'/'H4'/('a'*20)/'independent-search/parts/one'
+        part.mkdir(parents=True)
+        with (patch.dict('os.environ', {'RPE_PBS_INDEPENDENT_PREPARATION': '1', 'PBS_JOBID': '7.prism'}),
+              patch('socket.gethostname', return_value='node01.example'),
+              patch('tempfile.gettempdir', return_value=str(self.root)),
+              patch.object(self.executor, 'log'),
+              patch('trottertracks.rpe_worker_storage._local_storage_roots', return_value=True)):
+            shared = optimizer_history_directory(part, self.executor)
+            local = pbs_local_history_path(shared)
+            local.mkdir(parents=True)
+            for directory in (local.parent.parent, local.parent, local):
+                directory.chmod(0o700)
+            with HistoryCache(local/'FULL_PF.sqlite3'):
+                pass
+            file = local/'FULL_PF.sqlite3'
+            file.chmod(0o600)
+            self.assertEqual(local, optimizer_history_directory(part, self.executor))
+            with patch.dict('os.environ', {'PBS_JOBID': '8.prism'}):
+                self.assertEqual(shared, optimizer_history_directory(part, self.executor))
+            file.unlink()
+            file.symlink_to(shared/'FULL_PF.sqlite3')
+            self.assertEqual(shared, optimizer_history_directory(part, self.executor))
+
     def evidence(self, n, status=O.PASS, outcome=True):
         proposal = dict(configuration_id='cfg', vector=(n, n), cost=Fraction(2*n), origin=dict(kind='SYNTHETIC'))
         job = self.prior / 'jobs' / self.executor.method / self.executor.job_dir(proposal).name

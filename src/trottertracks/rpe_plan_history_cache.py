@@ -26,6 +26,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -286,6 +287,19 @@ def _validator_sources(paths):
     return sorted((Path(path).parent.name, Path(path).name, sha) for path, sha in paths.items())
 
 
+def pbs_local_history_path(cache):
+    """Optional compute-local copy for this named job and validator namespace."""
+    from .rpe_worker_storage import _local_storage_roots
+
+    job = os.environ.get('PBS_JOBID', '')
+    if not re.fullmatch(r'[0-9][A-Za-z0-9_.-]+', job):
+        return None
+    scratch = Path(tempfile.gettempdir()).resolve()
+    if not _local_storage_roots([scratch]):
+        return None
+    return scratch/f'rpe-prior-q3-{os.getuid()}'/job/(cache.parents[3].name+'-'+cache.name)
+
+
 def optimizer_history_directory(run, executor):
     """Use one disposable local cache for registered central continuations.
 
@@ -333,6 +347,22 @@ def optimizer_history_directory(run, executor):
             item=file.lstat()
             if file.is_symlink() or item.st_uid!=os.getuid() or item.st_mode & 0o022:
                 return fallback
+        if independent:
+            try:
+                local = pbs_local_history_path(cache)
+                if local is not None and local.resolve(strict=True) == local:
+                    contents = list(local.glob('*.sqlite3'))
+                    owned = (local.parent.parent, local.parent, local, *contents)
+                    metadata = [p.lstat() for p in owned]
+                    if (contents and all(info.st_uid == os.getuid() and not info.st_mode & 0o077
+                                         and not stat.S_ISLNK(info.st_mode) for info in metadata)):
+                        # Staged before startup by the assigned node. It is a
+                        # disposable copy of the same validator namespace;
+                        # the ordinary marker/context checks remain authority.
+                        executor.log(event='PRIOR_HISTORY_LOCAL_CACHE', databases=len(contents))
+                        return local
+            except OSError:
+                pass  # An unavailable local cache only restores shared I/O.
         return cache
     except (OSError,ValueError,KeyError,TypeError):
         return fallback
