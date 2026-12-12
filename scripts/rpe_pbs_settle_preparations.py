@@ -1,7 +1,7 @@
 """Settle named local preparation attempts during an existing PBS release drain."""
 import argparse
 import base64
-from contextlib import closing
+from contextlib import ExitStack, closing
 import fcntl
 import hashlib
 import json
@@ -39,15 +39,35 @@ def exact_path(parent, name):
     return target
 
 
-def drain_scope(part, allocation):
+def drain_scope(part, allocation, *, ended=False):
     session, control = (read(allocation/name) for name in ('STATE.json', 'CONTROL.json'))
     start = read(allocation/'SESSION_START.json')
     update = control.get('transport_release_update') or {}
     stop = read(part/'STOP_REQUESTED.json')
+    end_path = allocation/'SESSION_END.json'
+    if ended:
+        end = read(end_path)
+        require(session.get('state') == 'EXITED' and session.get('exit_reason') == 'CONTROLLER_STOP_DRAIN'
+                and end.get('reason') == 'WORKER_EXIT' and end.get('returncode') == 0
+                and update.get('handoff_completed_preparations') is True,
+                'Preparation recovery requires a normal same-RUN release end')
+        from rpe_pbs_file_assignment import release_binding
+        import rpe_pbs_pilot as pilot
+        root = part.parents[2]
+        binding = read(allocation/'PILOT.json')
+        host = binding['managed_host']
+        physical = release_binding(root, host, binding, start)
+        pool = pilot.session_pool(root, binding)
+        owner = pilot.managed_owner(pool)
+        require(owner.get('namespace') == root.name and owner.get('session') == allocation.name
+                and owner.get('logical_host', host) == host and pilot.current_managed_pool(root, host) == pool
+                and read(pool/'CURRENT.json').get('token') == physical['token']
+                and not (pool/'allocations'/physical['token']/'RELEASE.json').exists(),
+                'Ended preparation belongs to another reservation')
     require(allocation.parent == part.parents[2]/'allocations'
             and not (part.parent.parent/'STOP_REQUESTED.json').exists()
             and session.get('state') in ('DRAINING', 'EXITED')
-            and not (allocation/'SESSION_END.json').exists()
+            and end_path.exists() == ended
             and session['job_id'] == start['job_id'] == os.environ['PBS_JOBID']
             and session['clock_id'] == pbs.stamp()['clock_id']
             and control.get('stop') is True and control.get('release_when_idle') is True
@@ -167,9 +187,9 @@ def release_pressure_attempt(store, row, job, worker, stage, assignment, profile
     return 'RELEASED_WITHOUT_RESULT'
 
 
-def settle_one(store, row, part, allocation, target, profile, cache, budget, *, execute, recheck):
+def settle_one(store, row, part, allocation, target, profile, cache, budget, *, execute, recheck, ended=False):
     job_id, attempt, sha = target
-    if row and row['state'] == 'QUEUED' and execute:
+    if not ended and row and row['state'] == 'QUEUED' and execute:
         retired = store.retired_attempt(job_id, 'local', attempt, sha)
         if retired and retired.get('event') == 'PREPARATION_RELEASE_REQUEUED':
             worker = exact_path(part/'worker'/job_id, attempt)
@@ -200,22 +220,39 @@ def settle_one(store, row, part, allocation, target, profile, cache, budget, *, 
                 'Preparation assignment or reservation differs')
         if row['state'] == 'ACCEPTED':
             return accepted_result(row, stage, job, worker, execute=execute)
-        if row['state'] == 'UNKNOWN':
-            return release_pressure_attempt(store, row, job, worker, stage, assignment,
-                                            read(worker/'WORKER_PROFILE.json'), owner, budget,
-                                            execute=execute, recheck=recheck)
-        require(row['state'] == read(worker/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER'
-                and row['completion_sha256'] is None and row['adopted_epoch'] is None
+        if ended:
+            require(row['state'] == 'ASSIGNED'
+                    and read(worker/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER',
+                    'Ended preparation has no completed result for the assigned attempt')
+        else:
+            if row['state'] == 'UNKNOWN':
+                return release_pressure_attempt(store, row, job, worker, stage, assignment,
+                                                read(worker/'WORKER_PROFILE.json'), owner, budget,
+                                                execute=execute, recheck=recheck)
+            require(row['state'] == read(worker/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER',
+                    'Preparation is not a complete owned result')
+        require(row['completion_sha256'] is None and row['adopted_epoch'] is None
                 and not (worker/pbs.INTERRUPTED).exists(), 'Preparation is not a complete owned result')
         return complete_preparation(store, row, job, worker, stage, profile, cache,
                                     execute=execute, recheck=recheck)
 
 
-def settle(part, allocation, targets, *, execute):
+def settle(part, allocation, targets, *, execute, ended=False):
     on_compute_node()
-    expected = drain_scope(part, allocation)
+    with ExitStack() as locks:
+        if ended:
+            from trottertracks.rpe_pbs_file_pack import local_live_owner
+            require(not local_live_owner(part), 'Release predecessor controller is still alive')
+            for path in (part/'OWNER.lock', part/'FAST_DRIVER.lock', part/'worker/WORKER.lock'):
+                lock = locks.enter_context(path.open('rb'))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield from settle_owned(part, allocation, targets, execute=execute, ended=ended)
+
+
+def settle_owned(part, allocation, targets, *, execute, ended):
+    expected = drain_scope(part, allocation, ended=ended)
     def recheck():
-        require(drain_scope(part, allocation) == expected, 'Release drain changed during settlement')
+        require(drain_scope(part, allocation, ended=ended) == expected, 'Release drain changed during settlement')
 
     require(targets and len({target[0] for target in targets}) == len(targets)
             and all(len(target) == 3 and re.fullmatch(r'prep-[0-9a-f]{24}', target[0])
@@ -232,7 +269,9 @@ def settle(part, allocation, targets, *, execute):
     path = part/'distributed/QUEUE.sqlite3'
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.execute('PRAGMA query_only=ON')
-        require(not db.execute("SELECT 1 FROM jobs WHERE state IN ('ASSIGNED','STARTING','RUNNING') LIMIT 1").fetchone(),
+        active = ('STARTING','RUNNING') if ended else ('ASSIGNED','STARTING','RUNNING')
+        marks = ','.join('?' for _ in active)
+        require(not db.execute(f"SELECT 1 FROM jobs WHERE state IN ({marks}) LIMIT 1", active).fetchone(),
                 'The old drain still has active attempts')
     store = JobStore(path) if execute else None
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
@@ -246,7 +285,7 @@ def settle(part, allocation, targets, *, execute):
                 method = row['method'] if row else ''
                 budget = budgets.get(method.removeprefix('PREPARATION:'), 0)
                 result = settle_one(store, row, part, allocation, target, profile, cache, budget,
-                                    execute=execute, recheck=recheck)
+                                    execute=execute, recheck=recheck, ended=ended)
                 yield dict(job=job_id, attempt=target[1], status=result)
             except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
                 yield dict(job=job_id, attempt=target[1], status='HELD', reason=str(error))
@@ -290,13 +329,14 @@ if __name__ == '__main__':
     parser.add_argument('--session', required=True)
     parser.add_argument('--targets', type=json.loads, required=True)
     parser.add_argument('--execute', action='store_true')
+    parser.add_argument('--after-session-end', action='store_true')
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{32}', args.session):
         parser.error('Invalid release session')
     part = args.part.resolve(strict=True)
     allocation = part.parents[2]/'allocations'/args.session
     held = False
-    for result in settle(part, allocation, args.targets, execute=args.execute):
+    for result in settle(part, allocation, args.targets, execute=args.execute, ended=args.after_session_end):
         print(json.dumps(result), flush=True)
         held |= result['status'] == 'HELD'
     sys.exit(int(held))

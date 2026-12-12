@@ -101,3 +101,41 @@ def test_released_memory_attempt_preserves_original_and_requeues(attempt):
     assert store.row(name)['request'] == request and store.row(name)['adopted_epoch'] is None
     assert (worker/'PROCESS_RETURN.json').exists()
     assert store.retired_attempt(name, 'local', token, sha)['event'] == 'PREPARATION_RELEASE_REQUEUED'
+
+
+def test_restore_completed_preparation_with_stale_assigned_state(attempt, tmp_path, monkeypatch):
+    store, name, token, sha, request, _, _, _ = attempt
+    part, allocation = tmp_path/'part', tmp_path/'session'
+    worker = part/'worker'/name/token
+    job = part/'jobs'/'PREPARATION:compile'/name
+    worker.mkdir(parents=True)
+    job.mkdir(parents=True)
+    (worker/'WORKER_PROCESS.lock').touch()
+    identity = dict(job_id=name, attempt_id=token, request_sha256=sha)
+    monkeypatch.setenv('PBS_JOBID', 'fixed.job')
+    monkeypatch.setattr(settle.pbs, 'stamp', lambda: {'clock_id': 'local-clock'})
+    monkeypatch.setattr(settle, 'supervisor_session_ended', lambda _: True)
+    write(job/'REQUEST.json', request)
+    write(worker/'ASSIGNMENT.json', dict(identity, request=request))
+    write(worker/'PBS_ATTEMPT_OWNER.json', dict(identity, token=allocation.name,
+          allocation_dir=str(allocation), pbs_job_id='fixed.job', clock_id='local-clock'))
+    write(worker/'WORKER_STATE.json', dict(state='COMPLETED_PENDING_TRANSFER'))
+    write(worker/'PROCESS_RETURN.json', dict(returncode=0))
+    write(worker/'PREPARATION_RECEIPT.json', dict(returncode=0, source=request['preparation']['source']))
+    write(worker/'ARTIFACT_MANIFEST.json', {})
+    write(worker/'OUTCOME.json', dict(request_id=name, request_sha256=sha, stage='compile',
+                                      source_manifest=request['preparation']['source'],
+                                      status='PREPARATION_COMPLETE', artifacts={}))
+    args = (part, allocation, (name,token,sha), {}, ArtifactCache(tmp_path/'artifacts'), 'UNLIMITED')
+    opts = dict(execute=True, recheck=lambda: None)
+    with pytest.raises(ValueError, match='not a complete owned result'):
+        settle.settle_one(store, store.row(name), *args, **opts)
+    write(worker/'PREPARATION_RECEIPT.json', dict(returncode=1, source=request['preparation']['source']))
+    with pytest.raises(ValueError, match='terminal preparation receipt'):
+        settle.settle_one(store, store.row(name), *args, ended=True, **opts)
+    assert store.row(name)['state'] == 'ASSIGNED'
+    write(worker/'PREPARATION_RECEIPT.json', dict(returncode=0, source=request['preparation']['source']))
+    assert settle.settle_one(store, store.row(name), *args, ended=True, **opts) == 'ACCEPTED'
+    row = store.row(name)
+    assert row['state'] == 'ACCEPTED' and row['attempt_id'] == token and row['adopted_epoch'] is None
+    assert settle.settle_one(store, row, *args, ended=True, **opts) == 'ALREADY_ACCEPTED'
