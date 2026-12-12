@@ -52,6 +52,8 @@ def test_replay_preserves_replaced_nulls_blob_owners_and_single_adoption(queues)
         db.execute("INSERT INTO eligibility_event_payloads VALUES ('hash',X'00FF12')")
         db.execute("INSERT INTO eligibility_ephemeral VALUES ('j','preserve')")
         db.execute("UPDATE jobs SET host_id='local',attempt_id='a',state='RUNNING' WHERE job_id='j'")
+        db.execute("UPDATE jobs SET started_epoch=? WHERE job_id='j'", (1797065442.1234567,))
+        db.execute("UPDATE jobs SET started_epoch=started_epoch WHERE job_id='j'")
     with pytest.raises(RuntimeError):
         with store._connection(write=True) as db:
             db.execute("DELETE FROM preparation_science_owners")
@@ -63,7 +65,11 @@ def test_replay_preserves_replaced_nulls_blob_owners_and_single_adoption(queues)
     with store._connection() as db:
         updates = [json.loads(change)[3] for (change,) in db.execute('SELECT change FROM ledger_outbox')
                    if json.loads(change)[:2] == ['jobs', 'UPDATE']]
-        assert updates and all('request' not in update and 'contract' not in update for update in updates)
+        assert updates[0] == dict(host_id='local', attempt_id='a', state='RUNNING')
+        assert updates[2] == {}
+        assert all('request' not in update and 'contract' not in update for update in updates)
+        saved_times = db.execute('SELECT started_epoch,completed_epoch,adopted_epoch FROM jobs').fetchone()
+        saved_event_times = [r[0] for r in db.execute('SELECT epoch FROM events ORDER BY sequence')]
         with pytest.raises(JournalPending):
             require_flushed_snapshot(db)
     journal.sync()
@@ -74,6 +80,8 @@ def test_replay_preserves_replaced_nulls_blob_owners_and_single_adoption(queues)
         assert db.execute("SELECT state,completion_sha256,adopted_epoch IS NOT NULL,contract FROM jobs").fetchone() == (
             'ACCEPTED', 'receipt', 1, '{"fixed":1}')
         assert db.execute("SELECT count(*) FROM events WHERE event='ADOPT'").fetchone() == (1,)
+        assert db.execute('SELECT started_epoch,completed_epoch,adopted_epoch FROM jobs').fetchone() == tuple(saved_times)
+        assert [row[0] for row in db.execute('SELECT epoch FROM events ORDER BY sequence')] == saved_event_times
         assert db.execute('SELECT * FROM preparation_readiness').fetchall() == [('j', None)]
         assert db.execute('SELECT * FROM preparation_science_owners').fetchall() == [('science', 'j')]
         assert db.execute('SELECT * FROM eligibility_event_payloads').fetchall() == [('hash', b'\x00\xff\x12')]

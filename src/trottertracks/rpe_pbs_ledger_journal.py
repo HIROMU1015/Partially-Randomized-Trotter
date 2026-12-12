@@ -25,7 +25,11 @@ TABLE_KEYS = {
     'eligibility_ephemeral': ('job_id',),
 }
 OPTIONAL_TABLES = {'eligibility_ephemeral'}
-LARGE_JOB_COLUMNS = ('request', 'contract')
+REAL_COLUMNS = {
+    'jobs': {'enqueued_epoch', 'assigned_epoch', 'started_epoch', 'completed_epoch',
+             'adopted_epoch', 'updated_epoch'},
+    'events': {'epoch'},
+}
 
 
 class JournalPending(TimeoutError):
@@ -48,14 +52,28 @@ def _quote(column):
     return '"' + column.replace('"', '""') + '"'
 
 
+def _value_sql(column, prefix, table):
+    sql = f'{prefix}.{_quote(column)}'
+    if table == 'eligibility_event_payloads' and column == 'compressed':
+        return f'hex({sql})'
+    if column in REAL_COLUMNS.get(table, ()):
+        # SQLite JSON can round binary64 timestamps to 15 significant digits.
+        return f"CASE WHEN {sql} IS NOT NULL THEN printf('%!.26g', {sql}) END"
+    return sql
+
+
 def _row_json(columns, prefix, table):
-    items = []
-    for column in columns:
-        sql = f'{prefix}.{_quote(column)}'
-        if table == 'eligibility_event_payloads' and column == 'compressed':
-            sql = f'hex({sql})'
-        items.extend((f"'{column}'", sql))
+    items = [f"'{column}',{_value_sql(column, prefix, table)}" for column in columns]
     return f"json_object({','.join(items)})"
+
+
+def _changed_job_columns(columns):
+    rows = [
+        f"SELECT '{column}' AS key,{_value_sql(column, 'NEW', 'jobs')} AS value "
+        f"WHERE OLD.{_quote(column)} IS NOT NEW.{_quote(column)}"
+        for column in columns
+    ]
+    return f"(SELECT json_group_object(key,value) FROM ({' UNION ALL '.join(rows)}))"
 
 
 def install_outbox(db, *, update_large_columns=False, checkpoint_sequence=0):
@@ -87,10 +105,7 @@ def install_outbox(db, *, update_large_columns=False, checkpoint_sequence=0):
         row = _row_json(columns, 'NEW', table)
         update = row
         if table == 'jobs' and not update_large_columns:
-            update = _row_json([column for column in columns if column not in LARGE_JOB_COLUMNS], 'NEW', table)
-            for column in LARGE_JOB_COLUMNS:
-                update = (f"json_patch({update}, CASE WHEN OLD.{column} IS NOT NEW.{column} "
-                          f"THEN json_object('{column}',NEW.{column}) ELSE '{{}}' END)")
+            update = _changed_job_columns(columns)
         old = _row_json(keys, 'OLD', table)
         for action, before, after in (('INSERT', 'NULL', row), ('UPDATE', old, update), ('DELETE', old, 'NULL')):
             trigger = f'ledger_outbox_{table}_{action.lower()}'
@@ -148,13 +163,19 @@ def _apply_change(db, change):
             raise ValueError('PBS ledger journal key differs')
         where = ' AND '.join(f'{_quote(key)} IS ?' for key in keys)
         identity = [before[key] for key in keys]
-    if after is not None and table == 'eligibility_event_payloads':
-        after['compressed'] = bytes.fromhex(after['compressed'])
+    if after is not None:
+        if table == 'eligibility_event_payloads':
+            after['compressed'] = bytes.fromhex(after['compressed'])
+        for key in REAL_COLUMNS.get(table, ()):
+            if after.get(key) is not None:
+                after[key] = float(after[key])
     if action == 'INSERT':
         columns = ','.join(map(_quote, after))
         placeholders = ','.join('?' for _ in after)
         db.execute(f'INSERT OR REPLACE INTO {table} ({columns}) VALUES ({placeholders})', tuple(after.values()))
     elif action == 'UPDATE':
+        if not after:
+            return  # UPDATE touched the row but its stored values were unchanged.
         assignments = ','.join(f'{_quote(key)}=?' for key in after)
         result = db.execute(f'UPDATE {table} SET {assignments} WHERE {where}', (*after.values(), *identity))
         if result.rowcount != 1:
