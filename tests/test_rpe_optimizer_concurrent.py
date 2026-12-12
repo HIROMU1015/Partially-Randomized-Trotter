@@ -1,6 +1,7 @@
 """Artificial workers only; do not import/execute any H4 scientific Q3 leaf."""
 from copy import deepcopy
 from fractions import Fraction
+import pytest
 import importlib.util
 import json
 from pathlib import Path
@@ -85,6 +86,57 @@ def test_selection_allocation_owners_preserve_queue_files_and_prior_attempts(tmp
         vectors[0], vectors[2], vectors[3], vectors[4]}
     assert len(queries) == 2
     assert prior_checks == [vectors[1], vectors[3], vectors[4]]
+
+
+@pytest.mark.parametrize('changed', ['neither', 'current', 'prior'])
+def test_registration_batches_reuse_directory_checks_and_recheck_mutation(tmp_path, changed):
+    from trottertracks.rpe_plan_history_cache import HistoryCache, HistoryInventory, _directory_version
+    from trottertracks.rpe_scaled_shots import SelectionIOProfile
+
+    view = C.DistributedExecutor.__new__(C.DistributedExecutor)
+    view.method, view.contract, view.run_dir = 'FULL_PF', 'artificial', tmp_path/'current'
+    view.distributed = dict(local_result_manifest=True)
+    view.prior_run_dirs = [tmp_path/'prior']
+    view.state = types.SimpleNamespace(cv=threading.Condition(), tasks={})
+    view.store = types.SimpleNamespace(attempt_owners=lambda ids, **_: {})
+    view.prior_history_inventory = inventory = HistoryInventory()
+    vectors = [(1, 1), (2, 2), (3, 3)]
+    cid, route = 'case', dict(kind='hchain_scoped_q3')
+    jobs = [view._allocation_job_dir(cid, vector, route) for vector in vectors]
+    current = jobs[0].parent
+    historical = view.prior_run_dirs[0]/'jobs'/view.method
+    current.mkdir(parents=True)
+    (jobs[0]).mkdir()
+    (jobs[0]/'OUTCOME.json').touch()
+    (historical/'seed').mkdir(parents=True)
+    (historical/'seed'/'REQUEST.json').write_text('{"configuration_id":"seed"}')
+    with HistoryCache(tmp_path/'history.sqlite3') as cache:
+        inventory.index(historical, cache)
+    view.state.selection_marker_directories = {view.method: (current, _directory_version(current), {jobs[0].name})}
+    profile = view.selection_io_profile = SelectionIOProfile(1)
+    profile.begin_round()
+    changed_once = False
+
+    def prior(proposal, *, advisory, job_name, directory_versions=None):
+        nonlocal changed_once
+        locations = list(inventory.prior_paths([historical], job_name, profile=profile,
+                                               directory_versions=directory_versions))
+        if changed != 'neither' and not changed_once and directory_versions is not None:
+            changed_once = True
+            destination = jobs[1] if changed == 'current' else historical/jobs[1].name
+            destination.mkdir()
+            (destination/'OUTCOME.json').touch()
+        return next((path for path in locations if (path/'OUTCOME.json').is_file()), None)
+
+    view.prior_job = prior
+    wanted = {vectors[0]} if changed == 'neither' else {vectors[0], vectors[1]}
+    assert view.selection_allocation_owner_batch([(cid, vectors, route)], for_registration=True) == {cid: wanted}
+    if changed == 'neither':
+        assert profile.counters['prior_directory_stats'] == 1
+        assert profile.counters['prior_directory_verifications'] == 1
+        assert profile.counters['current_marker_checks'] == 1
+    else:
+        assert profile.counters['current_marker_checks'] >= 3
 
 
 def baseline():

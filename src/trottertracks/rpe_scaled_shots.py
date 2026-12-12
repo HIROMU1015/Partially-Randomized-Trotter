@@ -621,7 +621,8 @@ class SelectionIOProfile:
             'owner_batches', 'owner_batch_allocations', 'owner_batch_seconds',
             'current_marker_checks', 'current_marker_seconds',
             'prior_owner_checks', 'prior_owner_calls', 'prior_owner_seconds',
-            'prior_directory_visits', 'prior_directory_stats', 'prior_directory_stat_seconds'), 0))
+            'prior_directory_visits', 'prior_directory_stats', 'prior_directory_stat_seconds',
+            'prior_directory_verifications', 'current_directory_verifications'), 0))
         self.current = None
         self.completed_rounds = 0
         self.last = None

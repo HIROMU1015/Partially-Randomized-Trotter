@@ -609,12 +609,23 @@ class ConcurrentExecutor(O.Executor):
         self.monitor=threading.Thread(target=self._monitor,name='rpe-owned-process-monitor',daemon=True)
         self.monitor.start()
 
-    def _restore_legacy_jobs(self, *, accepted=()):
+    def _restore_legacy_jobs(self, *, accepted=(), remember_marker_directories=False):
+        from .rpe_plan_history_cache import _directory_version
+        marker_directories = {}
         for method in self.routes:
             base=self.run_dir/'jobs'/method
             if not base.is_dir():
                 continue
+            before = None
+            if remember_marker_directories:
+                try:
+                    before = _directory_version(base)
+                except OSError:
+                    pass
+            names = set() if before is not None else None
             for job in base.iterdir():
+                if names is not None:
+                    names.add(job.name)
                 if (method,job.name) in accepted:
                     continue
                 marker = job/'LAUNCH.json'
@@ -630,6 +641,14 @@ class ConcurrentExecutor(O.Executor):
                 if not(job/'PROCESS_RETURN.json').exists()and self.alive(launch,job):
                     self.state.external[job]=launch;self.state.pids[job]=launch['pid'];self.state.active+=1
                     self.for_method(method).log(event='RESUME_RUNNING',job=job.name,pid=launch['pid'])
+            if names is not None:
+                try:
+                    if _directory_version(base) == before:
+                        marker_directories[method] = base, before, names
+                except OSError:
+                    pass
+        if marker_directories:
+            self.state.selection_marker_directories = marker_directories
 
     def for_method(self,method):
         view=ConcurrentExecutor.__new__(ConcurrentExecutor);view.__dict__.update(self.__dict__);view.method=method
@@ -644,27 +663,32 @@ class ConcurrentExecutor(O.Executor):
         profile = getattr(self, 'selection_io_profile', None)
         return profile if profile is not None and profile.thread_id == threading.get_ident() else None
 
-    def prior_job(self, proposal, *, exclude=(), advisory=False, job_name=None):
+    def prior_job(self, proposal, *, exclude=(), advisory=False, job_name=None, directory_versions=None):
         """Find earlier owners through the same index as saved result selection."""
         profile = self._active_selection_io()
         if profile is None:
-            return self._prior_job(proposal, exclude, advisory, job_name)
+            return self._prior_job(proposal, exclude, advisory, job_name, directory_versions=directory_versions)
         profile.counters['prior_owner_calls'] += 1
         started = time.monotonic()
         try:
-            return self._prior_job(proposal, exclude, advisory, job_name, profile)
+            return self._prior_job(proposal, exclude, advisory, job_name, profile,
+                                   directory_versions=directory_versions)
         finally:
             profile.counters['prior_owner_seconds'] += time.monotonic() - started
 
-    def _prior_job(self, proposal, exclude, advisory, job_name, profile=None):
+    def _prior_job(self, proposal, exclude, advisory, job_name, profile=None, *, directory_versions=None):
         from .rpe_q3_recovery import released_prior_owner
         inventory = getattr(self, 'prior_history_inventory', None)
         if inventory is None:
             return super().prior_job(proposal, exclude=exclude)
         name = self.job_dir(proposal).name if job_name is None else job_name
         directories = (base/'jobs'/self.method for base in self.prior_run_dirs)
-        paths = tuple(inventory.prior_paths(directories, name, profile=profile) if profile is not None
-                      else inventory.prior_paths(directories, name))
+        options = {}
+        if profile is not None:
+            options['profile'] = profile
+        if directory_versions is not None:
+            options['directory_versions'] = directory_versions
+        paths = tuple(inventory.prior_paths(directories, name, **options))
         fallback = None
         retired = set()
         cid = proposal['configuration_id']
@@ -3148,7 +3172,8 @@ class DistributedExecutor(ConcurrentExecutor):
         # SQLite. Their result files are still reconciled by publication.
         # Keep probing unregistered starts for legacy or incomplete evidence.
         if self.local_pbs_horizon:
-            return super()._restore_legacy_jobs(accepted=self.store.accepted_resume_job_keys())
+            options = {'remember_marker_directories': True} if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1' else {}
+            return super()._restore_legacy_jobs(accepted=self.store.accepted_resume_job_keys(), **options)
         return super()._restore_legacy_jobs()
 
     @staticmethod
@@ -8931,21 +8956,63 @@ class DistributedExecutor(ConcurrentExecutor):
         if memo is None:
             memo = self.state.selection_prior_owners = {}
 
-        def prior_owner(cid, vector, job):
-            if profile is not None:
-                profile.counters['prior_owner_checks'] += 1
-            key = self.method, job.name, advisory
-            if key not in memo:
-                memo[key] = self.prior_job(dict(configuration_id=cid, vector=vector),
-                                           advisory=advisory, job_name=job.name) is not None
-            return memo[key]
+        from .rpe_plan_history_cache import _directory_version
 
-        return {
-            cid: {vector for vector, job in mapping.items()
-                  if job.name in occupied or self._selection_job_markers(job, profile)
-                  or (self.prior_run_dirs and prior_owner(cid, vector, job))}
-            for cid, mapping in jobs_by_candidate.items()
-        }
+        def unchanged(directory, expected, *, prior=False):
+            if profile is not None:
+                field = 'prior_directory_verifications' if prior else 'current_directory_verifications'
+                profile.counters[field] += 1
+            try:
+                return _directory_version(directory) == expected
+            except OSError:
+                return False
+
+        snapshots = getattr(self.state, 'selection_marker_directories', {})
+        current = snapshots.get(self.method) if for_registration else None
+        if current is not None and not unchanged(*current[:2]):
+            snapshots.pop(self.method, None)
+            current = None
+        versions = {} if for_registration and getattr(self, 'prior_history_inventory', None) else None
+
+        def collect(snapshot, directory_versions):
+            checked = {}
+
+            def current_owner(job):
+                if snapshot is not None and job.parent == snapshot[0] and job.name not in snapshot[2]:
+                    return False  # The legacy-startup directory snapshot covers this exact name.
+                return self._selection_job_markers(job, profile)
+
+            def prior_owner(cid, vector, job):
+                if profile is not None:
+                    profile.counters['prior_owner_checks'] += 1
+                key = self.method, job.name, advisory
+                if key in memo:
+                    return memo[key]
+                if key not in checked:
+                    prior = self.prior_job(dict(configuration_id=cid, vector=vector),
+                                           advisory=advisory, job_name=job.name,
+                                           **({'directory_versions': directory_versions}
+                                              if directory_versions is not None else {}))
+                    checked[key] = prior is not None
+                return checked[key]
+
+            owners = {
+                cid: {vector for vector, job in mapping.items()
+                      if job.name in occupied or current_owner(job)
+                      or (self.prior_run_dirs and prior_owner(cid, vector, job))}
+                for cid, mapping in jobs_by_candidate.items()
+            }
+            return owners, checked
+
+        result, checked = collect(current, versions)
+        # A cached absence is only evidence for the observed directory version.
+        # If publication changed it during the registration batch, repeat the
+        # ordinary lookups before memoizing these answers or pruning the grid.
+        if ((current is not None and not unchanged(*current[:2]))
+                or (versions and not all(unchanged(directory, stamp, prior=True) for directory, stamp in versions.items()))):
+            result, checked = collect(None, None)
+        memo.update(checked)
+        return result
 
     def empty_current_selection_history(self):
         """A first wave without current queue owners or legacy receipt paths."""
