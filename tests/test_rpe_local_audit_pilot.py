@@ -250,6 +250,7 @@ def test_exact_pressure_exit_requeues_once_through_controller(tmp_path, monkeypa
         _rpc_queue_lock=lambda *args:state.cv, _user_stop_requested=lambda:False,
         _restore_task=lambda row,**kwargs: restored.append(row), log=lambda **kwargs:None)
     ex._recover_local_pressure_audit = MethodType(DistributedExecutor._recover_local_pressure_audit,ex)
+    ex._sync_ledger = MethodType(DistributedExecutor._sync_ledger, ex)
     message = dict({key:first[key] for key in Pilot.IDENTITY},host_id='local',state='UNKNOWN',detail=detail)
     recovered = DistributedExecutor.rpc(ex,'/v1/state',message)
     assert recovered['retired_attempt']['event'] == Pilot.REQUEUE
@@ -705,7 +706,7 @@ def test_live_stop_requeues_same_request_unless_output_exists(tmp_path, monkeypa
         _rpc_queue_lock=lambda *args:state.cv, _user_stop_requested=lambda:False,
         _restore_task=lambda row,**kwargs: restored.append(row), log=lambda **kwargs:None)
     for name in ('_independent_local_host', '_recover_local_pressure_audit',
-                 '_live_pressure_budget', '_may_interrupt_for_live_memory'):
+                 '_live_pressure_budget', '_may_interrupt_for_live_memory', '_sync_ledger'):
         setattr(ex, name, MethodType(getattr(DistributedExecutor,name), ex))
     before = None
     for number in (1, 2):

@@ -249,7 +249,8 @@ def test_independent_export_only_accepts_bound_completed_resource_sample(tmp_pat
     sample=dict(schema='RPE_Q3_EXECUTION_RESOURCES_V1',key=key,job_id='j',attempt_id='a',request_sha256=digest(req),host_id='local',policy_host_id='pbs-0',method=req['method'],route_kind=req['route']['kind'],task_cpu_count=8,dp_workers=7,wall_seconds=1.,samples=3,peak_rss_bytes=100)
     (leaf/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(sample))
     receipt=dict(returncode=0,signal=None,wall_seconds=1.);outcome=dict(request_id='j',status='INCONCLUSIVE')
-    owner=SimpleNamespace(profile={'host_id':'pbs-0'})
+    owner = object.__new__(OfflineSearch)
+    owner.profile = {'host_id':'pbs-0'}
     timing_class = P.q3_cpu_measurement_key(req, profile, timing_class=True)
     assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome)==dict(sample, timing_class=timing_class)
     # Older eligibility saved the DP count but omitted the coordinator CPU.
@@ -263,7 +264,8 @@ def test_independent_export_only_accepts_bound_completed_resource_sample(tmp_pat
     assert OfflineSearch._q3_resource_receipt(owner,tmp_path,'j',req,receipt,outcome) is None
     (leaf/'Q3_EXECUTION_RESOURCES.json').write_text(json.dumps(sample))
 
-    assert OfflineSearch._q3_resource_receipt(SimpleNamespace(profile={'host_id':'other'}),tmp_path,'j',req,receipt,outcome) is None
+    owner.profile = {'host_id':'other'}
+    assert owner._q3_resource_receipt(tmp_path,'j',req,receipt,outcome) is None
 
 
 def test_native_library_threads_are_explicit_bound_and_keep_legacy_environment(monkeypatch):
