@@ -527,6 +527,17 @@ def publication_directory_stamp(path):
     return [info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns]
 
 
+def publication_directory_unchanged(path, stamp):
+    """Compare a saved directory stamp without its client-local device number.
+
+    st_dev of the shared mount differs between PBS nodes (mount order), so a
+    receipt saved on one node would never match on another and every accepted
+    transfer would be walked again on a new reservation. Inode, mtime and
+    ctime come from the server and still change with any entry change.
+    """
+    return publication_directory_stamp(path)[1:] == list(stamp[1:])
+
+
 def publish_staged_files(stage, job, *, capture_signature=False):
     """Expose accepted immutable bytes at the job path, with OUTCOME last.
 
