@@ -39,6 +39,29 @@ def test_frontier_diagnostics_join_only_sampled_signal_jobs():
         job='signal-job', producer='NOT_PUBLISHED', state='COMPLETED_PENDING_TRANSFER')]
 
 
+def test_frontier_diagnostic_clock_does_not_depend_on_signal_publication(monkeypatch):
+    import run_rpe_hchain_round as round_controller
+
+    calls = []
+    delays = []
+
+    class StopEvent:
+        def wait(self, delay):
+            delays.append(delay)
+            return len(delays) == 2
+
+        def set(self):
+            calls.append('stop')
+
+    monkeypatch.setattr(round_controller, 'Event', StopEvent)
+    monkeypatch.setattr(round_controller, 'Thread', lambda *, target, **_: SimpleNamespace(start=target))
+    monkeypatch.setattr(round_controller.time, 'monotonic', lambda: 100.)
+    with round_controller.periodic_q3_frontier_diagnostics(SimpleNamespace(), True, lambda: calls.append('report')):
+        assert calls == ['report']
+    assert delays[0] == 300.
+    assert calls == ['report', 'stop']
+
+
 def test_fixed_batches_reuse_signal_price_and_audit_provider(tmp_path, monkeypatch):
     signal = dict(id="physical-signal", method="PR", R_outer=2)
     anchor = dict(id="physical-anchor", method="PR", R_outer=5, m=None)

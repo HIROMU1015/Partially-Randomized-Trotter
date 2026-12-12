@@ -1,7 +1,7 @@
 """Provide scoped H-chain candidates to the ordinary distributed round."""
 import base64
 from collections import Counter, defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +17,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 from types import SimpleNamespace
 
@@ -1021,6 +1022,37 @@ def pending_signal_outputs(pending, requests):
     return producers
 
 
+@contextmanager
+def periodic_q3_frontier_diagnostics(executor, enabled, report):
+    """Keep the advisory clock independent of slow input publication scans."""
+    if not enabled:
+        yield
+        return
+    ended = Event()
+    period = 300
+    start = time.monotonic()
+    if getattr(executor, 'invocation', None):
+        start += int(executor.invocation.rsplit('-', 1)[-1]) / 1e9 - time.time()
+
+    def observe():
+        deadline = start + period
+        while not ended.wait(max(0., deadline-time.monotonic())):
+            try:
+                report()
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
+                executor.log(event='Q3_FRONTIER_DIAGNOSTIC_UNAVAILABLE',
+                             reason=f'{type(error).__name__}: {error}'[:240])
+            now = time.monotonic()
+            deadline += period * (1 + max(0, int((now-deadline)//period)))
+
+    observer = Thread(target=observe, name='rpe-q3-frontier-observer', daemon=True)
+    observer.start()
+    try:
+        yield
+    finally:
+        ended.set()
+
+
 def log_q3_frontier_diagnostics(executor, methods, frontiers, source, rows, signals, producers, withheld,
                                 *, plan, worker, pending):
     """Join a bounded selector sample to the live producer and existing queue."""
@@ -1112,8 +1144,8 @@ def log_q3_frontier_diagnostics(executor, methods, frontiers, source, rows, sign
             if stage in ('PREPARATION:compile', 'PREPARATION:audit'):
                 item['kind'] = stage.partition(':')[2]
                 item['purpose'] = 'price_calibration' if item['kind'] == 'compile' else 'price_validation'
-            if job in withheld:
-                item['producer_watch'] = withheld[job]['status']
+            if receipt := withheld.get(job):
+                item['producer_watch'] = receipt['status']
         queue = getattr(executor.state, 'last_queue_status', None) or {}
         detail.update(delivery=delivery, inputs=inputs, active=queue.get('active'), capacity=queue.get('capacity'),
                       queue=queue.get('active_jobs', {}).get(method, {}),
@@ -2894,10 +2926,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         input_wait_updates = SimpleQueue() if startup_timing and live_unlimited and finish_small and exploratory else None
         frontier_observations = {}
         diagnostic_producers = {}
-        next_frontier_diagnostic = time.monotonic() + 300
-        if input_wait_updates is not None and getattr(executor, 'invocation', None):
-            started_epoch = int(executor.invocation.rsplit('-', 1)[-1]) / 1e9
-            next_frontier_diagnostic += started_epoch - time.time()
         published_ranks = dict(ranks, **dynamic_ranks)
         published_kappa = ({}, {})
         completed_kappa = {}
@@ -2974,9 +3002,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             publish_preparation_priorities()
             return True
 
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool:
+        live_source = None
+
+        def report_frontiers():
+            log_q3_frontier_diagnostics(executor, search_methods, frontier_observations, live_source,
+                                        rows, signal_readiness, diagnostic_producers, withheld,
+                                        plan=plan, worker=worker, pending=pending)
+
+        with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool,
+              periodic_q3_frontier_diagnostics(executor, input_wait_updates is not None, report_frontiers)):
             future = None
-            live_source = None
             observations = None
             live_price_cases = set()
             idle_marker = run/'HCHAIN_IDLE_WAIT.json'
@@ -3144,15 +3179,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if rewatch_preparations(executor.store, withheld, pending):
                     signal_order_dirty |= bool(input_waits or published_kappa[1])
                 now = time.monotonic()
-                if input_wait_updates is not None and now >= next_frontier_diagnostic:
-                    next_frontier_diagnostic += 300 * (1 + int((now-next_frontier_diagnostic)//300))
-                    try:
-                        log_q3_frontier_diagnostics(executor, search_methods, frontier_observations, live_source,
-                                                    rows, signal_readiness, diagnostic_producers, withheld,
-                                                    plan=plan, worker=worker, pending=pending)
-                    except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
-                        executor.log(event='Q3_FRONTIER_DIAGNOSTIC_UNAVAILABLE',
-                                     reason=f'{type(error).__name__}: {error}'[:240])
                 if now-last_owned_watch >= owned_watch_interval:
                     last_owned_watch = now
                     rewatched = rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
