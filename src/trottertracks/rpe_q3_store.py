@@ -456,16 +456,18 @@ class JobStore:
             self._busy_timeout.milliseconds = old
 
     @contextmanager
-    def _connection(self, *, write=False, snapshot=False, claim_timings=None, short=False):
+    def _connection(self, *, write=False, snapshot=False, claim_timings=None, short=False, writes_later=False):
         profile = QUEUE_STORE_PROFILE
         if profile is None:
-            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings, short=short) as db:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings, short=short,
+                                           writes_later=writes_later) as db:
                 yield db
             return
         site = profile.site(sys._getframe(1))
         began, before = time.monotonic(), profile.thread_rchar()
         try:
-            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings, short=short) as db:
+            with self._profiled_connection(write=write, snapshot=snapshot, claim_timings=claim_timings, short=short,
+                                           writes_later=writes_later) as db:
                 yield db
         finally:
             after = profile.thread_rchar()
@@ -496,11 +498,15 @@ class JobStore:
             self._short_lock.release()
 
     @contextmanager
-    def _profiled_connection(self, *, write=False, snapshot=False, claim_timings=None, short=False):
+    def _profiled_connection(self, *, write=False, snapshot=False, claim_timings=None, short=False, writes_later=False):
         opened = time.monotonic() if claim_timings is not None else None
         reuse = self._connection_pid == os.getpid()
         busy = getattr(self._busy_timeout, 'milliseconds', None)
-        slot = (self._short_connection_slot(busy) if short and reuse
+        # One shared short connection limits SQLite lock churn on NFS. A local
+        # (ext4) WAL ledger serves concurrent readers cheaply; queueing those
+        # readers behind one handle made each ~0.6-0.7 s wait for its turn.
+        serialized = short and reuse and (write or writes_later or getattr(self, 'ledger_journal', None) is None)
+        slot = (self._short_connection_slot(busy) if serialized
                 else nullcontext((self._idle_dbs, busy)))
         with slot as (idle, busy):
             remaining = rpc_remaining()
@@ -585,7 +591,8 @@ class JobStore:
         """Prepare the SQLite handle before taking the dispatch condition."""
         started = time.monotonic()
         try:
-            with self._connection(short=short) as db:
+            # A claim begins its own write on this handle: keep it serialized.
+            with self._connection(short=short, writes_later=True) as db:
                 timings['sqlite_connection'] = time.monotonic() - started
                 yield db
         finally:

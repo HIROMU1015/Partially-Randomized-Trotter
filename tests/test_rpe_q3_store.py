@@ -1206,3 +1206,47 @@ def test_cancelled_job_ids_read_only_the_covering_state_index(tmp_path):
             "WHERE state='CANCELLED' AND job_id IN (SELECT value FROM json_each(?))",
             ('["queued","cancelled"]',)).fetchall()
     assert any('COVERING INDEX jobs_state_enqueue' in row[3] for row in plan)
+
+
+def test_local_ledger_short_reads_do_not_queue_behind_the_shared_short_handle(tmp_path):
+    """H4 staging 2026-12-12: with a local WAL ledger, readers waited ~0.7 s for one handle."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor as Pool, TimeoutError as FutureTimeout
+    store = JobStore(tmp_path/'QUEUE.sqlite3', reuse_connections=True)
+    store.short_operation_condition = threading.Condition()
+    _artificial(store, 'one')
+    try:
+        assert store._short_lock.acquire(timeout=1)   # a long short operation holds the handle
+        try:
+            with Pool(1) as pool:
+                # An NFS ledger keeps the single short handle (and its lock order).
+                queued = pool.submit(store.row, 'one')
+                try:
+                    queued.result(timeout=0.5)
+                    raise AssertionError('NFS short read did not wait for the shared handle')
+                except FutureTimeout:
+                    pass
+                store._short_lock.release()
+                assert queued.result(timeout=5)['state'] == 'QUEUED'
+                assert store._short_lock.acquire(timeout=1)
+                store.ledger_journal = object()        # LOCAL: readers use the pooled handles
+                assert pool.submit(store.row, 'one').result(timeout=2)['state'] == 'QUEUED'
+                assert pool.submit(store.attempt_owners, ['one']).result(timeout=2) is not None
+                # A claim writes on its handle later, so it still waits for the shared one.
+                def claim():
+                    with store.claim_connection({}) as db:
+                        return db
+                waiting = pool.submit(claim)
+                try:
+                    waiting.result(timeout=0.5)
+                    raise AssertionError('claim handle bypassed the shared short connection')
+                except FutureTimeout:
+                    pass
+                store._short_lock.release()
+                assert waiting.result(timeout=5) is not None
+        finally:
+            if store._short_lock._is_owned():
+                store._short_lock.release()
+    finally:
+        store.ledger_journal = None
+        store.close_connections()
