@@ -68,9 +68,16 @@ def test_selection_allocation_owners_preserve_queue_files_and_prior_attempts(tmp
 
     view.store = types.SimpleNamespace(attempt_owners=owners)
     view.prior_job = prior
+    from trottertracks.rpe_scaled_shots import SelectionIOProfile
+    profile = view.selection_io_profile = SelectionIOProfile(len(view.prior_run_dirs))
+    profile.begin_round()
     assert view.selection_allocation_owners(cid, vectors, route=route) == {vectors[0], vectors[2], vectors[3]}
     assert queries == [[job.name for job in jobs]]
     assert prior_checks == [vectors[1], vectors[3], vectors[4]]
+    profile.begin_round()
+    assert profile.last['owner_batch_allocations'] == 5
+    assert profile.last['current_marker_checks'] == 4
+    assert profile.last['prior_owner_checks'] == 3
     # Ended prior RUNs are read once per process; current owners every time.
     (jobs[4]/'LAUNCH.json').parent.mkdir(parents=True)
     (jobs[4]/'LAUNCH.json').touch()

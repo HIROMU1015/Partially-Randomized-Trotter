@@ -1029,6 +1029,8 @@ def log_q3_frontier_diagnostics(executor, methods, frontiers, source, rows, sign
     for method in methods:
         detail = dict(frontiers.get(method, dict(reason='SELECTOR_STARTUP')))
         blockers = detail.pop('inputs', ())
+        if (io := detail.pop('selection_io', None)) is not None:
+            detail['selection_io'] = io.snapshot()
         inputs, seen = [], set()
         delivery = source.diagnostic_delivery(method, [b['configuration'] for b in blockers]) if source else {}
         sample_delivery = delivery.pop('sampled', {})

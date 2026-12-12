@@ -2772,8 +2772,13 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if selector_registration is not None:
                             selector_registration(False)
 
+                    selection_io = None
+                    if on_frontier_diagnostic is not None and executor is not None:
+                        selection_io = scaled.SelectionIOProfile(len(getattr(ex, 'prior_run_dirs', ())))
+                        ex.selection_io_profile = selection_io
+
                     def observe_frontier(detail):
-                        on_frontier_diagnostic(name, dict(detail,
+                        on_frontier_diagnostic(name, dict(detail, selection_io=selection_io,
                             prior_history_batches=len(ready_history),
                             late_batches=len(late_batches) if parallel_history else None,
                             initial_history_batches=len(initial_batches)))
@@ -2817,6 +2822,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             on_search_progress=(lambda summary: ex.note_search_progress(name, summary))
                                             if executor is not None and hasattr(ex, 'note_search_progress') else None,
                                             on_frontier_diagnostic=observe_frontier if on_frontier_diagnostic is not None else None,
+                                            selection_io=selection_io,
                                             input_registrations_pending=input_registrations_pending,
                                             input_registration_scope=input_registration_scope,
                                             history_catchup=history_catchup,

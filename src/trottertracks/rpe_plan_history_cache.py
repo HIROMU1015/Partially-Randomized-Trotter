@@ -625,14 +625,27 @@ class HistoryInventory:
         future.set_result(index)
         return index
 
-    def prior_paths(self, directories, job_name):
+    def prior_paths(self, directories, job_name, *, profile=None):
         """Use the same directory index for duplicate checks, with fresh
         lookups on an unindexed or changed directory."""
         for directory in directories:
+            if profile is not None:
+                profile.counters['prior_directory_visits'] += 1
             with self.lock:
                 index = self.directories.get(directory)
-            if index is None or job_name in index.names or index.version != _directory_version(directory):
-                yield directory/job_name
+            if index is not None and job_name not in index.names:
+                if profile is None:
+                    version = _directory_version(directory)
+                else:
+                    profile.counters['prior_directory_stats'] += 1
+                    started = time.monotonic()
+                    try:
+                        version = _directory_version(directory)
+                    finally:
+                        profile.counters['prior_directory_stat_seconds'] += time.monotonic() - started
+                if index.version == version:
+                    continue
+            yield directory/job_name
 
     def indexed_prior_job(self, directories, job_name):
         """A cheap hint for speculative probes. Claims still check fresh ownership."""

@@ -941,6 +941,17 @@ def test_history_index_exempts_only_candidates_with_current_negative_evidence(tm
         assert inventory.configurations_without_prior_jobs([method], candidates) == {'new'}
         (method/'appeared').mkdir()
         assert list(inventory.prior_paths([method], 'appeared')) == [method/'appeared']
+        from trottertracks.rpe_scaled_shots import SelectionIOProfile
+        profile = SelectionIOProfile(1)
+        profile.begin_round()
+        assert list(inventory.prior_paths([method], 'first', profile=profile)) == [method/'first']
+        assert list(inventory.prior_paths([method], 'appeared', profile=profile)) == [method/'appeared']
+        profile.begin_round()
+        sample = profile.snapshot()
+        assert sample['prior_directories'] == 1
+        assert sample['last']['prior_directory_visits'] == 2
+        assert sample['last']['prior_directory_stats'] == 1
+        assert sample['current']['prior_directory_stats'] == 0
         assert inventory.configurations_without_prior_jobs([method], candidates) == set()
         inventory.index(method, cache)
         assert inventory.configurations_without_prior_jobs([method], candidates) == set()

@@ -1,11 +1,12 @@
 """Finite whole-allocation search on a run-defined RPE multiplier grid."""
-from collections import deque
+from collections import Counter, deque
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from hashlib import sha256
 from heapq import heappop, heappush
 from itertools import chain, count, islice
 import json
+from threading import get_ident
 from time import monotonic
 
 RULE = 'RPE_SCALED_SHOTS_V1'
@@ -610,6 +611,48 @@ def independent_kappa_grid(allocations):
         for row in points)
 
 
+class SelectionIOProfile:
+    """In-memory timings for one selector thread, read only by diagnostics."""
+
+    def __init__(self, prior_directories):
+        self.thread_id = get_ident()
+        self.prior_directories = prior_directories
+        self.counters = Counter(dict.fromkeys((
+            'owner_batches', 'owner_batch_allocations', 'owner_batch_seconds',
+            'current_marker_checks', 'current_marker_seconds',
+            'prior_owner_checks', 'prior_owner_calls', 'prior_owner_seconds',
+            'prior_directory_visits', 'prior_directory_stats', 'prior_directory_stat_seconds'), 0))
+        self.current = None
+        self.completed_rounds = 0
+        self.last = None
+        self.longest = None
+        self.slowest_prior = None
+
+    def _round(self, now, current):
+        started, baseline = current
+        return dict(wall_seconds=round(max(0, now-started), 3),
+                    **{key: round(value-baseline[key], 6) for key, value in self.counters.items()})
+
+    def begin_round(self):
+        now = monotonic()
+        if self.current is not None:
+            self.last = self._round(now, self.current)
+            self.completed_rounds += 1
+            if self.longest is None or self.last['wall_seconds'] > self.longest['wall_seconds']:
+                self.longest = self.last
+            if (self.slowest_prior is None
+                    or self.last['prior_owner_seconds'] > self.slowest_prior['prior_owner_seconds']):
+                self.slowest_prior = self.last
+        self.current = now, self.counters.copy()
+
+    def snapshot(self):
+        current = self.current
+        return dict(prior_directories=self.prior_directories, completed_rounds=self.completed_rounds,
+                    last=self.last, longest=self.longest, slowest_prior=self.slowest_prior,
+                    current=self._round(monotonic(), current) if current is not None else None,
+                    totals={key: round(value, 6) for key, value in self.counters.items()})
+
+
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
@@ -622,7 +665,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
         prefetch_readiness=None, on_registration_front=None,
-        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1519,6 +1562,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     last_readiness_probe = None
     last_registration_front = None
     while True:
+        if selection_io is not None:
+            selection_io.begin_round()
         report_search_progress()
         # A same-RUN handoff can arrive with all heads awaiting dispatch.
         # Stop before refreshing history or ranking another wave. The normal

@@ -640,15 +640,31 @@ class ConcurrentExecutor(O.Executor):
         view.__dict__.pop('finish',None)
         return view
 
+    def _active_selection_io(self):
+        profile = getattr(self, 'selection_io_profile', None)
+        return profile if profile is not None and profile.thread_id == threading.get_ident() else None
+
     def prior_job(self, proposal, *, exclude=(), advisory=False, job_name=None):
         """Find earlier owners through the same index as saved result selection."""
+        profile = self._active_selection_io()
+        if profile is None:
+            return self._prior_job(proposal, exclude, advisory, job_name)
+        profile.counters['prior_owner_calls'] += 1
+        started = time.monotonic()
+        try:
+            return self._prior_job(proposal, exclude, advisory, job_name, profile)
+        finally:
+            profile.counters['prior_owner_seconds'] += time.monotonic() - started
+
+    def _prior_job(self, proposal, exclude, advisory, job_name, profile=None):
         from .rpe_q3_recovery import released_prior_owner
         inventory = getattr(self, 'prior_history_inventory', None)
         if inventory is None:
             return super().prior_job(proposal, exclude=exclude)
         name = self.job_dir(proposal).name if job_name is None else job_name
         directories = (base/'jobs'/self.method for base in self.prior_run_dirs)
-        paths = tuple(inventory.prior_paths(directories, name))
+        paths = tuple(inventory.prior_paths(directories, name, profile=profile) if profile is not None
+                      else inventory.prior_paths(directories, name))
         fallback = None
         retired = set()
         cid = proposal['configuration_id']
@@ -8846,6 +8862,16 @@ class DistributedExecutor(ConcurrentExecutor):
         row = self.store.attempt_owner(job.name)
         return (row is not None and row['state'] != 'CANCELLED') or self._has_current_job_path(job)
 
+    def _selection_job_markers(self, job, profile):
+        if profile is None:
+            return job.is_dir() and self._has_job_markers(job)
+        profile.counters['current_marker_checks'] += 1
+        started = time.monotonic()
+        try:
+            return job.is_dir() and self._has_job_markers(job)
+        finally:
+            profile.counters['current_marker_seconds'] += time.monotonic() - started
+
     def current_job_keys(self, proposals):
         """Bulk advisory lookup for ranking, including pre-ledger markers."""
         jobs = {(p['configuration_id'], p['vector']): self.job_dir(p) for p in proposals}
@@ -8856,14 +8882,26 @@ class DistributedExecutor(ConcurrentExecutor):
         with self.state.cv:
             occupied.update(job.name for job in jobs.values()
                             if (task := self.state.tasks.get(job)) is not None and task.status != 'CANCELLED')
+        profile = self._active_selection_io()
         return {key for key, job in jobs.items()
-                if job.name in occupied or (job.is_dir() and self._has_job_markers(job))}
+                if job.name in occupied or self._selection_job_markers(job, profile)}
 
     def selection_allocation_owners(self, cid, vectors, *, route):
         return self.selection_allocation_owner_batch([(cid, vectors, route)])[cid]
 
     def selection_allocation_owner_batch(self, allocations, *, for_registration=False):
         """Look up exact job identities for a bounded registration cohort."""
+        profile = self._active_selection_io()
+        if profile is None:
+            return self._selection_allocation_owner_batch(allocations, for_registration)
+        profile.counters['owner_batches'] += 1
+        started = time.monotonic()
+        try:
+            return self._selection_allocation_owner_batch(allocations, for_registration, profile)
+        finally:
+            profile.counters['owner_batch_seconds'] += time.monotonic() - started
+
+    def _selection_allocation_owner_batch(self, allocations, for_registration, profile=None):
         jobs_by_candidate = {
             cid: {vector: self._allocation_job_dir(cid, vector, route) for vector in vectors}
             for cid, vectors, route in allocations
@@ -8873,6 +8911,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 cid: (route, jobs_by_candidate[cid]) for cid, _, route in allocations
             }
         jobs = dict.fromkeys(job for mapping in jobs_by_candidate.values() for job in mapping.values())
+        if profile is not None:
+            profile.counters['owner_batch_allocations'] += len(jobs)
         owners = {}
         if jobs:
             job_ids = (job.name for job in jobs)
@@ -8892,6 +8932,8 @@ class DistributedExecutor(ConcurrentExecutor):
             memo = self.state.selection_prior_owners = {}
 
         def prior_owner(cid, vector, job):
+            if profile is not None:
+                profile.counters['prior_owner_checks'] += 1
             key = self.method, job.name, advisory
             if key not in memo:
                 memo[key] = self.prior_job(dict(configuration_id=cid, vector=vector),
@@ -8900,7 +8942,7 @@ class DistributedExecutor(ConcurrentExecutor):
 
         return {
             cid: {vector for vector, job in mapping.items()
-                  if job.name in occupied or (job.is_dir() and self._has_job_markers(job))
+                  if job.name in occupied or self._selection_job_markers(job, profile)
                   or (self.prior_run_dirs and prior_owner(cid, vector, job))}
             for cid, mapping in jobs_by_candidate.items()
         }
