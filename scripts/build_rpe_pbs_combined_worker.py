@@ -26,6 +26,7 @@ COMMON_MODULES = {
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
     'trottertracks/rpe_pbs_ledger.py': 'rpe_pbs_ledger.py',
     'trottertracks/rpe_pbs_ledger_journal.py': 'rpe_pbs_ledger_journal.py',
+    'trottertracks/rpe_pbs_ledger_lifecycle.py': 'rpe_pbs_ledger_lifecycle.py',
     'trottertracks/rpe_hchain_science_versions.py': 'rpe_hchain_science_versions.py',
     'trottertracks/rpe_hchain_mapper.py': 'rpe_hchain_mapper.py',
     'trottertracks/rpe_pbs_attempt_control.py': 'rpe_pbs_attempt_control.py',

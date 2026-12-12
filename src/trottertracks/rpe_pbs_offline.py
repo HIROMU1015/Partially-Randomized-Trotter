@@ -20,7 +20,7 @@ import time
 
 from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
-from .rpe_pbs_ledger import QUEUE_NAME, LedgerLocationBusy, ledger_path
+from .rpe_pbs_ledger import QUEUE_NAME, LedgerLocationBusy, LedgerUnavailable, ledger_path, read_ledger_location
 from .rpe_saved_report import (read_method_checkpoint, report_revision, report_sha256, resume_checkpoint, saved_report_methods, saved_report_path,
                                 write_methods_sidecar)
 
@@ -2549,6 +2549,13 @@ class OfflineSearch:
                 self._record_controller_rollover('HOLD', update=controller_release,
                     reason='CONTROLLER_EXITED_WITH_OWNERS')
                 return True
+            if time.monotonic() < getattr(self, '_ledger_finish_retry', 0):
+                return True
+            try:
+                self._finish_part_ledger(self.part, stop, release_update)
+            except (OSError, sqlite3.OperationalError):
+                self._ledger_finish_retry = time.monotonic()+5
+                raise
             deferred = self._defer_release_export(self.part, release_update) if stop and release_update else None
             if deferred is False:
                 return True  # retry only this ended child's lightweight coverage
@@ -2567,6 +2574,8 @@ class OfflineSearch:
             if self.independent and not (self.part/'SEARCH_TERMINATION.json').exists():
                 self.retry_after[self.part.name] = time.monotonic()+30
             self.process, self.part = None, None
+        if stop:
+            self._finish_idle_ledgers(release_update)
         if (stop or self._selector_index_restart_held() or (self.independent and not partition_contact_valid(self.plan,contact))
                 or (not self.independent and not disconnected) or not (runnable or startup_storage_sample)
                 or self.parts_dir is None or not self.storage_ready
@@ -2769,6 +2778,36 @@ class OfflineSearch:
             '    setattr(trottertracks,name,module)\n'
             'runpy.run_path(entry,run_name="__main__")')
         return command+['-c',bootstrap,str(entry),str(entry.parents[1]),json.dumps(modules)]
+
+    def _finish_part_ledger(self, part, stop, release_update):
+        if not self.independent or part not in getattr(self, '_local_ledger_parts', ()):
+            return
+        if not stop and not (part/'SEARCH_TERMINATION.json').exists():
+            return
+        from .rpe_pbs_ledger_lifecycle import close_local_ledger, drain_local_journal
+
+        update = release_update or {}
+        nfs = update.get('local_ledger') is False
+        keep_local = (release_update and not nfs and self.profile['host_id'] not in update.get('retired_hosts', ())
+                      and not (self.directory/'STOP_REQUESTED.json').exists())
+        if keep_local:
+            location = read_ledger_location(part)
+            if location and location['state'] == 'ACTIVE':
+                drain_local_journal(part, location)
+        else:
+            close_local_ledger(part, nfs=nfs)
+        self._local_ledger_parts.discard(part)
+
+    def _finish_idle_ledgers(self, release_update):
+        for part in sorted(getattr(self, '_local_ledger_parts', ())):
+            if lane_claimed(part):
+                continue
+            with (part/'OWNER.lock').open('a+b') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                self._finish_part_ledger(part, True, release_update)
 
     def _start_part(self, path, part, batch, *, rollover_marker=None, startup_storage_sample=None):
         stop_marker = path/'STOP_REQUESTED.json'
@@ -3011,9 +3050,25 @@ class OfflineSearch:
                 self.claim = None
                 self.recheck_at = time.monotonic()+30
                 return False
-            if self.independent and ledger_path(path, write=False).is_file():
-                from .rpe_q3_store import JobStore
-                JobStore(path/'distributed/QUEUE.sqlite3').restore_handoff_reservations(path,held_methods=held_methods)
+        pbs_profile = self.profile.get('pbs') or {}
+        if self.independent and pbs_profile.get('local_ledger') is True:
+            from .rpe_pbs_ledger_lifecycle import open_local_ledger
+
+            open_local_ledger(path, pbs_profile['allocation_dir'], pbs_profile.get('local_ledger_journal', {}))
+            if not hasattr(self, '_local_ledger_parts'):
+                self._local_ledger_parts = set()
+            self._local_ledger_parts.add(path)
+        elif self.independent and pbs_profile.get('local_ledger') is False:
+            location = read_ledger_location(path)
+            if location and location['mode'] == 'LOCAL':
+                if location['state'] != 'ENDED':
+                    raise LedgerUnavailable('The owner has not completed the local-ledger shutdown')
+                from .rpe_pbs_ledger_lifecycle import close_local_ledger
+
+                close_local_ledger(path, nfs=True)
+        if stopped and self.independent and ledger_path(path, write=False).is_file():
+            from .rpe_q3_store import JobStore
+            JobStore(path/'distributed/QUEUE.sqlite3').restore_handoff_reservations(path,held_methods=held_methods)
         (path/'HCHAIN_IDLE_WAIT.json').unlink(missing_ok=True)
         command = self._controller_command(entry)+[
                    '--problem', str(path/'PROBLEM.json'), '--round', str(path/'ROUND.json'),

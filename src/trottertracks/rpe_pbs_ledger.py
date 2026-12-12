@@ -16,6 +16,8 @@ LOCATION_NAME = 'LEDGER_LOCATION.json'
 LOCATION_SCHEMA = 1
 QUEUE_NAME = 'QUEUE.sqlite3'
 JOURNAL_NAME = 'LEDGER_JOURNAL'
+LEDGER_PROTOCOL = 1
+KEEPER_LEDGER_ENV = 'RPE_PBS_LEDGER_PROTOCOL'
 PBS_SCRATCH_ROOT = Path('/var/tmp')
 
 
@@ -84,6 +86,9 @@ def _validate_location(part, record):
           or type(size) is not int or size < 0):
         raise ValueError('Invalid PBS ledger checkpoint identity')
     journal_options(record.get('journal_options', {}))
+    session = record.get('session')
+    if session is not None and (not isinstance(session, str) or not re.fullmatch(r'[0-9a-f]{32}', session)):
+        raise ValueError('Invalid PBS ledger session')
     if mode == 'LOCAL':
         host = record.get('hostname')
         clock = record.get('clock_id')

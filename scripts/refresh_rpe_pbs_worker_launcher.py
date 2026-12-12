@@ -24,6 +24,7 @@ MODULES = {
 OPTIONAL_MODULES = {
     'trottertracks/rpe_pbs_ledger.py': 'src/trottertracks/rpe_pbs_ledger.py',
     'trottertracks/rpe_pbs_ledger_journal.py': 'src/trottertracks/rpe_pbs_ledger_journal.py',
+    'trottertracks/rpe_pbs_ledger_lifecycle.py': 'src/trottertracks/rpe_pbs_ledger_lifecycle.py',
     'trottertracks/rpe_hchain_mapper.py': 'src/trottertracks/rpe_hchain_mapper.py',
     'trottertracks/_pipeline_q3_coordinator.py': 'src/trottertracks/rpe_q3_coordinator.py',
     'trottertracks/_pipeline_q3_resources.py': 'src/trottertracks/rpe_q3_resources.py',
@@ -68,6 +69,7 @@ def refresh(base, output, root=ROOT):
                 new.writestr(entry, data)
             for name in ('trottertracks/rpe_pbs_offline.py','trottertracks/rpe_hchain_mapper.py',
                          'trottertracks/rpe_pbs_ledger.py', 'trottertracks/rpe_pbs_ledger_journal.py',
+                         'trottertracks/rpe_pbs_ledger_lifecycle.py',
                          'trottertracks/rpe_pbs_attempt_control.py',
                          'trottertracks/rpe_process_tags.py',
                          'trottertracks/rpe_pbs_release_interruption.py',

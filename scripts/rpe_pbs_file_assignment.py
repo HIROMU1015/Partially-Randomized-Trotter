@@ -28,9 +28,9 @@ except ModuleNotFoundError:
     from trottertracks.rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 
 try:
-    from rpe_pbs_ledger import JOURNAL_OPTIONS, QUEUE_NAME, journal_options, ledger_path
+    from rpe_pbs_ledger import JOURNAL_OPTIONS, LEDGER_PROTOCOL, QUEUE_NAME, journal_options, ledger_path, read_ledger_location
 except ModuleNotFoundError:
-    from trottertracks.rpe_pbs_ledger import JOURNAL_OPTIONS, QUEUE_NAME, journal_options, ledger_path
+    from trottertracks.rpe_pbs_ledger import JOURNAL_OPTIONS, LEDGER_PROTOCOL, QUEUE_NAME, journal_options, ledger_path, read_ledger_location
 
 ROOT = Path(__file__).resolve().parents[1]
 SSH_CONNECT_TIMEOUT = 60
@@ -295,6 +295,15 @@ def verify_fixed_h2_shot_settings(release_root, interpreter, shot_settings):
         raise ValueError(failure)
 
 
+def require_ledger_keeper(generation, job_id):
+    try:
+        proof = read(Path(generation)/'KEEPER_CAPABILITIES.json')
+    except FileNotFoundError as error:
+        raise ValueError('The resident PBS keeper does not support local ledgers') from error
+    if proof != dict(job_id=job_id, local_ledger_protocol=LEDGER_PROTOCOL):
+        raise ValueError('The resident PBS keeper has a different ledger protocol or PBS job')
+
+
 def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=False, previous=False):
     """Fixed runtime and launcher import checks; callers run on a compute node."""
     if launcher is not None:
@@ -308,6 +317,18 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
             or subprocess.check_output(['git', '-C', str(code), 'rev-parse', 'HEAD'], text=True).strip() != settings['source']):
         raise ValueError('Fixed compute-node runtime is unavailable')
     pbs = spec['profile']['pbs']
+    local_ledger = pbs.get('local_ledger') is True
+    if local_ledger:
+        if not pbs.get('offline_common_controller'):
+            raise ValueError('A local ledger needs the common PBS controller')
+        worker = Path(spec['python'])
+        if worker.suffix == '.pyz':
+            from zipfile import ZipFile
+            with ZipFile(worker) as bundle:
+                if 'trottertracks/rpe_pbs_ledger_lifecycle.py' not in bundle.namelist():
+                    raise ValueError('The fixed PBS worker launcher does not support local ledgers')
+        elif not (Path(spec['transport_root'])/'src/trottertracks/rpe_pbs_ledger_lifecycle.py').is_file():
+            raise ValueError('The fixed PBS worker transport does not support local ledgers')
     if pbs.get('offline_common_controller'):
         release = offline_controller_release(plan, pbs)
         common_root = Path(release['worker_root'])
@@ -338,7 +359,9 @@ def verify_assignment_runtime(spec, plan, launcher=None, *, controller_rollover=
                                              problem=plan['problem'], spec=plan['round']))
         result = subprocess.run(offline_controller_command(plan, pbs, entry, *options),
                        check=True, timeout=30, text=True,
-                       stdout=subprocess.PIPE if controller_rollover else subprocess.DEVNULL, **probe)
+                       stdout=subprocess.PIPE if controller_rollover or local_ledger else subprocess.DEVNULL, **probe)
+        if local_ledger and json.loads(result.stdout).get('local_ledger_protocol') != LEDGER_PROTOCOL:
+            raise ValueError('The fixed PBS controller does not support the local ledger protocol')
         scoped_preparation = ((plan['round'].get('executor') or {}).get('distributed') or {}).get('preparation')
         if (not previous and (plan['round'].get('hchain') or {}).get('plan')
                 and (scoped_preparation or spec['profile'].get('preparation_profiles')
@@ -426,6 +449,9 @@ def apply(directory, *, generation=None):
     root, spec = Path(packet['root']), packet['spec']
     plan = read(directory/'OFFLINE_PLAN.json')
     validate(root, spec, plan)
+    local_ledger = spec['profile']['pbs'].get('local_ledger') is True
+    if local_ledger and generation is None:
+        raise ValueError('Local ledger activation requires the resident keeper inbox')
     if generation is not None:
         if directory.name != spec['token']:
             raise ValueError('Inbox directory differs from session token')
@@ -441,6 +467,8 @@ def apply(directory, *, generation=None):
             token = transfer['pilot_token']
         if generation != (pool/'allocations'/pilot.safe_id(token)).resolve():
             raise ValueError('Assignment targets a different physical reservation')
+        if local_ledger:
+            require_ledger_keeper(generation, os.environ['PBS_JOBID'])
     resume = packet.get('interrupted_resume')
     launcher = packet.get('launcher')
     update = (resume or {}).get('release_update')
@@ -1260,6 +1288,13 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                     for name in ('FAST_DRIVER.lock', 'worker/WORKER.lock'):
                         if poller_lock_held(part/name):
                             raise BlockingIOError('Stopped resume lock still held: '+str(part/name))
+                location = read_ledger_location(part, retry=True)
+                if location and location['mode'] == 'LOCAL' and location['state'] == 'ACTIVE':
+                    from trottertracks.rpe_pbs_ledger_lifecycle import _same_job, drain_local_journal, recover_dead_ledger
+                    if _same_job(location):
+                        drain_local_journal(part, location)
+                    elif any(item['session'] == location.get('session') for item in records.values()):
+                        recover_dead_ledger(part, location)
                 queue = ledger_path(part, write=False, retry=True)
                 if queue.is_file():
                     with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
@@ -1671,12 +1706,18 @@ def request_release_drain(plan_path, sessions, update, *, retarget_from=None):
         if spec['token'] != token or spec['profile']['host_id'] != host:
             raise ValueError('Release drain session identity differs')
         physical = release_binding(root, host, binding, start)
+        pool = pilot.session_pool(root, binding)
+        before_local = spec['profile']['pbs'].get('local_ledger') is True
+        if rolling and before_local:
+            raise ValueError('A local ledger release requires the ordinary session drain')
+        if update.get('local_ledger', before_local):
+            require_ledger_keeper(pool/'allocations'/physical['token'], physical['job_id'])
         # Validate this release against every fixed profile before stopping
         # even a single worker.
         target = released_worker_spec(spec, token, physical, update, plan=plan)
         if 'q3_storage_adapter' in update:
             validate(root, target, plan)
-        rows[host] = (directory, spec, physical, pilot.session_pool(root,binding))
+        rows[host] = (directory, spec, physical, pool)
     if len({row[3] for row in rows.values()}) != len(rows):
         raise ValueError('Release drain reservations overlap')
     checked = set()
@@ -2431,6 +2472,16 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
                         continue
                 raise ValueError('Another RUN session has no end evidence')
             if reconciliation_needed(inventory):
+                from trottertracks.rpe_pbs_ledger_lifecycle import close_local_ledger
+                for package, row in inventory['packages'].items():
+                    if not row.get('unresolved'):
+                        continue
+                    part = shared/'parts'/package
+                    location = read_ledger_location(part)
+                    if location and location['mode'] == 'LOCAL' and location['state'] == 'ENDED':
+                        with (part/'OWNER.lock').open('r+b') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            close_local_ledger(part, nfs=True)
                 reconcile_stopped_attempts(plan_path,previous,inventory)
                 inventory=ended_inventory(plan_path,previous,ownership_only=True)
             if inventory['status']!='PASS':

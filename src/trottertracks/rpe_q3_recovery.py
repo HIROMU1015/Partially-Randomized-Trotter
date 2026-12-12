@@ -6,7 +6,10 @@ from pathlib import Path
 if __package__:
     from .rpe_pbs_ledger import LedgerUnavailable, ledger_path
 else:  # The gateway packages this module at the zipapp root.
-    from rpe_pbs_ledger import LedgerUnavailable, ledger_path
+    try:
+        from rpe_pbs_ledger import LedgerUnavailable, ledger_path
+    except ModuleNotFoundError:
+        from trottertracks.rpe_pbs_ledger import LedgerUnavailable, ledger_path
 
 UNCERTAIN_LAUNCH = 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'
 IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
