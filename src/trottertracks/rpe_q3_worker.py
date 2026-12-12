@@ -174,17 +174,59 @@ def launch_pids(attempt, *, include_adapter=False):
         yield pid if type(pid) is int and pid > 0 else None
 
 
+_PROC = Path('/proc')
+# One /proc walk serves every caller for this long. A worker can service
+# many ended attempts per tick from dozens of threads; walking /proc once
+# per call made those threads spin on the same scan (H8 2026-12-12: 49
+# receipt threads, 127 ended attempts, ~1,300 processes, Q3 at ~1% of normal).
+_SESSION_SCAN_SECONDS = 1.0
+_session_scan_lock = threading.Lock()
+_session_scan = (None, None)
+
+
+def _process_session(stat_path):
+    """Session id of a live (not zombie/dead) process, or None."""
+    try:
+        fields = stat_path.read_text().rsplit(')', 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return None
+    return None if fields[0] in ('Z', 'X') else int(fields[3])
+
+
+def _session_members():
+    """{session id: live member pids}, shared by all callers for a short time."""
+    global _session_scan
+    with _session_scan_lock:
+        taken, members = _session_scan
+        now = time.monotonic()
+        if members is not None and now - taken < _SESSION_SCAN_SECONDS:
+            return members
+        members = {}
+        for stat in _PROC.glob('[0-9]*/stat'):
+            session = _process_session(stat)
+            if session is not None:
+                members.setdefault(session, set()).add(int(stat.parent.name))
+        _session_scan = (now, members)
+        return members
+
+
 def session_has_live_members(session_id, *, exclude=()):
-    for stat in Path('/proc').glob('[0-9]*/stat'):
-        if int(stat.parent.name) in exclude:
-            continue
-        try:
-            fields = stat.read_text().rsplit(')', 1)[1].split()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        if int(fields[3]) == session_id and fields[0] not in ('Z', 'X'):
-            return True
-    return False
+    if exclude:
+        # Rare callers that exclude their own processes keep the exact
+        # uncached walk: an excluded member may fork just after a shared one.
+        return any(int(stat.parent.name) not in exclude and _process_session(stat) == session_id
+                   for stat in _PROC.glob('[0-9]*/stat'))
+    # Re-read only the listed members: a positive answer stays exact (a
+    # member that exited since the shared walk is not counted).
+    if any(_process_session(_PROC/str(pid)/'stat') == session_id
+           for pid in _session_members().get(session_id, ())):
+        return True
+    # A session created after the shared walk has its leader (pid ==
+    # session id) alive; check that exact process now instead of trusting
+    # a snapshot taken before it existed. A live old member is never missed:
+    # members of an ended session cannot reappear except through a new
+    # leader, which this check sees.
+    return _process_session(_PROC/str(session_id)/'stat') == session_id
 
 
 def supervisor_session_ended(attempt):
