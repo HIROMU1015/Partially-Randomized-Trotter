@@ -54,6 +54,9 @@ STANDBY_REOFFER_SECONDS = 1.
 # A selector waiting for inputs makes no new offer. It still reserves its
 # offered standby one dry-check window at a time, at most this often.
 SELECTOR_WAIT_REFILL_SECONDS = .25
+# Bounds for skipping an unchanged, fully empty preparation probe rotation.
+PREPARATION_EMPTY_SCAN_MIN_SECONDS = 5.
+PREPARATION_EMPTY_SCAN_MAX_SECONDS = 60.
 # CONTROLLER_STATUS.json beside PROGRESS.jsonl: one small advisory snapshot
 # that a login-node reader can open without the node's queue database.
 CONTROLLER_STATUS = 'CONTROLLER_STATUS.json'
@@ -6705,6 +6708,24 @@ class DistributedExecutor(ConcurrentExecutor):
             ids = list(pending)
             for job in chain(islice(ids, start, None), islice(ids, start)):
                 yield job, False
+        # A full rotation that found no challenge read every pending state
+        # and returned nothing; the next poll repeated it (H4 2026-12-12:
+        # about 22 empty scans a minute, up to 8.5 MB and 6 s each, while
+        # claims waited for the ledger). Skip the rotation for a bounded,
+        # growing interval while nothing that can change its answer has
+        # changed. Explicit worker demand is still served.
+        empty_scans = getattr(self, '_preparation_empty_scans', None)
+        if empty_scans is None:
+            empty_scans = self._preparation_empty_scans = {}
+        signature = (size, len(fingerprints or ()), len(inflight or ()), len(refresh_due or ()),
+                     getattr(getattr(getattr(self, 'state', None), 'tasks', None), 'queued_revision', None))
+        memo = empty_scans.get(host)
+        resting = memo is not None and memo[1] == signature and time.monotonic() < memo[0]
+        if resting and not preferred:
+            return []
+        if resting:
+            def fallback():
+                return iter(())
         rotated = chain(((job, True) for job in preferred), fallback())
         prefetched = set()
         batch = max(32, target)
@@ -6870,6 +6891,13 @@ class DistributedExecutor(ConcurrentExecutor):
             with self.state.cv:
                 self._save_preparation_pending(changed)
         self.preparation_probe_offsets[host] = (start + examined) % size
+        if not challenges and not resting and examined >= size:
+            previous = memo[2] if memo is not None and memo[1] == signature else 0
+            delay = min(PREPARATION_EMPTY_SCAN_MAX_SECONDS,
+                        max(PREPARATION_EMPTY_SCAN_MIN_SECONDS, 2*previous))
+            empty_scans[host] = (time.monotonic()+delay, signature, delay)
+        elif challenges:
+            empty_scans.pop(host, None)
         return challenges
 
     def _check_pending_preparation_reports(self, host, fingerprints, errors, *, native=False):

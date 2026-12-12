@@ -5746,3 +5746,39 @@ def test_wide_preparation_probe_uses_cancelled_exceptions_for_exact_retained_pas
     assert 'stale' in full_reads and 'changed-report' in full_reads
     assert 'inflight' not in full_reads and 'inflight' not in compact_reads
     assert len(set(full_reads)) < len(rows) // 2
+
+
+def test_empty_preparation_rotation_rests_until_inputs_change_or_time_passes():
+    # H4 2026-12-12: every poll re-read all pending preparation states only
+    # to return no challenge. An unchanged empty rotation now rests briefly.
+    from trottertracks import rpe_optimizer_concurrent as C
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = {}
+    ex.preparation_probe_offsets = {}
+    ex._preparation_probe_targets = lambda: {'local'}
+    ex._host_supports_stage = lambda *_: True
+    ledger = {f'busy-{i}': 'RUNNING' for i in range(100)}
+    reads = []
+    ex.store = SimpleNamespace(preparation_states=lambda ids: reads.extend(ids) or
+                               {job: ('PREPARATION:compile', ledger[job]) for job in ids if job in ledger})
+    ex.preparation_pending = {job: dict(request={'request_id': job}, decision={'request_sha256': job})
+                              for job in ledger}
+    ex._pending_preparation_assignment = lambda record, host: dict(job_id=record['request']['request_id'])
+    clock = [1000.]
+    with patch.object(C.time, 'monotonic', side_effect=lambda: clock[0]):
+        assert ex._pending_preparation_challenges('local', 2) == []
+        assert len(reads) == 100
+        reads.clear()
+        assert ex._pending_preparation_challenges('local', 2) == []
+        assert reads == []  # Unchanged inputs: no second full read.
+        # A newly pending request changes the answer and is offered at once.
+        ex.preparation_pending['new'] = dict(request={'request_id': 'new'}, decision={'request_sha256': 'new'})
+        assert ex._pending_preparation_challenges('local', 2) == [{'job_id': 'new'}]
+        reads.clear()
+        # A state change in the ledger is picked up after the bounded rest.
+        del ex.preparation_pending['new']
+        assert ex._pending_preparation_challenges('local', 2) == []
+        ledger['busy-7'] = 'QUEUED'
+        assert ex._pending_preparation_challenges('local', 2) == []
+        clock[0] += C.PREPARATION_EMPTY_SCAN_MAX_SECONDS + 1
+        assert ex._pending_preparation_challenges('local', 2) == [{'job_id': 'busy-7'}]
