@@ -3741,6 +3741,51 @@ def test_release_drain_after_one_technical_worker_error_waits_for_the_other_and_
             assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60)
 
 
+@pytest.mark.parametrize('outcome', ['ACCEPTED', 'HELD'])
+def test_release_drain_accepts_finished_preparations_left_owned_after_normal_end(tmp_path, monkeypatch, outcome):
+    """H4/H6 2026-12-12: the keeper ended before transferring finished preparations."""
+    import rpe_pbs_release_interruption as interruption
+    import rpe_pbs_settle_preparations as settlement
+    sessions = {'pbs-a': 'a'*32}
+    root = tmp_path/'run'
+    plan = root/'offline-plans'/'plan.json'
+    put(plan, dict(packages=[dict(id='1'*20)]))
+    update = dict(worker_source='c'*40, worker_root=str(tmp_path/'new'), handoff_completed_preparations=True)
+    calls = []
+    def drain(*args):
+        calls.append('drain')
+        put(root/'allocations'/sessions['pbs-a']/'CONTROL.json', dict(stop=True, transport_release_update=update))
+    def sleep(seconds):
+        put(root/'allocations'/sessions['pbs-a']/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0))
+    def inventory(*args, **kwargs):
+        calls.append('inventory')
+        return dict(status='PASS' if 'settle' in calls and outcome == 'ACCEPTED' else 'HOLD')
+    def reconcile(*args):
+        calls.append('reconcile')
+        return []
+    def settle(selected_root, selected_plan, selected_sessions, held):
+        assert (selected_root, selected_sessions, held['status']) == (root, sessions, 'HOLD')
+        assert selected_plan == dict(packages=[dict(id='1'*20)])
+        calls.append('settle')
+        return [dict(job='prep-x', attempt='y', status=outcome, package='1'*20)]
+    monkeypatch.setattr(assignment, 'request_release_drain', drain)
+    monkeypatch.setattr(assignment, 'ended_inventory', inventory)
+    monkeypatch.setattr(assignment.time, 'sleep', sleep)
+    monkeypatch.setattr(interruption, 'reconcile_interruptions', reconcile)
+    monkeypatch.setattr(settlement, 'settle_finished_after_release', settle)
+    result = assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60)
+    assert result['status'] == ('PASS' if outcome == 'ACCEPTED' else 'HOLD')
+    assert result['ended_preparation_settlement'][0]['status'] == outcome
+    expected = ['drain', 'inventory', 'reconcile', 'settle'] + (['inventory'] if outcome == 'ACCEPTED' else [])
+    assert calls == expected
+    calls.clear()
+    put(root/'allocations'/sessions['pbs-a']/'CONTROL.json',
+        dict(stop=True, transport_release_update=dict(update, handoff_completed_preparations=False)))
+    monkeypatch.setattr(assignment, 'request_release_drain', lambda *a: calls.append('drain'))
+    with pytest.raises(ValueError, match='control changed'):
+        assignment.drain_and_inventory(plan, sessions, update, wait_seconds=60)
+
+
 def test_release_inventory_accepts_a_technical_worker_error_and_only_its_open_attempts():
     import hashlib
     root = Path('/fixture/run')

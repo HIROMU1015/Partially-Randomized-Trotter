@@ -1876,6 +1876,15 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600, retarg
                 restored=reconcile_interruptions(plan_path,sessions,original,inventory)
                 if restored:
                     inventory=ended_inventory(plan_path,sessions,**options)
+            if inventory.get('status')=='HOLD' and original.get('handoff_completed_preparations') is True:
+                # Finished preparations whose keeper ended before the transfer.
+                from rpe_pbs_settle_preparations import settle_finished_after_release
+                settled=settle_finished_after_release(root,read(plan_path),
+                    {h:t for h,t in sessions.items() if h not in retired},inventory)
+                if any(item.get('status')=='ACCEPTED' for item in settled):
+                    inventory=ended_inventory(plan_path,sessions,**options)
+                if settled:
+                    inventory=dict(inventory,ended_preparation_settlement=settled)
             return inventory
         now=time.monotonic()
         remaining=deadline-now

@@ -499,13 +499,20 @@ def reconcile_scheduler_q3(store, part, row, root, sessions, ended_sessions):
 
 
 def record_detached_signal_exit(store, part, row, root, sessions, update):
-    """Collect the stop receipt when the old polling worker already exited."""
+    """Collect the stop receipt when the old polling worker already exited.
+
+    The same exact proof applies to a released compile: its keeper can end
+    right after the adapter stop, before the queue row leaves RUNNING
+    (H6 release drain, 2026-12-12: five compiles stayed RUNNING after a
+    normal WORKER_EXIT and held the final inventory).
+    """
     from trottertracks.rpe_q3_worker import save_state
 
-    if row['state'] != 'RUNNING' or not release_signal(row) or update is None:
+    signal = release_signal(row)
+    if row['state'] != 'RUNNING' or not (signal or release_compile(row)) or update is None:
         return row
     worker, job, transfer, owner = owned_attempt(part,row,root,sessions)
-    if (optional(worker/RELEASE_RETRY) != release_marker(owner,update,True)
+    if (optional(worker/RELEASE_RETRY) != release_marker(owner,update,signal)
             or optional(worker/attempt_control.REQUEST) != owner
             or row.get('completion_sha256') is not None
             or retry_blocked_by_detail(row['detail'],historical=True)):

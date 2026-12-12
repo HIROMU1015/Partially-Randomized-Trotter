@@ -387,6 +387,52 @@ def test_explicit_release_of_detached_incomplete_signal_preserves_leaves(tmp_pat
     assert release.read(worker/'saved.json')==dict(saved_leaf=True)
 
 
+@pytest.mark.parametrize('fault',[None,'later_outcome','not_released','missing_exit'])
+def test_compile_released_after_its_keeper_ended_is_recorded_and_requeued(tmp_path,monkeypatch,fault):
+    """H6 2026-12-12: the keeper ended right after the compile stop; the row stayed RUNNING."""
+    f=fixture(tmp_path,monkeypatch,compile=True)
+    path,sessions,update,root,allocation,part,store,worker,job,owner=f
+    original=store.row('job')
+    monkeypatch.delenv('PBS_JOBID',raising=False)
+    put(allocation/'STATE.json',dict(state='EXITED',exit_reason='CONTROLLER_STOP_DRAIN',
+                                    job_id=owner['pbs_job_id'],clock_id=owner['clock_id']))
+    put(allocation/'ALLOCATION.json',dict(job_id=owner['pbs_job_id']))
+    put(allocation/'SESSION_START.json',dict(job_id=owner['pbs_job_id'],epoch=10))
+    put(worker/'WORKER_PROFILE.json',dict(pbs=dict(allocation_dir=str(allocation))))
+    requested=release.request_interruptions(path,sessions,update,include_compile=True)
+    assert len(requested)==1
+    monkeypatch.setattr(local_release,'live_supervisor',lambda *_:False)
+    put(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='SIGNAL_ADAPTER_GROUP'))
+    put(worker/'PROCESS_RETURN.json',dict(returncode=None,signal=15,automatic_retry=False))
+    put(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail=dict(reason='OPERATOR_PBS_ATTEMPT_STOP')))
+    if fault=='later_outcome':
+        put(worker/'OUTCOME.json',dict(status='PREPARATION_COMPLETE'))
+    if fault=='not_released':
+        (worker/release.RELEASE_RETRY).unlink()
+    if fault!='missing_exit':
+        put(allocation/'SESSION_END.json',dict(reason='WORKER_EXIT',returncode=0,epoch=20))
+    assert store.row('job')['state']=='RUNNING'
+    inventory=dict(status='HOLD',namespace=root.name,plan_sha256=path.stem,
+        sessions={h:dict(session=t,session_start=release.read(allocation/'SESSION_START.json'),
+                         session_end=release.optional(allocation/'SESSION_END.json')) for h,t in sessions.items()},
+        packages={part.name:dict(unresolved=[dict(requested[0],method='PREPARATION:compile',state='RUNNING')])})
+    if fault=='missing_exit':
+        with pytest.raises(ValueError,match='still has a live session'):
+            release.reconcile_interruptions(path,sessions,update,inventory)
+        return
+    restored=release.reconcile_interruptions(path,sessions,update,inventory)
+    if fault:
+        assert not restored and store.row('job')['state']=='RUNNING'
+        return
+    assert restored==requested
+    row=store.row('job')
+    assert row['state']=='QUEUED' and row['attempt_id'] is None
+    assert row['request']==original['request'] and row['contract']==original['contract']
+    assert store.technical_retry_charges('PREPARATION:compile')==1
+    assert release.read(worker/'WORKER_STATE.json')['state']=='UNKNOWN'
+    assert not release.reconcile_interruptions(path,sessions,update,inventory)
+
+
 @pytest.mark.parametrize('compile',[False,True])
 @pytest.mark.parametrize('fault',[None,'budget','result','science_stop','wrong_stop'])
 def test_user_resume_retires_only_ended_selected_operator_attempt(tmp_path,monkeypatch,compile,fault):

@@ -33,6 +33,9 @@ def require(condition, message):
         raise ValueError(message)
 
 
+ENDED_OWNER_STATES = ('ASSIGNED', 'STARTING', 'RUNNING')
+
+
 def exact_path(parent, name):
     target = parent/name
     require(target.resolve() == target, 'Attempt path is not canonical')
@@ -221,7 +224,9 @@ def settle_one(store, row, part, allocation, target, profile, cache, budget, *, 
         if row['state'] == 'ACCEPTED':
             return accepted_result(row, stage, job, worker, execute=execute)
         if ended:
-            require(row['state'] == 'ASSIGNED'
+            # The keeper can end before the worker reports STARTING/RUNNING
+            # or the transfer; the ended session and supervisor prove no writer.
+            require(row['state'] in ENDED_OWNER_STATES
                     and read(worker/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER',
                     'Ended preparation has no completed result for the assigned attempt')
         else:
@@ -271,7 +276,9 @@ def settle_owned(part, allocation, targets, *, execute, ended):
         db.execute('PRAGMA query_only=ON')
         active = ('STARTING','RUNNING') if ended else ('ASSIGNED','STARTING','RUNNING')
         marks = ','.join('?' for _ in active)
-        require(not db.execute(f"SELECT 1 FROM jobs WHERE state IN ({marks}) LIMIT 1", active).fetchone(),
+        named = {target[0] for target in targets} if ended else set()
+        require(not any(row[0] not in named for row in db.execute(
+                    f"SELECT job_id FROM jobs WHERE state IN ({marks})", active)),
                 'The old drain still has active attempts')
     store = JobStore(path) if execute else None
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
@@ -321,6 +328,49 @@ def settle_released_during_drain(root, plan, sessions):
                     list(settle(part,allocation,targets,execute=True))
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
                 continue  # the usual ended inventory independently checks the old owners
+
+
+def settle_finished_after_release(root, plan, sessions, inventory):
+    """Accept finished local preparations left owned by a normally ended release session.
+
+    The old keeper can end between the adapter's clean return and the queue
+    transfer (H4 and H6 release drains, 2026-12-12), so the final inventory
+    holds ASSIGNED/STARTING/RUNNING rows whose spool is already
+    COMPLETED_PENDING_TRANSFER. Each one goes through the named ended-session
+    settlement (same owner, reservation, receipt and hash checks as
+    settle_one). Anything else stays unresolved for the existing recoveries.
+    """
+    root = Path(root)
+    tokens = set(sessions.values())
+    settled = []
+    for package in plan['packages']:
+        if not re.fullmatch(r'[0-9a-f]{20}', package['id']):
+            continue
+        record = inventory.get('packages', {}).get(package['id']) or {}
+        rows, owners = record.get('unresolved') or [], record.get('unresolved_owner_sessions') or []
+        if len(rows) != len(owners):
+            continue
+        part = root/'independent-search/parts'/package['id']
+        by_session = {}
+        for row, token in zip(rows, owners):
+            if (token not in tokens or row.get('state') not in ENDED_OWNER_STATES
+                    or row.get('method') not in ('PREPARATION:signal', 'PREPARATION:compile', 'PREPARATION:audit')
+                    or not all(isinstance(row.get(k), str) and re.fullmatch(r'[A-Za-z0-9_-]+', row[k])
+                               for k in ('job_id', 'attempt_id'))):
+                continue
+            try:
+                state = read(part/'worker'/row['job_id']/row['attempt_id']/'WORKER_STATE.json')
+            except (OSError, ValueError):
+                continue
+            if state.get('state') == 'COMPLETED_PENDING_TRANSFER':
+                by_session.setdefault(token, []).append((row['job_id'], row['attempt_id'], row['request_sha256']))
+        for token, targets in by_session.items():
+            try:
+                for result in settle(part, root/'allocations'/token, targets, execute=True, ended=True):
+                    settled.append(dict(result, package=package['id']))
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+                settled.append(dict(package=package['id'], session=token, status='HELD', reason=str(error)))
+    return settled
 
 
 if __name__ == '__main__':

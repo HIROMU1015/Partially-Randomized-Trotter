@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import sys
 
+from contextlib import nullcontext
+
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
@@ -103,8 +105,11 @@ def test_released_memory_attempt_preserves_original_and_requeues(attempt):
     assert store.retired_attempt(name, 'local', token, sha)['event'] == 'PREPARATION_RELEASE_REQUEUED'
 
 
-def test_restore_completed_preparation_with_stale_assigned_state(attempt, tmp_path, monkeypatch):
+@pytest.mark.parametrize('stale', ['ASSIGNED', 'STARTING', 'RUNNING'])
+def test_restore_completed_preparation_with_stale_assigned_state(attempt, tmp_path, monkeypatch, stale):
     store, name, token, sha, request, _, _, _ = attempt
+    for state in ('STARTING', 'RUNNING')[:('ASSIGNED', 'STARTING', 'RUNNING').index(stale)]:
+        store.update('local', name, token, state)
     part, allocation = tmp_path/'part', tmp_path/'session'
     worker = part/'worker'/name/token
     job = part/'jobs'/'PREPARATION:compile'/name
@@ -133,9 +138,70 @@ def test_restore_completed_preparation_with_stale_assigned_state(attempt, tmp_pa
     write(worker/'PREPARATION_RECEIPT.json', dict(returncode=1, source=request['preparation']['source']))
     with pytest.raises(ValueError, match='terminal preparation receipt'):
         settle.settle_one(store, store.row(name), *args, ended=True, **opts)
-    assert store.row(name)['state'] == 'ASSIGNED'
+    assert store.row(name)['state'] == stale
     write(worker/'PREPARATION_RECEIPT.json', dict(returncode=0, source=request['preparation']['source']))
     assert settle.settle_one(store, store.row(name), *args, ended=True, **opts) == 'ACCEPTED'
     row = store.row(name)
     assert row['state'] == 'ACCEPTED' and row['attempt_id'] == token and row['adopted_epoch'] is None
     assert settle.settle_one(store, row, *args, ended=True, **opts) == 'ALREADY_ACCEPTED'
+
+
+def test_ended_release_selects_only_finished_owned_preparations(tmp_path, monkeypatch):
+    """H4/H6 2026-12-12: finished spools left ASSIGNED/STARTING/RUNNING after WORKER_EXIT."""
+    root = tmp_path/'run'
+    package = '1'*20
+    part = root/'independent-search/parts'/package
+    token, other = 'a'*32, 'b'*32
+    rows, owners = [], []
+    cases = [('prep-'+'1'*24, 'ASSIGNED', 'PREPARATION:compile', 'COMPLETED_PENDING_TRANSFER', token),
+             ('prep-'+'2'*24, 'STARTING', 'PREPARATION:audit', 'COMPLETED_PENDING_TRANSFER', token),
+             ('prep-'+'3'*24, 'RUNNING', 'PREPARATION:compile', 'COMPLETED_PENDING_TRANSFER', token),
+             ('prep-'+'4'*24, 'RUNNING', 'PREPARATION:compile', 'UNKNOWN', token),
+             ('prep-'+'5'*24, 'ASSIGNED', 'PREPARATION:compile', 'COMPLETED_PENDING_TRANSFER', other),
+             ('job-q3', 'RUNNING', 'PR_DF', 'COMPLETED_PENDING_TRANSFER', token)]
+    for index, (job, state, method, spool, owner) in enumerate(cases):
+        attempt = f'{index:032x}'
+        worker = part/'worker'/job/attempt
+        worker.mkdir(parents=True)
+        write(worker/'WORKER_STATE.json', dict(state=spool))
+        rows.append(dict(job_id=job, attempt_id=attempt, request_sha256=f'{index:064x}', state=state, method=method))
+        owners.append(owner)
+    inventory = dict(packages={package: dict(unresolved=rows, unresolved_owner_sessions=owners)})
+    calls = []
+
+    def fake_settle(part_path, allocation, targets, *, execute, ended):
+        calls.append((part_path, allocation, targets, execute, ended))
+        return iter([dict(job=t[0], attempt=t[1], status='ACCEPTED') for t in targets])
+
+    monkeypatch.setattr(settle, 'settle', fake_settle)
+    result = settle.settle_finished_after_release(root, dict(packages=[dict(id=package)]), {'pbs': token}, inventory)
+    (part_path, allocation, targets, execute, ended), = calls
+    assert part_path == part and allocation == root/'allocations'/token and execute and ended
+    assert [t[0] for t in targets] == ['prep-'+'1'*24, 'prep-'+'2'*24, 'prep-'+'3'*24]
+    assert all(r['status'] == 'ACCEPTED' and r['package'] == package for r in result)
+    inventory['packages'][package]['unresolved_owner_sessions'] = owners[:-1]
+    calls.clear()
+    assert settle.settle_finished_after_release(root, dict(packages=[dict(id=package)]), {'pbs': token}, inventory) == []
+    assert not calls
+
+
+@pytest.mark.parametrize('named', [True, False])
+def test_ended_settlement_allows_only_named_active_rows(attempt, tmp_path, monkeypatch, named):
+    store, name, token, sha, request, _, _, _ = attempt
+    store.update('local', name, token, 'STARTING')
+    part = tmp_path/'part'
+    (part/'distributed').mkdir(parents=True)
+    (part/'distributed/QUEUE.sqlite3').write_bytes((tmp_path/'QUEUE.sqlite3').read_bytes())
+    write(part/'ROUND.json', dict(executor=dict(distributed=dict(local_worker=dict(host_id='local'),
+                                                                  preparation=dict(budgets=dict(compile='UNLIMITED'))))))
+    write(part/'distributed/LOCAL_WORKER.json', dict(work_dir=str(part/'worker'), host_id='local',
+                                                    central_artifact_cache_directory=str(part/'distributed/artifacts')))
+    monkeypatch.setattr(settle, 'drain_scope', lambda *a, **k: ('job', 'clock', 'source'))
+    monkeypatch.setattr(settle, 'settle_one', lambda *a, **k: 'ACCEPTED')
+    targets = [(name, token, sha)] if named else [('prep-'+'9'*24, '9'*32, '9'*64)]
+    with pytest.raises(ValueError, match='still has active attempts') if not named else nullcontext():
+        result = list(settle.settle_owned(part, tmp_path/'session', targets, execute=False, ended=True))
+    if named:
+        assert [r['status'] for r in result] == ['ACCEPTED']
+    with pytest.raises(ValueError, match='still has active attempts'):
+        list(settle.settle_owned(part, tmp_path/'session', targets, execute=False, ended=False))
