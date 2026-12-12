@@ -214,6 +214,34 @@ def test_new_ready_releases_the_first_point_during_higher_tier_registration():
     assert len(seen) == len(higher)
 
 
+def test_frontier_diagnostics_sample_a_wait_without_changing_selection():
+    search = dict(exploratory_cost=True, finish_small_scaled_points=True,
+                  scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    method = 'PR_DF'
+    candidates = [dict(method=method, configuration_id=f'wait-{i}', name=f'wait-{i}', M=0,
+                       ready=False, needs=['SIGNAL_OR_PRICE_EVIDENCE'], key={}) for i in range(25)]
+    candidates[0]['history_pending'] = True
+    events = []
+
+    def unexpected_answer(*_):
+        pytest.fail('A waiting candidate must not be dispatched')
+
+    def run(observe=None):
+        return S.run(method, deepcopy(candidates), {}, SimpleNamespace(answer=unexpected_answer),
+                     search, TAU, None, await_ready=lambda: False,
+                     on_frontier_diagnostic=observe)
+
+    expected = run()
+    actual = run(events.append)
+    assert actual == expected
+    wait = next(row for row in events if row['reason'] == 'INPUT_WAITING')
+    assert (wait['grid_k'], wait['M']) == (-1, 0)
+    assert (wait['ready_candidates'], wait['missing_candidates'], wait['blocking_at_point']) == (0, 25, 25)
+    assert len(wait['inputs']) == 20
+    assert wait['inputs'][0]['condition'] == 'stage_history:prior_validation_pending'
+    assert wait['inputs'][1]['condition'] == 'register:candidate_not_ready'
+
+
 def test_independent_selector_offers_verified_ready_before_reading_another_cohort():
     method = 'PR_DF'
     search = dict(exploratory_cost=True, finish_small_scaled_points=True, q3_execute_during_input_wait=True,

@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from hashlib import sha256
 from heapq import heappop, heappush
-from itertools import chain, count
+from itertools import chain, count, islice
 import json
 from time import monotonic
 
@@ -622,7 +622,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
         prefetch_readiness=None, on_registration_front=None,
-        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -651,6 +651,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                          and science_approved and max_new is None and proposal_estimator is not None)
     feasibility_first = search.get('feasibility_first', False) is True and exploratory
     groups = {}
+    readiness_by_horizon = {}
     registered = {}
     yielded = set()
     deferred = {}
@@ -816,6 +817,11 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         floor = candidate.get('terminal_shot_minimum', 1)
         return [v for v in menu if v[-1] < floor and (cid, v) not in known and (cid, v) not in held_keys]
 
+    def note_frontier_readiness(group, change):
+        if on_frontier_diagnostic is not None:
+            tally = readiness_by_horizon.setdefault(group['candidate']['M'], [0, 0])
+            tally[not group['ready']] += change
+
     def register(c, *, initial=False, batch_owners=None):
         nonlocal series_dirty
         series_dirty = True
@@ -835,10 +841,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # A projection awaiting inputs is replaced by its collected native
             # configuration. Other parents and selected shot attempts are independent.
             for obsolete in waiting_projections.pop(projection_key, ()):
-                remove_group_points(obsolete, groups.pop(obsolete))
+                group = groups.pop(obsolete)
+                remove_group_points(obsolete, group)
+                note_frontier_readiness(group, -1)
                 changed_groups.pop(obsolete, None)
         if previous := groups.get(key):
             remove_group_points(key, previous)
+            note_frontier_readiness(previous, -1)
             previous_parent = previous['candidate'].get('source_configuration_id')
             previous_projections = waiting_projections.get((c['method'], previous_parent, M))
             if previous_projections is not None:
@@ -854,6 +863,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         group = dict(candidate=c, rows=[], scope_priority=priority, prices=prices if known_prices else None,
                      ready=bool(cid) and c['ready'] and not c.get('execution_needs') and (known_prices or exploratory))
         groups[key] = group
+        note_frontier_readiness(group, 1)
         if incremental_small:
             changed_groups[key] = group
         if c.get('unsupported_horizon'):
@@ -1451,10 +1461,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     if not pending_initial and (handoff := register_batch(candidates, initial=True)) is not None:
         return handoff
     next_progress = 0.
+    diagnostic_counts = {}
+    last_diagnostic = None
+    next_diagnostic = 0.
 
     def report_search_progress():
         nonlocal next_progress
-        if on_search_progress is None or monotonic() < next_progress:
+        if (on_search_progress is None and on_frontier_diagnostic is None) or monotonic() < next_progress:
             return
         started = monotonic()
         next_progress = started + SEARCH_PROGRESS_SECONDS
@@ -1462,11 +1475,44 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         for group in groups.values():
             counts[group_progress(group, best_for(group, True), cutoff.dominates)] += 1
         counts['not_registered'] = len(pending_initial) + len(pending_ready_tiers)
+        if on_frontier_diagnostic is not None:
+            diagnostic_counts.update(counts)
         total = sum(counts.values())
-        on_search_progress(dict(configurations=counts, total=total,
-                                settled_fraction=round((counts['settled'] + counts['outside_domain']) / total, 4)
-                                if total else None,
-                                compute_seconds=round(monotonic() - started, 3)))
+        if on_search_progress is not None:
+            on_search_progress(dict(configurations=counts, total=total,
+                                    settled_fraction=round((counts['settled'] + counts['outside_domain']) / total, 4)
+                                    if total else None,
+                                    compute_seconds=round(monotonic() - started, 3)))
+
+    def diagnose_frontier(reason, point, *, input_wait=()):
+        nonlocal last_diagnostic, next_diagnostic
+        if on_frontier_diagnostic is None:
+            return
+        stamp = monotonic()
+        signature = reason, point
+        if signature == last_diagnostic and stamp < next_diagnostic:
+            return
+        last_diagnostic, next_diagnostic = signature, stamp + 15
+        k, horizon = point if point is not None else (None, None)
+        history = waiting_history.get(point, {})
+        samples = []
+        for group in islice(chain(history.values(), input_wait), 20):
+            c = group['candidate']
+            if c.get('history_pending'):
+                condition = 'stage_history:prior_validation_pending'
+            elif c.get('execution_needs'):
+                condition = 'register:execution_needs'
+            elif not c['ready']:
+                condition = 'register:candidate_not_ready'
+            else:
+                condition = 'register:known_prices_or_exploratory'
+            samples.append(dict(configuration=c['configuration_id'], source=c.get('source_configuration_id'),
+                                condition=condition, needs=tuple(c.get('execution_needs') or c.get('needs', ()))[:3]))
+        ready, missing = readiness_by_horizon.get(horizon, (0, 0))
+        on_frontier_diagnostic(dict(reason=reason, grid_k=k if k != float('inf') else None, M=horizon,
+            ready_candidates=ready, missing_candidates=missing, blocking_at_point=len(history)+len(input_wait),
+            ready_heads=len(heads), initial_pending=len(pending_initial), scope_counts=diagnostic_counts.copy(),
+            ready_pending=len(pending_ready_registrations)+len(pending_ready_tiers), inputs=samples))
 
     last_wait = None
     last_input_wait = None
@@ -1606,6 +1652,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     leverage_evidence = published
             series_dirty = False
         if pending_ready_registrations:
+            diagnose_frontier('READY_BATCH_PENDING', pending_registration_point() or front)
             # Unprocessed configurations can still move the scientific frontier.
             # Dispatch only independent standby work until the batch is indexed.
             if heads and (flagged_stop is None or not flagged_stop()):
@@ -1660,6 +1707,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # Give verified independent heads a chance to run before reading
             # another READY delivery, then check it before ordinary selection.
             lower = min((p for p in (front, waiting_front, pending_point) if p is not None), default=None)
+            diagnose_frontier('REGISTRATION_PENDING', lower,
+                              input_wait=active_input_waits if waiting_front == lower else ())
             if lower is not None:
                 small_point_admission(lower, wait=False)
             if registration_batch is not None and heads and (flagged_stop is None or not flagged_stop()):
@@ -1669,6 +1718,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     return handoff
             continue
         if waiting_for_small:
+            diagnose_frontier('INPUT_WAITING' if active_input_waits else 'PRIOR_HISTORY_PENDING',
+                              waiting_front, input_wait=active_input_waits)
             if on_small_point_wait is not None and last_wait != (front, waiting_front):
                 if incremental_small:
                     blockers = (*waiting_history.get(waiting_front, {}).values(), *active_input_waits)
@@ -1711,6 +1762,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                               else 'WORK_SLICE_YIELDED')
             break
         if not proposals and deferred:
+            diagnose_frontier('DISPATCH_WAIT', front or pending_point)
             if pending_point is not None:
                 if (handoff := register_next_point(after_ready=after_ready)) is not None:
                     return handoff
@@ -1737,6 +1789,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 requested_stop = 'USER_REQUESTED_STOP'
             break
         if not proposals:
+            diagnose_frontier('NO_READY_HEADS', waiting_front or pending_point or front)
             if depth > 1:
                 offer_standby(None, [])
             if (not waiting_for_small and await_ready is not None
@@ -1745,6 +1798,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             break
         references = None
         if step_limit is not None and steps >= step_limit:
+            diagnose_frontier('STEP_LIMIT', front)
             requested_stop = 'STEP_LIMIT'
             break
         draining = False
@@ -1762,6 +1816,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if (finish_small and small_point_admission is not None and not refresh_arrival()
                 and (flagged_stop is None or not flagged_stop())
                 and not small_point_admission(front, wait=True)):
+            diagnose_frontier('SHARED_POINT_ADMISSION', front)
             if prefetch_readiness is not None and science_approved and budget is None and step_limit is None:
                 now = monotonic()
                 if (last_readiness_probe is None or last_readiness_probe[0] != front
@@ -1810,8 +1865,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             requested_stop = 'USER_REQUESTED_STOP'
             break
         if not is_free and capped:
+            diagnose_frontier('BUDGET_LIMIT', front)
             pending = choice
             break
+        diagnose_frontier('SELECTING_READY_HEAD', front)
         # A saved/free head can expose the next cheap allocation in its
         # series. Do not fill the bounded standby queue with expensive work
         # before reading that immediate result. Owned but still running

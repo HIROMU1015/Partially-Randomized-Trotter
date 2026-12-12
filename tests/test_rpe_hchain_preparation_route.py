@@ -12,6 +12,33 @@ import run_rpe_hchain_preparation as hchain
 from trottertracks.rpe_preparation_queue import normalize_preparation_request
 
 
+def test_frontier_diagnostics_join_only_sampled_signal_jobs():
+    from run_rpe_hchain_round import log_q3_frontier_diagnostics
+
+    records, looked_up = [], []
+
+    def states(jobs):
+        looked_up.extend(jobs)
+        return {'signal-job': ('PREPARATION:signal', 'COMPLETED_PENDING_TRANSFER')}
+
+    executor = SimpleNamespace(store=SimpleNamespace(preparation_states=states), state=SimpleNamespace())
+    executor.for_method = lambda method: SimpleNamespace(log=lambda **record: records.append(record))
+    readiness = SimpleNamespace(signals={'present'}, by_id={
+        'blocked': (0, {'rounds': [{'id': 'present'}, {'id': 'missing'}]})})
+    sample = [dict(configuration='blocked', condition='register:candidate_not_ready')]
+    snapshot = dict(reason='INPUT_WAITING', M=0, grid_k=-12, inputs=sample)
+    log_q3_frontier_diagnostics(executor, ('PR_DF',), {'PR_DF': snapshot}, None,
+                                {'blocked': {'ready': False}}, readiness,
+                                {'signals/missing.json': 'signal-job', 'signals/present.json': 'done'},
+                                {}, plan={}, worker=None, pending=set())
+
+    assert looked_up == ['signal-job']
+    assert snapshot['inputs'] == sample
+    assert records[0]['inputs'] == [dict(
+        kind='signal', key='missing', configuration='blocked', condition='register:candidate_not_ready',
+        job='signal-job', producer='NOT_PUBLISHED', state='COMPLETED_PENDING_TRANSFER')]
+
+
 def test_fixed_batches_reuse_signal_price_and_audit_provider(tmp_path, monkeypatch):
     signal = dict(id="physical-signal", method="PR", R_outer=2)
     anchor = dict(id="physical-anchor", method="PR", R_outer=5, m=None)

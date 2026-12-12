@@ -1021,6 +1021,107 @@ def pending_signal_outputs(pending, requests):
     return producers
 
 
+def log_q3_frontier_diagnostics(executor, methods, frontiers, source, rows, signals, producers, withheld,
+                                *, plan, worker, pending):
+    """Join a bounded selector sample to the live producer and existing queue."""
+    price_index = getattr(getattr(executor, 'hchain_price_reissues', None), 'jobs', None)
+    designs = None
+    for method in methods:
+        detail = dict(frontiers.get(method, dict(reason='SELECTOR_STARTUP')))
+        blockers = detail.pop('inputs', ())
+        inputs, seen = [], set()
+        delivery = source.diagnostic_delivery(method, [b['configuration'] for b in blockers]) if source else {}
+        sample_delivery = delivery.pop('sampled', {})
+
+        def add(kind, key, blocker, *, job=None, produced=None, detail=None):
+            identity = kind, key
+            if identity in seen or len(inputs) >= 20:
+                return
+            seen.add(identity)
+            item = dict(kind=kind, key=key, configuration=blocker['configuration'],
+                        condition=blocker['condition'])
+            if job is not None:
+                item['job'] = job
+            if produced is not None:
+                item['producer'] = produced
+            if detail:
+                item['detail'] = str(detail)[:110]
+            inputs.append(item)
+
+        for blocker in blockers:
+            if len(inputs) >= 20:
+                break
+            cid = blocker['configuration']
+            original = cid if cid in rows else blocker.get('source') or cid
+            row = rows.get(original, {})
+            condition = blocker['condition']
+            publication = sample_delivery.get(cid)
+            if condition.startswith('stage_history:'):
+                add('prior_q3', cid, blocker, produced=publication)
+                continue
+            if row.get('ready') and condition != 'register:known_prices_or_exploratory':
+                add('ready_snapshot', cid, blocker, produced=publication,
+                    detail='READY_IN_PRODUCER')
+                continue
+            entry = getattr(signals, 'by_id', {}).get(original)
+            absence = ()
+            if entry is not None:
+                absence = tuple(cell['id'] for cell in entry[1]['rounds'] if cell['id'] not in signals.signals)
+            if absence:
+                for signal in absence:
+                    output = f'signals/{signal}.json'
+                    add('signal', signal, blocker, job=producers.get(output), produced='NOT_PUBLISHED')
+                continue
+            hold = row.get('preparation_hold')
+            if row.get('signal_source') or condition == 'register:known_prices_or_exploratory':
+                previous = len(inputs)
+                if price_index is not None and entry is not None:
+                    if designs is None:
+                        designs = {worker.design_key(design): design for design in plan['designs']}
+                    for cell in price_dependencies(plan, worker, entry[1], designs):
+                        for index in range(plan['scope']['price_paths'] if method == 'PR_DF' else 1):
+                            jobs = price_index.get((cell, index), ())
+                            visible = next((job for job in jobs if job in pending or job in withheld), None)
+                            if visible:
+                                add('price_evidence', f'{cell}/{index}', blocker, job=visible,
+                                    produced=row.get('price_status'))
+                            if len(inputs) >= 20:
+                                break
+                        if len(inputs) >= 20:
+                            break
+                if len(inputs) == previous:
+                    add('price_evidence', cid, blocker, produced=row.get('price_status'), detail=hold)
+            else:
+                add('signal_evidence', cid, blocker, produced='FILES_PRESENT' if entry is not None else None,
+                    detail=hold or (blocker.get('needs') or (None,))[0])
+
+        jobs = {item['job'] for item in inputs if 'job' in item}
+        try:
+            states = executor.store.preparation_states(jobs) if jobs else {}
+        except (OSError, sqlite3.Error):
+            states = None
+        for item in inputs:
+            job = item.get('job')
+            if job is None:
+                item['state'] = 'NO_EXACT_JOB_KEY'
+                continue
+            stage, item['state'] = (states.get(job, (None, 'NO_ROW')) if states is not None
+                                    else (None, 'LEDGER_UNAVAILABLE'))
+            if stage in ('PREPARATION:compile', 'PREPARATION:audit'):
+                item['kind'] = stage.partition(':')[2]
+                item['purpose'] = 'price_calibration' if item['kind'] == 'compile' else 'price_validation'
+            if job in withheld:
+                item['producer_watch'] = withheld[job]['status']
+        queue = getattr(executor.state, 'last_queue_status', None) or {}
+        detail.update(delivery=delivery, inputs=inputs, active=queue.get('active'), capacity=queue.get('capacity'),
+                      queue=queue.get('active_jobs', {}).get(method, {}),
+                      queue_reasons=Counter(queue.get('queued_task_reasons', {})).most_common(5))
+        # Keep this event bounded even if a producer reports verbose text.
+        while inputs and len(json.dumps(detail, ensure_ascii=False).encode()) > 4500:
+            inputs.pop()
+        executor.for_method(method).log(event='Q3_FRONTIER_DIAGNOSTIC', **detail)
+
+
 def kappa_preparation_priorities(plan, worker, rows, pending, requests, candidates):
     """Map an unfinished κ point to its already-requested signal and price jobs."""
     if not candidates or not pending:
@@ -2789,6 +2890,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         signal_readiness = ScopedSignalReadiness(provider) if startup_timing and live_unlimited and exploratory else None
         input_waits = {}
         input_wait_updates = SimpleQueue() if startup_timing and live_unlimited and finish_small and exploratory else None
+        frontier_observations = {}
+        diagnostic_producers = {}
+        next_frontier_diagnostic = time.monotonic() + 300
+        if input_wait_updates is not None and getattr(executor, 'invocation', None):
+            started_epoch = int(executor.invocation.rsplit('-', 1)[-1]) / 1e9
+            next_frontier_diagnostic += started_epoch - time.time()
         published_ranks = dict(ranks, **dynamic_ranks)
         published_kappa = ({}, {})
         completed_kappa = {}
@@ -2804,6 +2911,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             # Re-probe only the producer leaves of the selector's actual frontier.
             if waiting and independent_round and hasattr(executor, 'reissue_held_preparation'):
                 producers = pending_signal_outputs(pending | withheld.keys(), requests)
+                diagnostic_producers.update(producers)
                 demanded = {job for case in cases if case['id'] in waiting for cell in case['rounds']
                             if (job := producers.get(f"signals/{cell['id']}.json"))}
                 replacements = reissue_demanded_preparations(executor, demanded, pending, requests, withheld)
@@ -2900,6 +3008,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if pending != pending_snapshot:
                     pending_snapshot = pending.copy()
                     outputs = pending_signal_outputs(pending, requests)
+                    diagnostic_producers.update(outputs)
                     if outputs and cases_by_signal is None:
                         cases_by_signal = defaultdict(set)
                         for case in cases:
@@ -2951,6 +3060,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             input_wait_updates.put((method, ids))
 
                         options['on_preparation_input_wait'] = observe_input_wait
+                        options['on_frontier_diagnostic'] = frontier_observations.__setitem__
                 if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1':
                     options['defer_rollover_report'] = True
                 if live_price or (live_kappa and 'PR_DF' in methods):
@@ -3032,6 +3142,15 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 if rewatch_preparations(executor.store, withheld, pending):
                     signal_order_dirty |= bool(input_waits or published_kappa[1])
                 now = time.monotonic()
+                if input_wait_updates is not None and now >= next_frontier_diagnostic:
+                    next_frontier_diagnostic += 300 * (1 + int((now-next_frontier_diagnostic)//300))
+                    try:
+                        log_q3_frontier_diagnostics(executor, search_methods, frontier_observations, live_source,
+                                                    rows, signal_readiness, diagnostic_producers, withheld,
+                                                    plan=plan, worker=worker, pending=pending)
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
+                        executor.log(event='Q3_FRONTIER_DIAGNOSTIC_UNAVAILABLE',
+                                     reason=f'{type(error).__name__}: {error}'[:240])
                 if now-last_owned_watch >= owned_watch_interval:
                     last_owned_watch = now
                     rewatched = rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,

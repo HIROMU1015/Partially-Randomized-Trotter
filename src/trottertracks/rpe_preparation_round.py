@@ -142,6 +142,24 @@ class ReadySnapshotSource:
         with self.lock:
             return bool(self.pending.get(method))
 
+    def diagnostic_delivery(self, method, configurations):
+        """Inspect only the sampled candidates. This does not consume READY."""
+        with self.lock:
+            pending = self.pending.get(method, {})
+            state = {}
+            for cid in configurations:
+                if cid in pending:
+                    state[cid] = 'QUEUED'
+                elif cid in self.retry_after:
+                    state[cid] = 'ROUTE_OR_EXECUTION_HOLD'
+                elif cid in self.sent:
+                    state[cid] = 'DELIVERED_OR_INITIAL'
+                else:
+                    state[cid] = 'NOT_PUBLISHED'
+            return dict(installing=self.installing, queued=len(pending),
+                        preparing=len(self.preparing) if self.preparing is not None else None,
+                        sampled=state)
+
     def subscribe(self, method, context, candidates, view):
         def pending():
             return self.has_new(method)

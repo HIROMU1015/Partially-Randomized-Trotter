@@ -2130,7 +2130,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
              close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None,
              small_point_admission=None, on_preparation_progress=None, defer_rollover_report=False,
-             on_preparation_input_wait=None, selector_registration=None, inputs_registering_elsewhere=None):
+             on_preparation_input_wait=None, selector_registration=None, inputs_registering_elsewhere=None,
+             on_frontier_diagnostic=None):
     """Run the per-method search.
 
     initial: 'all' saved results, 'none', or {method: [saved labels]} (replay from seeds).
@@ -2771,6 +2772,12 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if selector_registration is not None:
                             selector_registration(False)
 
+                    def observe_frontier(detail):
+                        on_frontier_diagnostic(name, dict(detail,
+                            prior_history_batches=len(ready_history),
+                            late_batches=len(late_batches) if parallel_history else None,
+                            initial_history_batches=len(initial_batches)))
+
                     if selector_registration is not None:
                         # Until this selector has indexed its inputs, the others
                         # keep their deferred standby results unadopted.
@@ -2809,6 +2816,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             if executor is not None and finish_small else None,
                                             on_search_progress=(lambda summary: ex.note_search_progress(name, summary))
                                             if executor is not None and hasattr(ex, 'note_search_progress') else None,
+                                            on_frontier_diagnostic=observe_frontier if on_frontier_diagnostic is not None else None,
                                             input_registrations_pending=input_registrations_pending,
                                             input_registration_scope=input_registration_scope,
                                             history_catchup=history_catchup,
