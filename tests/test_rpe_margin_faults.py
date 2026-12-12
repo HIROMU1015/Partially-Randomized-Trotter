@@ -616,6 +616,9 @@ def test_live_releases_all_preparation_stages_without_a_keeper_handoff(tmp_path,
     owner = dict(identity,pbs_job_id=mock_job_id,allocation_dir=str(allocation),token=allocation.name,
                  clock_id=clock['clock_id'],supervisor_pid=999999)
     proof = dict(identity,drained=True,pbs_job_id=mock_job_id,live_headroom=True)
+    if notification == 'new':
+        proof.update(owner, reason='MEMORY_EMERGENCY_BOUNDARY', available_before_bytes=4*pressure.GIB,
+                     available_after_bytes=26*pressure.GIB, pressure_memory_scope='VERIFIED_PBS_ALLOCATION')
     detail = dict(reason='LOCAL_AUDIT_MEMORY_PRESSURE',resource_released=True,automatic_retry=False,
                   **{pressure.ENDED:proof})
     local = dict(host_id='local',work_dir=str(part/'worker'),**{pressure.UNIFIED:True,

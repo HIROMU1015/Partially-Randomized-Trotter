@@ -1506,6 +1506,22 @@ class Worker:
             pending[attempt] = (pid, self._native_pss_sampling.submit(self._sample_owned_pss, attempt, pid))
         return previous
 
+    def _pbs_part_base_memory(self):
+        now = time.monotonic()
+        when, size = getattr(self, '_pbs_base_memory', (-math.inf, 0))
+        pool = getattr(self, '_native_pss_sampling', None)
+        pending = getattr(self, '_pbs_base_memory_pending', None)
+        if pending is not None and pending.done():
+            size = pending.result() or size
+            when = now
+            self._pbs_base_memory_pending = pending = None
+        if not size or (pool is None and now-when >= 30):
+            when, size = now, Resources.pbs_part_base_memory()
+        if pool is not None and pending is None and now-when >= 30:
+            self._pbs_base_memory_pending = pool.submit(Resources.pbs_part_base_memory, pss=True)
+        self._pbs_base_memory = when, size
+        return size
+
     def _resource_offer(self, *, pending_poll=None):
         if (self.profile.get('slot_policy') or {}).get('mode') != 'auto':
             jobs = []
@@ -1699,6 +1715,8 @@ class Worker:
         feedback = dict(feedback, mixed_task_class_quotas=getattr(self, 'mixed_task_class_quotas', False))
         previous = read(state_path) if state_path.exists() else {}
         resources = self.resource_snapshot() if (self.profile.get('slot_policy') or {}).get('mode') == 'auto' else {}
+        if unified:
+            resources['pbs_part_base_memory_bytes'] = self._pbs_part_base_memory()
         profile = self.profile
         tuning = {}
         job = os.environ.get('PBS_JOBID')
@@ -1785,6 +1803,7 @@ class Worker:
                         'free_bytes', 'guard_bytes', 'launch_window', 'pending_launches', 'extra_compile_launches',
                         'poll_reserved_launches', 'poll_reserved_cpu', 'poll_startup_pacing_reservations',
                         'launch_guard_bytes', 'launch_unit_bytes', 'preflight_pending', 'offer_bounds', 'offer_limit',
+                        'memory_scope', 'part_free_bytes', 'compile_memory_bytes', 'poll_reserved_compile_bytes',
                         'early_observed_launches', 'cpu_accounting',
                     ) if key in headroom}
                 event(self.profile, 'SLOT_CAPACITY_DECISION', capacity=report['capacity'], stage=report['stage'],
@@ -1863,9 +1882,12 @@ class Worker:
         previous_cpu = self._readiness_cpu_baseline(cpu)
         resources = report.get('resources') or {}
         if binding := AuditPilot.unified_binding(self.profile):
-            # Keep metadata headroom inside the same PBS grant as execution,
-            # even if the node reports more physical memory as available.
-            resources = dict(resources, remaining_group_memory_bytes=AuditPilot.pbs_headroom(binding, resources) or 0)
+            allocation, _ = AuditPilot.allocation_memory(binding)
+            free = AuditPilot.pbs_headroom(allocation, resources) or 0
+            own_memory = sum((job.get('current_pss_bytes') or job.get('current_rss_bytes') or 0)
+                             for job in jobs if job['state'] in Resources.OCCUPIED)
+            share = binding['memory_bytes'] - resources.get('pbs_part_base_memory_bytes', 0) - own_memory
+            resources = dict(resources, remaining_group_memory_bytes=max(0, min(free, share)))
         node_cpus = Resources.shared_node_cpus(self.profile)
         # A package lane's static share is compared with its own tasks; the
         # node-wide CPU also contains the sibling lanes' work.

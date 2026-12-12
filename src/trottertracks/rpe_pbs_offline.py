@@ -1766,6 +1766,7 @@ class OfflineSearch:
         # own live controller rollover record.
         self.lane = lane
         self.allocation_path = Path(directory)
+        self.actual_allocation = resources.get('actual') or {}
         if self.independent:
             pointer = Path(directory)/'offline-search'
             pointer.mkdir(parents=True, exist_ok=True)
@@ -3066,6 +3067,18 @@ class OfflineSearch:
                 # Preserve the physical session for attempt recovery and the
                 # existing resource measurement inheritance, without ROUND edits.
                 environment['RPE_PBS_Q3_ALLOCATION_DIR'] = allocation
+                from .rpe_local_audit_pilot import ALLOCATION_MEMORY_ENV
+                environment.pop(ALLOCATION_MEMORY_ENV, None)
+                actual = getattr(self, 'actual_allocation', {})
+                memory = actual.get('memory_bytes')
+                share = ((self.profile.get('slot_policy') or {}).get('resource_limits') or {}).get('memory_bytes')
+                if (self.independent and actual.get('select_nodes') == 1
+                        and actual.get('job_id') and actual['job_id'] == environment.get('PBS_JOBID')
+                        and Path(allocation).resolve() == self.allocation_path.resolve()
+                        and type(memory) is int and type(share) is int and memory >= share > 0):
+                    environment[ALLOCATION_MEMORY_ENV] = json.dumps(dict(
+                        allocation_dir=allocation, job_id=actual['job_id'], memory_bytes=memory,
+                        part_memory_bytes=share))
                 if self.independent and spec.get('hchain'):
                     environment['RPE_HCHAIN_RESOURCE_ALLOCATION'] = allocation
             rolling_handoff = resuming_handoff and handoff.get('controller_rollover') is not None

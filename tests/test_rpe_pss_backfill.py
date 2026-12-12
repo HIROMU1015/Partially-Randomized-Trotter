@@ -17,16 +17,18 @@ def test_pss_is_complete_tree_and_independent_of_rss(tmp_path):
     for pid,rss,pss,swap,children in ((11,100,40,5,'12'),(12,100,40,3,'')):
         p=tmp_path/str(pid)
         put(p/'status',f'VmRSS: {rss} kB\nVmHWM: 120 kB\n')
-        put(p/'smaps_rollup',f'Rss: {rss} kB\nPss: {pss} kB\nSwapPss: {swap} kB\n')
+        put(p/'smaps_rollup',f'Rss: {rss} kB\nPss: {pss} kB\nSwapPss: {swap} kB\nPrivate_Dirty: 30 kB\n')
         vals=['R']+['0']*20
         put(p/'stat',f'{pid} (owned) '+' '.join(vals))
         put(p/'task'/str(pid)/'children',children)
     sample=R.owned_tree_sample(11,proc_root=tmp_path,include_pss=True)
     assert sample['rss_bytes']==200*1024
     assert sample['pss_bytes']==80*1024 and sample['swap_pss_bytes']==8*1024
+    assert sample['private_dirty_bytes']==60*1024
     (tmp_path/'12/smaps_rollup').unlink()
     partial=R.owned_tree_sample(11,proc_root=tmp_path,include_pss=True)
     assert partial['rss_bytes']==200*1024 and partial['pss_bytes'] is None
+    assert partial['private_dirty_bytes'] is None
 
 
 def test_pss_history_is_fresh_and_unmaterialized_swap_not_lost():

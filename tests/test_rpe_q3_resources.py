@@ -103,6 +103,7 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(got['allowed_cpu_count'],2)
             self.assertEqual(got['allowed_memory_bytes'],200000000)
             self.assertEqual(got['remaining_group_memory_bytes'],150000000)
+            self.assertEqual(got['remaining_group_memory_path'],str(group/'scope'))
             self.assertIn('NONEXCLUSIVE',got['cpu_scope'])
             self.assertTrue(got['observational_only'])
 
@@ -193,6 +194,7 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(got['allowed_cpu_count'],2)
             self.assertEqual(got['allowed_memory_bytes'],128000000)
             self.assertEqual(got['remaining_group_memory_bytes'],100000000)
+            self.assertEqual(got['remaining_group_memory_path'],str(group/'memory'))
             (group/'cpu,cpuacct/cpu.cfs_period_us').unlink()
             partial=R.resource_snapshot(profile(),proc_root=proc,cgroup_root=group,affinity=set(range(16)),environ={})
             self.assertFalse(partial['allocation_bounds_complete'])

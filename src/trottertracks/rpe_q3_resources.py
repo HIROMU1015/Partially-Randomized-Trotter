@@ -188,9 +188,10 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
             if maximum:
                 memory_bounds.append(dict(kind='CGROUP_MEMORY_MAX', value=int(maximum), path=str(directory)))
                 used_raw = _read(directory/'memory.current')
-                if used_raw is None:missing_controls.append('memory_usage')
-                used = _positive(used_raw) or 0
-                memory_remaining.append(max(0, int(maximum-used)))
+                if used_raw is None or not used_raw.isdecimal():
+                    missing_controls.append('memory_usage')
+                else:
+                    memory_remaining.append((max(0, int(maximum)-int(used_raw)), str(directory)))
     if v1:
         for controllers,relative in v1:
             for controller in ('cpu','cpuset','memory'):
@@ -225,9 +226,10 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
                             if maximum and maximum<2**60:
                                 memory_bounds.append(dict(kind='CGROUP_V1_MEMORY_MAX',value=int(maximum),path=str(directory)))
                                 used_raw=_read(directory/'memory.usage_in_bytes')
-                                if used_raw is None:missing_controls.append('memory_usage')
-                                used=_positive(used_raw) or 0
-                                memory_remaining.append(max(0,int(maximum-used)))
+                                if used_raw is None or not used_raw.isdecimal():
+                                    missing_controls.append('memory_usage')
+                                else:
+                                    memory_remaining.append((max(0, int(maximum)-int(used_raw)), str(directory)))
                 if not observed:missing_controls.append(controller)
     complete = all(boundary_reads.values()) and not missing_controls
     for name in ('SLURM_CPUS_PER_TASK', 'PBS_NP', 'NSLOTS'):
@@ -255,6 +257,7 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
     for name in ('SLURM_MEM_PER_NODE',):
         amount = _positive(env.get(name))
         if amount: memory_bounds.append(dict(kind='ALLOCATION_ENV_'+name, value=int(amount*1024*1024)))
+    remaining, memory_group = min(memory_remaining, default=(None, None))
     return dict(schema='RPE_Q3_RESOURCE_SNAPSHOT_V1', clock=stamp(),
         machine_cpu_count=os.cpu_count(), machine_mem_total_bytes=meminfo.get('MemTotal'),
         machine_cpu_model=_cpu_model(str(proc)), machine_affinity_cpu_count=len(affinity) if affinity else None,
@@ -262,7 +265,7 @@ def resource_snapshot(profile, *, proc_root='/proc', cgroup_root='/sys/fs/cgroup
         allowed_cpu_count=min((x['value'] for x in cpu_bounds), default=None), cpu_bounds=cpu_bounds,
         allowed_memory_bytes=min((x['value'] for x in memory_bounds), default=meminfo.get('MemTotal')),
         memory_bounds=memory_bounds,
-        remaining_group_memory_bytes=min(memory_remaining, default=None),
+        remaining_group_memory_bytes=remaining, remaining_group_memory_path=memory_group,
         memory_scope='BOUNDED_ALLOCATION' if memory_bounds else 'HOST_PHYSICAL_NONEXCLUSIVE_NO_RESERVATION',
         cpu_scope='PROCESS_ALLOWANCE_NONEXCLUSIVE_NOT_MACHINE_IDLE_CPUS',
         cgroup_version=version, allocation_bounds_complete=complete,
@@ -319,6 +322,25 @@ def pbs_readiness_headroom(resources, cpu_percent, *, own_cpu_cores=None, node_c
     return min(spare, controller_metadata_workers(snapshot=resources))
 
 
+def pbs_part_base_memory(*, pss=False):
+    """Sample the poller and its parent controller, without their attempt trees."""
+    total = 0
+    for pid in (os.getpid(), os.getppid()):
+        if pid <= 1:
+            continue
+        proc = Path('/proc')/str(pid)
+        sources = [('status', 'VmRSS:')]
+        if pss:
+            sources.insert(0, ('smaps_rollup', 'Pss:'))
+        for name, field in sources:
+            value = next((line.split()[1] for line in (_read(proc/name) or '').splitlines()
+                          if line.startswith(field) and len(line.split()) > 1), None)
+            if amount := _positive(value):
+                total += int(amount)*1024
+                break
+    return total
+
+
 def pbs_utilization(resources, jobs, observed, previous_cpu, cpu):
     """Summarize observed node use and the owned attempts' fresh PSS."""
     cpu_percent = node_cpu_percent(previous_cpu, cpu)
@@ -354,7 +376,7 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False, all_threads=
     proc = Path(proc_root); todo = [pid]; seen = set(); rss = 0; hwm = 0; cpu = 0.
     ticks = os.sysconf('SC_CLK_TCK')
     cpu_identity={};consistent=True
-    pss=0; swap_pss=0; pss_complete=bool(include_pss)
+    pss=0; swap_pss=0; private_dirty=0; private_complete=bool(include_pss); pss_complete=bool(include_pss)
     child_sets={}
     def children(directory):
         if not (include_pss or all_threads):
@@ -382,18 +404,21 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False, all_threads=
                 current_swap=int(line.split()[1])*1024
         rss+=current_rss
         if include_pss and current_rss:
-            rollup=_read(directory/'smaps_rollup')
+            rollup={key: value.strip().split()[0] for line in (_read(directory/'smaps_rollup') or '').splitlines()
+                    for key, sep, value in (line.partition(':'),) if sep and value.strip()}
             try:
-                value=next(int(line.split()[1])*1024 for line in (rollup or '').splitlines()
-                           if line.startswith('Pss:'))
+                value=int(rollup['Pss'])*1024
                 if value<=0:raise ValueError('empty PSS')
                 pss+=value
                 # PSS is resident memory; reserve swapped pages as possible
                 # future residency as well. Older kernels fall back to VmSwap.
-                swap_pss+=next((int(line.split()[1])*1024 for line in (rollup or '').splitlines()
-                                if line.startswith('SwapPss:')),current_swap)
-            except (StopIteration,ValueError,IndexError):
+                swap_pss+=int(rollup.get('SwapPss',current_swap//1024))*1024
+            except (KeyError,ValueError):
                 pss_complete=False
+            try:
+                private_dirty+=int(rollup['Private_Dirty'])*1024
+            except (KeyError,ValueError):
+                private_complete=False
         # Individual high-water marks need not be simultaneous. Keep this
         # diagnostic separate from the sampled aggregate RSS peak.
         hwm+=max(current_rss,current_hwm)
@@ -431,6 +456,7 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False, all_threads=
     return dict(rss_bytes=rss,rss_high_water_sum_bytes=hwm,cpu_seconds=cpu,
                 sampled_pids=len(seen),cpu_sample_consistent=consistent and bool(cpu_identity),
                 **({'pss_bytes':pss if pss_complete and consistent and pss>0 and bool(cpu_identity) else None,
+                    'private_dirty_bytes':private_dirty if private_complete and pss_complete and consistent else None,
                     'swap_pss_bytes':swap_pss if pss_complete and consistent and pss>0 and bool(cpu_identity) else None}
                    if include_pss else {}))
 
@@ -462,20 +488,23 @@ def owned_pss_observation(sample, previous, observed):
     current=previous.get('current_pss_bytes') if history else None
     charge=previous.get('current_pss_charge_bytes') if history else None
     swap=previous.get('current_swap_pss_bytes') if history else None
+    private=previous.get('current_private_dirty_bytes') if history else None
     if 'pss_bytes' in sample:
         last=dict(clock_id=observed['clock_id'],monotonic=observed['monotonic'])
         value=sample['pss_bytes']
-        current=charge=swap=None
+        current=charge=swap=private=None
         if type(value) is int and value>0:
             swap=sample.get('swap_pss_bytes') or 0
             current=value;charge=value+swap;peak=max(peak,value);charge_peak=max(charge_peak,charge);count+=1
+            private=sample.get('private_dirty_bytes')
             history=(history+[dict(clock_id=last['clock_id'],monotonic=last['monotonic'],bytes=charge)])[-PSS_HISTORY_POINTS:]
         else:
             history=[]  # require a new complete window for dynamic admission
     elif not last or observed['monotonic']-last.get('monotonic',0)>PSS_SAMPLE_MAX_AGE:
-        current=charge=swap=None
+        current=charge=swap=private=None
     if not last and not peak:return {}
     return dict(current_pss_bytes=current,current_swap_pss_bytes=swap,current_pss_charge_bytes=charge,
+                current_private_dirty_bytes=private,
                 peak_pss_bytes=peak,peak_pss_charge_bytes=charge_peak,pss_samples=count,
                 pss_last_attempt=last,pss_history=history)
 

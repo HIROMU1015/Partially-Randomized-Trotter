@@ -78,20 +78,21 @@ def test_live_pbs_headroom_offers_short_audit_without_memory_reservations(monkey
     jobs = [dict(state='RUNNING', dp_workers=8, current_pss_bytes=25*Pilot.GIB,
                  declared_memory_bytes=252*Pilot.GIB)] * 2
     resources = dict(allocation_bounds_complete=True, machine_mem_total_bytes=350*Pilot.GIB,
-                     machine_mem_available_bytes=10*Pilot.GIB, allowed_cpu_count=96)
+                     machine_mem_available_bytes=14*Pilot.GIB, allowed_cpu_count=96)
 
     report = dict(base)
-    history = deque([(10, 10*Pilot.GIB)])
+    history = deque([(10, 14*Pilot.GIB)])
     Pilot.live_headroom_offer(profile, report, jobs, dict(resources, clock={'monotonic':20}), history)
     assert report[Pilot.ASSIGNED] is True and report['slots'] == 1
     assert list(report['admitted_task_class_slots']) == [short, long]
     assert report['pbs_audit_pressure']['guard_bytes'] == 8*Pilot.GIB
 
     for snapshot, owned, previous in (
-        (dict(resources, clock={'monotonic':20}), jobs, deque([(19, 20*Pilot.GIB)])),
+        (dict(resources, clock={'monotonic':20}), jobs, deque([(14, 32*Pilot.GIB),
+             (16, 26*Pilot.GIB), (18, 20*Pilot.GIB)])),
         (dict(resources, clock={'monotonic':20}), jobs, deque()),
         (dict(resources, clock={'monotonic':20}), [*jobs, dict(state='STARTING', pressure_audit=True)],
-         deque([(10, 10*Pilot.GIB)])),
+         deque([(10, 14*Pilot.GIB)])),
     ):
         report = dict(base)
         Pilot.live_headroom_offer(profile, report, owned, snapshot, previous)
@@ -151,7 +152,8 @@ def test_pbs_live_batch_uses_fresh_measured_audits_and_expires(monkeypatch):
     assert broad['slots'] == 4 and broad['admitted_task_class_slots'] == {short:2, long:2}
     assert broad['admitted_task_classes'] == [short, long]
     assert offer(20)['slots'] == 2
-    assert offer(12)['slots'] == 1
+    assert offer(13)['slots'] == 1
+    assert offer(12)['slots'] == 0
     assert offer(80, cpu=3)['slots'] == 1
     assert offer(80, epoch=100)['slots'] == 1
     cold_only = offer(80, feedback=dict(ready_jobs_now=2, ready_task_class_order=[cold, cold, pending]))
@@ -284,10 +286,11 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
                       feedback=dict(live_headroom_ready=demand))
         if phased:
             report.update({Pilot.PHASED_Q3: True, 'readiness_headroom_limit': 1})
-        previous = free if observed_free is None else observed_free
+        history = ([(19, free*Pilot.GIB)] if observed_free is None else
+                   [(20-2*i, round((free+(observed_free-free)*i/3)*Pilot.GIB)) for i in (3, 2, 1)])
         report['permits'] = Pilot.unified_offer(profile, report, jobs, dict(allocation_bounds_complete=True, allowed_cpu_count=20,
             observed_live_cpu_cores=used, machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
-            clock=dict(monotonic=20, epoch=200)), deque([(19,previous*Pilot.GIB)]), samples, pending_poll=pending)
+            clock=dict(monotonic=20, epoch=200)), deque(history), samples, pending_poll=pending)
         return report
     report = offer(120)
     assert report['pbs_live_headroom']['jobs'] == ['short', 'retry', 'heavy']
@@ -315,7 +318,7 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert offer(120, jobs=[early], used=18)['pbs_live_headroom']['wait'] == 'CPU_CAPACITY_WAIT'
     assert offer(120, jobs=[starting], used=18)['pbs_live_headroom']['wait'] == 'CPU_CAPACITY_WAIT'
     assert offer(120, jobs=[dict(starting, observed_cpu_cores=2)], used=18)['slots'] == 1
-    assert offer(120, jobs=[starting], observed_free=140)['pbs_live_headroom']['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+    assert offer(120, jobs=[starting], observed_free=150)['pbs_live_headroom']['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
     assert offer(120, jobs=[starting], accepting=False)['pbs_live_headroom']['wait'] == 'STORAGE_RESERVATION_WAIT'
     assert Pilot.retry_fits(dict(free_bytes=100, occupied=3), 94, 2, 10)
     assert not Pilot.retry_fits(dict(free_bytes=100, occupied=3), 101, 3, 10)
@@ -402,15 +405,14 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
     assert offer(120, demand=[dict(lighter, cpu=30), older])['pbs_live_headroom']['jobs'] == ['heavy']
 
 
-def test_unified_launch_pacing_recovers_after_an_isolated_memory_drop(monkeypatch):
+def test_unified_launch_pacing_ignores_an_isolated_memory_drop_and_closes_on_sustained_loss(monkeypatch):
     monkeypatch.setenv('PBS_JOBID', 'job.pbs')
     monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')
     profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY:
         dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*Pilot.GIB)})
     demand = [dict(job='next', cpu=2, age=0, seconds=20, **{'class': 'q3:synthetic'})]
     starting = dict(state='STARTING', dp_workers=2)
-    previous = [(i*.5, 170*Pilot.GIB) for i in range(20)]
-    dip = (10., int(167.5*Pilot.GIB))
+    previous = [(i*.5, 170*Pilot.GIB) for i in range(120)]
 
     def offer(history, now, free, jobs=(starting,)):
         report = dict(limits={}, feedback=dict(live_headroom_ready=demand))
@@ -421,31 +423,18 @@ def test_unified_launch_pacing_recovers_after_an_isolated_memory_drop(monkeypatc
             deque(history), {})
         return report['pbs_live_headroom']
 
-    just_fell = offer(previous, 10, 167.5)
-    assert just_fell['launch_window'] == 1
-    assert just_fell['jobs'] == []
-    # A fresh drop keeps the full margin in the launch sizing as well.
-    assert just_fell['launch_guard_bytes'] == just_fell['guard_bytes']
-    assert just_fell['offer_bounds']['memory_window'] == 1
-    assert just_fell['offer_limit'] == dict(stop='LIVE_STARTUP_OBSERVATION_WAIT')
-    recovered = previous + [dip] + [(i*.5, 170*Pilot.GIB) for i in range(21, 25)]
-    resumed = offer(recovered, 12.5, 170)
-    # The recovered drop no longer reserves its 11.5 s extrapolation from the
-    # memory that funds launches; it is still charged per launch (jump term).
-    assert resumed['launch_guard_bytes'] < resumed['guard_bytes']
-    assert resumed['offer_bounds']['memory_window'] == (
-        170*Pilot.GIB-resumed['launch_guard_bytes'])//resumed['launch_guard_bytes'] == 9
-    assert resumed['launch_window'] == 3
-    assert resumed['jobs'] == ['next']
-    assert resumed['guard_bytes'] == just_fell['guard_bytes']
-    assert offer(recovered, 15, 170)['launch_window'] == 1  # sparse readings
-    assert offer(recovered, 12.5, 170, jobs=[dict(
-        state='RUNNING', launch_observed=True, startup_rss_growth_bytes=165*Pilot.GIB)])['jobs'] == []
+    just_fell = offer(previous, 60, 167)
+    assert just_fell['jobs'] == ['next']
+    assert just_fell['guard_bytes'] == just_fell['launch_guard_bytes'] == Pilot.PBS_MEMORY_FLOOR
+    old = Pilot.needed_headroom([previous[-1], (60, 167*Pilot.GIB)])
+    assert old > 70*Pilot.GIB
 
-    falling = previous + [(10+i*.5, int((167.5-2.5*i)*Pilot.GIB)) for i in range(14)]
-    assert offer(falling, 17, 132.5)['launch_window'] == 1
-    close_to_limit = [(t, free-100*Pilot.GIB) for t, free in previous]
-    assert offer(close_to_limit, 10, 67.5)['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+    falling = [(t, (80-t)*Pilot.GIB) for t in range(48, 60, 2)]
+    assert offer(falling, 60, 20)['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+    rate = Pilot.sustained_memory_loss([*falling, (60, 20*Pilot.GIB)])
+    assert rate == Pilot.GIB
+    assert Pilot.emergency_memory_loss(20*Pilot.GIB, rate)[1] is None
+    assert Pilot.emergency_memory_loss(18*Pilot.GIB, rate)[1] == 'MEMORY_EMERGENCY_PROJECTED'
 
 
 def test_short_measured_signals_expand_only_their_live_launch_budget(monkeypatch):
@@ -520,11 +509,13 @@ def test_measured_compile_fills_unused_startup_headroom_without_lending_slots(mo
             terminal_jobs.append(dict(terminal, resource_class=signal, max_wall_seconds=1, terminal_samples=5))
         report = dict(limits={}, storage=dict(accepting_new_jobs=accepting), **{Pilot.PHASED_Q3: True},
                       feedback=dict(live_headroom_ready=jobs, declared_task_class_resources=declared))
+        history = ([(19, free*Pilot.GIB)] if previous is None else
+                   [(20-2*i, round((free+(previous-free)*i/3)*Pilot.GIB)) for i in (3, 2, 1)])
         Pilot.unified_offer(profile, report, [starting]*3+terminal_jobs,
             dict(allocation_bounds_complete=True, allowed_cpu_count=20, observed_live_cpu_cores=used,
                  machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=free*Pilot.GIB,
                  clock=dict(monotonic=20, epoch=200)),
-            deque([(19, (free if previous is None else previous)*Pilot.GIB)]), {}, pending_poll=pending)
+            deque(history), {}, pending_poll=pending)
         return report['pbs_live_headroom']
 
     assert offer()['jobs'] == [f'c{i}' for i in range(7)]
@@ -580,7 +571,9 @@ def test_measured_compile_fills_live_cpu_slack_under_a_node_wide_growth_guard(mo
         report['permits'] = Pilot.unified_offer(profile, report, [*starting, sample, *extra_jobs],
             dict(allocation_bounds_complete=True, allowed_cpu_count=94, observed_live_cpu_cores=used,
                  machine_mem_total_bytes=350*Pilot.GIB, machine_mem_available_bytes=int(free*Pilot.GIB),
-                 clock=dict(monotonic=20)), deque([(19.5,int((free+growth)*Pilot.GIB))]), {}, pending_poll=pending)
+                 clock=dict(monotonic=20)),
+            deque((20-2*i, round((free+.8*growth*2*i)*Pilot.GIB)) for i in (3, 2, 1)),
+            {}, pending_poll=pending)
         return report
 
     report = offer()
@@ -711,7 +704,8 @@ def test_live_stop_requeues_same_request_unless_output_exists(tmp_path, monkeypa
         pbs_held_methods=(), _preparation_failure_retry_budget=lambda _: 'UNLIMITED',
         _rpc_queue_lock=lambda *args:state.cv, _user_stop_requested=lambda:False,
         _restore_task=lambda row,**kwargs: restored.append(row), log=lambda **kwargs:None)
-    for name in ('_recover_local_pressure_audit','_live_pressure_budget','_may_interrupt_for_live_memory'):
+    for name in ('_independent_local_host', '_recover_local_pressure_audit',
+                 '_live_pressure_budget', '_may_interrupt_for_live_memory'):
         setattr(ex, name, MethodType(getattr(DistributedExecutor,name), ex))
     before = None
     for number in (1, 2):
@@ -766,7 +760,7 @@ def test_live_stop_requeues_same_request_unless_output_exists(tmp_path, monkeypa
     assert not Pilot.request_allows_pressure_stop(dict(original_contract=dict(automatic_retry=False)))
 
 
-@pytest.mark.parametrize('trigger', ['pressure', 'handoff', 'stall'])
+@pytest.mark.parametrize('trigger', ['pressure', 'handoff', 'stale_handoff', 'stall'])
 def test_live_supervisor_stops_a_real_synthetic_child(tmp_path, trigger):
     code = """
 from pathlib import Path
@@ -775,7 +769,8 @@ from trottertracks import rpe_local_audit_pilot as P
 attempt = Path(sys.argv[1])
 attempt.mkdir(parents=True)
 stalled = sys.argv[2] == 'stall'
-handed_off = sys.argv[2] == 'handoff'
+handed_off = sys.argv[2] in ('handoff', 'stale_handoff')
+stale = sys.argv[2] == 'stale_handoff'
 allocation = '/pbs/fixture'
 os.environ.update(PBS_JOBID='synthetic.pbs', RPE_PBS_Q3_ALLOCATION_DIR=allocation)
 profile = dict(host_id='local', **{P.UNIFIED: True, P.PBS_POLICY:
@@ -794,27 +789,29 @@ if handed_off:
     directory.mkdir()
     (directory/'STOP_TARGET').write_text(json.dumps(dict(attempt='attempt.json',
         selected_at=time.monotonic(), threshold_bytes=36*P.GIB, selection_seconds=.01)))
-    # The chosen supervisor acts on the shared threshold, without measuring
-    # every candidate again or reverting to its lower private threshold.
-    def unexpected_selection(*_):
+    # The chosen supervisor checks fresh headroom without picking again.
+    def unexpected_selection(*_, **kwargs):
         raise AssertionError('shared target was selected again')
     P.stop_candidate = unexpected_selection
 owner = dict({k: assignment[k] for k in P.IDENTITY}, supervisor_pid=os.getpid(),
              pbs_job_id='synthetic.pbs', allocation_dir=allocation)
 assert P.authorized(profile, assignment, owner=owner)
 P.Resources.resource_snapshot = lambda _: dict(allocation_bounds_complete=True,
-    machine_mem_total_bytes=64*P.GIB, machine_mem_available_bytes=(32 if stalled or handed_off else 4)*P.GIB)
-child = subprocess.Popen([sys.executable,'-c','import time;time.sleep(20)'],process_group=0)
+    machine_mem_total_bytes=64*P.GIB, machine_mem_available_bytes=(32 if stalled or stale else 4)*P.GIB)
+child = subprocess.Popen([sys.executable,'-c',f'import time;time.sleep({1 if stale else 20})'],process_group=0)
 try:
     code, stopped, proof = P.wait_pbs_adapter(child, attempt, profile, assignment, owner, 0,
                                              lambda path, value: path.write_text(json.dumps(value)))
-    assert code == -signal.SIGTERM and not stopped
-    assert proof['live_headroom'] and proof['drained'] and proof['interruptible_at_stop'] == 1
-    assert (proof.get('reason') == P.STALLED) == stalled
-    if handed_off:
-        assert proof['pressure_threshold_bytes'] == 36*P.GIB
-        assert proof['available_before_bytes'] == 32*P.GIB
-        assert 0 <= proof['pressure_pickup_seconds'] < P.PRESSURE_TARGET_SECONDS
+    if stale:
+        assert code == 0 and not stopped and proof is None
+    else:
+        assert code == -signal.SIGTERM and not stopped
+        assert proof['live_headroom'] and proof['drained'] and proof['interruptible_at_stop'] == 1
+        assert proof['reason'] == (P.STALLED if stalled else 'MEMORY_EMERGENCY_BOUNDARY')
+        if handed_off:
+            assert proof['pressure_threshold_bytes'] == 11*P.GIB
+            assert proof['available_before_bytes'] == 4*P.GIB
+            assert 0 <= proof['pressure_pickup_seconds'] < P.PRESSURE_TARGET_SECONDS
 finally:
     if child.poll() is None:
         child.kill()
@@ -850,8 +847,157 @@ def test_pressure_ranking_reuses_pss_and_accounts_for_the_allocation_deficit(tmp
     headroom = Pilot.pbs_headroom(binding, resources, include_deficit=True)
     assert headroom == -10*Pilot.GIB
     assert Pilot.stop_candidate(directory, Pilot.PBS_MEMORY_FLOOR-headroom).stem == 'larger'
-    (tmp_path/'larger'/'larger'/'PREPARATION_RECEIPT.json').touch()
+    recent, larger = (directory/(job+'.json') for job in ('recent', 'larger'))
+    for entry in (recent, larger):
+        running = json.loads(entry.read_text())
+        entry.write_text(json.dumps(dict(running, memory_groups=['/cgroup/'+entry.stem])))
+    assert Pilot.stop_candidate(directory, Pilot.PBS_MEMORY_FLOOR, cgroup='/cgroup/larger') == larger
+    (tmp_path/'larger'/'larger'/'JOB_STAGES.jsonl').write_text(
+        json.dumps(dict(event='PREPARATION_BODY_END', returncode=0))+'\n')
+    assert Pilot.stop_candidate(directory, Pilot.PBS_MEMORY_FLOOR, cgroup='/cgroup/larger') is None
     assert Pilot.stop_candidate(directory, Pilot.PBS_MEMORY_FLOOR).stem == 'recent'
+
+
+def test_verified_shared_reservation_counts_physical_free_and_tighter_cgroup(monkeypatch):
+    g = Pilot.GIB
+    binding = dict(job_id='h8.pbs', allocation_dir='/fixture', memory_bytes=175*g)
+    sample = dict(machine_mem_total_bytes=round(376.584*g), machine_mem_available_bytes=268*g,
+                  allocation_bounds_complete=True)
+    legacy = Pilot.pbs_headroom(binding, sample)
+    old_guard = Pilot.needed_headroom([(0, legacy+round(3.154*g)), (.5, legacy)])
+    assert legacy <= old_guard
+    full = dict(binding, memory_bytes=350*g, part_memory_bytes=175*g)
+    monkeypatch.setenv(Pilot.ALLOCATION_MEMORY_ENV, json.dumps(full))
+    whole, scope = Pilot.allocation_memory(binding)
+    assert scope == 'VERIFIED_PBS_ALLOCATION'
+    usable = Pilot.pbs_headroom(whole, sample)
+    assert usable/g == pytest.approx(241.416)
+    assert Pilot.emergency_memory_loss(usable, 0)[1] is None
+    capped = Pilot.pbs_headroom(whole, dict(sample, remaining_group_memory_bytes=11*g))
+    assert Pilot.emergency_memory_loss(capped, 0)[1] == 'MEMORY_EMERGENCY_BOUNDARY'
+    low = Pilot.pbs_headroom(whole, dict(sample, machine_mem_available_bytes=28*g))
+    assert Pilot.emergency_memory_loss(low, 0)[1] == 'MEMORY_EMERGENCY_BOUNDARY'
+    assert Pilot.allocation_memory(dict(binding, job_id='other.pbs'))[1] == 'PBS_BINDING_FALLBACK'
+    assert Pilot.allocation_memory(dict(binding, allocation_dir='/other'))[1] == 'PBS_BINDING_FALLBACK'
+
+
+def test_shared_pressure_rechecks_memory_before_stopping_a_second_part(tmp_path):
+    supervisor = """
+from pathlib import Path
+import json, os, subprocess, sys
+from trottertracks import rpe_local_audit_pilot as P
+base, part = Path(sys.argv[1]), sys.argv[2]
+attempt = base/part/'worker'/'job'/'attempt'
+attempt.mkdir(parents=True)
+allocation = base/'alloc'
+binding = dict(job_id='fixture.pbs', allocation_dir=str(allocation), memory_bytes=48*P.GIB)
+os.environ.update(PBS_JOBID=binding['job_id'], RPE_PBS_Q3_ALLOCATION_DIR=str(allocation))
+os.environ[P.ALLOCATION_MEMORY_ENV] = json.dumps(dict(binding, memory_bytes=96*P.GIB,
+                                                     part_memory_bytes=48*P.GIB))
+profile = dict(host_id='local', **{P.UNIFIED: True, P.PBS_POLICY: binding})
+identity = dict(job_id='job', attempt_id='attempt', request_sha256=part)
+assignment = dict(identity, method='FULL_PF', request={}, **{P.ASSIGNED:True,P.UNIFIED:True})
+owner = dict(identity, supervisor_pid=os.getpid(), pbs_job_id=binding['job_id'],
+             allocation_dir=str(allocation), clock_id=P.PBS.stamp()['clock_id'])
+def write(path, value):
+    path.write_text(json.dumps(value))
+write(attempt/P.PBS.OWNER, owner)
+write(attempt/'ASSIGNMENT.json', assignment)
+write(attempt/'OWNED_RESOURCES.json', dict(attempt_id='attempt', cpu_seconds=1 if part=='first' else 100,
+    pss_last_attempt=P.PBS.stamp(), current_pss_bytes=14*P.GIB, current_private_dirty_bytes=12*P.GIB))
+P.MONITOR_INTERVAL = .1
+def snapshot(_):
+    available = 60 if (base/'recovered').exists() or not (base/'pressure').exists() else 4
+    return dict(allocation_bounds_complete=True, machine_mem_total_bytes=96*P.GIB,
+                machine_mem_available_bytes=available*P.GIB)
+P.Resources.resource_snapshot = snapshot
+body = 'import os,pathlib,signal,sys,time; path=pathlib.Path(sys.argv[1]); '
+body += 'signal.signal(signal.SIGTERM,lambda *_:(path.touch(),signal.signal(signal.SIGTERM,signal.SIG_DFL),os.kill(os.getpid(),signal.SIGTERM))); '
+body += 'pathlib.Path(sys.argv[2]).touch(); time.sleep(2.5)'
+child = subprocess.Popen([sys.executable,'-c',body,str(base/'recovered'),str(base/(part+'.ready'))],process_group=0)
+try:
+    code, stopped, proof = P.wait_pbs_adapter(child, attempt, profile, assignment, owner, 0, write)
+    write(base/(part+'.result'), dict(code=code, stopped=stopped, proof=proof))
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+"""
+    import time
+
+    allocation = tmp_path/'alloc'
+    allocation.mkdir()
+    processes = [subprocess.Popen([sys.executable, '-B', '-c', supervisor, str(tmp_path), part],
+                                  start_new_session=True) for part in ('first', 'second')]
+    try:
+        directory = allocation/'PBS_AUDIT_PRESSURE'
+        deadline = time.monotonic()+3
+        while (len(list(directory.glob('*.json'))) < 2 or len(list(tmp_path.glob('*.ready'))) < 2) and time.monotonic() < deadline:
+            time.sleep(.025)
+        assert len(list(directory.glob('*.json'))) == 2
+        assert len(list(tmp_path.glob('*.ready'))) == 2
+        (tmp_path/'pressure').touch()
+        assert [process.wait(timeout=6) for process in processes] == [0, 0]
+        first, second = (json.loads((tmp_path/(part+'.result')).read_text()) for part in ('first', 'second'))
+        assert first['code'] == -15 and first['proof']['drained']
+        assert first['proof']['available_after_bytes'] == 60*Pilot.GIB
+        assert first['proof']['pressure_memory_scope'] == 'VERIFIED_PBS_ALLOCATION'
+        assert second == dict(code=0, stopped=False, proof=None)
+        assert json.loads((directory/'RECHECK').read_text())['available_after_signal_bytes'] == 60*Pilot.GIB
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def test_compile_pss_limits_offers_and_reserves_pending_controller_selection(monkeypatch):
+    g = Pilot.GIB
+    binding = dict(job_id='h6.pbs', allocation_dir='/fixture', memory_bytes=350*g)
+    monkeypatch.setenv('PBS_JOBID', binding['job_id'])
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', binding['allocation_dir'])
+    monkeypatch.setenv(Pilot.ALLOCATION_MEMORY_ENV, json.dumps(dict(binding, part_memory_bytes=350*g)))
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY: binding})
+    kind = 'preparation:compile:HCHAIN_SCOPED:heavy'
+    peak = dict(peak_pss_charge_bytes=10*g, peak_rss_bytes=18*g)
+    demand = [dict(job=f'compile-{n}', cpu=1, age=0, seconds=10, **{'class': kind}) for n in range(29)]
+    jobs = [dict(state='RUNNING', resource_class=kind, current_pss_bytes=9*g, current_rss_bytes=18*g,
+                 launch_observed=True, recent_live_launch=True, dp_workers=1) for _ in range(16)]
+    jobs += [dict(state='STARTING', resource_class=kind, dp_workers=1) for _ in range(2)]
+    sample = dict(machine_mem_total_bytes=377*g, machine_mem_available_bytes=200*g,
+                  allowed_cpu_count=96, observed_live_cpu_cores=40, allocation_bounds_complete=True,
+                  pbs_part_base_memory_bytes=12*g, clock={'monotonic': 90})
+
+    def offer(pending=None):
+        report = dict(limits={}, feedback=dict(live_headroom_ready=demand))
+        Pilot.unified_offer(profile, report, jobs, sample, deque([(89, 173*g)]),
+                            {kind: peak}, pending_poll=pending)
+        return report
+
+    first = offer()
+    live = first['pbs_live_headroom']
+    assert live['unseen_compile_bytes'] == (16*6+2*15)*g
+    assert live['compile_memory_bytes'] == 39*g  # 173 - 126 unseen - 8 floor
+    assert first['slots'] == 2
+    budget = Pilot.LiveSelectionBudget.from_offer(live)
+    assert budget.compile_memory == 30*g and budget.memory_for(kind) == 15*g
+    for _ in range(2):
+        assert budget.fit(kind, 1, False) == 1
+        budget.charge(1, False, kind=kind)
+    assert budget.fit(kind, 1, False) is None
+    pending = offer(dict(slots=first['slots'], resource_report=first))
+    assert pending['pbs_live_headroom']['poll_reserved_compile_bytes'] == 30*g
+    assert pending['slots'] == 0
+
+    # In a shared allocation, the same part's memory comes from its owners.
+    # The other part's load can lower physical free but is not billed here.
+    part = dict(binding, memory_bytes=175*g)
+    small = [dict(jobs[0], **{'current_pss_bytes': 10*g})]
+    estimates = [Pilot.compile_memory_room(part, sample, small, {kind: peak}, {kind}, {},
+                                           free=free*g, guard=8*g, pending=0)
+                 for free in (241, 201)]
+    assert [result[2] for result in estimates] == [148*g, 148*g]
+    assert [result[0] for result in estimates] == [140*g, 140*g]
 def test_width_worker_uses_live_policy_without_rewriting_its_profile(monkeypatch):
     profile = dict(host_id='local', slot_policy=dict(mode='auto',
                    resource_limits=dict(cpu_count=94, memory_bytes=350*Pilot.GIB)))

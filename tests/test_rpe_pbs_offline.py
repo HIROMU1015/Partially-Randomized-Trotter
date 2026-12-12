@@ -1535,14 +1535,18 @@ def test_independent_input_wait_is_not_relaunched_on_timer_alone(tmp_path, monke
 
 def test_independent_hchain_resource_locator_is_runtime_only(tmp_path, monkeypatch):
     from trottertracks import rpe_pbs_offline as offline
+    from trottertracks.rpe_local_audit_pilot import ALLOCATION_MEMORY_ENV
     path=tmp_path/'part';path.mkdir()
     allocation=str(tmp_path/'allocation')
     spec={'hchain':{'plan':'fixed'},'executor':{'distributed':{}}}
     monkeypatch.setattr(offline,'part_documents',lambda *args: ({},spec))
     search=object.__new__(OfflineSearch)
     search.independent=True;search.plan={'round':{'hchain':{'plan':'fixed'}}}
-    search.profile={'host_id':'pbs0','pbs':{'allocation_dir':allocation}}
-    search.claim=None;search.environment={}
+    search.profile={'host_id':'pbs0','pbs':{'allocation_dir':allocation},
+                    'slot_policy': {'resource_limits': {'memory_bytes': 175*2**30}}}
+    search.allocation_path=Path(allocation)
+    search.actual_allocation=dict(select_nodes=1, job_id='fixture.pbs', memory_bytes=350*2**30)
+    search.claim=None;search.environment={'PBS_JOBID':'fixture.pbs'}
     search._entry=lambda:ROOT/'scripts/run_rpe_method_optimizer.py'
     search._recover_fixed_input_failure=lambda *_:None
     search._controller_command=lambda entry:[str(entry)]
@@ -1553,12 +1557,17 @@ def test_independent_hchain_resource_locator_is_runtime_only(tmp_path, monkeypat
     search.popen=fake_launch
     assert search._start_part(path,{'id':'part'},1)
     assert captured[0]['RPE_HCHAIN_RESOURCE_ALLOCATION']==allocation
+    assert json.loads(captured[0][ALLOCATION_MEMORY_ENV]) == dict(
+        allocation_dir=allocation, job_id='fixture.pbs', memory_bytes=350*2**30,
+        part_memory_bytes=175*2**30)
     assert read(path/'ROUND.json')==spec
     # Legacy fixed plans can explicitly opt in via the resumed allocation profile.
     path = tmp_path/'resumed';path.mkdir()
     search.directory=tmp_path
+    search.environment={'PBS_JOBID':'another.pbs', ALLOCATION_MEMORY_ENV:captured[0][ALLOCATION_MEMORY_ENV]}
     spec['executor']['distributed']['local_worker']={'q3_cpu_policy':{'independent_auto':True}}
     assert search._start_part(path,{'id':'part'},1)
+    assert ALLOCATION_MEMORY_ENV not in captured[-1]
     assert Path(captured[-1]['RPE_NODE_Q3_CPU_DB']).is_file()
 
 
