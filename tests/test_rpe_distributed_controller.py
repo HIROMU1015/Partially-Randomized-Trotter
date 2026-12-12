@@ -4807,6 +4807,30 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(self.executor(publication_check_index=True).publication_checks.read('j'*20, 'a'*32),
                          dict(completion_sha256='0'*64, stage={}, job={}))
 
+    def test_accepted_publication_records_member_identities_for_export_reuse(self):
+        from trottertracks.rpe_q3_retention import reused_accepted_transfer_check
+        executor = self.executor()
+        task = self.enqueue(executor, 'first')
+        assigned = self.poll(executor)['assignments'][0]
+        payload = self.completion(assigned)
+        payload['files']['raw/RESULT.json'] = base64.b64encode(b'ARTIFICIAL raw evidence\n').decode()
+        executor.rpc('/v1/complete', payload)
+        row = executor.store.row(assigned['job_id'])
+        stage = self.run/'distributed'/'transfers'/assigned['job_id']/assigned['attempt_id']
+        marker = self.run/'distributed'/'publication_checks'/assigned['job_id']/(assigned['attempt_id']+'.json')
+        self.assertIsInstance(json.loads(marker.read_text()).get('transfer_snapshot'), str)
+        check = lambda completion=row['completion_sha256']: reused_accepted_transfer_check(
+            self.run, assigned['job_id'], assigned['attempt_id'], completion, stage, task.job)
+        self.assertTrue(check())
+        self.assertFalse(check('0'*64))
+        # Any rewrite of an accepted member, even with the same size, is a new identity.
+        raw = stage/'raw/RESULT.json'
+        before = raw.stat()
+        raw.write_bytes(b'ARTIFICIAL raw EVIDENCE\n')
+        os.utime(raw, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertFalse(check())
+        self.close_one(executor)
+
     def test_controller_restart_publishes_accepted_staging_without_new_attempt(self):
         executor = self.executor()
         proposal = self.proposal('first')

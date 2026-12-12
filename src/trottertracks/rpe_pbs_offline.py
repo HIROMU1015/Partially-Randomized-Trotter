@@ -3286,9 +3286,14 @@ class OfflineSearch:
                     except ImportError:
                         from .rpe_q3_coordinator import _same_artifact, verified_staged_result
                     source = part/'distributed/transfers'/job.name/owner['attempt_id']
+                    from .rpe_q3_retention import reused_accepted_transfer_check
                     try:
-                        verified = (all((source/name).is_file() and _same_artifact(source/name, job/name)
-                                        for name in ('OUTCOME.json','PROCESS_RETURN.json'))
+                        # Unchanged member identities since the controller's
+                        # hash-verified publication prove the same bytes.
+                        verified = (reused_accepted_transfer_check(part, job.name, owner['attempt_id'],
+                                                                   owner['completion_sha256'], source, job)
+                                    or all((source/name).is_file() and _same_artifact(source/name, job/name)
+                                           for name in ('OUTCOME.json','PROCESS_RETURN.json'))
                                     and verified_staged_result(source, job, owner['completion_sha256']))
                     except (OSError, ValueError):
                         verified = False

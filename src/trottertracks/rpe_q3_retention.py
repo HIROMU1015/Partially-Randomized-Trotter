@@ -280,6 +280,33 @@ def _transfer_snapshot(stage, job, name, *, before_retirement=False):
         return None
 
 
+ACCEPTED_TRANSFER_MARKER = '.accepted-transfer'
+
+
+def accepted_transfer_snapshot(stage, job):
+    """Identity of every accepted transfer member and its published job links.
+
+    Taken right after the controller has written the hash-verified bytes and
+    published them. Inode, mode, size, mtime and ctime of every member (no
+    st_dev: it differs between PBS clients of one mount) change with any write,
+    rename, link or removal, so an equal snapshot later proves the same bytes.
+    """
+    return _transfer_snapshot(stage, job, ACCEPTED_TRANSFER_MARKER)
+
+
+def reused_accepted_transfer_check(run_dir, job_id, attempt_id, completion, stage, job):
+    """True only for the exact accepted bytes recorded at publication."""
+    marker = Path(run_dir)/'distributed'/'publication_checks'/job_id/(attempt_id+'.json')
+    try:
+        receipt = json.loads(marker.read_bytes())
+    except (OSError, ValueError):
+        return False
+    snapshot = receipt.get('transfer_snapshot') if isinstance(receipt, dict) else None
+    if not completion or receipt.get('completion_sha256') != completion or not isinstance(snapshot, str):
+        return False
+    return accepted_transfer_snapshot(stage, job) == snapshot
+
+
 def _archive_identity(proof, frame_info):
     from .rpe_q3_store import digest
 

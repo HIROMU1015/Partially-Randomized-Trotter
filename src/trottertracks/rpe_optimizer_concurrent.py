@@ -11518,8 +11518,16 @@ class DistributedExecutor(ConcurrentExecutor):
                 pass
         captured = publish_staged_files(stage, job, capture_signature=True)
         if captured and row.get('completion_sha256'):
+            receipt = dict(completion_sha256=row['completion_sha256'], **captured)
+            if not startup:
+                # This controller hash-verified these bytes at acceptance and
+                # wrote them. Their member identities let the worker's export
+                # skip re-reading every accepted artifact while none changed.
+                from .rpe_q3_retention import accepted_transfer_snapshot
+                if snapshot := accepted_transfer_snapshot(stage, job):
+                    receipt['transfer_snapshot'] = snapshot
             try:
-                checks.save(row['job_id'], row['attempt_id'], dict(completion_sha256=row['completion_sha256'],**captured))
+                checks.save(row['job_id'], row['attempt_id'], receipt)
             except OSError:pass  # acceleration only
 
     def recover_scaled_completions(self, *, by_registration=False):

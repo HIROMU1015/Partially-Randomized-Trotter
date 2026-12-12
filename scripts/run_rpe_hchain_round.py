@@ -2160,6 +2160,65 @@ class PredecessorQ3Recovery:
         return self.result
 
 
+
+STARTUP_PREFETCH_DIRECTORIES = ('cases', 'signals', 'prices', 'price_models', 'matched_price_models',
+                                'technical-stop-history')
+
+
+def start_startup_prefetch(run, *, workers=16, batch=256):
+    """Read the round's small startup inputs in parallel to warm the page cache.
+
+    Startup then verifies them serially (signal inputs, price records). On a
+    node that has not read them yet, each NFS open costs ~11 ms, so 21k cases
+    took tens of minutes; 24 parallel readers warmed 56k files in 41 s. This
+    reads only, never blocks startup, and is a no-op cost on a warm node.
+    """
+    def paths():
+        for name in STARTUP_PREFETCH_DIRECTORIES:
+            for directory, _, files in os.walk(run/name):
+                for file in files:
+                    yield os.path.join(directory, file)
+
+    def read(chunk):
+        count = size = 0
+        for path in chunk:
+            try:
+                with open(path, 'rb') as stream:
+                    while block := stream.read(1 << 20):
+                        size += len(block)
+                count += 1
+            except OSError:
+                pass
+        return count, size
+
+    def warm():
+        started = time.monotonic()
+        files = size = 0
+        try:
+            with ThreadPoolExecutor(workers, thread_name_prefix='startup-prefetch') as pool:
+                pending, chunk = [], []
+                for path in paths():
+                    chunk.append(path)
+                    if len(chunk) == batch:
+                        pending.append(pool.submit(read, chunk))
+                        chunk = []
+                    if len(pending) >= 4*workers:
+                        done = pending.pop(0).result()
+                        files, size = files+done[0], size+done[1]
+                if chunk:
+                    pending.append(pool.submit(read, chunk))
+                for future in pending:
+                    done = future.result()
+                    files, size = files+done[0], size+done[1]
+        except OSError:
+            pass
+        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='prefetch', files=files, bytes=size,
+                              seconds=round(time.monotonic()-started, 3))), flush=True)
+
+    thread = Thread(target=warm, name='startup-prefetch', daemon=True)
+    thread.start()
+    return thread
+
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
@@ -2427,6 +2486,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         distributed['pbs_held_methods'] = list(held_results)
     spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     startup_timing = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+    if startup_timing:
+        start_startup_prefetch(run)
     executor_started = time.monotonic()
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
     if enable_index := getattr(executor, 'enable_selector_replay_index', None):
