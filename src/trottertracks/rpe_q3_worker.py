@@ -7,7 +7,7 @@ from collections import deque
 from copy import deepcopy
 from .rpe_dry_check_recovery import dry_check_rejection, failed_dry_check_released
 from .rpe_q3_evidence import COMPLETE as COMPLETE_Q3_OUTCOMES
-from .rpe_q3_timing import stamp, append as timing_append, read_lines as timing_read
+from .rpe_q3_timing import RPCBackoffActive, RPCRetryBackoff, stamp, append as timing_append, read_lines as timing_read
 from . import rpe_pbs_attempt_control as PBSAttempt
 from . import rpe_local_audit_pilot as AuditPilot
 from . import rpe_q3_resources as Resources
@@ -901,6 +901,7 @@ class Worker:
             raise ValueError('Positive poll interval required')
         local_pbs = self.host_id == 'local' and os.environ.get('RPE_PBS_LOCAL_HORIZON')
         self._http_slots = threading.BoundedSemaphore(16) if local_pbs else nullcontext()
+        self._rpc_backoff = RPCRetryBackoff()
         self.transport = transport or self._http
         self.source_sha = head(self.root)
         self.eligibility_challenges = []
@@ -1916,7 +1917,7 @@ class Worker:
         if deadline is None:
             with slots if slots is not None else nullcontext():
                 request.add_header(RPC_TIMEOUT_HEADER, str(int(timeout*1000)))
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                with self._rpc_backoff.request(endpoint), urllib.request.urlopen(request, timeout=timeout) as response:
                     return json.load(response)
         if slots is not None and not slots.acquire(timeout=max(0, deadline-time.monotonic())):
             raise TimeoutError('Release transfer grace ended')
@@ -1926,7 +1927,7 @@ class Worker:
                 raise TimeoutError('Release transfer grace ended')
             timeout = min(timeout, remaining)
             request.add_header(RPC_TIMEOUT_HEADER, str(int(timeout*1000)))
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with self._rpc_backoff.request(endpoint), urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.load(response)
         finally:
             if slots is not None:
@@ -2529,6 +2530,8 @@ class Worker:
                 already_accepted = (response or {}).get('disposition')=='STATE_ALREADY_ACCEPTED'
                 if self._outside_attempt(attempt, assignment, state['state'], response, owner_checked=False):
                     return
+            except RPCBackoffActive:
+                state_report_failed = True
             except (OSError, ValueError, urllib.error.URLError) as error:
                 state_report_failed = True
                 if getattr(error,'code',None)==409:
@@ -2669,7 +2672,9 @@ class Worker:
                 self._prefetch_before_poll(report, readiness, poll_wait=started-pending[2][2])
             else:
                 self._cancel_native_prefetch()
-        if pending is None and acquire and not self.stop.is_set() and (not reconciled or report['slots']):
+        backoff = getattr(self, '_rpc_backoff', None)
+        if (pending is None and acquire and not self.stop.is_set() and (not reconciled or report['slots'])
+                and (backoff is None or not backoff.waiting('/v1/poll'))):
             cached = self._cached_prefixes()
             try:
                 storage_accepting = report.get('storage', {}).get('accepting_new_jobs', True)

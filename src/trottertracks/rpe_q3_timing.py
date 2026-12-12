@@ -17,6 +17,7 @@ import sqlite3
 import statistics
 from threading import Lock, Thread
 import time
+from urllib.error import HTTPError
 import uuid
 
 # The observer refreshes unchanged states every 30 seconds. Avoid assigning
@@ -31,6 +32,52 @@ except OSError:
 
 def stamp():
     return dict(clock_id=_CLOCK, monotonic=time.monotonic(), epoch=time.time())
+
+
+class RPCBackoffActive(OSError):
+    """An earlier 503 has delayed this endpoint's next request."""
+
+
+class RPCRetryBackoff:
+    """Share overload backoff among the callers of each endpoint."""
+
+    def __init__(self, *, clock=time.monotonic):
+        self.clock = clock
+        self.lock = Lock()
+        self.cooldowns = {}
+
+    def waiting(self, endpoint):
+        with self.lock:
+            entry = self.cooldowns.get(endpoint)
+            return entry is not None and self.clock() < entry[0]
+
+    @contextmanager
+    def request(self, endpoint):
+        with self.lock:
+            previous = self.cooldowns.get(endpoint)
+            if previous is not None and self.clock() < previous[0]:
+                raise RPCBackoffActive(f'Controller RPC {endpoint} is backing off after HTTP 503')
+        try:
+            yield
+        except HTTPError as error:
+            if error.code == 503:
+                with error:
+                    retry_after = error.headers.get('Retry-After') if error.headers is not None else None
+                try:
+                    minimum = int(retry_after)
+                except (TypeError, ValueError):
+                    minimum = 0
+                with self.lock:
+                    # Parallel responses from the same wave count as one failure.
+                    if self.cooldowns.get(endpoint) is previous:
+                        delay = min(30, max(minimum, 1 if previous is None else 2*previous[1]))
+                        self.cooldowns[endpoint] = (self.clock()+delay, delay)
+            raise
+        else:
+            if previous is not None:
+                with self.lock:
+                    if self.cooldowns.get(endpoint) is previous:
+                        del self.cooldowns[endpoint]
 
 
 @lru_cache(maxsize=1024)

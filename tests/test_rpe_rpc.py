@@ -1,6 +1,7 @@
 """Bounded loopback RPC using only normal requests and synthetic controller work."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from io import BytesIO
 import json
 from pathlib import Path
 import threading
@@ -11,8 +12,11 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from scripts.run_rpe_q3_relay import Relay
 from trottertracks import rpe_q3_coordinator as rpc
 from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+from trottertracks.rpe_q3_timing import RPCBackoffActive, RPCRetryBackoff
+from trottertracks.rpe_q3_worker import Worker
 
 
 @contextmanager
@@ -140,3 +144,82 @@ def test_expired_sqlite_writer_does_not_reserve_work(tmp_path):
         assert post(url,'/v1/complete') == (200,{'reserved':True})
         assert post(url,'/v1/complete') == (200,{'reserved':True})
         assert sum(row['event']=='RESERVE' for row in store.events()) == 1
+
+
+@pytest.mark.parametrize('client, endpoint', [('worker', '/v1/state'), ('relay', '/v1/poll')])
+def test_clients_back_off_after_503_and_leave_other_endpoints_open(tmp_path, client, endpoint):
+    now = [0.]
+    attempts = []
+    overloaded = True
+
+    def operation(path, value):
+        if path == endpoint:
+            attempts.append(now[0])
+            if overloaded:
+                raise rpc.RPCDeferred('overloaded')
+        return {'ok': True}
+
+    with service(SimpleNamespace(rpc=operation)) as (server, url):
+        if client == 'worker':
+            worker = object.__new__(Worker)
+            worker.controller, worker.host_id, worker.profile = url, 'local', {}
+            worker._http_slots = threading.BoundedSemaphore(1)
+            worker._rpc_backoff = RPCRetryBackoff(clock=lambda: now[0])
+            send = worker._http
+        else:
+            config = tmp_path/'relay.json'
+            config.write_text(json.dumps(dict(controller={'local_port': server.server_address[1]},
+                                              state_directory=str(tmp_path), workers=[])))
+            relay = Relay(config)
+            relay.rpc_backoff = RPCRetryBackoff(clock=lambda: now[0])
+            send = relay.post
+
+        for delay in (1, 2, 4, 8, 16, 30, 30):
+            with pytest.raises(HTTPError, match='503') as rejected:
+                send(endpoint, {})
+            assert rejected.value.closed
+            request_count = len(attempts)
+            for _ in range(29):  # A suppressed wave creates no new connection.
+                with pytest.raises(RPCBackoffActive):
+                    send(endpoint, {})
+            assert send('/v1/attempt', {}) == {'ok': True}
+            now[0] += delay
+            now[0] -= .125
+            with pytest.raises(RPCBackoffActive):
+                send(endpoint, {})
+            assert len(attempts) == request_count
+            now[0] += .125
+        assert attempts == [0, 1, 3, 7, 15, 31, 61]
+        overloaded = False
+        assert send(endpoint, {}) == {'ok': True}
+        overloaded = True
+        with pytest.raises(HTTPError, match='503'):
+            send(endpoint, {})
+        now[0] += 1
+        overloaded = False
+        assert send(endpoint, {}) == {'ok': True}
+
+
+def test_one_concurrent_503_wave_and_retry_after_set_the_next_delay():
+    now = [0.]
+    endpoint = '/v1/complete'
+    backoff = RPCRetryBackoff(clock=lambda: now[0])
+
+    def reject(hint):
+        raise HTTPError('http://localhost'+endpoint, 503, 'Unavailable',
+                        {'Retry-After': hint}, BytesIO())
+
+    with backoff.request(endpoint):  # An earlier request succeeds after the refusals.
+        with pytest.raises(HTTPError), backoff.request(endpoint):
+            with pytest.raises(HTTPError), backoff.request(endpoint):
+                reject('3')
+            reject('3')
+    now[0] = 2.875
+    assert backoff.waiting(endpoint)
+    now[0] = 3
+    assert not backoff.waiting(endpoint)
+    with pytest.raises(HTTPError), backoff.request(endpoint):
+        reject('invalid')
+    assert backoff.waiting(endpoint)
+    now[0] = 9
+    assert not backoff.waiting(endpoint)

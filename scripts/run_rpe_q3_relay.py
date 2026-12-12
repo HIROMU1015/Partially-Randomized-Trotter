@@ -30,8 +30,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src'))
-from trottertracks.rpe_q3_coordinator import atomic_json
-from trottertracks.rpe_q3_timing import stamp
+from trottertracks.rpe_q3_coordinator import RPC_TIMEOUT_HEADER, atomic_json
+from trottertracks.rpe_q3_timing import RPCRetryBackoff, stamp
 
 
 def acquire_lock(stream):
@@ -242,6 +242,7 @@ class Relay:
         if self.poll_seconds <= 0 or maximum <= 0:
             raise ValueError('Positive relay poll and retry intervals required')
         self.retry_max_seconds = max(self.poll_seconds, maximum)
+        self.rpc_backoff = RPCRetryBackoff()
         self.url = 'http://127.0.0.1:'+str(self.controller.get('local_port', 18763))
         self.tunnel = None
         self.discovery_pool = None
@@ -280,14 +281,12 @@ class Relay:
             with (self.directory/'EVENTS.jsonl').open('a') as output: output.write(json.dumps(row)+'\n')
 
     def post(self, path, value):
-        from trottertracks.rpe_q3_coordinator import RPC_TIMEOUT_HEADER
-
         payload = json.dumps(value).encode()
         timeout = self.config.get('request_timeout_seconds', 60)
         request = urllib.request.Request(self.url+path, payload, {
             'Content-Type': 'application/json', RPC_TIMEOUT_HEADER: str(int(timeout*1000))})
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with self.rpc_backoff.request(path), urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.load(response)
         except TimeoutError as error:
             raise TimeoutError('Controller RPC '+path+' timed out') from error

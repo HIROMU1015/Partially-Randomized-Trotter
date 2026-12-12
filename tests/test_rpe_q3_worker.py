@@ -2725,6 +2725,7 @@ def test_same_node_assignment_poll_waits_for_durable_controller_reply():
 
     worker = object.__new__(W.Worker)
     worker._http_slots = W.threading.BoundedSemaphore(16)
+    worker._rpc_backoff = W.RPCRetryBackoff()
     worker.controller = 'http://127.0.0.1:8763'
     worker.host_id = 'local'
     worker.profile = {'local_result_manifest': True}
