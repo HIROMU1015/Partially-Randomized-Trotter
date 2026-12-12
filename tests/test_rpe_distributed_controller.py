@@ -4851,6 +4851,18 @@ class ControllerFailures(unittest.TestCase):
              patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
              patch.object(Path,'rglob',no_transfer_walk), patch.object(Path,'exists',no_legacy_probe):
             resumed=self.executor()
+        self.close_one(resumed)
+        # A new PBS node mounts the same share under another st_dev. The
+        # server-side inode and times still identify the unchanged entries.
+        moved=json.loads(marker.read_text())
+        for root in ('stage','job'):
+            for stamp in moved[root].values():
+                stamp[0]+=1000
+        marker.write_text(json.dumps(moved))
+        with patch.dict(os.environ,{'RPE_PBS_LOCAL_HORIZON':'{"fixture":true}'}), \
+             patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
+             patch.object(Path,'rglob',no_transfer_walk), patch.object(Path,'exists',no_legacy_probe):
+            resumed=self.executor()
         (task.job/'raw/RESULT.json').unlink()
         self.close_one(resumed)
         resumed=self.executor()

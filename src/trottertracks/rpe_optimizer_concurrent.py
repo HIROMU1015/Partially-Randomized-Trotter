@@ -11513,7 +11513,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     break
 
     def _publish_transfer(self, row, *, startup=False, sync_timeout=None):
-        from .rpe_q3_coordinator import publish_staged_files, publication_directory_stamp as signature
+        from .rpe_q3_coordinator import (publish_staged_files, publication_directory_stamp as signature,
+                                         publication_directory_unchanged as unchanged)
 
         if not startup:
             self._sync_ledger()
@@ -11548,7 +11549,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     now_ns=time.time_ns()
                     if all('.' in stamps and all(not Path(name).is_absolute() and '..' not in Path(name).parts
                                                   and now_ns-max(stamp[-2:])>=1_000_000_000
-                                                  and signature(root/name)==stamp for name,stamp in stamps.items())
+                                                  and unchanged(root/name, stamp) for name,stamp in stamps.items())
                            for root,stamps in paths):
                         return
             except (OSError, ValueError, KeyError, TypeError):
