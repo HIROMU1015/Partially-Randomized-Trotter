@@ -42,6 +42,9 @@ HEX_LEVEL = HEXZ_LEVEL
 ZSTD_ENCODINGS = (ZSTD, ZSTD_LEGACY_GZIP, HEXZ, HEXZ_LEGACY_GZIP)
 FILES_ENCODINGS = (ZSTD_FILES, HEXZ_FILES)
 GZIP_RESULTS = frozenset(name + '.gz' for name in RESULTS)
+# Advance when the meaning of a match changes. Older readers ignore the
+# optional field in the archive marker and still restore the original bytes.
+TRANSFER_CHECK_VERSION = 1
 
 
 def _decoded_frame(blob, encoding):
@@ -65,6 +68,7 @@ class RetainedProof:
     paths: tuple
     encoding: str = SINGLE
     gzip_header: bytes | None = None
+    transfer_check: dict | None = None
 
     @contextmanager
     def open(self):
@@ -219,12 +223,90 @@ def retained_proofs(stage, job):
         blobs.add(blob)
         proofs[name] = RetainedProof(marker, blob, name, entry['size'], entry['sha256'], entry['mode'], paths,
                                      encoding=schema if zstd or schema in FILES_ENCODINGS else SINGLE,
-                                     gzip_header=header)
+                                     gzip_header=header, transfer_check=entry.get('transfer_check')
+                                     if schema in (HEXZ, HEXZ_LEGACY_GZIP) else None)
     return proofs
 
 
 def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _transfer_file_identity(info):
+    # st_dev can differ across PBS clients of the same shared mount. Each
+    # snapshot still requires every file to be on the transfer's own device.
+    return info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _transfer_snapshot(stage, job, name, *, before_retirement=False):
+    """Fingerprint all inputs to the accepted-byte check except the archived member."""
+    from .rpe_q3_store import digest
+    from .rpe_saved_layout import DIAGNOSTICS
+
+    retired = stage/name
+    try:
+        stage_info = stage.lstat()
+        if stage.resolve() != stage or job.resolve() != job:
+            return None
+        device = stage_info.st_dev
+
+        def identity(info):
+            if info.st_dev != device or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise ValueError('Unexpected accepted transfer member')
+            return _transfer_file_identity(info)
+
+        def directory(info):
+            # Removing the original hard link changes this directory's times.
+            # Its exact membership (and all other entries' stats) is checked below.
+            return identity(info)[:2]
+
+        entries = []
+        for path in stage.rglob('*'):
+            if before_retirement and path == retired:
+                continue
+            info = path.lstat()
+            entries.append((path.relative_to(stage).as_posix(),
+                            directory(info) if path == retired.parent else identity(info)))
+        published = []
+        for member in sorted(DIAGNOSTICS | {'REQUEST.json', 'PROCESS_RETURN.json', 'OUTCOME.json'}):
+            try:
+                info = (job/member).lstat()
+            except FileNotFoundError:
+                continue
+            published.append((member, identity(info)))
+        return digest([str(stage), str(job), directory(stage_info), directory(job.lstat()),
+                       sorted(entries), published])
+    except (OSError, ValueError):
+        return None
+
+
+def _archive_identity(proof, frame_info):
+    from .rpe_q3_store import digest
+
+    return digest([proof.name, proof.sha256, proof.raw_size, proof.mode, proof.encoding,
+                   proof.gzip_header.hex() if proof.gzip_header is not None else None,
+                   _transfer_file_identity(frame_info)])
+
+
+def checked_hexz_transfer(stage, job, completion, retained):
+    """Reuse the round-trip verification for the exact published archive and transfer."""
+    if len(retained) != 1:
+        return False
+    proof, = retained.values()
+    check = proof.transfer_check
+    if (not isinstance(check, dict) or check.get('version') != TRANSFER_CHECK_VERSION
+            or check.get('completion') != completion or not isinstance(check.get('snapshot'), str)):
+        return False
+    try:
+        frame = proof.blob.lstat()
+        if (not stat.S_ISREG(frame.st_mode) or frame.st_dev != stage.lstat().st_dev
+                or check.get('archive') != _archive_identity(proof, frame)):
+            return False
+        snapshot = _transfer_snapshot(stage, job, proof.name)
+        return snapshot == check['snapshot'] and _transfer_file_identity(proof.blob.lstat()) == (
+            _transfer_file_identity(frame))
+    except (OSError, ValueError):
+        return False
 
 
 def _digest(open_stream):
@@ -387,13 +469,13 @@ def archive_accepted_proof(stage, job, completion):
     return sum(_retire_raw(proof, compressed_identities.get(name)) for name, proof in proofs.items())
 
 
-def prepare_zstd_proof(stage, job, completion, temporary, *, hex=False):
+def prepare_zstd_proof(stage, job, completion, temporary, *, hex=False, remember_transfer=False):
     """Build and verify one independently readable frame in compute-local scratch.
 
     With `hex`, long decimal runs are written in hexadecimal (HEXZ) when the
     proof allows it; readers must then know the HEXZ schemas.
     """
-    from .rpe_q3_coordinator import verified_staged_result
+    from .rpe_q3_coordinator import _same_artifact, verified_staged_result
 
     layout = _layout(stage, job)
     if layout is None:
@@ -454,6 +536,13 @@ def prepare_zstd_proof(stage, job, completion, temporary, *, hex=False):
     candidates = [proof]
     if _legacy_gzip_header(header):
         candidates.append(replace(proof, encoding=legacy, gzip_header=header))
+    snapshot = frame_identity = None
+    if remember_transfer:
+        snapshot = _transfer_snapshot(stage, job, name, before_retirement=True)
+        if snapshot is None or not all((stage/member).is_file() and _same_artifact(stage/member, job/member)
+                                      for member in ('PROCESS_RETURN.json', 'OUTCOME.json')):
+            raise ValueError('Cannot record the accepted transfer identity')
+        frame_identity = _identity(_regular(temporary))
     for proof in candidates:
         try:
             valid = verified_staged_result(stage, job, completion, use_archive=True, provisional={name: proof})
@@ -463,6 +552,11 @@ def prepare_zstd_proof(stage, job, completion, temporary, *, hex=False):
             continue
         if not valid or _identity(_regular(source)) != source_identity:
             raise ValueError('Zstandard Q3 proof does not match the accepted transfer')
+        if remember_transfer:
+            if _transfer_snapshot(stage, job, name, before_retirement=True) != snapshot:
+                raise ValueError('Accepted transfer changed during archive verification')
+            proof = replace(proof, transfer_check=dict(version=TRANSFER_CHECK_VERSION, completion=completion,
+                                                       snapshot=snapshot, scratch_identity=frame_identity))
         return proof, source_identity
     # An unsupported encoder must retain the original.
     return None
@@ -483,6 +577,13 @@ def publish_zstd_proof(prepared, method):
     if _identity(info) != source_identity:
         raise ValueError('Q3 proof changed before archive publication')
     blob = marker.with_suffix(_zstd_suffix(proof.encoding))
+    check = proof.transfer_check
+    if check is not None:
+        root_depth = len(Path(proof.name).parts)-1
+        stage, job = (path.parents[root_depth] for path in proof.paths[:2])
+        published_snapshot = _transfer_snapshot(stage, job, proof.name, before_retirement=True)
+        if published_snapshot != check['snapshot'] or _identity(_regular(proof.blob)) != check['scratch_identity']:
+            raise ValueError('Prepared Q3 transfer or frame changed before archive publication')
     with tempfile.NamedTemporaryFile(dir=marker.parent, prefix='.q3-zstd-') as packed:
         with proof.blob.open('rb') as local:
             shutil.copyfileobj(local, packed, length=1024**2)
@@ -514,6 +615,11 @@ def publish_zstd_proof(prepared, method):
         metadata['gzip_header'] = proof.gzip_header.hex()
     if proof.encoding in HEX_ENCODINGS:
         metadata['zstd_level'] = HEX_LEVEL
+    if check is not None:
+        if _identity(_regular(proof.blob)) != check['scratch_identity']:
+            raise ValueError('Prepared Q3 frame changed during archive publication')
+        metadata['transfer_check'] = dict(version=check['version'], completion=check['completion'],
+                                          snapshot=check['snapshot'], archive=_archive_identity(proof, _regular(blob)))
     atomic_json(marker, metadata)
     return _retire_raw(proof, source_identity)
 

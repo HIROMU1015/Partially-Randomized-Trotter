@@ -875,7 +875,7 @@ def running_big_proof(ended_big_proof):
         controller.wait()
 
 
-def test_running_part_converts_settled_adopted_proofs_to_hexz(running_big_proof):
+def test_running_part_converts_settled_adopted_proofs_to_hexz(running_big_proof, monkeypatch):
     part, storage_lock, stage, job, source, completion = running_big_proof
     original = source.read_bytes()
     with pytest.raises(ValueError):
@@ -893,7 +893,42 @@ def test_running_part_converts_settled_adopted_proofs_to_hexz(running_big_proof)
         assert stream.read() == original
     assert verified_staged_result(stage, job, completion)
     assert (job/'OUTCOME.json').is_file() and (stage/'OUTCOME.json').samefile(job/'OUTCOME.json')
+    with monkeypatch.context() as patch:
+        def unexpected_decode(_):
+            raise AssertionError('the unchanged converted proof was decoded again')
+        patch.setattr(rpe_q3_retention.RetainedProof, 'open', unexpected_decode)
+        assert verified_staged_result(stage, job, completion)
+        from rpe_hchain_pbs_history import PredecessorTransferValidationCache
+        for cache in (TransferValidationCache(part/'release-cache.json'),
+                      PredecessorTransferValidationCache(part/'predecessor-cache.json')):
+            assert cache.verify(stage, job, completion) and cache.hits == 1 and cache.misses == 0
     assert compact(part, storage_lock, zstd=True, hex=True, live=True)['archived'] == 0
+
+
+@pytest.mark.parametrize('change', ['frame', 'receipt', 'new_file', 'marker', 'owner'])
+def test_running_proof_check_falls_back_on_changed_evidence(running_big_proof, change, monkeypatch):
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    assert compact(part, storage_lock, zstd=True, hex=True, live=True)['archived'] == 1
+    proof = retained_proofs(stage, job)[source.name]
+    if change == 'frame':
+        proof.blob.write_bytes(proof.blob.read_bytes() + b'changed frame')
+    elif change == 'receipt':
+        (stage/'PROCESS_RETURN.json').write_text('{}')
+    elif change == 'new_file':
+        (stage/'UNEXPECTED.json').write_text('{}')
+    elif change == 'marker':
+        data = json.loads(proof.marker.read_bytes())
+        data['transfer_check']['version'] += 1
+        proof.marker.write_text(json.dumps(data))
+    elif change == 'owner':
+        completion = '0'*64
+
+    def observed_decode(_):
+        raise RuntimeError('exact archive fallback')
+
+    monkeypatch.setattr(rpe_q3_retention.RetainedProof, 'open', observed_decode)
+    with pytest.raises(RuntimeError, match='exact archive fallback'):
+        verified_staged_result(stage, job, completion)
 
 
 @pytest.mark.parametrize('change', ['other_host', 'fresh', 'not_transferred', 'workspace', 'not_adopted',
@@ -933,10 +968,20 @@ def test_running_part_rechecks_the_queue_before_publication(running_big_proof, m
     reads = []
     original_rows = tool.live_rows
 
-    def rows(target, job_ids=None):
+    def rows(target, job_ids=None, **kwargs):
         reads.append(job_ids)
-        return original_rows(target, job_ids) if job_ids is None else []  # Requeued meanwhile.
+        return original_rows(target, job_ids, **kwargs) if job_ids is None else []  # Requeued meanwhile.
     monkeypatch.setattr(tool, 'live_rows', rows)
     stats = compact(part, storage_lock, zstd=True, hex=True, live=True)
     assert stats['archived'] == 0 and stats['failures'] == 1 and reads == [None, [job.name]]
     assert retained_proofs(stage, job) == {} and source.stat().st_nlink == 3
+
+
+def test_running_part_yields_before_publishing_prepared_batch(running_big_proof):
+    part, storage_lock, stage, job, source, _ = running_big_proof
+    stop = iter([False, True])
+    cursor = '0'*20
+    counts = compact(part, storage_lock, zstd=True, hex=True, live=True, after_job_id=cursor,
+                     limit=1, stop=lambda: next(stop))
+    assert counts['archived'] == 0 and counts['next_job_id'] == cursor
+    assert source.is_file() and retained_proofs(stage, job) == {}

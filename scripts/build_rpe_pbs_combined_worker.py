@@ -33,6 +33,7 @@ COMMON_MODULES = {
     'trottertracks/_pipeline_preparation_artifacts.py': 'rpe_preparation_artifacts.py',
     # The standalone HEXZ codec (RPE_HEXZ_V1) for HCHAIN_RESULT.json.hexz and HEXZ archives.
     'trottertracks/rpe_hexz.py': 'rpe_hexz.py',
+    'trottertracks/rpe_q3_retention.py': 'rpe_q3_retention.py',
 }
 
 

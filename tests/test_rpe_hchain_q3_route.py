@@ -2340,10 +2340,13 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
              hchain.validate_raw_mean, hchain.EVALUATION.valid_raw_mean, hchain.EVALUATION.bounded_raw_mean,
              hchain.INPUTS.hchain_q3_input_names, coordinator.verified_staged_result,
              coordinator.staged_result_digest, retention.retained_proofs, retention._proof_paths,
-             retention._blob_path, retention._legacy_gzip_header, retention.RetainedProof.open, optimizer.job_outcome)
+             retention._blob_path, retention._legacy_gzip_header, retention.RetainedProof.open,
+             retention.checked_hexz_transfer, retention._transfer_snapshot, retention._archive_identity,
+             optimizer.job_outcome)
     # v11 also covers the merged a42657 _same_bound_pair: it reads decimal text exactly as
     # before and only adds 0x text (new RUNs), so every history an existing v11 seal
     # vouches for still passes (2026-12-10 merge of the HEXZ and hex-report branches).
-    pinned = {'hchain-pbs-history-seal-v11': 'ef800df16b7f5f3434f12642229681b94f0a57dc18016cd13f11fab16d0ef4fa'}
+    # Live HEXZ records the same exact byte checks when the frame is published.
+    pinned = {'hchain-pbs-history-seal-v11': 'c17488587dc48f4861a3143135321613ca2c0445fb278e38b17951ed7e7a53d4'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

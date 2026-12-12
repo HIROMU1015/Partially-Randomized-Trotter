@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -56,10 +57,10 @@ def accepted(part):
     return queue, before, rows
 
 
-def hold(stack, path):
+def hold(stack, path, timeout=60):
     identity(path)
     owner = stack.enter_context(path.open('r+b'))
-    deadline = time.monotonic()+60
+    deadline = time.monotonic()+timeout
     while True:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -95,7 +96,7 @@ def sampler_busy(storage_lock):
 RETRY_SECONDS = 5
 
 
-def hold_maintenance(stack, storage_lock, before_batch=None, attempts=120, samplers=True):
+def hold_maintenance(stack, storage_lock, before_batch=None, attempts=120, samplers=True, lock_timeout=60):
     """Take the molecule maintenance lock and every live sampler lock, yielding between tries.
 
     Writing an ended RUN while a live scan runs changes that RUN's mutation
@@ -112,7 +113,7 @@ def hold_maintenance(stack, storage_lock, before_batch=None, attempts=120, sampl
     for attempt in range(attempts):
         trial = ExitStack()
         try:
-            hold(trial, storage_lock)
+            hold(trial, storage_lock, timeout=lock_timeout)
             for path in sampler_locks(storage_lock) if samplers else ():
                 fcntl.flock(trial.enter_context(path.open('r+b')), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -141,7 +142,7 @@ ZSTD_SCOPES = ('transfers', 'archives', 'all')
 LIVE_PROOF_AGE_SECONDS = 1800
 
 
-def live_rows(part, job_ids=None):
+def live_rows(part, job_ids=None, *, after_job_id=None, limit=None):
     """Accepted, adopted Q3 rows of a running part, or None unless this host runs its controller.
 
     The part's queue is SQLite in WAL mode, read here without blocking its
@@ -150,7 +151,6 @@ def live_rows(part, job_ids=None):
     accepted rows again unless they are adopted, and adoption read the job's
     OUTCOME.json already. Preparation jobs are never selected.
     """
-    import sqlite3
     from contextlib import closing
     from trottertracks.rpe_pbs_file_pack import local_live_owner
 
@@ -162,12 +162,22 @@ def live_rows(part, job_ids=None):
     query = """SELECT method,job_id,attempt_id,completion_sha256,request_sha256 FROM jobs
                WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL AND attempt_id IS NOT NULL
                AND completion_sha256 IS NOT NULL AND method NOT LIKE 'PREPARATION:%'"""
-    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
-        if job_ids is None:
-            return db.execute(query+' ORDER BY job_id').fetchall()
+    args = []
+    if job_ids is not None:
         job_ids = sorted(set(job_ids))
-        return db.execute(query+f" AND job_id IN ({','.join('?'*len(job_ids))}) ORDER BY job_id",
-                          job_ids).fetchall() if job_ids else []
+        if not job_ids:
+            return []
+        query += f" AND job_id IN ({','.join('?'*len(job_ids))})"
+        args.extend(job_ids)
+    elif after_job_id is not None:
+        query += ' AND job_id > ?'
+        args.append(after_job_id)
+    query += ' ORDER BY job_id'
+    if limit is not None:
+        query += ' LIMIT ?'
+        args.append(limit)
+    with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
+        return db.execute(query, args).fetchall()
 
 
 def settled_live_attempt(part, jid, attempt, job, *, now=None, min_age=LIVE_PROOF_AGE_SECONDS):
@@ -238,8 +248,16 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         if not (zstd and hex) or restore or zstd_scope != 'transfers':
             raise ValueError('A running part only converts settled transfer proofs to HEXZ')
         queue = generation = None
-        rows = live_rows(part)
         totals['unsettled'] = 0
+        wanted = {job_id} if job_id is not None else selected_jobs
+        try:
+            if wanted is not None:
+                rows = live_rows(part, [jid for jid in wanted if after_job_id is None or jid > after_job_id])
+            else:
+                rows = live_rows(part, after_job_id=after_job_id, limit=None if limit is None else limit+1)
+        except sqlite3.OperationalError as error:
+            progress(dict(event='DEFERRED', error='LIVE_OWNER_READ_DEFERRED', detail=str(error)[:140]))
+            return dict(totals, failures=1, next_job_id=after_job_id)
         if rows is None:
             return dict(totals, not_local=1)
     else:
@@ -267,21 +285,27 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                 from rpe_hchain_pbs_history import TransferValidationCache
                 from trottertracks.rpe_q3_retention import prepare_hex_upgrade, prepare_zstd_files, prepare_zstd_proof
 
-                before = TransferValidationCache._signature(stage, job)
-                if before is None:
-                    raise ValueError('Cannot verify the ended Q3 transfer identity')
+                # New live archives check their projected transfer inside
+                # prepare/publish. Other compactions retain the old signature.
+                before = None
+                if not live or archive:
+                    before = TransferValidationCache._signature(stage, job)
+                    if before is None:
+                        raise ValueError('Cannot verify the accepted Q3 transfer identity')
                 prepared = kind = None
                 if zstd_scope != 'transfers':
                     prepared, kind = prepare_zstd_files(stage, job, completion, scratch/(jid+'.files'),
                                                         hex=hex), 'files'
                 if prepared is None and zstd_scope != 'archives':
-                    prepared, kind = prepare_zstd_proof(stage, job, completion, scratch/jid, hex=hex), 'transfer'
+                    prepared = prepare_zstd_proof(stage, job, completion, scratch/jid, hex=hex,
+                                                  remember_transfer=live)
+                    kind = 'transfer'
                 if prepared is None and hex and zstd_scope == 'all':
                     prepared, kind = prepare_hex_upgrade(stage, job, completion, scratch/(jid+'.hex')), 'upgrade'
                 if prepared is None:
                     return {}
-                if TransferValidationCache._signature(stage, job) != before:
-                    raise ValueError('Ended Q3 transfer changed during compression')
+                if before is not None and TransferValidationCache._signature(stage, job) != before:
+                    raise ValueError('Accepted Q3 transfer changed during compression')
                 return dict(publication=(stage, job, before, prepared, kind), row=row)
             if restore:
                 from trottertracks.rpe_q3_coordinator import verified_staged_result
@@ -304,8 +328,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
 
         stage, job, before, prepared, kind = row['publication']
         try:
-            if TransferValidationCache._signature(stage, job) != before:
-                raise ValueError('Ended Q3 transfer changed before archive publication')
+            if before is not None and TransferValidationCache._signature(stage, job) != before:
+                raise ValueError('Accepted Q3 transfer changed before archive publication')
             previous_bytes = archive_bytes(retained_proofs(stage, job))
             if kind in ('files', 'upgrade'):
                 # The superseded frames were part of the previous archive.
@@ -346,18 +370,27 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                     local = Path(scratch.enter_context(tempfile.TemporaryDirectory(
                         prefix='rpe-q3-zstd-', dir='/tmp')))
                     batch = list(pool.map(lambda row: process(row, local), selection))
+                    if live and stop():
+                        more = True
+                        break  # Yield to a scan or handoff before publishing the prepared batch.
                     # Publications re-check each transfer signature under the locks.
                     if before_batch is not None and any('publication' in result for result in batch):
                         before_batch()
                 if not zstd or any('publication' in result for result in batch):
                     with ExitStack() as locks:
-                        hold_maintenance(locks, storage_lock, before_batch, samplers=samplers)
+                        hold_maintenance(locks, storage_lock, before_batch, samplers=samplers,
+                                         lock_timeout=0 if live else 60)
                         if live:
                             # The controller keeps OWNER.lock; its queue must still name each attempt.
-                            current = set(live_rows(part, [result['row'][1] for result in batch
-                                                           if 'publication' in result]) or ())
+                            try:
+                                current = set(live_rows(part, [result['row'][1] for result in batch
+                                                               if 'publication' in result]) or ())
+                                reason = 'LIVE_OWNER_CHANGED'
+                            except sqlite3.OperationalError as error:
+                                current = set()
+                                reason = 'LIVE_OWNER_READ_DEFERRED: '+str(error)[:140]
                             batch = [result if 'publication' not in result or result['row'] in current else
-                                     dict(job=result['row'][1], error='LIVE_OWNER_CHANGED') for result in batch]
+                                     dict(job=result['row'][1], error=reason) for result in batch]
                         else:
                             hold(locks, part/'OWNER.lock')
                             require_ended(part)

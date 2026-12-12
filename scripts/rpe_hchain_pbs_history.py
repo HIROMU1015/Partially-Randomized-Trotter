@@ -6,7 +6,6 @@ evaluation is needed. A successor may repartition whole fixed seed families.
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-import inspect
 import hashlib
 import json
 import os
@@ -30,21 +29,18 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
-# Keyed by the exact current validator so later rule changes cannot inherit
-# the exception. Old signatures cannot match files whose archive was replaced.
-COMPATIBLE_TRANSFER_VALIDATORS = {
-    # Adds the hexadecimal-digit Zstandard archives (HEXZ); older archives read unchanged.
-    'd6fe57609da0eb4208ec211c39a7b8ba542cdb8d768dba37fe3480e5e8c76ce9': (
-        'dd80a1a81bb86ca1155db383140a98b2dbb5187b9c0664874d51b2552307f42d',
-        '088ee355aca32a7122848639308b86ab09d00db7aeefb35795f671aeb856b294',
-        '2c155f7335db4fd14460d6beaa40198879f32ed6f1cf6a2befbe9b9eddc45018',
-        '100ea34b3069927f320ff6bf831c694b7c246d720be6a31b4b033572ae58d788',),
-    # Adds the per-member Zstandard archive; older archives read unchanged.
-    'dd80a1a81bb86ca1155db383140a98b2dbb5187b9c0664874d51b2552307f42d': (
-        '088ee355aca32a7122848639308b86ab09d00db7aeefb35795f671aeb856b294',
-        '2c155f7335db4fd14460d6beaa40198879f32ed6f1cf6a2befbe9b9eddc45018',
-        '100ea34b3069927f320ff6bf831c694b7c246d720be6a31b4b033572ae58d788',),
-}
+# Advance when the exact transfer checks or their file signature change.
+# Unchanged gzip and archive signatures from these releases still identify
+# the same checked bytes. A new archive changes the signature.
+TRANSFER_CACHE_VALIDATOR = 'PBS_Q3_TRANSFER_BYTES_V1'
+COMPATIBLE_TRANSFER_VALIDATORS = (
+    '9ac962589211c68062b5fd4da8672b302c546ffca1d346457365a77ce4902c53',
+    'd6fe57609da0eb4208ec211c39a7b8ba542cdb8d768dba37fe3480e5e8c76ce9',
+    'dd80a1a81bb86ca1155db383140a98b2dbb5187b9c0664874d51b2552307f42d',
+    '088ee355aca32a7122848639308b86ab09d00db7aeefb35795f671aeb856b294',
+    '2c155f7335db4fd14460d6beaa40198879f32ed6f1cf6a2befbe9b9eddc45018',
+    '100ea34b3069927f320ff6bf831c694b7c246d720be6a31b4b033572ae58d788',
+)
 
 
 class TransferValidationCache:
@@ -55,16 +51,12 @@ class TransferValidationCache:
     file identity and validator implementation must still agree.
     """
     def __init__(self, path):
-        from trottertracks import rpe_q3_coordinator as coordinator
-        from trottertracks.rpe_q3_retention import (
-            RetainedProof, retained_proofs, _blob_path, _proof_paths, _legacy_gzip_header,
-        )
-        from trottertracks.rpe_saved_layout import DIAGNOSTICS
         self.path = Path(path)
         self.entries = {}
+        self.archive_entry = None
         self.hits = self.misses = 0
         self.dirty = False
-        self.validator = None
+        self.validator = TRANSFER_CACHE_VALIDATOR
         self.cache_device = self.cache_mtime = None
         self.reference_device = self.reference_time = None
         try:
@@ -80,12 +72,6 @@ class TransferValidationCache:
         except OSError:
             pass
         try:
-            self.validator = digest([inspect.getsource(function) for function in
-                (coordinator.verified_staged_result, coordinator.staged_result_digest,
-                 coordinator._local_result_identity, coordinator._same_artifact,
-                 type(self)._signature, type(self)._verify, type(self).verify,
-                 type(self).__init__, retained_proofs, _blob_path, _proof_paths,
-                 _legacy_gzip_header, RetainedProof.open)] + [sorted(DIAGNOSTICS)])
             # Bind the freshness cutoff to the file we actually decoded.
             # Atomic replacement by another process cannot pair old entries
             # with the new file's timestamp.
@@ -96,7 +82,7 @@ class TransferValidationCache:
             if ((before.st_size,before.st_mtime_ns,before.st_ctime_ns) ==
                     (info.st_size,info.st_mtime_ns,info.st_ctime_ns)
                     and saved.get('validator') in (
-                        self.validator, *COMPATIBLE_TRANSFER_VALIDATORS.get(self.validator, ()))
+                        self.validator, *COMPATIBLE_TRANSFER_VALIDATORS)
                     and isinstance(saved.get('entries'), dict)):
                 self.entries = saved['entries']
                 self.cache_device, self.cache_mtime = info.st_dev, min(info.st_mtime_ns,info.st_ctime_ns)
@@ -104,11 +90,9 @@ class TransferValidationCache:
             pass  # no usable cache: run the normal full validation
 
     @staticmethod
-    def _signature(stage, job):
+    def _signature(stage, job, *, accepted_completion=None):
         from trottertracks.rpe_saved_layout import DIAGNOSTICS
-        from trottertracks.rpe_q3_retention import retained_proofs
-        if stage.resolve() != stage or job.resolve() != job:
-            return None
+        from trottertracks.rpe_q3_retention import checked_hexz_transfer, retained_proofs
         newest = 0
         devices = set()
         def identity(path):
@@ -123,9 +107,17 @@ class TransferValidationCache:
         # All entries count, including directories and the stage root.
         # Thus both in-place edits and added/removed names invalidate hits.
         try:
+            retained = retained_proofs(stage, job)
+            if accepted_completion is not None and checked_hexz_transfer(stage, job, accepted_completion, retained):
+                proof, = retained.values()
+                check = proof.transfer_check
+                # The publication's own immutable frame/receipt check needs
+                # neither a cache-file clock cutoff nor a second stat walk.
+                return ('HEXZ:'+digest([check['snapshot'], check['archive']]), None, None)
+            if stage.resolve() != stage or job.resolve() != job:
+                return None
             staged = [(path.relative_to(stage).as_posix(), identity(path))
                       for path in stage.rglob('*')]
-            retained = retained_proofs(stage, job)
             archive_paths = {path for proof in retained.values() for path in (proof.marker, proof.blob)}
             staged.extend((str(path), identity(path)) for path in archive_paths)
             published = []
@@ -147,9 +139,19 @@ class TransferValidationCache:
                 and verified_staged_result(stage, job, completion))
 
     def verify(self, stage, job, completion):
+        before = self._signature(stage, job, accepted_completion=completion)
+        return self._verify_with_signature(stage, job, completion, before)
+
+    def _verify_with_signature(self, stage, job, completion, before):
         key = str(stage)
-        before = self._signature(stage, job) if self.validator is not None else None
         expected = dict(completion=completion, signature=before[0] if before else None)
+        self.archive_entry = None
+        if before is not None and before[1] is None:
+            # Already persisted with the archive. The current receipt can
+            # bind its adopted outcome without adding a second large index.
+            self.archive_entry = (key, expected)
+            self.hits += 1
+            return True
         # Both timestamps come from the same filesystem. Unlike a
         # worker's wall clock this is safe when PBS nodes disagree.
         stable = (before is not None and self.cache_device == before[2]
@@ -229,30 +231,28 @@ class PredecessorTransferValidationCache:
         key = str(stage)
         if key in primary.entries:
             return primary.verify(stage, job, completion)
-        candidates = [cache for cache in self.previous if key in cache.entries]
-        if candidates:
-            signature = primary._signature(stage, job) if primary.validator else None
-            if signature is not None:
-                expected = dict(completion=completion, signature=signature[0])
-                for cache in candidates:
-                    if (cache.entries[key] == expected and
-                            cache.cache_device == signature[2] and cache.cache_mtime is not None
-                            and cache.cache_mtime-signature[1] >= 1_000_000_000):
-                        # An observed identity change during the recheck
-                        # invalidates the hit, not just cache persistence.
-                        if primary._signature(stage,job) != signature:
-                            break
-                        # Only persist entries older than the receiver's own
-                        # fixed ROUND, with the same stability check as a miss.
-                        if (primary.reference_device == signature[2] and
-                                primary.reference_time is not None and
-                                primary.reference_time-signature[1] >= 1_000_000_000):
-                            if primary.entries.get(key) != expected:
-                                primary.entries[key] = expected
-                                primary.dirty = True
-                        primary.hits += 1
-                        return True
-        return primary.verify(stage, job, completion)
+        signature = primary._signature(stage, job, accepted_completion=completion)
+        if signature is not None and signature[1] is not None:
+            expected = dict(completion=completion, signature=signature[0])
+            for cache in self.previous:
+                if (cache.entries.get(key) == expected and
+                        cache.cache_device == signature[2] and cache.cache_mtime is not None
+                        and cache.cache_mtime-signature[1] >= 1_000_000_000):
+                    # An observed identity change during the recheck
+                    # invalidates the hit, not just cache persistence.
+                    if primary._signature(stage,job) != signature:
+                        break
+                    # Only persist entries older than the receiver's own
+                    # fixed ROUND, with the same stability check as a miss.
+                    if (primary.reference_device == signature[2] and
+                            primary.reference_time is not None and
+                            primary.reference_time-signature[1] >= 1_000_000_000):
+                        if primary.entries.get(key) != expected:
+                            primary.entries[key] = expected
+                            primary.dirty = True
+                    primary.hits += 1
+                    return True
+        return primary._verify_with_signature(stage, job, completion, signature)
 
     def save(self):
         self.primary.save()
@@ -582,24 +582,28 @@ class AdoptedReceiptMemo:
     just a cache miss. No historical records are modified.
     """
     MAX_BYTES = 32 * 1024**2
+    VERSION = 'PBS_Q3_ADOPTED_RECEIPT_V1'
+    COMPATIBLE = (
+        '320629e48932ee1e6376b6295f8215999e697670a4032ad12e470998f50f825b',
+        '7eba24edf09c32ee4c64c81a340ed3ed69f096f4c21f8a3513783c90a70f0d29',
+        'ce1ddbd26c307e1756763d49c24258427502ba9913048295d62db53fb6c45410',
+        'f9a5abd724bb6d62ff1415d1fbabf9cc17eb5fbd1a663a135c21e1261305b03f',
+        '71d61152521b984695171d79450468ffe4435437d1eccc463b5a82408c93ff1a',
+        '2f4bc1f5cd24bd4f32658c4a9a270b784e0ed8e44b4beaf08f937b4cc027b4d0',
+    )
 
     def __init__(self, path, transfer_validator):
         self.path = Path(path)
-        self.validator = None
+        self.validator = digest([transfer_validator, self.VERSION]) if transfer_validator else None
         self.entries = {}
         self.hits = 0
         self.dirty = False
         try:
-            if transfer_validator:
-                rules = [inspect.getsource(f) for f in (_accepted_receipt, _adopted_summary, _adopted_binding,
-                                                       _same_bound_pair, optimizer.job_outcome,
-                                                       optimizer._outcome_int)]
-                self.validator = digest([transfer_validator, *rules])
             if self.validator is None or self.path.stat().st_size > self.MAX_BYTES:
                 return
             saved = read(self.path)
-            allowed = (self.validator, *(digest([old, *rules])
-                                         for old in COMPATIBLE_TRANSFER_VALIDATORS.get(transfer_validator, ())))
+            allowed = (self.validator, *self.COMPATIBLE) if transfer_validator == TRANSFER_CACHE_VALIDATOR else (
+                self.validator,)
             if saved.get('validator') in allowed and isinstance(saved.get('entries'), dict):
                 self.entries = saved['entries']
         except (OSError, ValueError, TypeError, AttributeError):
@@ -729,7 +733,10 @@ def _adopted_binding(cache, key, request_sha, raw):
     if cache is None or not isinstance(raw, str) or request_sha is None:
         return None
     primary = cache.primary if type(cache) is PredecessorTransferValidationCache else cache
-    entry = primary.entries.get(key) if type(primary) is TransferValidationCache else None
+    entry = None
+    if type(primary) is TransferValidationCache:
+        archive = primary.archive_entry
+        entry = archive[1] if archive is not None and archive[0] == key else primary.entries.get(key)
     if not isinstance(entry, dict):
         return None
     return dict(transfer=entry, request_sha=request_sha, adoption_sha=hashlib.sha256(raw.encode()).hexdigest())

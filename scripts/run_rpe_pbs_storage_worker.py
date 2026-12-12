@@ -352,9 +352,9 @@ def run_live_proof_maintenance(policy, namespace, stop, schedule, state, *, scri
     cursor for this process and starts over after the last row, since rows
     settle in no job-ID order. Only parts whose controller runs on this host
     are converted (others are listed with `not_local`). Every reader since
-    ef65937758 restores the exact original gzip bytes, but verifies a HEXZ
-    proof about 16 times slower than gzip (H8, 2026-12-10: 0.18 s against
-    0.011 s), once per converted job in the next full inventory. Opt in with
+    ef65937758 can restore the exact original gzip bytes. Current readers
+    reuse a conversion's byte check while the archive and transfer identities
+    match; older readers can still verify by restoring the original. Opt in with
     `live_q3_hexz: true` in the storage policy. Returns the pass summary, or
     None while not enabled or not due. Errors are reported in the summary and
     never end regular maintenance.

@@ -403,6 +403,11 @@ def staged_result_digest(files, *, manifest=None, identities=None, retained=None
 
 def verified_staged_result(stage, job, completion, *, use_archive=False, provisional=None):
     """Verify the accepted transfer bytes, including legacy diagnostics moved to the job."""
+    from .rpe_q3_retention import checked_hexz_transfer, retained_proofs
+
+    retained = retained_proofs(stage, job) if provisional is None else provisional
+    if provisional is None and not use_archive and checked_hexz_transfer(stage, job, completion, retained):
+        return True
     if stage.resolve() != stage:
         raise ValueError('Previous PBS Q3 transfer path differs')
     files = {}
@@ -411,8 +416,6 @@ def verified_staged_result(stage, job, completion, *, use_archive=False, provisi
             raise ValueError('Unexpected symlink in accepted Q3 transfer: '+str(path))
         if path.is_file() and path != stage/'REQUEST.json':
             files[path.relative_to(stage).as_posix()] = path
-    from .rpe_q3_retention import retained_proofs
-
     def checked(retained, *, force=False):
         paths = dict(files)
         for name, proof in retained.items():
@@ -420,7 +423,6 @@ def verified_staged_result(stage, job, completion, *, use_archive=False, provisi
                 paths[name] = proof.blob
         return staged_result_digest(paths, retained=retained)
 
-    retained = retained_proofs(stage, job) if provisional is None else provisional
     try:
         actual = checked(retained, force=use_archive)
     except (FileNotFoundError, ValueError):
@@ -434,6 +436,12 @@ def verified_staged_result(stage, job, completion, *, use_archive=False, provisi
         retained = updated
         use_archive = True
         actual = checked(retained, force=use_archive)
+    if actual != completion and provisional is None and not retained:
+        # Publication can have retired a raw name before the walk above.
+        retained = retained_proofs(stage, job)
+        if retained:
+            use_archive = True
+            actual = checked(retained, force=True)
     if actual != completion:
         from .rpe_saved_layout import DIAGNOSTICS
         previous_count = len(files)
