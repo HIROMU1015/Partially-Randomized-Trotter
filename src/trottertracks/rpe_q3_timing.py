@@ -19,14 +19,13 @@ from threading import Lock, Thread
 import time
 from urllib.error import HTTPError
 import uuid
-from .rpe_pbs_ledger import ledger_path, local_clock_id
 
 # The observer refreshes unchanged states every 30 seconds. Avoid assigning
 # long gaps to the last state when the observer did not run.
 MAX_HOST_WAIT_OBSERVATION_GAP_SECONDS = 60
 
 try:
-    _CLOCK = local_clock_id()
+    _CLOCK = socket.gethostname() + ':' + Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 except OSError:
     _CLOCK = socket.gethostname() + ':process:' + str(os.getpid()) + ':' + uuid.uuid4().hex
 
@@ -419,6 +418,9 @@ class Q3PriorityTimings:
     """Shared, periodically refreshed advisory timing index for one local RUN."""
 
     def __init__(self, run, history, *, class_only=False):
+        # The fixed Q3 adapter also loads this file standalone for clock stamps.
+        from .rpe_pbs_ledger import ledger_path
+
         self.queue = ledger_path(Path(run).resolve(), write=False)
         self.history = Path(history)
         self.class_only = class_only
@@ -515,6 +517,8 @@ def forecast_q3_queue(run, *, job_ids=()):
     worker profile and CPU width. The estimates are advisory for operations.
     """
     from .rpe_host_profiles import q3_cpu_measurement_key
+
+    from .rpe_pbs_ledger import ledger_path
 
     run = Path(run).resolve()
     directory = run / 'distributed'
