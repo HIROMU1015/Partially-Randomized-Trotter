@@ -148,13 +148,13 @@ def test_transient_location_read_retries_and_never_uses_stale_path(owned_ledger,
 def test_release_journal_settings_are_explicit_and_inherited():
     previous = dict(profile=dict(pbs=dict(offline_common_controller=True)))
     update = dict(worker_source='a'*40, worker_root='/fixed')
-    assert ledger.journal_options({}) == dict(journal_interval_seconds=1, journal_update_large_columns=False)
+    assert ledger.journal_options({}) == dict(journal_interval_seconds=1, journal_update_columns='changed')
     explicit = assignment.updated_worker_spec(previous, '1'*32, dict(update, local_ledger=True,
-        journal_interval_seconds=2.5, journal_update_large_columns=True))
+        journal_interval_seconds=2.5, journal_update_columns='changed'))
     next_release = assignment.updated_worker_spec(explicit, '2'*32, update)
     assert next_release['profile']['pbs']['local_ledger_journal'] == dict(
-        journal_interval_seconds=2.5, journal_update_large_columns=True)
+        journal_interval_seconds=2.5, journal_update_columns='changed')
     for settings in (dict(journal_interval_seconds=0), dict(journal_interval_seconds=float('nan')),
-                     dict(journal_update_large_columns=1)):
+                     dict(journal_update_columns='all')):
         with pytest.raises(ValueError, match='interval or update-column'):
             assignment.validate_release_update(dict(update, **settings))

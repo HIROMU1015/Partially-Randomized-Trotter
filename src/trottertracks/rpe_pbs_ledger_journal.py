@@ -25,6 +25,7 @@ TABLE_KEYS = {
     'eligibility_ephemeral': ('job_id',),
 }
 OPTIONAL_TABLES = {'eligibility_ephemeral'}
+IMMUTABLE_JOB_COLUMNS = {'request', 'contract'}
 REAL_COLUMNS = {
     'jobs': {'enqueued_epoch', 'assigned_epoch', 'started_epoch', 'completed_epoch',
              'adopted_epoch', 'updated_epoch'},
@@ -67,16 +68,16 @@ def _row_json(columns, prefix, table):
     return f"json_object({','.join(items)})"
 
 
-def _changed_job_columns(columns):
+def _changed_columns(table, columns):
     rows = [
-        f"SELECT '{column}' AS key,{_value_sql(column, 'NEW', 'jobs')} AS value "
+        f"SELECT '{column}' AS key,{_value_sql(column, 'NEW', table)} AS value "
         f"WHERE OLD.{_quote(column)} IS NOT NEW.{_quote(column)}"
         for column in columns
     ]
     return f"(SELECT json_group_object(key,value) FROM ({' UNION ALL '.join(rows)}))"
 
 
-def install_outbox(db, *, update_large_columns=False, checkpoint_sequence=0):
+def install_outbox(db, *, checkpoint_sequence=0):
     """Install triggers before the local queue can be used by any writer."""
     db.execute("""CREATE TABLE IF NOT EXISTS ledger_journal_state (
         id INTEGER PRIMARY KEY CHECK (id=1), schema INTEGER NOT NULL,
@@ -96,6 +97,12 @@ def install_outbox(db, *, update_large_columns=False, checkpoint_sequence=0):
         db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('ledger_outbox',?)", (durable,))
     elif sequence[0] < durable:
         db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='ledger_outbox'", (durable,))
+    # Frozen requests and contracts are part of the owner identity. A new
+    # request uses a new reservation and its full INSERT, never an UPDATE.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS ledger_immutable_job_request
+        BEFORE UPDATE OF request,contract ON jobs
+        WHEN OLD.request IS NOT NEW.request OR OLD.contract IS NOT NEW.contract
+        BEGIN SELECT RAISE(ABORT, 'PBS ledger request and contract are immutable'); END""")
     for table, keys in TABLE_KEYS.items():
         columns = [row[1] for row in db.execute(f'PRAGMA table_info({table})')]
         if not columns and table in OPTIONAL_TABLES:
@@ -103,9 +110,9 @@ def install_outbox(db, *, update_large_columns=False, checkpoint_sequence=0):
         if not set(keys) <= set(columns):
             raise ValueError(f'Incompatible ledger table {table}')
         row = _row_json(columns, 'NEW', table)
-        update = row
-        if table == 'jobs' and not update_large_columns:
-            update = _changed_job_columns(columns)
+        if table == 'jobs':
+            columns = [column for column in columns if column not in IMMUTABLE_JOB_COLUMNS]
+        update = _changed_columns(table, columns)
         old = _row_json(keys, 'OLD', table)
         for action, before, after in (('INSERT', 'NULL', row), ('UPDATE', old, update), ('DELETE', old, 'NULL')):
             trigger = f'ledger_outbox_{table}_{action.lower()}'
@@ -164,7 +171,7 @@ def _apply_change(db, change):
         where = ' AND '.join(f'{_quote(key)} IS ?' for key in keys)
         identity = [before[key] for key in keys]
     if after is not None:
-        if table == 'eligibility_event_payloads':
+        if table == 'eligibility_event_payloads' and 'compressed' in after:
             after['compressed'] = bytes.fromhex(after['compressed'])
         for key in REAL_COLUMNS.get(table, ()):
             if after.get(key) is not None:
@@ -265,8 +272,7 @@ class LedgerJournal:
     def initialize(self, db, checkpoint_sequence):
         db.execute('BEGIN IMMEDIATE')
         try:
-            install_outbox(db, update_large_columns=self.options['journal_update_large_columns'],
-                           checkpoint_sequence=checkpoint_sequence)
+            install_outbox(db, checkpoint_sequence=checkpoint_sequence)
             self.durable, _ = sequences(db)
             db.commit()
         except BaseException:

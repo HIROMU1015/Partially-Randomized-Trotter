@@ -21,7 +21,7 @@ PBS_SCRATCH_ROOT = Path('/var/tmp')
 
 JOURNAL_OPTIONS = {
     'journal_interval_seconds': 1.0,
-    'journal_update_large_columns': False,
+    'journal_update_columns': 'changed',
 }
 TRANSIENT_LOCATION_ERRORS = {errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.EIO,
                              errno.ESTALE, errno.ETIMEDOUT, errno.ENETDOWN, errno.ENETUNREACH,
@@ -34,7 +34,7 @@ def journal_options(options):
     settings = JOURNAL_OPTIONS | options
     interval = settings['journal_interval_seconds']
     if (type(interval) not in (int, float) or not 0 < interval < math.inf
-            or type(settings['journal_update_large_columns']) is not bool):
+            or settings['journal_update_columns'] != 'changed'):
         raise ValueError('Invalid PBS ledger journal interval or update-column setting')
     return settings
 

@@ -118,14 +118,14 @@ def test_failure_before_publish_and_restart_after_link_keeps_committed_prefix(qu
     original, = journal.directory.glob('*.jsonl')
     identity = original.stat().st_ino
     with store._connection(write=True) as db:
-        db.execute("UPDATE jobs SET request='{\"new\":2}' WHERE job_id='j'")
+        db.execute("UPDATE jobs SET detail='{\"new\":2}' WHERE job_id='j'")
     restarted = LedgerJournal(store.path, journal.directory.parent.parent, location)
     restarted.sync()
     assert original.stat().st_ino == identity
     assert len(list(journal.directory.glob('*.jsonl'))) == 2
     with closing(sqlite3.connect(restored, isolation_level=None)) as db:
         assert replay_journal(db, journal.directory.parent) == 2
-        assert db.execute('SELECT request FROM jobs').fetchone() == ('{"new":2}',)
+        assert db.execute('SELECT detail FROM jobs').fetchone() == ('{"new":2}',)
         assert db.execute('SELECT count(*) FROM ledger_outbox').fetchone() == (0,)
 
 
@@ -230,15 +230,17 @@ os._exit(19)
             assert db.execute('SELECT count(*) FROM jobs').fetchone() == (0,)
 
 
-def test_explicit_full_updates_include_unchanged_request_and_contract(queues):
-    store, journal, _, location = queues
-    full = LedgerJournal(store.path, journal.directory.parent.parent,
-                         dict(location, journal_options=dict(journal_update_large_columns=True)))
-    with closing(sqlite3.connect(store.path, isolation_level=None)) as db:
-        full.initialize(db, 0)
+def test_request_and_contract_can_only_be_written_by_insert(queues):
+    store, journal, restored, _ = queues
+    with store._connection(write=True) as db:
         put_job(db)
-        db.execute("UPDATE jobs SET state='CANCELLED' WHERE job_id='j'")
-        row = db.execute('SELECT change FROM ledger_outbox ORDER BY sequence DESC LIMIT 1').fetchone()
-    update = json.loads(row[0])[3]
-    assert update['request'] == '{"x":"large request"}'
-    assert update['contract'] == '{"fixed":1}'
+    with pytest.raises(sqlite3.IntegrityError, match='request and contract are immutable'):
+        with store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET request='{}' WHERE job_id='j'")
+    with pytest.raises(sqlite3.IntegrityError, match='request and contract are immutable'):
+        with store._connection(write=True) as db:
+            db.execute("UPDATE jobs SET contract='{}' WHERE job_id='j'")
+    journal.sync()
+    with closing(sqlite3.connect(restored, isolation_level=None)) as db:
+        assert replay_journal(db, journal.directory.parent) == 1
+        assert db.execute('SELECT request,contract FROM jobs').fetchone() == ('{"x":"large request"}', '{"fixed":1}')
