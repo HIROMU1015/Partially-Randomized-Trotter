@@ -8,6 +8,7 @@ from collections import Counter, defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from fractions import Fraction
+from functools import partial
 from io import BytesIO
 from copy import copy, deepcopy
 import fcntl
@@ -2006,6 +2007,9 @@ class ConcurrentExecutor(O.Executor):
                 jobs = tuple(self.state.scaled_completions[self.method])
                 self.state.scaled_completions[self.method].clear()
                 history = self.state.scaled_adopted_history[self.method]
+        # The background boundary reader has a fixed proposal set. Stage
+        # its adoption commits before exposing any to the next selector.
+        boundary_adoptions = [] if between_cycles and getattr(self.store, 'ledger_journal', None) else None
         restored=adopted=index_hits=0
         began=time.monotonic()
         replay_index = getattr(self.state, 'selector_replay_index', None)
@@ -2141,7 +2145,12 @@ class ConcurrentExecutor(O.Executor):
                         break
                     from .rpe_q3_store import digest
 
-                    if not self._adopt_answer(job, proposal, answer, boundary_request_sha=digest(request)):
+                    finalize = self._adopt_answer(job, proposal, answer, boundary_request_sha=digest(request),
+                                                  defer_publication=boundary_adoptions is not None)
+                    if not finalize:
+                        continue
+                    if boundary_adoptions is not None:
+                        boundary_adoptions.append((job, key, answer, finalize))
                         continue
                     self.take_count(job)
                 else:
@@ -2155,6 +2164,13 @@ class ConcurrentExecutor(O.Executor):
                     self._index_adopted_replay(job, replay, proposal, request, remembered)
             yield key, answer
             self._after_replay_yield(job, answer, history)
+        if boundary_adoptions:
+            self._sync_ledger()
+            for job, key, answer, finalize in boundary_adoptions:
+                finalize()
+                self.take_count(job)
+                adopted += 1
+                yield key, answer
         if index_hits:
             self.log(event='Q3_SELECTOR_REPLAY_INDEX_USED', hits=index_hits, offered=len(jobs))
         if restored or adopted:
@@ -11668,15 +11684,15 @@ class DistributedExecutor(ConcurrentExecutor):
 
         return finish
 
-    def _adopt_answer(self, job, proposal, answer, *, boundary_request_sha=None):
+    def _adopt_answer(self, job, proposal, answer, *, boundary_request_sha=None, defer_publication=False):
         current = self.store.row(job.name)
         scaled_cycle_boundary = boundary_request_sha is not None
+        summary = None
         if scaled_cycle_boundary and (not current or current['state'] != 'ACCEPTED'
                 or not current['attempt_id'] or not current['completion_sha256']
                 or current['request_sha256'] != boundary_request_sha):
             return
         if current and current['state'] == 'ACCEPTED':
-            summary=None
             if (answer.get('status') in (O.PASS,O.FAIL,'INCONCLUSIVE') and
                     answer.get('MSE_lower') is not None and answer.get('MSE_upper') is not None):
                 def bound(value):
@@ -11688,11 +11704,18 @@ class DistributedExecutor(ConcurrentExecutor):
             options = {'scaled_cycle_boundary': True} if scaled_cycle_boundary else {}
             adopted = current.get('adopted_epoch') is None and self.store.adopt(
                 current['job_id'],summary=summary,**options)
-            self._sync_ledger()
+            if not defer_publication:
+                self._sync_ledger()
             if not adopted:
                 with self.state.cv:
                     self.state.scaled_completions[self.method].pop(job, None)
                 return
+        if defer_publication:
+            return partial(self._publish_adoption, job, proposal, answer, current, summary, scaled_cycle_boundary)
+        self._publish_adoption(job, proposal, answer, current, summary, scaled_cycle_boundary)
+        return True
+
+    def _publish_adoption(self, job, proposal, answer, current, summary, scaled_cycle_boundary):
         with self.state.cv:
             task = self.state.tasks.get(job)
             if scaled_cycle_boundary:
@@ -11723,7 +11746,6 @@ class DistributedExecutor(ConcurrentExecutor):
             profile = self.distributed.get('local_worker') or {}
             spool = Path(profile.get('work_dir') or self.run_dir/'worker')
             reclaim_transferred_attempt(profile.get('storage_limit'), spool/job.name/current['attempt_id'])
-        return True
 
     def _release_adopted_task(self, job, request_sha256):
         """Free what a finished, durably adopted Q3 task no longer uses.

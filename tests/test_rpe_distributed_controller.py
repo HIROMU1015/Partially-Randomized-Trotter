@@ -5148,6 +5148,51 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(successor.store.row(task.job.name)['adopted_epoch'], before['adopted_epoch'])
         self.assertEqual(successor.store.counts('PR_PAULI'), 1)
 
+    def test_second_fast_driver_cannot_open_the_same_part(self):
+        owner = self.executor()
+        with self.assertRaisesRegex(ValueError, 'fast driver already owns'):
+            self.executor()
+        task = self.enqueue(owner, 'first-owner')
+        assignment, = self.poll(owner)['assignments']
+        self.assertEqual(assignment['job_id'], task.job.name)
+
+    def test_width_boundary_publishes_adoptions_after_one_journal_sync(self):
+        from trottertracks.rpe_pbs_ledger_journal import LedgerJournal, sequences
+
+        executor = self.executor()
+        executor.state.width_boundary_adoption = True
+        view = executor.for_method('PR_PAULI')
+        proposed = {}
+        for name in ('boundary-first', 'boundary-second'):
+            proposal = dict(self.proposal(name), origin=dict(kind=S.RULE, M=1))
+            task = view._enqueue(proposal, demand=True)
+            assignment, = self.poll(executor)['assignments']
+            executor.rpc('/v1/complete', self.completion(assignment))
+            proposed[task.job] = proposal
+        store = executor.store
+        journal = LedgerJournal(store.path, executor.run_dir/'distributed',
+                                dict(generation=1, checkpoint_sequence=0))
+        with store._connection() as db:
+            journal.initialize(db, 0)
+        store.ledger_journal = journal
+        real_sync = journal.sync
+
+        def check_before_publication(**kwargs):
+            self.assertTrue(all(store.row(job.name)['adopted_epoch'] for job in proposed))
+            self.assertFalse(view.width_boundary_candidates({'boundary-first', 'boundary-second'}))
+            self.assertFalse(set(proposed) & executor.state.adopted_jobs)
+            real_sync(**kwargs)
+
+        with patch.object(journal, 'sync', side_effect=check_before_publication) as sync:
+            answers = list(view.read_scaled_completions(None, boundary_proposals=proposed, stopped=lambda: False))
+            sync.assert_called_once()
+        self.assertEqual([key[0] for key, _ in answers], ['boundary-first', 'boundary-second'])
+        self.assertEqual(view.width_boundary_candidates({'boundary-first', 'boundary-second'}),
+                         {'boundary-first', 'boundary-second'})
+        with store._connection() as db:
+            self.assertEqual(sequences(db), (4, 4))
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE event='ADOPT'").fetchone()[0], 2)
+
     def test_width_boundary_leaves_unverified_results_to_the_selector(self):
         executor = self.executor()
         executor.state.width_boundary_adoption = True

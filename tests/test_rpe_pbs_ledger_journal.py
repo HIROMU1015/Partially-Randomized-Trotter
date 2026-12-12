@@ -1,10 +1,12 @@
 """Synthetic ledger mutations, publication boundaries and crash recovery."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import errno
 import json
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 import time
 
 import pytest
@@ -173,6 +175,49 @@ def test_sender_retries_then_only_pauses_new_assignments(queues, monkeypatch):
     journal.sync(timeout=2)
     assert not journal.allocations_paused
     assert store.row('j')['state'] == 'CANCELLED'
+
+
+@pytest.mark.parametrize('newer_commit', [False, True])
+def test_sync_wakes_sender_and_waiters_share_its_prefix(queues, monkeypatch, newer_commit):
+    store, journal, _, _ = queues
+    journal.interval = 30
+    first_flushing = threading.Event()
+    allow_publish = threading.Event()
+    original = journal._publish_batch
+    published = []
+
+    def held_publish(spool, destination):
+        if not published:
+            first_flushing.set()
+            assert allow_publish.wait(3)
+        original(spool, destination)
+        published.append(destination)
+
+    monkeypatch.setattr(journal, '_publish_batch', held_publish)
+    with store._connection(write=True) as db:
+        put_job(db)
+    journal.start(lambda **row: None)
+    try:
+        with pytest.raises(JournalPending):
+            journal.sync(timeout=0)
+        assert first_flushing.wait(2)
+        if newer_commit:
+            with store._connection(write=True) as db:
+                put_job(db, job='j2')
+            with pytest.raises(JournalPending):
+                journal.sync(timeout=0)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            waiters = [pool.submit(journal.sync, timeout=3) for _ in range(4)]
+            allow_publish.set()
+            for waiter in waiters:
+                waiter.result()
+        assert len(published) == (2 if newer_commit else 1)
+        with store._connection() as db:
+            assert sequences(db) == ((2, 2) if newer_commit else (1, 1))
+    finally:
+        allow_publish.set()
+        journal.close()
+        journal.thread.join(3)
 
 
 def test_partition_preparation_commits_before_any_publication_and_retries_same_owner(queues):

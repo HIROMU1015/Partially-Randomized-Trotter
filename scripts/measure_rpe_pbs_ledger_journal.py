@@ -25,9 +25,22 @@ def milliseconds(values):
                 max_ms=values[-1] * 1000)
 
 
+class MeasuredJournal(LedgerJournal):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.flush_times = []
+
+    def flush(self):
+        started = time.perf_counter()
+        durable = super().flush()
+        if durable > self.durable:
+            self.flush_times.append(time.perf_counter() - started)
+        return durable
+
+
 def measure(local, shared, jobs, workers):
     store = JobStore(local/'queue.sqlite3', reuse_connections=True)
-    journal = LedgerJournal(store.path, shared, dict(generation=1, checkpoint_sequence=0))
+    journal = MeasuredJournal(store.path, shared, dict(generation=1, checkpoint_sequence=0))
     with store._connection() as db:
         journal.initialize(db, 0)
     store.ledger_journal = journal
@@ -111,6 +124,7 @@ def measure(local, shared, jobs, workers):
                 journal=dict(batches=len(batch_sizes), bytes=sum(batch_sizes), max_batch_bytes=max(batch_sizes)),
                 replay=dict(changes=replayed, seconds=seconds, changes_per_second=replayed / seconds),
                 publication_wait=dict(acceptance=milliseconds(accepted), adoption=milliseconds(adopted)),
+                journal_flush=milliseconds(journal.flush_times),
                 outbox=dict(samples=len(depths), max_rows=max((depth for _, depth in depths), default=0),
                             longest_observed_nonempty_seconds=backlog_seconds, final_rows=high - durable),
                 journal_events=progress)

@@ -256,7 +256,7 @@ class LedgerJournal:
         self.cv = threading.Condition()
         self.stopped = threading.Event()
         self.thread = None
-        self.durable = location['checkpoint_sequence']
+        self.durable = self.requested = location['checkpoint_sequence']
         self.failed_since = None
         self.error = None
         self.flushing_since = None
@@ -371,8 +371,12 @@ class LedgerJournal:
 
         def run():
             delay = self.interval
-            while not self.stopped.wait(delay):
+            while True:
                 with self.cv:
+                    self.cv.wait_for(lambda: self.stopped.is_set() or
+                                     (self.failed_since is None and self.requested > self.durable), timeout=delay)
+                    if self.stopped.is_set():
+                        return
                     self.flushing_since = time.monotonic()
                 try:
                     durable = self.flush()
@@ -415,9 +419,9 @@ class LedgerJournal:
             durable, target = sequences(db)
         if target <= durable:
             return
-        if timeout is not None and timeout <= 0:
-            raise JournalPending('PBS ledger journal is not yet durable')
         if self.thread is None:
+            if timeout is not None and timeout <= 0:
+                raise JournalPending('PBS ledger journal is not yet durable')
             try:
                 while self.durable < target:
                     self.durable = self.flush()
@@ -426,10 +430,15 @@ class LedgerJournal:
             return
         deadline = time.monotonic() + timeout if timeout is not None else None
         with self.cv:
+            if target > max(self.durable, self.requested):
+                # All callers wait for the same monotonic prefix. Keep a newer
+                # request pending if the sender already took its snapshot.
+                self.requested = target
+                self.cv.notify_all()
             while self.durable < target:
                 if self.stopped.is_set():
                     raise JournalPending('PBS ledger publication interrupted')
                 remaining = deadline - time.monotonic() if deadline is not None else None
                 if remaining is not None and remaining <= 0:
                     raise JournalPending('PBS ledger journal is not yet durable')
-                self.cv.wait(.25 if remaining is None else min(.25, remaining))
+                self.cv.wait(remaining)
