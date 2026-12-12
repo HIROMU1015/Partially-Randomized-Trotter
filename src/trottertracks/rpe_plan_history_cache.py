@@ -129,6 +129,24 @@ def read_local_exact_snapshot(stream):
     return _LocalExactUnpickler(stream).load()
 
 
+def _resolve_in_parent(job, parents):
+    """``job.resolve()`` with the parent directory resolved once per window.
+
+    realpath(parent/name) is realpath(parent)/name unless ``name`` itself is
+    a symbolic link (or missing); those keep the full resolution.
+    """
+    parent = job.parent
+    resolved = parents.get(parent)
+    if resolved is None:
+        resolved = parents[parent] = parent.resolve()
+    try:
+        if stat.S_ISLNK(os.lstat(job).st_mode):
+            return job.resolve()
+    except FileNotFoundError:
+        return job.resolve()
+    return resolved/job.name
+
+
 def _signature(job):
     signature = []
     for name in MARKERS:
@@ -602,8 +620,10 @@ class HistoryInventory:
         the independent final fresh signature. Share one I/O pool across
         concurrent history lanes instead of creating a pool per candidate.
         """
+        parents = {}
+
         def observe(job):
-            return job.resolve(), _signature(job)
+            return _resolve_in_parent(job, parents), _signature(job)
 
         if len(jobs) < 2:
             return list(map(observe, jobs))
@@ -980,7 +1000,11 @@ class HistoryCache:
         if store is None:
             return None
         own = Path(store.path).resolve()
-        if any((job.parents[2]/'distributed'/'QUEUE.sqlite3').resolve() != own for job in jobs):
+        # Resolve each distinct queue path once: every job of one package
+        # shares it, and a realpath walks every NFS path component (H4
+        # 2026-12-12: the ready-history lane spent half its samples here).
+        if any(queue.resolve() != own
+               for queue in {job.parents[2]/'distributed'/'QUEUE.sqlite3' for job in jobs}):
             return None
         rows = store.attempt_owners([job.name for job in jobs])
         return {job.name: (None if (row := rows.get(job.name)) is None else

@@ -1107,3 +1107,39 @@ def test_history_decode_child_exits_when_parent_disappears(tmp_path):
     # Only the isolated fixture child may be stopped on test failure.
     os.kill(pid,15)
     raise AssertionError('orphan decode child did not exit')
+
+
+def test_observe_resolution_matches_realpath_per_job(tmp_path):
+    from trottertracks import rpe_plan_history_cache as H
+    real = tmp_path/'real'/'jobs'/'PR_DF'
+    (real/'plain').mkdir(parents=True)
+    (tmp_path/'elsewhere').mkdir()
+    (real/'linked').symlink_to(tmp_path/'elsewhere')
+    (tmp_path/'alias').symlink_to(tmp_path/'real')
+    parent = tmp_path/'alias'/'jobs'/'PR_DF'
+    parents = {}
+    for name in ('plain', 'linked', 'missing'):
+        job = parent/name
+        assert H._resolve_in_parent(job, parents) == job.resolve()
+    assert parents == {parent: real}
+
+
+def test_absence_ledger_resolves_each_queue_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_plan_history_cache as H
+    part = tmp_path/'part'
+    (part/'distributed').mkdir(parents=True)
+    queue = part/'distributed'/'QUEUE.sqlite3'
+    queue.touch()
+    jobs = [part/'jobs'/'PR_DF'/f'job{i}' for i in range(50)]
+    calls = []
+    real_resolve = Path.resolve
+    monkeypatch.setattr(Path, 'resolve', lambda self, *a, **k: (calls.append(self), real_resolve(self, *a, **k))[1])
+    owners = {job.name: dict(state='ACCEPTED', request_sha256='r', completion_sha256='c', adopted_epoch=1.0) for job in jobs}
+    store = SimpleNamespace(path=str(queue), attempt_owners=lambda names: {n: owners[n] for n in names})
+    ledger = H.HistoryCache._absence_ledger(SimpleNamespace(store=store), jobs)
+    assert ledger == {job.name: ['ACCEPTED', 'r', 'c', 1.0] for job in jobs}
+    assert len(calls) == 2
+    other = tmp_path/'other'/'jobs'/'PR_DF'/'job'
+    (tmp_path/'other'/'distributed').mkdir(parents=True)
+    assert H.HistoryCache._absence_ledger(SimpleNamespace(store=store), [*jobs, other]) is None
