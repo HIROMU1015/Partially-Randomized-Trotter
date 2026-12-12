@@ -999,12 +999,12 @@ class HistoryCache:
             return {}
         if store is None:
             return None
-        own = Path(store.path).resolve()
-        # Resolve each distinct queue path once: every job of one package
+        directory = getattr(store, 'distributed_directory', None) or Path(store.path).parent
+        own = directory.parent.resolve()
+        # Resolve each distinct part path once: every job of one package
         # shares it, and a realpath walks every NFS path component (H4
         # 2026-12-12: the ready-history lane spent half its samples here).
-        if any(queue.resolve() != own
-               for queue in {job.parents[2]/'distributed'/'QUEUE.sqlite3' for job in jobs}):
+        if any(part.resolve() != own for part in {job.parents[2] for job in jobs}):
             return None
         rows = store.attempt_owners([job.name for job in jobs])
         return {job.name: (None if (row := rows.get(job.name)) is None else

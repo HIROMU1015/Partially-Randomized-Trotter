@@ -17,6 +17,7 @@ import sys
 import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
+from trottertracks.rpe_pbs_ledger import ledger_path
 
 
 def require(condition, message):
@@ -86,7 +87,7 @@ def recover(part, root, expected, *, clock, release_host=None):
         else:
             require(block.get('status')=='REQUIRES_RESUME_REVIEW' and block.get('reasons')==['UNKNOWN_RESULT'],
                     'Block has a different review condition')
-        dbpath=part/'distributed/QUEUE.sqlite3'
+        dbpath=ledger_path(part, write=False)
         require(dbpath.resolve()==dbpath and dbpath.is_file(),'Missing exact queue')
         checked=[]
         with closing(sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:

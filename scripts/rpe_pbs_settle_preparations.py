@@ -18,6 +18,7 @@ if __name__ == '__main__':
 from rpe_pbs_file_assignment import on_compute_node, read
 from trottertracks import rpe_local_audit_pilot as pressure
 from trottertracks import rpe_pbs_attempt_control as pbs
+from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks import rpe_q3_coordinator as transfer
 from trottertracks.rpe_completion_acceptance import (
     keep_staged_transfer_timing, preparation_result_manifest, validate_preparation_result,
@@ -271,7 +272,7 @@ def settle_owned(part, allocation, targets, *, execute, ended):
             'Unexpected local preparation transport')
     cache = ArtifactCache(part/'distributed/artifacts')
     budgets = part_round['executor']['distributed']['preparation']['budgets']
-    path = part/'distributed/QUEUE.sqlite3'
+    path = ledger_path(part, write=False)
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.execute('PRAGMA query_only=ON')
         active = ('STARTING','RUNNING') if ended else ('ASSIGNED','STARTING','RUNNING')
@@ -280,7 +281,7 @@ def settle_owned(part, allocation, targets, *, execute, ended):
         require(not any(row[0] not in named for row in db.execute(
                     f"SELECT job_id FROM jobs WHERE state IN ({marks})", active)),
                 'The old drain still has active attempts')
-    store = JobStore(path) if execute else None
+    store = JobStore(part/'distributed/QUEUE.sqlite3') if execute else None
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.execute('PRAGMA query_only=ON')
         db.row_factory = sqlite3.Row
@@ -316,7 +317,7 @@ def settle_released_during_drain(root, plan, sessions):
             part = root/'independent-search/parts'/package['id']
             try:
                 drain_scope(part,allocation)
-                queue = part/'distributed/QUEUE.sqlite3'
+                queue = ledger_path(part, write=False)
                 with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
                     db.execute('PRAGMA query_only=ON')
                     targets = db.execute("""SELECT job_id,attempt_id,request_sha256 FROM jobs

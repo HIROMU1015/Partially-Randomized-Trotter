@@ -19,6 +19,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 
 from trottertracks.rpe_pbs_delivery_retention import require_ended
+from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proofs
 from trottertracks.rpe_worker_storage import historical_storage_mutation
@@ -46,7 +47,7 @@ def settled_queue_identity(queue):
 def accepted(part):
     from rpe_hchain_preparation_reuse import read_ended_pbs_queue
 
-    queue = part/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(part, write=False, require_ended=True)
     before = settled_queue_identity(queue)
     with read_ended_pbs_queue(queue, require_local_snapshot=True) as connection:
         rows = connection.execute("""SELECT method,job_id,attempt_id,completion_sha256,request_sha256
@@ -156,7 +157,7 @@ def live_rows(part, job_ids=None, *, after_job_id=None, limit=None):
 
     if not local_live_owner(part):
         return None
-    queue = part/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(part, write=False)
     if not queue.is_file() or queue.is_symlink():
         return None
     query = """SELECT method,job_id,attempt_id,completion_sha256,request_sha256 FROM jobs

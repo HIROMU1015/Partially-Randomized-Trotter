@@ -57,6 +57,8 @@ import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
+from .rpe_pbs_ledger import ledger_path
+
 from .baseline_signal_pipeline import blob
 from .saved_rpe_cost_catalog import Catalog, Reader, display, frac
 
@@ -1116,7 +1118,7 @@ class Executor:
             if not launch.get('invocation_id') or launch['invocation_id']!=ended.get('invocation_id'):
                 return False
             owner=load_json(job/'LAUNCH.json')
-            path=(parent/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro'
+            path=(ledger_path(parent, write=False)).resolve().as_uri()+'?mode=ro'
             with closing(sqlite3.connect(path,uri=True)) as db:
                 row=db.execute("SELECT method,host_id,attempt_id,request_sha256,request,state,detail,completion_sha256 "
                                "FROM jobs WHERE job_id=?", (job.name,)).fetchone()

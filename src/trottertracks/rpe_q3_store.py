@@ -19,6 +19,7 @@ import time
 import uuid
 import zlib
 from .rpe_q3_timing import stamp
+from .rpe_pbs_ledger import QUEUE_NAME, ledger_path
 from .rpe_q3_coordinator import rpc_acquire, rpc_remaining
 from . import rpe_local_audit_pilot as AuditPilot
 
@@ -330,7 +331,10 @@ class JobStore:
     """
 
     def __init__(self, path, *, reuse_connections=False):
-        self.path = Path(path)
+        original = Path(path)
+        self.distributed_directory = original.parent
+        self.path = (ledger_path(original.parent.parent, write=True)
+                     if original.name == QUEUE_NAME and original.parent.name == 'distributed' else original)
         self._journal = _queue_change_journal(self.path)
         self._connection_pid = os.getpid() if reuse_connections else None
         self._idle_dbs = []
@@ -606,7 +610,7 @@ class JobStore:
     def save_preparation_readiness(self, updates, *, current=None):
         # A NULL overrides the legacy JSON checkpoint. A new SQLite-only run
         # needs no tombstone for a discarded readiness record.
-        legacy = any(record is None for record in updates.values()) and self.path.with_name('PREPARATION_PENDING.json').exists()
+        legacy = any(record is None for record in updates.values()) and (self.distributed_directory/'PREPARATION_PENDING.json').exists()
         values = [(job, None if record is None else canonical(record)) for job, record in updates.items()
                   if record is not None or legacy]
         removed = [(job,) for job, record in updates.items() if record is None and not legacy]
@@ -641,7 +645,7 @@ class JobStore:
                 db.execute("INSERT OR IGNORE INTO preparation_readiness VALUES (?,?)", (new_job,canonical(new)))
             else:
                 new_job = alternative
-            if self.path.with_name('PREPARATION_PENDING.json').exists():
+            if (self.distributed_directory/'PREPARATION_PENDING.json').exists():
                 db.execute("UPDATE preparation_readiness SET record=NULL WHERE job_id=?", (old_job,))
             else:
                 db.execute("DELETE FROM preparation_readiness WHERE job_id=?", (old_job,))

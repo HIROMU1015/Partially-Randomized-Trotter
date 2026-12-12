@@ -3,6 +3,10 @@ import json
 import os
 import re
 from pathlib import Path
+if __package__:
+    from .rpe_pbs_ledger import LedgerUnavailable, ledger_path
+else:  # The gateway packages this module at the zipapp root.
+    from rpe_pbs_ledger import LedgerUnavailable, ledger_path
 
 UNCERTAIN_LAUNCH = 'LAUNCH_STATE_UNCERTAIN_NO_ADAPTER_EXIT_RECEIPT'
 IDENTITY = ('job_id', 'attempt_id', 'request_sha256')
@@ -573,7 +577,10 @@ def uncertain_owner_blocker(job, hold):
     owner = read(job/'LAUNCH.json')
     if owner and any(owner.get(k) != hold[k] for k in ('host_id', 'attempt_id')):
         return 'PREDECESSOR_OWNER_UNCONFIRMED'
-    queue = job.parents[2]/'distributed/QUEUE.sqlite3'
+    try:
+        queue = ledger_path(job.parents[2], write=False)
+    except LedgerUnavailable:
+        return 'PREDECESSOR_OWNER_UNCONFIRMED'
     if queue.is_file():
         try:
             with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True)) as db:
@@ -606,7 +613,7 @@ def prior_terminal_failure(job, *, repaired_validation=None, expected_owner=None
         owner, request = read(job/'LAUNCH.json'), read(job/'REQUEST.json')
         if not owner or not request:
             return None
-        with closing(sqlite3.connect((parent/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        with closing(sqlite3.connect(ledger_path(parent, write=False).resolve().as_uri()+'?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
             raw = db.execute('SELECT job_id,method,state,host_id,attempt_id,request_sha256,detail,completion_sha256 FROM jobs WHERE job_id=?', (job.name,)).fetchone()
         if not raw:
@@ -729,7 +736,10 @@ def discover_prior_holds(parents, problem):
         previous = read(parent/'PROBLEM.json')
         if not previous or any(previous.get(key) != problem.get(key) for key in ('problem','rpe','target','accuracy')):
             continue
-        queue = parent/'distributed/QUEUE.sqlite3'
+        try:
+            queue = ledger_path(parent, write=False)
+        except LedgerUnavailable:
+            continue
         if not queue.is_file():
             continue
         try:

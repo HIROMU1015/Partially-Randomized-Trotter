@@ -15,6 +15,7 @@ import time
 from rpe_hchain_q3 import (METHOD_LABELS, Q3HistoryInputCache, install_history_route, prepared_route,
                            request_inputs, same_prepared_inputs)
 from trottertracks import rpe_method_optimizer as optimizer
+from trottertracks.rpe_pbs_ledger import ledger_path
 
 
 def method_cost_incumbents(root, settings, plan, problem, methods, *, ended=False):
@@ -52,9 +53,9 @@ def method_cost_incumbents(root, settings, plan, problem, methods, *, ended=Fals
                 raise ValueError('Q3 request identity differs')
             if ended:
                 from rpe_hchain_preparation_reuse import read_ended_pbs_queue
-                ledger = read_ended_pbs_queue(parent / 'distributed/QUEUE.sqlite3')
+                ledger = read_ended_pbs_queue(ledger_path(parent, write=False))
             else:
-                ledger = closing(sqlite3.connect((parent / 'distributed/QUEUE.sqlite3').as_uri() + '?mode=ro',
+                ledger = closing(sqlite3.connect((ledger_path(parent, write=False)).as_uri() + '?mode=ro',
                                                  uri=True, timeout=2))
             with ledger as db:
                 adopted = db.execute(
@@ -145,7 +146,7 @@ def predecessor_cost_hints(parts, methods):
     hints = []
     for part in parts:
         try:
-            with read_ended_pbs_queue(Path(part)/'distributed/QUEUE.sqlite3') as db:
+            with read_ended_pbs_queue(ledger_path(part, write=False)) as db:
                 jobs = adopted_cost_jobs(db, set(methods))
         except (OSError, ValueError, sqlite3.Error):
             continue

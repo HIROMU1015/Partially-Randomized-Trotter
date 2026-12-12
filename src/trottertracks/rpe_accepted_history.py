@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .rpe_pbs_ledger import ledger_path
+
 from .rpe_saved_report import read_saved_report, saved_report_path
 
 
@@ -18,8 +20,8 @@ def can_import_q3_history(job, request):
         return True
     from .rpe_q3_store import digest
 
-    database = job.parents[2]/'distributed/QUEUE.sqlite3'
     try:
+        database = ledger_path(job.parents[2], write=False)
         with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=1) as db:
             row = db.execute("SELECT request_sha256,adopted_epoch FROM jobs WHERE job_id=? AND state='ACCEPTED'",
                              (job.name,)).fetchone()
@@ -57,9 +59,9 @@ def accepted_summary(job, *, request=None, root=None):
     job=Path(job)
     if (job/'OUTCOME.json').exists() or (job/'COLLECTED_OUTCOME.json').exists(): return None
     parent=job.parents[2]
-    database=parent/'distributed/QUEUE.sqlite3'
-    if not database.is_file() or not (job/'REQUEST.json').is_file(): return None
     try:
+        database=ledger_path(parent, write=False)
+        if not database.is_file() or not (job/'REQUEST.json').is_file(): return None
         if request is None:request=json.loads((job/'REQUEST.json').read_bytes())
         with sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=1) as db:
             row=db.execute('SELECT method,request_sha256,attempt_id,state,adopted_epoch,completion_sha256,detail '

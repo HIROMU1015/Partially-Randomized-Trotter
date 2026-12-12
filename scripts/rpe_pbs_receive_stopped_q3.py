@@ -4,6 +4,7 @@ from contextlib import ExitStack, closing
 import fcntl
 import json
 from pathlib import Path
+import runpy
 import socket
 import sqlite3
 import subprocess
@@ -12,6 +13,10 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+
+# Load only the path resolver here, before the receipt validator selects the
+# stopped controller's fixed checkout and imports its trottertracks package.
+ledger_path = runpy.run_path(str(Path(__file__).resolve().parents[1]/'src/trottertracks/rpe_pbs_ledger.py'))['ledger_path']
 
 
 def require(condition, message):
@@ -64,7 +69,7 @@ class Deliveries:
         # A selector's historical ROUND_RESULT can be several GiB and is irrelevant to ingest.
         scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='rpe-receipt-check-')))
         validator = optimizer.Executor(root, scratch, {}, {}, read(part / 'PROBLEM.json'), launch_disabled=True)
-        self.database = part / 'distributed/QUEUE.sqlite3'
+        self.database = ledger_path(part, write=False)
         with closing(sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
             for job, attempt, sha in spec['owners']:
@@ -180,7 +185,7 @@ def run(run_dir, root, spec, execute, timeout):
         require(parts and all(lane.pending for lane in parts.values()), 'Empty target list')
         if execute:
             for lane in parts.values():
-                lane.store = JobStore(lane.database)
+                lane.store = JobStore(lane.part/'distributed/QUEUE.sqlite3')
                 server, thread = serve(lane, '127.0.0.1', lane.port)
                 stack.callback(thread.join)
                 stack.callback(server.server_close)

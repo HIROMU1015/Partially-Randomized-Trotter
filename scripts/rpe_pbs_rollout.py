@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT/'src'))
 
 # Verify the actual allocation and fixed update before the drain modifies
 # any session. The same bounded probe distinguishes attachment from startup.
-PROBE = r"""
+PROBE = (ROOT/'src/trottertracks/rpe_pbs_ledger.py').read_text() + r"""
 import hashlib,json,math,os,socket,sqlite3,subprocess,sys,time
 from contextlib import closing,redirect_stdout
 from pathlib import Path
@@ -260,10 +260,12 @@ if (task_wait or target_jobs) and active(report) and not report['end'] and not r
             part=Path(root)/'independent-search/parts'/pkg['id']
             if not target_jobs and (read(part/'BLOCK_STATUS.json') or {}).get('host_id')!=host:
                 continue
-            path=part/'distributed/QUEUE.sqlite3'
-            if not clocks or not path.is_file():
+            if not clocks:
                 continue
             try:
+                path=ledger_path(part, write=False)
+                if not path.is_file():
+                    continue
                 with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
                     db.execute('BEGIN')
                     high=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]

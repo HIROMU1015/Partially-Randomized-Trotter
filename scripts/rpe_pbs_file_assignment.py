@@ -27,6 +27,11 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
     from trottertracks.rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 
+try:
+    from rpe_pbs_ledger import ledger_path
+except ModuleNotFoundError:
+    from trottertracks.rpe_pbs_ledger import ledger_path
+
 ROOT = Path(__file__).resolve().parents[1]
 SSH_CONNECT_TIMEOUT = 60
 SSH_CONNECT_OPTION = f'ConnectTimeout={SSH_CONNECT_TIMEOUT}'
@@ -1255,7 +1260,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                     for name in ('FAST_DRIVER.lock', 'worker/WORKER.lock'):
                         if poller_lock_held(part/name):
                             raise BlockingIOError('Stopped resume lock still held: '+str(part/name))
-                queue = part/'distributed'/'QUEUE.sqlite3'
+                queue = ledger_path(part, write=False)
                 if queue.is_file():
                     with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
                         db.execute('PRAGMA query_only=ON')
@@ -1407,17 +1412,19 @@ def validate_q3_storage_adapter(adapter):
 
 
 def validate_release_update(update):
-    """Only transport, queue supply and explicit storage watermarks may change."""
+    """Validate operational transport, queue supply, and storage updates."""
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
                               'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter', 'shadow_determination',
                               'handoff_completed_q3', 'handoff_completed_preparations',
-                              'keep_common_preparation_adapter'}
+                              'keep_common_preparation_adapter', 'local_ledger'}
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
+    if 'local_ledger' in update and type(update['local_ledger']) is not bool:
+        raise ValueError('Local ledger selection must be explicitly boolean')
     if 'keep_running_attempts' in update and (
             update['keep_running_attempts'] is not True
             or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
@@ -1557,6 +1564,8 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
         if shadow['plan_sha256'] != plan['round']['hchain']['plan']['sha256']:
             raise ValueError('Shadow determination belongs to another fixed PLAN')
         pbs['offline_shadow_determination'] = deepcopy(shadow)
+    if 'local_ledger' in update:
+        pbs['local_ledger'] = update['local_ledger']
     if 'controller_supply' in update:
         pbs['offline_controller_supply'] = deepcopy(update['controller_supply'])
     if 'concurrent_packages' in update:

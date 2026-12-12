@@ -30,6 +30,8 @@ import signal
 import sqlite3
 import stat
 
+from .rpe_pbs_ledger import LedgerUnavailable, ledger_path
+
 from . import rpe_method_optimizer as O
 from .rpe_q3_timing import stamp, compact_queue_reasons, q3_count_cells, q3_horizon_lane
 from .rpe_lock_profile import ProfiledRLock, SharedLockProfile
@@ -2769,7 +2771,7 @@ class DistributedExecutor(ConcurrentExecutor):
             requested_capacity = saved
             config = settings['auto_allocation']
         else:
-            if requested_capacity == 'auto' and (run/'distributed'/'QUEUE.sqlite3').exists():
+            if requested_capacity == 'auto' and ledger_path(run, write=False).exists():
                 old_round = json.loads((run/'ROUND.json').read_text()) if (run/'ROUND.json').exists() else {}
                 requested_capacity = old_round.get('executor', {}).get('max_concurrent_jobs', 1)
             settings = dict(schema='RPE_Q3_ALLOCATION_SETTINGS_V1',
@@ -8428,7 +8430,10 @@ class DistributedExecutor(ConcurrentExecutor):
             return False
         if (job/'LAUNCH.json').exists() or (job/'STARTING.json').exists():
             return False
-        database=Path(hold['parent_directory'])/'distributed/QUEUE.sqlite3'
+        try:
+            database=ledger_path(hold['parent_directory'], write=False)
+        except LedgerUnavailable:
+            return False
         if not database.is_file():return False
         db=sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)
         try:

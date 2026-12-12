@@ -7,6 +7,8 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 
+from .rpe_pbs_ledger import ledger_path
+
 from .rpe_release_registry import fingerprint
 from .rpe_saved_report import read_saved_report, saved_report_path
 
@@ -38,7 +40,7 @@ def terminal_hchain_pbs_parent(parent, spec, evidence, launch, driver, stop):
             raise ValueError('PBS predecessor still has a live controller')
     with (parent/'FAST_DRIVER.lock').open('rb') as lock:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        queue = parent/'distributed/QUEUE.sqlite3'
+        queue = ledger_path(parent, write=False)
         with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True)) as db:
             if db.execute("SELECT 1 FROM jobs WHERE state NOT IN ('ACCEPTED','CANCELLED') LIMIT 1").fetchone():
                 raise ValueError('PBS predecessor still has unsettled central work')
@@ -125,7 +127,7 @@ def reconciled_prior_runs(spec):
                     or fingerprint(stop) != evidence['stop_sha256']):
                 raise ValueError('Draining parent STOP or invocation differs')
             expected = {r['job_id']:r for r in evidence['owned_preparation']}
-            with sqlite3.connect((parent/'distributed/QUEUE.sqlite3').as_uri()+'?mode=ro', uri=True) as db:
+            with sqlite3.connect((ledger_path(parent, write=False)).as_uri()+'?mode=ro', uri=True) as db:
                 rows = db.execute("SELECT job_id,method,state,host_id,attempt_id,request_sha256 FROM jobs WHERE state IN ('QUEUED','ASSIGNED','RUNNING')").fetchall()
                 for job, method, state, host, attempt, digest in rows:
                     if (state == 'QUEUED' or not method.startswith('PREPARATION:')
@@ -152,7 +154,7 @@ def reconciled_prior_runs(spec):
                 raise ValueError('Reconciled parent still has a live owner')
         with (parent/'FAST_DRIVER.lock').open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            with sqlite3.connect((parent/'distributed/QUEUE.sqlite3').as_uri()+'?mode=ro', uri=True) as db:
+            with sqlite3.connect((ledger_path(parent, write=False)).as_uri()+'?mode=ro', uri=True) as db:
                 rows = db.execute('SELECT job_id, method, state, host_id, attempt_id, request_sha256, detail, request '
                                   'FROM jobs ORDER BY job_id').fetchall()
         if (fingerprint(rows) != evidence['queue_sha256']
@@ -190,7 +192,7 @@ def verify_retired_preparation_attempts(run):
     if not carried:
         return {}
     def entry(directory, job):
-        with sqlite3.connect((directory/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro', uri=True) as db:
+        with sqlite3.connect((ledger_path(directory, write=False)).resolve().as_uri()+'?mode=ro', uri=True) as db:
             return db.execute('SELECT method, host_id, attempt_id, request_sha256, request, state, detail '
                               'FROM jobs WHERE job_id=?', (job,)).fetchone()
 
@@ -235,7 +237,7 @@ def preparation_rejected_before_science(job):
     if not job.parent.name.startswith('PREPARATION:'):
         return False
     parent = job.parents[2]
-    queue = parent/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(parent, write=False)
     if not queue.is_file():
         return False
     with sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True) as db:
@@ -320,7 +322,7 @@ def verify_pbs_prelaunch_rejections(run, prior_dirs, *, evidence_entries=None):
         job, attempt = assignment['job_id'], assignment['attempt_id']
         if parent not in prior or not all(len(value) <= 100 and Path(value).name == value for value in (job, attempt)):
             raise ValueError('PBS prelaunch rejection is outside the prior scope')
-        with sqlite3.connect((parent/'distributed/QUEUE.sqlite3').as_uri()+'?mode=ro', uri=True) as db:
+        with sqlite3.connect((ledger_path(parent, write=False)).as_uri()+'?mode=ro', uri=True) as db:
             row = db.execute('SELECT method, host_id, attempt_id, request_sha256, request, state, detail, completion_sha256 '
                              'FROM jobs WHERE job_id=?', (job,)).fetchone()
         allocations = load(parent/'distributed/pbs/STATE.json')['allocations'].values()
@@ -524,7 +526,7 @@ def verify_prior_q3_holds(root, run, problem, spec):
         job = parent/'jobs'/method/job_id
         request = load(job/'REQUEST.json')
         owner = load(job/'LAUNCH.json')
-        queue = parent/'distributed/QUEUE.sqlite3'
+        queue = ledger_path(parent, write=False)
         with sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True) as db:
             row = db.execute('''SELECT state, method, host_id, attempt_id, request_sha256, request,
                 detail, completed_epoch, adopted_epoch, completion_sha256 FROM jobs WHERE job_id=?''',
@@ -617,7 +619,7 @@ def verify_budget_parents(run,problem,spec):
         pbs=parent/'distributed/pbs/STATE.json'
         if pbs.exists() and load(pbs).get('allocations'):
             raise ValueError('Unbounded continuation has an unresolved parent PBS owner')
-        queue=parent/'distributed/QUEUE.sqlite3'
+        queue=ledger_path(parent, write=False)
         with sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True) as db:
             rows=db.execute('SELECT job_id,method,state,host_id,attempt_id,request_sha256 FROM jobs ORDER BY job_id').fetchall()
             from .rpe_q3_store import JobStore
@@ -780,7 +782,7 @@ def verify(run, problem, spec):
                        or row.get('kind') != 'PF_MODEL_FREEZE_WRAPPER_REJECTION' for row in entries)):
             raise ValueError('PBS prelaunch continuation must bind the selected parent attempts')
         prelaunch_paths = verify_pbs_prelaunch_rejections(run, [str(previous)], evidence_entries=entries)
-    ledger = previous/'distributed/QUEUE.sqlite3'
+    ledger = ledger_path(previous, write=False)
     with sqlite3.connect(ledger.as_uri()+'?mode=ro', uri=True) as sql:
         rows = sql.execute('SELECT job_id, method, state, host_id, attempt_id, request_sha256 FROM jobs ORDER BY job_id').fetchall()
     if any(row[2] not in ('ACCEPTED', 'CANCELLED')

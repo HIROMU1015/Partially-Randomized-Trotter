@@ -49,6 +49,7 @@ if COMMON_CONTROLLER_SOURCE is None:
 else:
     sys.path[:0] = [str(CODE_ROOT/'src'), str(CODE_ROOT/'scripts')]
 from trottertracks import rpe_method_optimizer as O  # noqa: E402
+from trottertracks.rpe_pbs_ledger import ledger_path  # noqa: E402
 from trottertracks.rpe_saved_report import saved_report_path  # noqa: E402
 from trottertracks import rpe_kappa_schedule as KS  # noqa: E402
 from trottertracks import rpe_schedule_search as W  # noqa: E402
@@ -304,7 +305,7 @@ def bind_local_run_spool(distributed, run_dir, binding):
         raise ValueError('Local spool must belong to the selected run and existing storage accounting')
     marker = run/'distributed/LOCAL_WORKER.json'
     old = O.load_json(marker) if marker.is_file() else local
-    queue = run/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(run, write=False)
     if Path(old['work_dir']).resolve() != target and queue.is_file():
         with sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True) as db:
             if db.execute("SELECT 1 FROM jobs WHERE host_id='local' AND attempt_id IS NOT NULL LIMIT 1").fetchone():
@@ -1189,7 +1190,7 @@ def startup_q3_requests(run, *, warmup_limit=None):
     from contextlib import closing
     import sqlite3
 
-    queue = run/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(run, write=False)
     try:
         queue.stat()
         with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=.1)) as db:
@@ -4606,7 +4607,7 @@ class WidthDriver:
                 if all(hold.get(k) for k in ('parent_directory', 'method', 'job_id')):
                     prior.setdefault(Path(hold['parent_directory']), set()).add((hold['method'], hold['job_id']))
             for owner, jobs in sorted(prior.items()):
-                database = owner/'distributed/QUEUE.sqlite3'
+                database = ledger_path(owner, write=False)
                 try:
                     with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=.1)) as db:
                         for method, job in sorted(jobs):

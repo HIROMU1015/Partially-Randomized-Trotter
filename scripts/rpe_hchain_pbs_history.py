@@ -17,6 +17,7 @@ from rpe_hchain_preparation_reuse import ended_pbs_preparation_part, read_ended_
 from rpe_hchain_q3 import (Q3HistoryInputCache, declared_provider_contract, install_history_route,
                            request_inputs, same_prepared_inputs)
 from trottertracks import rpe_method_optimizer as optimizer
+from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
 from trottertracks.rpe_hchain_mapper import family_key
 from trottertracks.rpe_hchain_preparation_validation import compatible_fixed_plan
@@ -310,7 +311,7 @@ def check_predecessor_coverage(settings):
                 raise ValueError('Missing ancestor in '+category+': '+str(sorted(missing)))
         for package in plan['packages']:
             sibling = part.parent/package['id']
-            queue = sibling/'distributed/QUEUE.sqlite3'
+            queue = ledger_path(sibling, write=False)
             required = set()
             if queue.is_file():
                 with read_ended_pbs_queue(queue) as db:
@@ -415,7 +416,7 @@ def predecessors(settings, plan, worker, *, evaluation_policy=None, selected_see
         seen.add(part)
         # Empty/unstarted packages have no scientific state.
         if not (part/'ROUND.json').is_file():
-            if (part/'distributed/QUEUE.sqlite3').exists() or (part/'ADAPTIVE_CASES.json').exists():
+            if (ledger_path(part, write=False)).exists() or (part/'ADAPTIVE_CASES.json').exists():
                 raise ValueError('Previous PBS package is missing its fixed ROUND')
             continue
         old = read(part/'ROUND.json')['hchain']
@@ -528,7 +529,7 @@ def protected_seed_ids(settings, plan, seeds, sources, extra, options):
             # complete inventory against the ended queue before execution.
             protected.update(ref['q3_charges'])
             continue
-        queue = part/'distributed/QUEUE.sqlite3'
+        queue = ledger_path(part, write=False)
         if queue.is_file():
             with read_ended_pbs_queue(queue) as db:
                 protected.update(cid for cid, in db.execute(
@@ -922,7 +923,7 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
     seed_by_family = {}
     for c in seeds:
         seed_by_family.setdefault(family_key(c), c['id'])
-    queue = part/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(part, write=False)
     if not queue.is_file():
         if repaired_attempts:
             raise ValueError('Repaired validation has no predecessor queue')

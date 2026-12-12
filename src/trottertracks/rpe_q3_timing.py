@@ -19,13 +19,14 @@ from threading import Lock, Thread
 import time
 from urllib.error import HTTPError
 import uuid
+from .rpe_pbs_ledger import ledger_path, local_clock_id
 
 # The observer refreshes unchanged states every 30 seconds. Avoid assigning
 # long gaps to the last state when the observer did not run.
 MAX_HOST_WAIT_OBSERVATION_GAP_SECONDS = 60
 
 try:
-    _CLOCK = socket.gethostname() + ':' + Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    _CLOCK = local_clock_id()
 except OSError:
     _CLOCK = socket.gethostname() + ':process:' + str(os.getpid()) + ':' + uuid.uuid4().hex
 
@@ -418,7 +419,7 @@ class Q3PriorityTimings:
     """Shared, periodically refreshed advisory timing index for one local RUN."""
 
     def __init__(self, run, history, *, class_only=False):
-        self.queue = Path(run).resolve() / 'distributed' / 'QUEUE.sqlite3'
+        self.queue = ledger_path(Path(run).resolve(), write=False)
         self.history = Path(history)
         self.class_only = class_only
         self.lock = Lock()
@@ -515,8 +516,9 @@ def forecast_q3_queue(run, *, job_ids=()):
     """
     from .rpe_host_profiles import q3_cpu_measurement_key
 
-    directory = Path(run).resolve() / 'distributed'
-    queue = directory / 'QUEUE.sqlite3'
+    run = Path(run).resolve()
+    directory = run / 'distributed'
+    queue = ledger_path(run, write=False)
     job_ids = tuple(dict.fromkeys(job_ids))
     sql = """SELECT job_id,method,request,eligibility,state,host_id,assigned_epoch
              FROM jobs WHERE method NOT LIKE 'PREPARATION:%'"""
