@@ -200,3 +200,34 @@ def test_successor_cannot_take_live_reservation_or_same_job_before_session_end(r
     with pytest.raises(ledger.LedgerUnavailable, match='positive scheduler-end'):
         lifecycle.open_local_ledger(part, new, {})
     assert ledger.read_ledger_location(part) == location
+
+
+def test_stopping_lane_waits_until_idle_ledger_checkpoint_succeeds(reservation, monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_pbs_offline as offline
+    from trottertracks import rpe_q3_worker
+
+    part, allocation = reservation
+    lifecycle.open_local_ledger(part, allocation, {})
+    add_accepted(part)
+    search = object.__new__(offline.OfflineSearch)
+    search.independent = True
+    search.profile = {'host_id':'pbs-test'}
+    search.directory = part.parents[1]
+    search.plan = {'settings':{}}
+    search.process = search.claim = None
+    search._local_ledger_parts = {part}
+    monkeypatch.setattr(search, '_shared_stop_requested', lambda: False)
+    monkeypatch.setattr(rpe_q3_worker, 'event', lambda *args, **kwargs: None)
+    worker = SimpleNamespace(profile=search.profile, records={}, slots=1)
+    control = {'stop':True}
+    process_lock = part/'worker'/'WORKER.lock'
+    process_lock.parent.mkdir(exist_ok=True)
+    with process_lock.open('ab') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert offline._advance_lane(worker, search, control) == (True, True)
+    assert ledger.read_ledger_location(part)['state'] == 'ACTIVE'
+    search._ledger_finish_retry = 0
+    assert offline._advance_lane(worker, search, control) == (False, False)
+    assert ledger.read_ledger_location(part)['state'] == 'ENDED'
+    assert_adopted(ledger.ledger_path(part, write=False))

@@ -2574,8 +2574,16 @@ class OfflineSearch:
             if self.independent and not (self.part/'SEARCH_TERMINATION.json').exists():
                 self.retry_after[self.part.name] = time.monotonic()+30
             self.process, self.part = None, None
-        if stop:
-            self._finish_idle_ledgers(release_update)
+        if stop and getattr(self, '_local_ledger_parts', ()):
+            if time.monotonic() < getattr(self, '_ledger_finish_retry', 0):
+                return True
+            try:
+                self._finish_idle_ledgers(release_update)
+            except (OSError, sqlite3.OperationalError):
+                self._ledger_finish_retry = time.monotonic()+5
+                raise
+            if self._local_ledger_parts:
+                return True
         if (stop or self._selector_index_restart_held() or (self.independent and not partition_contact_valid(self.plan,contact))
                 or (not self.independent and not disconnected) or not (runnable or startup_storage_sample)
                 or self.parts_dir is None or not self.storage_ready
@@ -3807,7 +3815,8 @@ def _advance_lane(worker, search, control):
             from .rpe_q3_worker import event
             search._report_refresh_after = time.monotonic()+30
             event(worker.profile, 'PBS_INDEPENDENT_REPORT_REFRESH_PENDING', reason=str(error))
-    if search.process is None and not search.pending() and coverage.is_file():
+    if (search.process is None and not getattr(search, '_local_ledger_parts', ())
+            and not search.pending() and coverage.is_file()):
         saved = read(coverage).get('parts', {})
         if (all_parts_finished(search.plan, saved)
                 and all(saved[p['id']].get('export_owner_reconciled') for p in pbs_units(search.plan))):
@@ -3866,7 +3875,7 @@ def _advance_lane(worker, search, control):
         from .rpe_q3_worker import event
         search.recheck_at = time.monotonic()+30
         event(worker.profile, 'PBS_INDEPENDENT_BLOCK_PENDING', reason=str(error))
-        busy = search.process is not None
+        busy = search.process is not None or bool(stopping and getattr(search, '_local_ledger_parts', ()))
     if search.process is not None:
         return busy, True
     # Until the first usable storage reading, keep the independent backlog
