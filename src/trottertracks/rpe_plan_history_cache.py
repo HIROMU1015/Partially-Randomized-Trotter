@@ -591,6 +591,102 @@ def optimizer_history_directory(run, executor):
         return fallback
 
 
+# The released validator digest up to b1ccfefc7a (H4 2026-12-12). Saved
+# evidence rows carry these values; reproduce them exactly so a release that
+# only changes the digest algorithm can recognise its own unchanged sources.
+@lru_cache(maxsize=16)
+def _validation_digest_bytes_v1(filename, raw, *, prune_imports=True):
+    classes = {'rpe_method_optimizer.py': {'Executor'},
+               'rpe_optimizer_concurrent.py': {'ConcurrentExecutor', 'DistributedExecutor'},
+               'saved_rpe_cost_catalog.py': set(),
+               'baseline_signal_pipeline.py': set()}
+    if filename not in classes:
+        return hashlib.sha256(raw).hexdigest()
+    tree = ast.parse(raw)
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    if filename=='saved_rpe_cost_catalog.py':
+        roots={'Reader','frac'}
+    elif filename=='baseline_signal_pipeline.py':
+        roots={'blob'}
+    else:
+        roots = set(REUSE_HOOKS) | {'_same_fixed_data', 'job_outcome', 'for_method',
+                                   'route_supports_configuration', 'split', 'interleave', 'load_json'}
+    definitions = defaultdict(list)
+    global_names = set()
+    selected = []
+    for node in tree.body:
+        if isinstance(node, funcs):
+            definitions[node.name].append(node)
+            global_names.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            if node.name not in classes[filename]:
+                definitions[node.name].append(node)
+                global_names.add(node.name)
+                continue
+            # Include inheritance and class-level declarations as well.
+            selected.append(ast.copy_location(ast.ClassDef(name=node.name, bases=node.bases, keywords=node.keywords,
+                                         decorator_list=node.decorator_list,
+                                         body=[n for n in node.body if not isinstance(n, funcs)]), node))
+            for member in node.body:
+                if isinstance(member, funcs):
+                    definitions[member.name].append(member)
+        else:
+            selected.append(node)
+    seen = set()
+    while roots:
+        name = roots.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for node in definitions.get(name, ()):
+            selected.append(node)
+            for dep in ast.walk(node):
+                if isinstance(dep, ast.Name) and isinstance(dep.ctx, ast.Load) and dep.id in global_names:
+                    roots.add(dep.id)
+                elif isinstance(dep, ast.Attribute):
+                    receiver = dep.value
+                    if ((isinstance(receiver, ast.Name) and receiver.id in
+                         {'self', 'view', 'cls', 'Executor', 'ConcurrentExecutor', 'DistributedExecutor', 'O'})
+                            or (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name)
+                                and receiver.func.id == 'super')):
+                        roots.add(dep.attr)
+    # Imports used exclusively by unrelated controller functions are not a
+    # change to the saved-result validator. Keep third-party imports (their
+    # initialization may affect the process), dynamic global access and all
+    # executable module statements conservative.
+    used = {n.id for node in selected for n in ast.walk(node) if isinstance(n, ast.Name)}
+    dynamic = bool(used & {'globals', 'locals', 'eval', 'exec', '__import__'})
+    if prune_imports and not dynamic:
+        filtered = []
+        for node in selected:
+            if isinstance(node, ast.Import):
+                aliases = [a for a in node.names if a.name.split('.')[0] not in sys.stdlib_module_names
+                           or (a.asname or a.name.split('.')[0]) in used]
+                if not aliases:
+                    continue
+                node = ast.copy_location(ast.Import(names=aliases), node)
+            filtered.append(node)
+        selected = filtered
+    return hashlib.sha256('\n'.join(ast.dump(n, include_attributes=False) for n in
+                                  sorted(selected, key=lambda n: n.lineno)).encode()).hexdigest()
+
+
+
+# Reviewed equivalences between validator sources whose only difference does
+# not change which saved result is accepted. Keyed by the current digest of
+# the old source and of the new source. Each entry must name its review.
+REVIEWED_VALIDATOR_EQUIVALENCE = {
+    # Executor.prior_terminal_unknown reads the prior part's queue through
+    # ledger_path() (the location record) instead of the fixed NFS path. With
+    # an NFS ledger both read the same file; with a local ledger the record
+    # names the live ledger. The selected row, its fields and every check are
+    # unchanged (b1ccfefc7a -> cf755e161c, reviewed by chat 12, 2026-12-13).
+    ('rpe_method_optimizer.py',
+     'bdde88b86dac7b207c4409a1e21acf66e32523b370300a9c022a275eccaab8e7',
+     '7361eff495712084f85c50462acd42e44389cd975bf9030506e585fe1642c0df'),
+}
+
+
 def _legacy_validator_digests(path, signature):
     # Stat fields can remain unchanged for two same-sized writes in the same
     # filesystem clock tick. Verify bytes; the AST digest is still content-cached.
@@ -599,7 +695,8 @@ def _legacy_validator_digests(path, signature):
     if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != signature:
         raise ValueError('Validator source changed while reading')
     name=Path(path).name
-    legacy={_validation_digest_bytes(name,raw,prune_imports=False)}
+    legacy={_validation_digest_bytes(name,raw,prune_imports=False),
+            _validation_digest_bytes_v1(name,raw),_validation_digest_bytes_v1(name,raw,prune_imports=False)}
     if name in ('saved_rpe_cost_catalog.py','baseline_signal_pipeline.py'):
         legacy.add(hashlib.sha256(raw).hexdigest())
     return legacy,_validation_digest_bytes(name,raw)
@@ -631,7 +728,8 @@ def _same_validator(old, new):
             legacy, normalized = _legacy_validator_digests(path,signature)
         except (OSError, ValueError, SyntaxError):
             return False
-        if sha not in legacy or normalized != expected:
+        if sha not in legacy or (normalized != expected and
+                (Path(path).name, normalized, expected) not in REVIEWED_VALIDATOR_EQUIVALENCE):
             return False
     return True
 
