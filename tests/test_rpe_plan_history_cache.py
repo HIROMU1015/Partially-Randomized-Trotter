@@ -2,7 +2,7 @@
 from fractions import Fraction
 from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
+from copy import copy, deepcopy
 import json
 from pathlib import Path
 import sys
@@ -17,6 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from trottertracks import rpe_method_optimizer as O
+from trottertracks import rpe_plan_history_cache as history
 from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, DistributedExecutor
 from trottertracks.rpe_plan_history_cache import HistoryCache, HistoryInventory, _unpack, _validator, _validation_digest_bytes
 
@@ -214,30 +215,136 @@ class SavedHistoryDeltas(unittest.TestCase):
         self.assertEqual(again, self.executor.prior_records(self.candidates)[0])
         self.assertEqual(next(iter(again.values()))['job'], str(job))
 
-    def test_independent_history_uses_only_the_prepared_cache_of_this_pbs_job(self):
-        from trottertracks.rpe_plan_history_cache import optimizer_history_directory, pbs_local_history_path
+    def test_pbs_history_stages_and_saves_exact_cache_through_inventory(self):
+        part, shared, scratch, log = self.pbs_history_fixture()
+        self.evidence(1)
+        with HistoryCache(shared/'FULL_PF.sqlite3') as cache:
+            known, _, _ = cache.prior_records(self.executor, self.candidates, details=False)
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        local = history.optimizer_history_directory(part, self.executor)
+        self.assertTrue(local.is_relative_to(scratch))
+        competitor = copy(self.executor)
+        competitor.prior_history_inventory = HistoryInventory()
+        other = part.with_name('two')
+        self.assertEqual(history.optimizer_history_directory(other, competitor), other/'cache/prior-q3')
+        self.evidence(2)
+        with HistoryCache(local/'FULL_PF.sqlite3') as cache:
+            records, _, stats = cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (1, 1))
+        self.assertEqual(records[next(iter(known))], next(iter(known.values())))
+        with HistoryCache(local/'TRUNCATED_PF.sqlite3'):
+            pass  # the shared cache did not contain this method at startup
+        self.assertFalse((shared/'TRUNCATED_PF.sqlite3').exists())
+
+        self.executor.prior_history_inventory.close()
+        self.assertFalse(local.exists())
+        self.assertTrue((shared/'TRUNCATED_PF.sqlite3').is_file())
+        calls = [item.kwargs['event'] for item in log.call_args_list]
+        self.assertIn('PRIOR_HISTORY_LOCAL_CACHE', calls)
+        self.assertEqual(calls.count('PRIOR_HISTORY_LOCAL_CACHE_SAVED'), 2, calls)
+        with HistoryCache(shared/'FULL_PF.sqlite3') as cache:
+            restored, _, stats = cache.prior_records(self.executor, self.candidates, details=False)
+            self.assertEqual(restored, records)
+            self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (2, 0))
+
+    def test_pbs_history_cache_save_error_keeps_previous_snapshot_and_releases_lease(self):
+        part, shared, scratch, log = self.pbs_history_fixture()
+        destination = shared/'FULL_PF.sqlite3'
+        with HistoryCache(destination):
+            pass
+        self.executor.prior_history_inventory = HistoryInventory()
+        local = history.optimizer_history_directory(part, self.executor)
+        self.assertTrue(local.is_relative_to(scratch))
+        with HistoryCache(local/destination.name) as cache:
+            cache.db.execute('CREATE TABLE local_update(value)')
+        previous = destination.read_bytes()
+        with patch.object(Path, 'replace', side_effect=OSError('writeback failed')):
+            self.executor.prior_history_inventory.close()
+        self.assertEqual(destination.read_bytes(), previous)
+        self.assertFalse(local.exists())
+        self.assertFalse(list(shared.glob('.history-cache-*')))
+        self.assertIn('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', [x.kwargs['event'] for x in log.call_args_list])
+
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        again = history.optimizer_history_directory(part, self.executor)
+        self.assertTrue(again.is_relative_to(scratch))
+        with HistoryCache(again/destination.name) as cache:
+            self.assertFalse(cache.db.execute("SELECT name FROM sqlite_master WHERE name='local_update'").fetchall())
+
+    def test_pbs_history_backup_reads_wal_without_replacing_active_shared_database(self):
+        part, shared, _, log = self.pbs_history_fixture()
+        destination = shared/'FULL_PF.sqlite3'
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        with HistoryCache(destination) as writer:
+            with writer.db:
+                writer.db.execute('CREATE TABLE example(value)')
+                writer.db.execute('INSERT INTO example VALUES (12)')
+            self.assertTrue(destination.with_suffix('.sqlite3-wal').exists())
+            local = history.optimizer_history_directory(part, self.executor)/destination.name
+            with HistoryCache(local) as cache:
+                self.assertEqual(cache.db.execute('SELECT value FROM example').fetchall(), [(12,)])
+                with cache.db:
+                    cache.db.execute('INSERT INTO example VALUES (34)')
+            self.executor.prior_history_inventory.close()
+            self.assertEqual(writer.db.execute('SELECT value FROM example').fetchall(), [(12,)])
+        self.assertIn('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', [x.kwargs['event'] for x in log.call_args_list])
+
+    def test_pbs_history_cache_rejects_an_untrusted_scratch_directory(self):
+        part, shared, scratch, log = self.pbs_history_fixture()
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        local = history.pbs_local_history_path(shared)
+        local.parent.parent.symlink_to(scratch)
+        self.assertEqual(history.optimizer_history_directory(part, self.executor), shared)
+        self.assertIn('PRIOR_HISTORY_LOCAL_CACHE_UNAVAILABLE', [x.kwargs['event'] for x in log.call_args_list])
+
+    def test_pbs_history_cache_backup_failure_falls_back_and_keeps_the_shared_cache(self):
+        part, shared, _, log = self.pbs_history_fixture()
+        path = shared/'FULL_PF.sqlite3'
+        with HistoryCache(path):
+            pass
+        previous = path.read_bytes()
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        with patch.object(history, '_backup_history_cache', side_effect=sqlite3.OperationalError('busy')):
+            self.assertEqual(history.optimizer_history_directory(part, self.executor), shared)
+        self.assertFalse(list(history.pbs_local_history_path(shared).glob('session-*')))
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertIn('PRIOR_HISTORY_LOCAL_CACHE_UNAVAILABLE', [x.kwargs['event'] for x in log.call_args_list])
+
+    def test_pbs_local_history_keeps_same_host_directory_index_seeds(self):
+        part, shared, scratch, _ = self.pbs_history_fixture()
+        self.executor.run_dir = part
+        self.executor.distributed = {'local_result_manifest': True}
+        sibling = shared.with_name('0'*64)
+        sibling.mkdir(mode=0o700)
+        seed = sibling/'FULL_PF.sqlite3'
+        with HistoryCache(seed):
+            pass
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        local = history.optimizer_history_directory(part, self.executor)
+        self.assertTrue(local.is_relative_to(scratch))
+        with HistoryCache(local/seed.name) as cache:
+            self.assertEqual(cache._pbs_index_seeds(self.executor), (seed,))
+
+    def pbs_history_fixture(self):
         part = self.root/'molecules'/'H4'/('a'*20)/'independent-search/parts/one'
         part.mkdir(parents=True)
-        with (patch.dict('os.environ', {'RPE_PBS_INDEPENDENT_PREPARATION': '1', 'PBS_JOBID': '7.prism'}),
-              patch('socket.gethostname', return_value='node01.example'),
-              patch('tempfile.gettempdir', return_value=str(self.root)),
-              patch.object(self.executor, 'log'),
-              patch('trottertracks.rpe_worker_storage._local_storage_roots', return_value=True)):
-            shared = optimizer_history_directory(part, self.executor)
-            local = pbs_local_history_path(shared)
-            local.mkdir(parents=True)
-            for directory in (local.parent.parent, local.parent, local):
-                directory.chmod(0o700)
-            with HistoryCache(local/'FULL_PF.sqlite3'):
-                pass
-            file = local/'FULL_PF.sqlite3'
-            file.chmod(0o600)
-            self.assertEqual(local, optimizer_history_directory(part, self.executor))
-            with patch.dict('os.environ', {'PBS_JOBID': '8.prism'}):
-                self.assertEqual(shared, optimizer_history_directory(part, self.executor))
-            file.unlink()
-            file.symlink_to(shared/'FULL_PF.sqlite3')
-            self.assertEqual(shared, optimizer_history_directory(part, self.executor))
+        scratch = self.root/'pbs.7.prism'
+        scratch.mkdir(mode=0o700)
+        self.enterContext(patch.dict('os.environ', {'RPE_PBS_INDEPENDENT_PREPARATION': '1', 'PBS_JOBID': ''}))
+        self.enterContext(patch('socket.gethostname', return_value='node01.example'))
+        self.enterContext(patch('trottertracks.rpe_pbs_ledger.PBS_SCRATCH_ROOT', self.root))
+        self.enterContext(patch('trottertracks.rpe_worker_storage._local_storage_roots', return_value=True))
+        log = self.enterContext(patch.object(self.executor, 'log'))
+        shared = history.optimizer_history_directory(part, self.executor)
+        self.enterContext(patch.dict('os.environ', {'PBS_JOBID': '7.prism'}))
+        self.assertEqual(history.optimizer_history_directory(part, self.executor), part/'cache/prior-q3')
+        return part, shared, scratch, log
 
     def evidence(self, n, status=O.PASS, outcome=True):
         proposal = dict(configuration_id='cfg', vector=(n, n), cost=Fraction(2*n), origin=dict(kind='SYNTHETIC'))
@@ -282,6 +389,42 @@ class SavedHistoryDeltas(unittest.TestCase):
                          before.replace(original, b"raise RuntimeError('Dispatch changed')")))
         self.assertNotEqual(digest, _validation_digest_bytes(filename,
                             before.replace(b'PRIOR_FIXED_INPUT_DIFFERS', b'PRIOR_FIXED_INPUT_DIFFERS_V2')))
+
+    def test_validator_follows_transitive_top_level_names_and_prunes_unused_imports(self):
+        filename = 'rpe_optimizer_concurrent.py'
+        source = b'''\
+import math
+from functools import partial
+from .rpe_pbs_ledger import ledger_path
+SCALE = 2
+BOUND: int = SCALE + 1
+BOUND += 10
+def validate():
+    return math.ceil(BOUND)
+class ConcurrentExecutor:
+    def ingest(self):
+        return validate()
+'''
+        digest = _validation_digest_bytes(filename, source)
+        self.assertEqual(digest, _validation_digest_bytes(filename,
+            b'import os\nfrom functools import wraps\nEXTRA: int = 5\nEXTRA += 2\nEXTRA_LIST = [1]\n' + source))
+        self.assertEqual(digest, _validation_digest_bytes(filename,
+            source.replace(b'ledger_path', b'LedgerUnavailable').replace(b'import partial', b'import cache')))
+        for before, after in ((b'SCALE = 2', b'SCALE = 3'), (b'BOUND += 10', b'BOUND += 9'),
+                              (b'math.ceil(BOUND)', b'math.floor(BOUND)')):
+            self.assertNotEqual(digest, _validation_digest_bytes(filename, source.replace(before, after)))
+        uses_import = source.replace(b'math.ceil(BOUND)', b'partial(math.ceil, BOUND)')
+        self.assertNotEqual(_validation_digest_bytes(filename, uses_import), _validation_digest_bytes(
+            filename, uses_import.replace(b'import partial', b'import cache as partial')))
+
+    def test_validator_keeps_dynamic_names_and_module_side_effects(self):
+        filename = 'rpe_method_optimizer.py'
+        dynamic = b"UNRELATED = 1\nclass Executor:\n    def ingest(self):\n        return globals()[key()]\n"
+        self.assertNotEqual(_validation_digest_bytes(filename, dynamic),
+                            _validation_digest_bytes(filename, dynamic.replace(b'= 1', b'= 2')))
+        effects = b"UNRELATED = register(1)\nclass Executor:\n    def ingest(self):\n        return 0\n"
+        self.assertNotEqual(_validation_digest_bytes(filename, effects),
+                            _validation_digest_bytes(filename, effects.replace(b'(1)', b'(2)')))
 
     def test_catalog_and_blob_validator_ignore_unrelated_reporting_but_keep_reader(self):
         from trottertracks.rpe_plan_history_cache import _same_validator

@@ -7,8 +7,10 @@ substituted for its original evidence locator or hashes.
 """
 from collections import OrderedDict, defaultdict
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import closing
 from copy import copy
 import ast
+import fcntl
 import multiprocessing
 from dataclasses import dataclass
 from fractions import Fraction
@@ -182,12 +184,51 @@ def _hashes(job, signature):
 def _validation_digest(path):
     """Fingerprint validation code, not unrelated scheduling function bodies.
 
-    Keep module constants/imports and follow referenced local functions and
-    methods conservatively. The shared catalog's display/aggregation and
+    Follow the referenced module constants, imports, functions and methods.
+    The shared catalog's display/aggregation and
     the signal pipeline's unrelated calculation functions are not readers
     of saved Q3 evidence; include the actual reader/parser and its closure.
     """
     return _validation_digest_bytes(path.name, path.read_bytes())
+
+
+def _assignment_bindings(node, immutable):
+    """Return names of a simple binding, or None if evaluation can have effects."""
+    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        return None
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    if not all(isinstance(target, ast.Name) for target in targets):
+        return None  # mutation, unpacking or a descriptor may affect another name
+
+    def literal(value):
+        if isinstance(value, ast.Name):
+            return value.id in immutable
+        if isinstance(value, ast.Constant):
+            return True
+        if isinstance(value, ast.Tuple):
+            return all(literal(item) for item in value.elts)
+        if isinstance(value, ast.UnaryOp):
+            return literal(value.operand)
+        if isinstance(value, ast.BinOp):
+            return literal(value.left) and literal(value.right)
+        return False
+
+    names = [target.id for target in targets]
+    value = node.value
+    augmented = isinstance(node, ast.AugAssign)
+    known_immutable = literal(value) and (not augmented or names[0] in immutable)
+    plain_container = ((isinstance(value, (ast.List, ast.Set, ast.Tuple))
+                        and all(literal(item) for item in value.elts))
+                       or (isinstance(value, ast.Dict) and all(literal(item) for item in value.keys + value.values)))
+    simple = known_immutable or (not augmented and (plain_container or value is None or isinstance(value, ast.Name)))
+    if isinstance(node, ast.AnnAssign):
+        simple = simple and isinstance(node.annotation, (ast.Name, ast.Constant))
+    # An annotation without a value does not rebind the global.
+    if value is not None:
+        immutable.difference_update(names)
+        if known_immutable:
+            immutable.update(names)
+    return names if simple else None
 
 
 @lru_cache(maxsize=16)
@@ -209,12 +250,21 @@ def _validation_digest_bytes(filename, raw, *, prune_imports=True):
                                    'route_supports_configuration', 'split', 'interleave', 'load_json'}
     definitions = defaultdict(list)
     global_names = set()
+    immutable = set()
     selected = []
     for node in tree.body:
+        bindings = _assignment_bindings(node, immutable) if prune_imports else None
+        if bindings is not None:
+            for name in bindings:
+                definitions[name].append(node)
+                global_names.add(name)
+            continue
         if isinstance(node, funcs):
             definitions[node.name].append(node)
             global_names.add(node.name)
+            immutable.discard(node.name)
         elif isinstance(node, ast.ClassDef):
+            immutable.discard(node.name)
             if node.name not in classes[filename]:
                 definitions[node.name].append(node)
                 global_names.add(node.name)
@@ -228,39 +278,65 @@ def _validation_digest_bytes(filename, raw, *, prune_imports=True):
                     definitions[member.name].append(member)
         else:
             selected.append(node)
+            # A conditional binding or an arbitrary statement can overwrite
+            # the values used to recognize a later simple augmented assignment.
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names):
+                    immutable.clear()
+                else:
+                    immutable.difference_update(alias.asname or alias.name.split('.')[0] for alias in node.names)
+            elif not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+                immutable.clear()
+
+    used = set()
+    def visit(node):
+        for dep in ast.walk(node):
+            if isinstance(dep, ast.Name) and isinstance(dep.ctx, ast.Load):
+                used.add(dep.id)
+                if dep.id in global_names:
+                    roots.add(dep.id)
+            elif isinstance(dep, ast.Attribute):
+                receiver = dep.value
+                if ((isinstance(receiver, ast.Name) and receiver.id in
+                     {'self', 'view', 'cls', 'Executor', 'ConcurrentExecutor', 'DistributedExecutor', 'O'})
+                        or (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name)
+                            and receiver.func.id == 'super')):
+                    roots.add(dep.attr)
+
+    if prune_imports:
+        for node in selected:
+            visit(node)
     seen = set()
+    included = set(selected)
     while roots:
         name = roots.pop()
         if name in seen:
             continue
         seen.add(name)
         for node in definitions.get(name, ()):
-            selected.append(node)
-            for dep in ast.walk(node):
-                if isinstance(dep, ast.Name) and isinstance(dep.ctx, ast.Load) and dep.id in global_names:
-                    roots.add(dep.id)
-                elif isinstance(dep, ast.Attribute):
-                    receiver = dep.value
-                    if ((isinstance(receiver, ast.Name) and receiver.id in
-                         {'self', 'view', 'cls', 'Executor', 'ConcurrentExecutor', 'DistributedExecutor', 'O'})
-                            or (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name)
-                                and receiver.func.id == 'super')):
-                        roots.add(dep.attr)
-    # Imports used exclusively by unrelated controller functions are not a
-    # change to the saved-result validator. Keep third-party imports (their
-    # initialization may affect the process), dynamic global access and all
-    # executable module statements conservative.
-    used = {n.id for node in selected for n in ast.walk(node) if isinstance(n, ast.Name)}
-    dynamic = bool(used & {'globals', 'locals', 'eval', 'exec', '__import__'})
-    if prune_imports and not dynamic:
+            if node not in included:
+                selected.append(node)
+                included.add(node)
+                visit(node)
+    if prune_imports and (used & {'globals', 'locals', 'eval', 'exec', '__import__', '__annotations__'} or any(
+            isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names)
+            for node in tree.body)):
+        selected = tree.body  # names looked up at runtime cannot be traced statically
+    elif prune_imports:
         filtered = []
         for node in selected:
             if isinstance(node, ast.Import):
                 aliases = [a for a in node.names if a.name.split('.')[0] not in sys.stdlib_module_names
                            or (a.asname or a.name.split('.')[0]) in used]
-                if not aliases:
-                    continue
                 node = ast.copy_location(ast.Import(names=aliases), node)
+            elif isinstance(node, ast.ImportFrom) and node.module != '__future__' and (
+                    node.level or (node.module or '').split('.')[0] in sys.stdlib_module_names):
+                # Relative imports here belong to this package. Unused
+                # bindings can change with unrelated controller refactors.
+                aliases = [alias for alias in node.names if (alias.asname or alias.name) in used]
+                node = ast.copy_location(ast.ImportFrom(module=node.module, names=aliases, level=node.level), node)
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and not node.names:
+                continue
             filtered.append(node)
         selected = filtered
     return hashlib.sha256('\n'.join(ast.dump(n, include_attributes=False) for n in
@@ -306,24 +382,154 @@ def _validator_sources(paths):
 
 
 def pbs_local_history_path(cache):
-    """Optional compute-local copy for this named job and validator namespace."""
+    """The compute-local directory for this PBS job and validator namespace."""
+    from .rpe_pbs_ledger import PBS_SCRATCH_ROOT
     from .rpe_worker_storage import _local_storage_roots
 
     job = os.environ.get('PBS_JOBID', '')
-    if not re.fullmatch(r'[0-9][A-Za-z0-9_.-]+', job):
+    if not re.fullmatch(r'[0-9][A-Za-z0-9_.-]*', job):
         return None
-    scratch = Path(tempfile.gettempdir()).resolve()
-    if not _local_storage_roots([scratch]):
+    scratch = PBS_SCRATCH_ROOT / f'pbs.{job}'
+    if not _trusted_local_cache(scratch, directory=True) or not _local_storage_roots([scratch]):
         return None
     return scratch/f'rpe-prior-q3-{os.getuid()}'/job/(cache.parents[3].name+'-'+cache.name)
 
 
-def optimizer_history_directory(run, executor):
-    """Use one disposable local cache for registered central continuations.
+def _history_cache_version(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError(f'Untrusted history cache file: {path}')
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    The full exact source/route/context check below remains the reuse
-    authority. A non-central worker, unregistered fixture, or unavailable
-    cache keeps its original run-local path.
+
+def _history_cache_files(path):
+    return tuple(_history_cache_version(file) for file in
+                 (path, path.with_name(path.name+'-wal'), path.with_name(path.name+'-shm'),
+                  path.with_name(path.name+'-journal')))
+
+
+def _backup_history_cache(source, destination, *, local=False):
+    busy_since = None
+
+    def progress(status, _remaining, _total):
+        nonlocal busy_since
+        if status not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            busy_since = None
+        elif busy_since is None:
+            busy_since = time.monotonic()
+        elif time.monotonic() - busy_since >= 2:
+            raise TimeoutError(f'History cache backup is busy: {source}')
+
+    # Keep the SQL connection read-only while letting SQLite close its own
+    # WAL/SHM handles. Opening a clean WAL DB with mode=ro can leave newly
+    # created sidecars behind and make it unsafe to replace on drain.
+    with (closing(sqlite3.connect(source.as_uri()+'?mode=rw', uri=True, timeout=1)) as before,
+          closing(sqlite3.connect(destination, timeout=1)) as after):
+        before.execute('PRAGMA query_only=ON')
+        before.backup(after, pages=512, progress=progress, sleep=.05)
+        mode = 'wal' if local else 'delete'
+        if after.execute(f'PRAGMA journal_mode={mode}').fetchone()[0] != mode:
+            raise ValueError(f'Could not checkpoint history cache: {destination}')
+    destination.chmod(0o600)
+
+
+class _PBSHistoryCache:
+    """Own this host's disposable cache until the history readers have closed."""
+
+    def __init__(self, shared, log):
+        self.shared = shared
+        self.log = log
+        self.scratch = None
+        self.path = shared
+        self.shared_versions = {}
+        self.local_versions = {}
+        lease = shared/'.local-cache.lock'
+        self.lease = os.open(lease, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            if not _trusted_local_cache(lease):
+                raise ValueError(f'Untrusted history cache lock: {lease}')
+            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(self.lease)
+            raise
+
+    def note(self, event, **fields):
+        try:
+            self.log(event=event, **fields)
+        except OSError:
+            pass  # cache telemetry is optional too
+
+    def stage(self, directory):
+        for path in (directory.parent.parent, directory.parent, directory):
+            path.mkdir(mode=0o700, exist_ok=True)
+            if not _trusted_local_cache(path, directory=True) or path.stat().st_mode & 0o077:
+                raise ValueError(f'Untrusted PBS history cache directory: {path}')
+
+        scratch = tempfile.TemporaryDirectory(prefix='session-', dir=directory)
+        target = Path(scratch.name)
+        files = sorted(self.shared.glob('*.sqlite3'))
+        try:
+            self.shared_versions = {src.name: _history_cache_files(src) for src in files}
+            if files:
+                with ThreadPoolExecutor(max_workers=min(3, len(files))) as pool:
+                    list(pool.map(lambda src: _backup_history_cache(src, target/src.name, local=True), files))
+            self.local_versions = {src.name: _history_cache_files(target/src.name) for src in files}
+        except BaseException:
+            scratch.cleanup()
+            raise
+        self.scratch, self.path = scratch, target
+        self.note('PRIOR_HISTORY_LOCAL_CACHE', databases=len(files))
+
+    def _publish(self, source):
+        from .rpe_q3_coordinator import _sync_directory
+
+        expected = self.shared_versions.get(source.name, (None,)*4)
+        destination = self.shared/source.name
+        if _history_cache_files(destination) != expected or any(expected[1:]):
+            raise ValueError('Shared history cache changed or has its own SQLite journal')
+        with tempfile.TemporaryDirectory(prefix='.history-cache-', dir=self.shared) as directory:
+            temporary = Path(directory)/source.name
+            _backup_history_cache(source, temporary)
+            with temporary.open('rb') as stream:
+                os.fsync(stream.fileno())
+            if _history_cache_files(destination) != expected:
+                raise ValueError('Shared history cache changed during backup')
+            temporary.replace(destination)
+            _sync_directory(self.shared)
+
+    def close(self):
+        lease, self.lease = self.lease, None
+        if lease is None:
+            return
+        try:
+            if self.scratch is not None:
+                for source in sorted(self.path.glob('*.sqlite3')):
+                    try:
+                        if _history_cache_files(source) != self.local_versions.get(source.name):
+                            self._publish(source)
+                            self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVED', database=source.name)
+                    except (OSError, ValueError, sqlite3.Error) as error:
+                        self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', database=source.name, reason=str(error))
+        except OSError as error:
+            self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', reason=str(error))
+        finally:
+            try:
+                if self.scratch is not None:
+                    self.scratch.cleanup()
+            except OSError as error:
+                self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', reason=str(error))
+            finally:
+                os.close(lease)
+
+
+def optimizer_history_directory(run, executor):
+    """Share a disposable cache between compatible continuations.
+
+    An independent PBS controller uses its job's local SQLite copy when it
+    can own the host's shared snapshot. Evidence checks still decide reuse.
     """
     run=Path(run).resolve()
     fallback=run/'cache'/'prior-q3'
@@ -356,31 +562,30 @@ def optimizer_history_directory(run, executor):
         namespace=hashlib.sha256(_json(identity).encode()).hexdigest()
         cache=base/namespace
         cache.mkdir(mode=0o700,parents=True,exist_ok=True)
-        info=cache.stat()
         # The cache contains locally generated binary exact values; never
         # select a remotely supplied or shared-writable directory.
-        if cache.resolve()!=cache or info.st_uid!=os.getuid() or info.st_mode & 0o022:
+        if not _trusted_local_cache(cache, directory=True):
             return fallback
         for file in cache.glob('*.sqlite3'):
-            item=file.lstat()
-            if file.is_symlink() or item.st_uid!=os.getuid() or item.st_mode & 0o022:
+            if not _trusted_local_cache(file):
                 return fallback
-        if independent:
-            try:
-                local = pbs_local_history_path(cache)
-                if local is not None and local.resolve(strict=True) == local:
-                    contents = list(local.glob('*.sqlite3'))
-                    owned = (local.parent.parent, local.parent, local, *contents)
-                    metadata = [p.lstat() for p in owned]
-                    if (contents and all(info.st_uid == os.getuid() and not info.st_mode & 0o077
-                                         and not stat.S_ISLNK(info.st_mode) for info in metadata)):
-                        # Staged before startup by the assigned node. It is a
-                        # disposable copy of the same validator namespace;
-                        # the ordinary marker/context checks remain authority.
-                        executor.log(event='PRIOR_HISTORY_LOCAL_CACHE', databases=len(contents))
-                        return local
-            except OSError:
-                pass  # An unavailable local cache only restores shared I/O.
+        if independent and os.environ.get('PBS_JOBID'):
+            inventory = getattr(executor, 'prior_history_inventory', None)
+            if inventory is None:
+                return fallback  # No paired shutdown to hold the shared namespace's lease.
+            if inventory.pbs_cache is None:
+                try:
+                    inventory.pbs_cache = _PBSHistoryCache(cache, executor.log)
+                except (OSError, ValueError):
+                    # Another controller on this host can be saving to the
+                    # shared namespace. Use the part's existing NFS fallback.
+                    return fallback
+                try:
+                    if (local := pbs_local_history_path(cache)) is not None:
+                        inventory.pbs_cache.stage(local)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    inventory.pbs_cache.note('PRIOR_HISTORY_LOCAL_CACHE_UNAVAILABLE', reason=str(error))
+            return inventory.pbs_cache.path
         return cache
     except (OSError,ValueError,KeyError,TypeError):
         return fallback
@@ -563,6 +768,7 @@ class HistoryInventory:
     """Share lightweight history lookups and exact cache hits within an invocation."""
 
     def __init__(self):
+        self.pbs_cache = None
         self.lock = threading.Lock()
         self.pending = {}
         self.directories = {}
@@ -642,6 +848,8 @@ class HistoryInventory:
         for pool in pools:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
+        if self.pbs_cache is not None:
+            self.pbs_cache.close()
 
     def index(self, directory, history, *, stopped=None, seeds=()):
         version = _directory_version(directory)
@@ -867,13 +1075,17 @@ class HistoryCache:
         # on this physical host; never borrow the evidence payloads.
         host = socket.gethostname().split('.')[0].lower()
         host_base = run.parents[3]/'cache'/'prior-q3-v1'/host
+        namespace_path = self.path.parent
+        cache = getattr(getattr(executor, 'prior_history_inventory', None), 'pbs_cache', None)
+        if cache is not None and namespace_path == cache.path:
+            namespace_path = cache.shared
         siblings = []
         try:
-            if (self.path.parent.parent != host_base or host_base.resolve() != host_base
+            if (namespace_path.parent != host_base or host_base.resolve() != host_base
                     or host_base.stat().st_uid != os.getuid()):
                 return legacy
             for namespace in host_base.iterdir():
-                if (namespace == self.path.parent or not re.fullmatch(r'[0-9a-f]{64}', namespace.name)
+                if (namespace == namespace_path or not re.fullmatch(r'[0-9a-f]{64}', namespace.name)
                         or not _trusted_local_cache(namespace, directory=True)):
                     continue
                 seed = namespace/self.path.name
