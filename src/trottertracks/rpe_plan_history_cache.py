@@ -710,10 +710,14 @@ class HistoryInventory:
                 break
         return unmatched
 
-    def candidate_history_sizes(self, directories):
+    def candidate_history_sizes(self, directories, configuration_ids=None):
         """Advisory ordering of history batches from already indexed jobs."""
         with self.lock:
             indexes = [self.directories.get(path) for path in directories]
+        if configuration_ids is not None:
+            catalogs = [index.configurations for index in indexes if index is not None]
+            return {cid: sum(len(catalog.get(cid, ())) for catalog in catalogs)
+                    for cid in configuration_ids}
         sizes = {}
         for index in indexes:
             if index is not None:

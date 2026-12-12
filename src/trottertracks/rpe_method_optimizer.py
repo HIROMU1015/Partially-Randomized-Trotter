@@ -2301,13 +2301,29 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             initial_batches = deque()
             late_batches = deque()
 
-            def ready_batches(candidates, maximum):
+            def ready_batches(candidates, maximum, *, bound_receipts=False):
                 # A cohort need not wait for checks from a later shot point.
+                receipt_counts = (inventory.candidate_history_sizes(history_directories,
+                    (candidate['configuration_id'] for candidate in candidates)) if bound_receipts else {})
                 for _, remaining in groupby(candidates, key=history_order if finish_small else lambda _: 0):
                     size = 1
                     while batch := list(islice(remaining, size)):
-                        yield batch
                         size = min(size * 2, maximum)
+                        if not receipt_counts:
+                            yield batch
+                            continue
+                        # Keep the whole history of each candidate together.
+                        # A large resumed wave can have dozens of receipts
+                        # per candidate; avoid delaying a complete prefix
+                        # behind thousands of unrelated cached reads.
+                        offset = receipts = 0
+                        for index, candidate in enumerate(batch):
+                            count = receipt_counts.get(candidate['configuration_id'], 0)
+                            if index > offset and receipts + count > 128:
+                                yield batch[offset:index]
+                                offset, receipts = index, 0
+                            receipts += count
+                        yield batch[offset:]
 
             initial_batches.extend(ready_batches(initial_ready, 4 if history_io is not None else 8))
             recheck_initial_index = check_history_index and bool(initial_batches)
@@ -2523,7 +2539,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             late_batches.clear()
                             remaining = [c for c in unchecked if c['configuration_id'] not in no_prior_jobs]
                             late_batches.extend((batch, saved_snapshot) for batch in ready_batches(
-                                remaining, arrival_batch_limit(len(remaining))))
+                                remaining, arrival_batch_limit(len(remaining)), bound_receipts=True))
                             completed.append((direct, ready_knowledge(direct, saved_snapshot),
                                               {cid: ready_versions[cid] for cid in no_prior_jobs}))
                             ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs),
@@ -2552,7 +2568,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             # flight per lane. Older cohorts cannot occupy the late lane.
                             if finish_small:
                                 arrived.sort(key=history_order)
-                            for batch in ready_batches(arrived, arrival_batch_limit(len(arrived))):
+                            for batch in ready_batches(arrived, arrival_batch_limit(len(arrived)),
+                                                       bound_receipts=check_history_index):
                                 late_batches.append((batch, saved_snapshot))
                             recheck_late_index = check_history_index and len(late_batches) > 1
                     if history_pool is not None:

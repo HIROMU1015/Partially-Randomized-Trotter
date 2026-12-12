@@ -1215,7 +1215,7 @@ class ScaleTests(unittest.TestCase):
     def test_first_series_runs_while_other_initial_history_is_being_checked(self):
         self._check_active_series_during_history(initial=True)
 
-    def _late_history_batches(self, configurations):
+    def _late_history_batches(self, configurations, receipt_count=0):
         from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
 
         method = 'FULL_PF'
@@ -1255,6 +1255,8 @@ class ScaleTests(unittest.TestCase):
             with (patch.object(ConcurrentExecutor, 'prior_records', prior),
                   patch.object(ConcurrentExecutor, 'log', lambda _, **info: events.append(info)),
                   patch.object(executor.prior_history_inventory, 'configurations_without_prior_jobs', return_value=set()),
+                  patch.object(executor.prior_history_inventory, 'candidate_history_sizes',
+                         lambda _, ids=None: {} if ids is None else dict.fromkeys(ids, receipt_count)),
                   patch('trottertracks.rpe_q3_resources.controller_cpu_count', return_value=8),
                   patch.dict(os.environ, {'RPE_PBS_INDEPENDENT_PREPARATION': '1'})):
                 result = optimize(ROOT, problem, context=context, executor=executor, methods=[method],
@@ -1274,6 +1276,10 @@ class ScaleTests(unittest.TestCase):
         batches = self._late_history_batches(600)
         self.assertEqual(max(batches), 128)
         self.assertLess(len(batches), 600 // 16)
+
+    def test_resumed_late_history_backlog_bounds_indexed_receipts(self):
+        batches = self._late_history_batches(600, receipt_count=18)
+        self.assertEqual(max(batches), 7)
 
     def test_late_candidate_history_runs_before_waiting_initial_batches(self):
         from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
