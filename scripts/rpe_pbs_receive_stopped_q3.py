@@ -156,9 +156,12 @@ class Deliveries:
                             require(q._same_artifact(file, target), 'Existing published file differs: ' + name)
                     # Publish immutable bytes only after the normal queue transaction accepts this exact owner.
                     _, duplicate = self.store.complete_hashed('local', job, attempt, sha, digest, outcome_status=status)
+                self.store.sync_ledger()
                 q.publish_staged_files(stage, job_path)
                 self.delivered.add(job)
                 return dict(ok=True, duplicate=duplicate)
+            except TimeoutError:
+                raise  # Transfer remains retryable with the same owner.
             except Exception as error:
                 self.error = str(error)
                 raise

@@ -1,7 +1,7 @@
 """Partition a fixed search and reconcile the PBS allocation's local work."""
 from collections import Counter, defaultdict
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from functools import lru_cache
 import os
@@ -20,7 +20,7 @@ import time
 
 from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
-from .rpe_pbs_ledger import ledger_path
+from .rpe_pbs_ledger import QUEUE_NAME, LedgerLocationBusy, ledger_path
 from .rpe_saved_report import (read_method_checkpoint, report_revision, report_sha256, resume_checkpoint, saved_report_methods, saved_report_path,
                                 write_methods_sidecar)
 
@@ -2252,7 +2252,7 @@ class OfflineSearch:
                     return None
                 queue = ledger_path(part, write=False)
                 counts = {}
-                with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                with self._export_ledger(part, queue) as db:
                     for method,state,total in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
                         counts.setdefault(method,{})[state] = total
                 # The ordinary final inventory independently checks ownership
@@ -2272,7 +2272,7 @@ class OfflineSearch:
                     atomic(path,status)
                     self.revision += 1
                 return True
-        except BlockingIOError:
+        except (BlockingIOError, TimeoutError):
             return False
         except sqlite3.OperationalError as error:
             if sqlite_busy(error):
@@ -3120,15 +3120,29 @@ class OfflineSearch:
 
     def export(self, part, *, max_seconds=None):
         """Publish fixed completed results without racing another allocation."""
-        if self.independent:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            with (self.directory/'EXPORT.lock').open('a+b') as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if max_seconds is not None else 0))
-                except BlockingIOError:
-                    return None
-                return self._export(part, max_seconds=max_seconds)
-        return self._export(part, max_seconds=max_seconds)
+        from .rpe_pbs_ledger_journal import JournalPending
+
+        try:
+            if self.independent:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                with (self.directory/'EXPORT.lock').open('a+b') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if max_seconds is not None else 0))
+                    except BlockingIOError:
+                        return None
+                    return self._export(part, max_seconds=max_seconds)
+            return self._export(part, max_seconds=max_seconds)
+        except (LedgerLocationBusy, JournalPending):
+            return None  # The next scheduled export retries the same receipts.
+
+    @contextmanager
+    def _export_ledger(self, part, queue):
+        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            if queue != part/'distributed'/QUEUE_NAME:
+                from .rpe_pbs_ledger_journal import require_flushed_snapshot
+                db.execute('BEGIN')
+                require_flushed_snapshot(db)
+            yield db
 
     def _export(self, part, *, max_seconds=None):
         manifest = self.directory/'RESULTS.json'
@@ -3169,8 +3183,9 @@ class OfflineSearch:
         info = queue.stat()
         identity = info.st_dev, info.st_ino
         saved, cursor, waiting = cache.get(part, (None, 0, {}))
-        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
-            db.execute('BEGIN')
+        with self._export_ledger(part, queue) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
             cold = saved != identity
             if cold and 'sequence' not in {row[1] for row in db.execute('PRAGMA table_info(events)')}:
                 cold = True  # Older queues need a fresh owner snapshot on each pass.
@@ -3310,7 +3325,7 @@ class OfflineSearch:
                     continue
                 if preparation_rows is None:
                     try:
-                        with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as connection:
+                        with self._export_ledger(part, db) as connection:
                             preparation_rows = {item[0]: item[1:] for item in connection.execute(
                                 'SELECT job_id,request_sha256,contract,attempt_id,completion_sha256,state '
                                 "FROM jobs WHERE method LIKE 'PREPARATION:%' AND state IN ('ACCEPTED','CANCELLED')")}
@@ -3375,7 +3390,7 @@ class OfflineSearch:
                     queue=ledger_path(part, write=False)
                     retry_charges_by_job={}
                     if queue.is_file():
-                        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro',uri=True)) as connection:
+                        with self._export_ledger(part, queue) as connection:
                             if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
                                 retry_charges_by_job=dict(connection.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events WHERE event='Q3_TECHNICAL_REQUEUED' GROUP BY job_id"))
                 if retry_charges_by_job.get(job.name):records[key]['technical_retry_charges']=retry_charges_by_job[job.name]
@@ -3451,7 +3466,7 @@ class OfflineSearch:
             except ImportError:
                 from .rpe_host_profiles import q3_cpu_measurement_key
                 from .rpe_q3_resources import valid_q3_execution_receipt
-            with closing(sqlite3.connect(ledger_path(part, write=False).resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            with self._export_ledger(part, ledger_path(part, write=False)) as db:
                 row = db.execute('SELECT attempt_id,host_id,request_sha256,state,eligibility FROM jobs WHERE job_id=?',(job,)).fetchone()
             if not row or row[3]!='ACCEPTED' or row[2]!=digest(request):return None
             sample = read(transfer/row[0]/'Q3_EXECUTION_RESOURCES.json')
@@ -3620,7 +3635,11 @@ class OfflineSearch:
         path = self.directory/'COVERAGE.json'
         status = read(path) if path.exists() else dict(changes=0, parts={})
         marker = part/'SEARCH_TERMINATION.json'
-        db = ledger_path(part, write=False)
+        from .rpe_pbs_ledger_journal import JournalPending
+        try:
+            db = ledger_path(part, write=False)
+        except LedgerLocationBusy:
+            return
         counts = {}
         technical_holds = []
         termination = read(marker) if marker.is_file() else None
@@ -3629,8 +3648,9 @@ class OfflineSearch:
             from contextlib import closing
 
             try:
-                with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro', uri=True,timeout=1)) as connection:
-                    connection.execute('BEGIN')
+                with self._export_ledger(part, db) as connection:
+                    if not connection.in_transaction:
+                        connection.execute('BEGIN')
                     for method, state, total in connection.execute("SELECT method,state,count(*) FROM jobs GROUP BY 1,2"):
                         counts.setdefault(method, {})[state] = total
                     if termination and self.independent:
@@ -3644,6 +3664,8 @@ class OfflineSearch:
                     if self.independent and policy is not None:
                         seconds=queued_independent_q3_seconds(connection,policy,self.profile['host_id'],part=part)
                         self.waiting_estimate=dict(part=part.name,seconds=seconds,epoch=time.time())
+            except JournalPending:
+                return
             except sqlite3.OperationalError as error:
                 if not sqlite_busy(error):
                     raise

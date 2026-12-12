@@ -122,3 +122,39 @@ def test_release_update_local_ledger_is_opt_in_and_inherited():
     for value in (None, 1, 'true'):
         with pytest.raises(ValueError, match='explicitly boolean'):
             assignment.validate_release_update(dict(update, local_ledger=value))
+
+
+def test_transient_location_read_retries_and_never_uses_stale_path(owned_ledger, monkeypatch):
+    import errno
+
+    part, local, location = owned_ledger
+    ledger.write_ledger_location(part, location)
+    path = part/'distributed'/ledger.LOCATION_NAME
+    read_bytes = Path.read_bytes
+    results = iter([False, False, True])
+
+    def read(p):
+        if p == path and not next(results):
+            raise OSError(errno.ESTALE, 'stale NFS handle')
+        return read_bytes(p)
+
+    monkeypatch.setattr(Path, 'read_bytes', read)
+    monkeypatch.setattr(ledger.time, 'sleep', lambda _: None)
+    with pytest.raises(ledger.LedgerLocationBusy, match='stale NFS handle'):
+        ledger.ledger_path(part, write=False)
+    assert ledger.ledger_path(part, write=True, retry=True) == local
+
+
+def test_release_journal_settings_are_explicit_and_inherited():
+    previous = dict(profile=dict(pbs=dict(offline_common_controller=True)))
+    update = dict(worker_source='a'*40, worker_root='/fixed')
+    assert ledger.journal_options({}) == dict(journal_interval_seconds=1, journal_update_large_columns=False)
+    explicit = assignment.updated_worker_spec(previous, '1'*32, dict(update, local_ledger=True,
+        journal_interval_seconds=2.5, journal_update_large_columns=True))
+    next_release = assignment.updated_worker_spec(explicit, '2'*32, update)
+    assert next_release['profile']['pbs']['local_ledger_journal'] == dict(
+        journal_interval_seconds=2.5, journal_update_large_columns=True)
+    for settings in (dict(journal_interval_seconds=0), dict(journal_interval_seconds=float('nan')),
+                     dict(journal_update_large_columns=1)):
+        with pytest.raises(ValueError, match='interval or update-column'):
+            assignment.validate_release_update(dict(update, **settings))

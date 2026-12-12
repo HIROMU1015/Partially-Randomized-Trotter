@@ -2290,7 +2290,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         checkpoint = run/'ADAPTIVE_CASES.json'
         protected = None
         if (settings.get('deduplicate_untried_legacy_seeds') is True and not checkpoint.exists()
-                and not (ledger_path(run, write=False).exists()
+                and not (ledger_path(run, write=False, retry=True).exists()
                          or any((run/name).exists() for name in ('jobs','ROUND_RESULT.json','ROUND_RESULT.json.gz')))):
             from rpe_hchain_pbs_history import protected_seed_ids
             protected = protected_seed_ids(settings, full_plan, seed_cases, pbs_history, extra, spec['executor'])
@@ -2408,7 +2408,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     receipt_skip_cells = set()
     from rpe_hchain_preparation_reuse import keeper_resource_predecessors, seed_prior_worker_resources
     resource_settings = settings
-    if (allocation := os.environ.get('RPE_HCHAIN_RESOURCE_ALLOCATION')) and not ledger_path(run, write=False).is_file():
+    if (allocation := os.environ.get('RPE_HCHAIN_RESOURCE_ALLOCATION')) and not ledger_path(run, write=False, retry=True).is_file():
         predecessors = keeper_resource_predecessors({'pbs':{'allocation_dir':allocation}})
         if predecessors:
             resource_settings = dict(settings, pbs_preparation_predecessors=[

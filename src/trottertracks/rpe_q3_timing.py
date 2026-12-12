@@ -417,11 +417,12 @@ class _ForecastObservationIndex:
 class Q3PriorityTimings:
     """Shared, periodically refreshed advisory timing index for one local RUN."""
 
-    def __init__(self, run, history, *, class_only=False):
+    def __init__(self, run, history, *, class_only=False, queue=None):
         # The fixed Q3 adapter also loads this file standalone for clock stamps.
         from .rpe_pbs_ledger import ledger_path
 
-        self.queue = ledger_path(Path(run).resolve(), write=False)
+        self.queue = (Path(queue) if queue is not None
+                      else ledger_path(Path(run).resolve(), write=False, retry=True))
         self.history = Path(history)
         self.class_only = class_only
         self.lock = Lock()

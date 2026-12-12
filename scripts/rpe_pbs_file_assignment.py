@@ -28,9 +28,9 @@ except ModuleNotFoundError:
     from trottertracks.rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 
 try:
-    from rpe_pbs_ledger import ledger_path
+    from rpe_pbs_ledger import JOURNAL_OPTIONS, QUEUE_NAME, journal_options, ledger_path
 except ModuleNotFoundError:
-    from trottertracks.rpe_pbs_ledger import ledger_path
+    from trottertracks.rpe_pbs_ledger import JOURNAL_OPTIONS, QUEUE_NAME, journal_options, ledger_path
 
 ROOT = Path(__file__).resolve().parents[1]
 SSH_CONNECT_TIMEOUT = 60
@@ -1260,10 +1260,14 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                     for name in ('FAST_DRIVER.lock', 'worker/WORKER.lock'):
                         if poller_lock_held(part/name):
                             raise BlockingIOError('Stopped resume lock still held: '+str(part/name))
-                queue = ledger_path(part, write=False)
+                queue = ledger_path(part, write=False, retry=True)
                 if queue.is_file():
                     with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
                         db.execute('PRAGMA query_only=ON')
+                        if queue != part/'distributed'/QUEUE_NAME:
+                            from trottertracks.rpe_pbs_ledger_journal import require_flushed_snapshot
+                            db.execute('BEGIN')
+                            require_flushed_snapshot(db)
                         for method, state, count in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
                             record['counts'].setdefault(method, {})[state] = count
                         if not ownership_only and plan['round'].get('hchain') and len(plan['packages']) > 1:
@@ -1419,12 +1423,13 @@ def validate_release_update(update):
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
                               'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter', 'shadow_determination',
                               'handoff_completed_q3', 'handoff_completed_preparations',
-                              'keep_common_preparation_adapter', 'local_ledger'}
+                              'keep_common_preparation_adapter', 'local_ledger'} - JOURNAL_OPTIONS.keys()
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
     if 'local_ledger' in update and type(update['local_ledger']) is not bool:
         raise ValueError('Local ledger selection must be explicitly boolean')
+    journal_options({key: update[key] for key in JOURNAL_OPTIONS.keys() & update.keys()})
     if 'keep_running_attempts' in update and (
             update['keep_running_attempts'] is not True
             or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
@@ -1566,6 +1571,8 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
         pbs['offline_shadow_determination'] = deepcopy(shadow)
     if 'local_ledger' in update:
         pbs['local_ledger'] = update['local_ledger']
+    if options := {key: update[key] for key in JOURNAL_OPTIONS.keys() & update.keys()}:
+        pbs['local_ledger_journal'] = pbs.get('local_ledger_journal', {}) | options
     if 'controller_supply' in update:
         pbs['offline_controller_supply'] = deepcopy(update['controller_supply'])
     if 'concurrent_packages' in update:

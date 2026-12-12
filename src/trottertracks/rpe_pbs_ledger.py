@@ -1,4 +1,5 @@
 """Locate an independent PBS part's queue without opening a stale checkpoint."""
+import errno
 from functools import cache
 import json
 import math
@@ -8,6 +9,7 @@ import re
 import socket
 import stat
 import tempfile
+import time
 
 
 LOCATION_NAME = 'LEDGER_LOCATION.json'
@@ -15,6 +17,30 @@ LOCATION_SCHEMA = 1
 QUEUE_NAME = 'QUEUE.sqlite3'
 JOURNAL_NAME = 'LEDGER_JOURNAL'
 PBS_SCRATCH_ROOT = Path('/var/tmp')
+
+
+JOURNAL_OPTIONS = {
+    'journal_interval_seconds': 1.0,
+    'journal_update_large_columns': False,
+}
+TRANSIENT_LOCATION_ERRORS = {errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.EIO,
+                             errno.ESTALE, errno.ETIMEDOUT, errno.ENETDOWN, errno.ENETUNREACH,
+                             errno.EREMOTEIO, errno.ECONNRESET, errno.ENOTCONN}
+
+
+def journal_options(options):
+    if not isinstance(options, dict) or options.keys() - JOURNAL_OPTIONS.keys():
+        raise ValueError('Unknown PBS ledger journal option')
+    settings = JOURNAL_OPTIONS | options
+    interval = settings['journal_interval_seconds']
+    if (type(interval) not in (int, float) or not 0 < interval < math.inf
+            or type(settings['journal_update_large_columns']) is not bool):
+        raise ValueError('Invalid PBS ledger journal interval or update-column setting')
+    return settings
+
+
+class LedgerLocationBusy(BlockingIOError):
+    """Retry access after a transient shared-filesystem location error."""
 
 
 class LedgerUnavailable(BlockingIOError):
@@ -57,6 +83,7 @@ def _validate_location(part, record):
     elif (not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha)
           or type(size) is not int or size < 0):
         raise ValueError('Invalid PBS ledger checkpoint identity')
+    journal_options(record.get('journal_options', {}))
     if mode == 'LOCAL':
         host = record.get('hostname')
         clock = record.get('clock_id')
@@ -67,14 +94,24 @@ def _validate_location(part, record):
     return record
 
 
-def read_ledger_location(part):
+def read_ledger_location(part, *, retry=False):
     """A missing record identifies a legacy queue on the shared filesystem."""
     path = Path(part) / 'distributed' / LOCATION_NAME
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        return None
-    return _validate_location(part, json.loads(data))
+    delay = .1
+    while True:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            if error.errno not in TRANSIENT_LOCATION_ERRORS:
+                raise
+            if not retry:
+                raise LedgerLocationBusy(error.errno, str(error), path) from error
+            time.sleep(delay)
+            delay = min(5., delay * 2)
+        else:
+            return _validate_location(part, json.loads(data))
 
 
 def write_ledger_location(part, record):
@@ -102,8 +139,8 @@ def write_ledger_location(part, record):
             temporary.unlink(missing_ok=True)
 
 
-def ledger_path(part, *, write, require_ended=False):
-    """Return the current queue, or refuse access rather than use stale rows.
+def resolve_ledger(part, *, write, require_ended=False, retry=False):
+    """Return the current queue and its location record, when present.
 
     An ended local ledger exposes its final shared checkpoint for reads.
     Its next writer first transitions the location under OWNER.lock.
@@ -112,20 +149,20 @@ def ledger_path(part, *, write, require_ended=False):
     shared = part / 'distributed' / QUEUE_NAME
     # Other execution layouts never acquire an independent PBS location record.
     if part.parent.name != 'parts' or part.parents[1].name != 'independent-search':
-        return shared
-    record = read_ledger_location(part)
+        return shared, None
+    record = read_ledger_location(part, retry=retry)
     if record is None:
-        return shared
+        return shared, record
     if record['mode'] == 'NFS':
         if require_ended and record['state'] != 'ENDED':
             raise LedgerUnavailable(f'{part}: ledger has an active owner')
-        return shared
+        return shared, record
     if record['state'] == 'ENDED':
         if write:
             raise LedgerUnavailable(f'{part}: local ledger has ended; resume it before writing')
         if not shared.is_file() or shared.is_symlink():
             raise LedgerUnavailable(f'{part}: the final NFS checkpoint is missing or invalid: {shared}')
-        return shared
+        return shared, record
     if (require_ended or record['pbs_job_id'] != os.environ.get('PBS_JOBID')
             or record['hostname'] != socket.gethostname() or record['clock_id'] != local_clock_id()):
         raise LedgerUnavailable(f"{part}: local ledger is active on {record['hostname']} "
@@ -137,4 +174,9 @@ def ledger_path(part, *, write, require_ended=False):
         raise LedgerUnavailable(f'{part}: the active local ledger is missing: {local}') from error
     if not stat.S_ISREG(info.st_mode):
         raise LedgerUnavailable(f'{part}: the active local ledger is not a regular file: {local}')
-    return local
+    return local, record
+
+
+def ledger_path(part, *, write, require_ended=False, retry=False):
+    """Find the current queue without opening a stale checkpoint."""
+    return resolve_ledger(part, write=write, require_ended=require_ended, retry=retry)[0]

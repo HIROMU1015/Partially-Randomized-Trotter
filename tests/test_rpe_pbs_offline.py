@@ -444,7 +444,15 @@ def test_independent_preparation_export_and_exact_reuse(tmp_path, hchain, invali
         with patch.object(ex,'_user_stop_requested',return_value=True):
             assert not DistributedExecutor._reuse_partition_preparation(ex,request,method,origin['contract'])
             assert destination.row(job) is None
-        assert DistributedExecutor._reuse_partition_preparation(ex,request,method,origin['contract'])
+        def verify_before_publish():
+            assert destination.row(job)['state'] == 'ACCEPTED'
+            assert not (run/'jobs'/method/job/'OUTCOME.json').exists()
+            assert not (run/'jobs'/method/job/'REQUEST.json').exists()
+
+        with patch.object(destination, 'sync_ledger', side_effect=verify_before_publish) as synced:
+            assert DistributedExecutor._reuse_partition_preparation(ex,request,method,origin['contract'])
+        synced.assert_called_once()
+    assert (run/'jobs'/method/job/'OUTCOME.json').is_file()
     assert observations and not any(observations)
     assert destination.row(job)['state']=='ACCEPTED'
     assert destination.counts(method)==0

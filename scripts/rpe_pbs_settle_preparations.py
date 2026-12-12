@@ -82,10 +82,11 @@ def drain_scope(part, allocation, *, ended=False):
     return session['job_id'], session['clock_id'], update['worker_source']
 
 
-def accepted_result(row, stage, job, worker, *, execute):
+def accepted_result(row, stage, job, worker, *, execute, store):
     require(transfer.verified_staged_result(stage, job, row['completion_sha256']),
             'Accepted receipt hash differs')
     if execute:
+        store.sync_ledger()
         transfer.publish_staged_files(stage, job)
         if read(worker/'WORKER_STATE.json')['state'] != 'TRANSFERRED':
             save_state(worker, 'TRANSFERRED', duplicate=True)
@@ -143,6 +144,7 @@ def complete_preparation(store, row, job, worker, stage, profile, cache, *, exec
     require(transfer.verified_staged_result(stage, job, checksum), 'Staged receipt hash differs')
     _, duplicate = store.complete_hashed(row['host_id'], row['job_id'], row['attempt_id'],
         row['request_sha256'], checksum, outcome_status=outcome['status'])
+    store.sync_ledger()
     transfer.publish_staged_files(stage, job)
     require(transfer.verified_staged_result(stage, job, checksum), 'Accepted receipt hash differs')
     if read(worker/'WORKER_STATE.json')['state'] != 'TRANSFERRED':
@@ -223,7 +225,7 @@ def settle_one(store, row, part, allocation, target, profile, cache, budget, *, 
                 and read(job/'REQUEST.json') == assignment['request'] == row['request'],
                 'Preparation assignment or reservation differs')
         if row['state'] == 'ACCEPTED':
-            return accepted_result(row, stage, job, worker, execute=execute)
+            return accepted_result(row, stage, job, worker, execute=execute, store=store)
         if ended:
             # The keeper can end before the worker reports STARTING/RUNNING
             # or the transfer; the ended session and supervisor prove no writer.

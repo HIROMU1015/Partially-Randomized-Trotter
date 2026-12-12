@@ -2771,7 +2771,7 @@ class DistributedExecutor(ConcurrentExecutor):
             requested_capacity = saved
             config = settings['auto_allocation']
         else:
-            if requested_capacity == 'auto' and ledger_path(run, write=False).exists():
+            if requested_capacity == 'auto' and ledger_path(run, write=False, retry=True).exists():
                 old_round = json.loads((run/'ROUND.json').read_text()) if (run/'ROUND.json').exists() else {}
                 requested_capacity = old_round.get('executor', {}).get('max_concurrent_jobs', 1)
             settings = dict(schema='RPE_Q3_ALLOCATION_SETTINGS_V1',
@@ -2782,7 +2782,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.allocation_config = config
         kwargs['max_concurrent'] = 1 if requested_capacity == 'auto' else requested_capacity
         queue = run/'distributed'/'QUEUE.sqlite3'
-        self.store = JobStore(queue, reuse_connections=True) if self.local_pbs_horizon else JobStore(queue)
+        self.store = JobStore(queue, reuse_connections=self.local_pbs_horizon, retry_location=True)
         self.q3_memory_learner = None
         if distributed.get('pbs') and self.distributed['pbs'].get('q3_memory_learning'):
             from .rpe_q3_memory import MemoryLearner
@@ -2838,7 +2838,8 @@ class DistributedExecutor(ConcurrentExecutor):
         self.artifact_cache = ArtifactCache(run/'distributed'/'artifacts', prior_roots=prior_artifacts)
         self.preparation_pending_path = run/'distributed'/'PREPARATION_PENDING.json'
         from .rpe_preparation_artifacts import read_preparation_readiness
-        self.preparation_pending = read_preparation_readiness(self.preparation_pending_path.parent)
+        with self.store._connection() as db:
+            self.preparation_pending = read_preparation_readiness(self.preparation_pending_path.parent, db)
         self.preparation_compat_reissues = self.store.preparation_compat_reissues()
         # Readiness failures are observations, not permanent host exclusions.
         # Recheck unstarted reservations on Resume as well as unreserved work.
@@ -2885,6 +2886,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 self._controller_rollover_part = self.run_dir
                 self._local_controller_rollover = True
         try:
+            if self.store.ledger_journal is not None:
+                self.store.ledger_journal.start(self.log)
             self.state.allocation_auto = requested_capacity == 'auto'
             self.state.allocation_capacity = kwargs['max_concurrent']
             self.state.allocation_start = time.monotonic()
@@ -2925,7 +2928,8 @@ class DistributedExecutor(ConcurrentExecutor):
             self.q3_priority_timings = None
             if self.q3_time_priority and (history := os.environ.get('RPE_NODE_Q3_CPU_DB')):
                 from .rpe_q3_timing import Q3PriorityTimings
-                self.q3_priority_timings = Q3PriorityTimings(run, history, class_only=self.q3_priority_single_horizon)
+                self.q3_priority_timings = Q3PriorityTimings(
+                    run, history, class_only=self.q3_priority_single_horizon, queue=self.store.path)
                 # PBS supplies its own history. Read it while restoring the queue.
                 if self.local_cpu_history is None:
                     self.q3_priority_timings.refresh(background=True)
@@ -2980,11 +2984,19 @@ class DistributedExecutor(ConcurrentExecutor):
             # An adopted Q3 result was read from its published job directory;
             # the queue row is trusted and its links are not walked again.
             trusted = 0
+            deferred_publication = []
+            from .rpe_pbs_ledger_journal import JournalPending
             for row in accepted_rows:
                 if row.get('adopted_epoch') is not None and not row['method'].startswith('PREPARATION:'):
                     trusted += 1
                     continue
-                self._publish_transfer(row,startup=True)
+                try:
+                    self._publish_transfer(row, startup=True, sync_timeout=0)
+                except JournalPending:
+                    deferred_publication.append(row)
+            if deferred_publication:
+                threading.Thread(target=self._resume_transfer_publication, args=(deferred_publication,),
+                                 name='pbs-ledger-publication-recovery', daemon=True).start()
             if self.local_cpu_history is not None:
                 self._restore_local_q3_cpu(accepted_rows)
                 if self.q3_priority_timings is not None:
@@ -3091,8 +3103,14 @@ class DistributedExecutor(ConcurrentExecutor):
                 else:
                     self.pbs_manager.close()
             if self.rpc_server: self.rpc_server.shutdown(); self.rpc_server.server_close()
+            self.store.close_connections()
             fcntl.flock(self.state.driver, fcntl.LOCK_UN); self.state.driver.close()
             raise
+
+    def _sync_ledger(self, *, timeout=None):
+        store = getattr(self, 'store', None)
+        if getattr(store, 'ledger_journal', None) is not None:
+            store.sync_ledger(timeout=timeout)
 
     def log(self, **event):
         # Reuse the existing dependency-wait boundaries emitted by the normal
@@ -7886,38 +7904,33 @@ class DistributedExecutor(ConcurrentExecutor):
                             self.artifact_cache.put_file(path,sha)
                 if self.artifact_cache.missing(outcome.get('artifacts',{}).values()):
                     continue
+                import base64
+                from .rpe_q3_coordinator import _sync_directory, install_files, publish_staged_files
+                from .rpe_q3_worker import safe_id
+
                 target = self.run_dir/'jobs'/method/job_id
-                # Keep staging outside the jobs/ tree read by history discovery.
-                # Publish the bytes used for validation with OUTCOME last.
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(dir=self.run_dir, prefix='.partition-') as scratch:
-                    staged = Path(scratch)
-                    for name, raw in documents.items():
-                        (staged/name).write_bytes(raw)
-                    with self.state.cv:
-                        if (self._user_stop_requested() or (still_current is not None and not still_current())
-                                or self.store.attempt_owner(job_id) is not None):
-                            return False
-                        target.mkdir(exist_ok=True)
-                        if any(target.glob('STOP*.json')) or any((target/name).exists() and
-                                (target/name).read_bytes() != documents[name] for name in documents):
-                            continue
-                        # If the existing target comparison took time, a
-                        # new user STOP still wins before the import commit.
-                        if still_current is not None and (not still_current() or self._user_stop_requested()):
-                            return False
-                        def publish():
-                            nonlocal publishing
-                            publishing = True
-                            for name in documents:
-                                (staged/name).replace(target/name)
-                        if self.store.import_partition_preparation(job_id,method,request,contract,origin,
-                                                                  publish=publish):
-                            getattr(self,'preparation_holds',{}).pop(job_id,None)
-                            getattr(self,'eligibility_holds',{}).pop(job_id,None)
-                            self.state.cv.notify_all()
-                            self.log(event='PREPARATION_PARTITION_REUSE',job=job_id,origin=origin)
-                            return True
+                stage = self.run_dir/'distributed'/'transfers'/job_id/safe_id(origin['attempt_id'])
+                if any(target.glob('STOP*.json')) or any((target/name).exists() and
+                        (target/name).read_bytes() != raw for name, raw in documents.items()):
+                    continue
+                install_files(stage, {name: base64.b64encode(raw) for name, raw in documents.items()},
+                              include_request=True)
+                _sync_directory(stage.parent)
+                _sync_directory(stage.parent.parent)
+                with self.state.cv:
+                    if self._user_stop_requested() or (still_current is not None and not still_current()):
+                        return False
+                    if not self.store.import_partition_preparation(job_id, method, request, contract, origin, resume=True):
+                        return False
+                publishing = True
+                self.store.sync_ledger()
+                publish_staged_files(stage, target, include_request=True)
+                with self.state.cv:
+                    getattr(self,'preparation_holds',{}).pop(job_id,None)
+                    getattr(self,'eligibility_holds',{}).pop(job_id,None)
+                    self.state.cv.notify_all()
+                self.log(event='PREPARATION_PARTITION_REUSE',job=job_id,origin=origin)
+                return True
             except (KeyError,OSError,ValueError,TypeError):
                 if publishing:
                     raise
@@ -8253,7 +8266,9 @@ class DistributedExecutor(ConcurrentExecutor):
             raise ValueError('Preparation has a pending technical retry')
         job = self.run_dir/'jobs'/row['method']/job_id
         outcome = json.loads((job/'OUTCOME.json').read_text())
-        if self.store.adopt(job_id):
+        adopted = self.store.adopt(job_id)
+        self._sync_ledger()
+        if adopted:
             self.for_method(row['method']).log(event='ADOPT',job=job_id,configuration=job_id,
                 status=outcome['status'],stage=row['request']['preparation']['stage'])
             self.state.metrics['preparation_adopted'] += 1
@@ -9597,6 +9612,8 @@ class DistributedExecutor(ConcurrentExecutor):
             return self.store.report_worker_states(items)
 
         row, _ = self._batch_local_ledger_write('worker_state', host, (host, value), write)
+        if row is not None and row['state'] == 'ACCEPTED' and 'request_sha256' in value:
+            self._sync_ledger()
         return self._worker_state_reply(row, value)
 
     def _batch_local_ledger_write(self, kind, host, value, write):
@@ -9713,6 +9730,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 else:
                     reply = dict(ok=True, state=row['state'])
                 replies[attempt] = reply
+            if any(answer.get('completion_sha256') or answer.get('retired_attempt') for answer in replies.values()):
+                self._sync_ledger()
             return dict(attempts=replies) if path == '/v1/attempts' else replies[value['attempt_id']]
         if path == '/v1/transfer-metric':
             row = self.store.attempt_owner(value['job_id'])
@@ -9799,9 +9818,12 @@ class DistributedExecutor(ConcurrentExecutor):
                     reply = dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
                     if host == 'local' and (value.get('detail') or {}).get(AuditPilot.ENDED):
                         proof = self.store.retired_attempt(value['job_id'], host, value['attempt_id'], value.get('request_sha256'))
-                        if proof: reply['retired_attempt'] = proof
+                        if proof:
+                            self._sync_ledger(timeout=0)
+                            reply['retired_attempt'] = proof
                     return reply
                 if row['state'] == 'ACCEPTED' and 'request_sha256' in value:
+                    self._sync_ledger(timeout=0)  # The allocation condition is held.
                     return dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256=row['completion_sha256'])
                 if released_memory_preparation(row) and self._independent_local_host(host):
                     pressure_row = row
@@ -9827,6 +9849,7 @@ class DistributedExecutor(ConcurrentExecutor):
                             self._restore_task(self.store.row(row['job_id']))
                         self.uncounted.discard(job)
                         s.cv.notify_all()
+                        self._sync_ledger(timeout=0)
                         return dict(ok=True, disposition='REQUEUED_PROVED_UNSTARTED')
                     if task and task.status == 'RUNNING':
                         task.error = 'WORKER_UNKNOWN:'+str(value.get('detail'))
@@ -10040,6 +10063,8 @@ class DistributedExecutor(ConcurrentExecutor):
                   if row['state'] == 'ASSIGNED' and owners[job] == row['attempt_id'] and missing(row)]
         replay.sort(key=lambda row: (row['enqueued_epoch'], row['job_id']))
         assignments = []
+        if replay:
+            self._sync_ledger()
         for row in replay[:limit]:
             self._publish_launch_marker(row)
             assignments.append(self._assignment(row))
@@ -10442,6 +10467,10 @@ class DistributedExecutor(ConcurrentExecutor):
         if stopping:
             return reply(assignments=assignments, stop=False,
                          host_admission=dict(accepting=False,reason='USER_REQUESTED_STOP'))
+        journal = getattr(self.store, 'ledger_journal', None)
+        if journal is not None and journal.report_allocation_pause():
+            return reply(assignments=assignments, stop=False,
+                         host_admission=dict(accepting=False, reason='PBS_LEDGER_JOURNAL_RETRY'))
         if getattr(self,'hchain_priority_pending',False):
             # Existing attempts may be replayed and all completions remain accepted.
             # No new scientific owner is created before the rank table is ready.
@@ -11103,6 +11132,8 @@ class DistributedExecutor(ConcurrentExecutor):
         mark('claim_assignments')
         # SQLite ownership was committed in one transaction. File publication
         # and progress logging no longer serialize unrelated worker polls.
+        if claimed or publications:
+            self._sync_ledger()
         for row, view, event in publications:
             self._publish_launch_marker(row)
             view.log(**event)
@@ -11451,9 +11482,25 @@ class DistributedExecutor(ConcurrentExecutor):
             attempt_id=row['attempt_id'], host_id=row['host_id'], reason=reason)
         raise ValueError(reason)
 
-    def _publish_transfer(self, row, *, startup=False):
+    def _resume_transfer_publication(self, rows):
+        for row in rows:
+            while not self.state.closed:
+                try:
+                    self._publish_transfer(row, startup=True, sync_timeout=5)
+                    break
+                except (OSError, sqlite3.OperationalError):
+                    if self.store.ledger_journal.stopped.wait(1):
+                        return
+                except ValueError as error:
+                    # A mismatched immutable result remains a specific transfer hold.
+                    self.log(event='PBS_LEDGER_TRANSFER_RECOVERY_HELD', job=row['job_id'], reason=str(error))
+                    break
+
+    def _publish_transfer(self, row, *, startup=False, sync_timeout=None):
         from .rpe_q3_coordinator import publish_staged_files, publication_directory_stamp as signature
 
+        if not startup:
+            self._sync_ledger()
         job = self.run_dir/'jobs'/row['method']/row['job_id']
         stage = self.run_dir/'distributed'/'transfers'/row['job_id']/row['attempt_id']
         if (startup and not row['method'].startswith('PREPARATION:') and not (job/'OUTCOME.json').is_file()
@@ -11520,7 +11567,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 if linked():return
             except (OSError,ValueError):
                 pass
-        captured = publish_staged_files(stage, job, capture_signature=True)
+        if startup:
+            self._sync_ledger(timeout=sync_timeout)  # A repaired publication must also be durable.
+        imported = bool(row.get('detail', {}).get('prior_partition_reuse'))
+        captured = publish_staged_files(stage, job, capture_signature=True, include_request=imported)
         if captured and row.get('completion_sha256'):
             try:
                 checks.save(row['job_id'], row['attempt_id'], dict(completion_sha256=row['completion_sha256'],**captured))
@@ -11636,7 +11686,10 @@ class DistributedExecutor(ConcurrentExecutor):
             # The row was just read from the same queue. An already adopted
             # result needs no write transaction: adopt() would return False.
             options = {'scaled_cycle_boundary': True} if scaled_cycle_boundary else {}
-            if current.get('adopted_epoch') is not None or not self.store.adopt(current['job_id'],summary=summary,**options):
+            adopted = current.get('adopted_epoch') is None and self.store.adopt(
+                current['job_id'],summary=summary,**options)
+            self._sync_ledger()
+            if not adopted:
                 with self.state.cv:
                     self.state.scaled_completions[self.method].pop(job, None)
                 return
@@ -12085,7 +12138,7 @@ class DistributedExecutor(ConcurrentExecutor):
             self._finish_local_worker()
         finally:
             self._close_worker_rpc()
-            if self.local_pbs_horizon:
+            if self.local_pbs_horizon or getattr(self.store, 'ledger_journal', None) is not None:
                 self.store.close_connections()
         index = getattr(self.state, 'selector_replay_index', None)
         if index is not None and index.error is not None and not index.error_reported:

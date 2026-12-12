@@ -305,7 +305,7 @@ def bind_local_run_spool(distributed, run_dir, binding):
         raise ValueError('Local spool must belong to the selected run and existing storage accounting')
     marker = run/'distributed/LOCAL_WORKER.json'
     old = O.load_json(marker) if marker.is_file() else local
-    queue = ledger_path(run, write=False)
+    queue = ledger_path(run, write=False, retry=True)
     if Path(old['work_dir']).resolve() != target and queue.is_file():
         with sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True) as db:
             if db.execute("SELECT 1 FROM jobs WHERE host_id='local' AND attempt_id IS NOT NULL LIMIT 1").fetchone():
@@ -1190,7 +1190,7 @@ def startup_q3_requests(run, *, warmup_limit=None):
     from contextlib import closing
     import sqlite3
 
-    queue = ledger_path(run, write=False)
+    queue = ledger_path(run, write=False, retry=True)
     try:
         queue.stat()
         with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=.1)) as db:

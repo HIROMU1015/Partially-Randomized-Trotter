@@ -283,8 +283,10 @@ def prefix_key(request):
                        expected=request['expected'], route=effective))
 
 
-def _artifact_destination(job, name):
-    forbidden = {'REQUEST.json', 'LAUNCH.json', 'STARTING.json'}
+def _artifact_destination(job, name, *, include_request=False):
+    forbidden = {'LAUNCH.json', 'STARTING.json'}
+    if not include_request:
+        forbidden.add('REQUEST.json')
     part = PurePosixPath(name)
     if part.is_absolute() or '..' in part.parts or not part.parts or part.as_posix() in forbidden:
         raise ValueError('Unsafe or controller-owned artifact path: '+name)
@@ -302,14 +304,14 @@ def _sync_directory(path):
         os.close(directory)
 
 
-def install_files(job, files):
+def install_files(job, files, *, include_request=False):
     """Idempotent import; controller-owned request/launch records stay original."""
     job = Path(job)
     shared_events = {}
     dirty=set()
     for name, encoded in files.items():
         rpc_remaining()
-        destination = _artifact_destination(job, name)
+        destination = _artifact_destination(job, name, include_request=include_request)
         value = base64.b64decode(encoded, validate=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
         # Preserve common/X/Y event originals through transport. They are
@@ -527,7 +529,7 @@ def publication_directory_stamp(path):
     return [info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns]
 
 
-def publish_staged_files(stage, job, *, capture_signature=False):
+def publish_staged_files(stage, job, *, capture_signature=False, include_request=False):
     """Expose accepted immutable bytes at the job path, with OUTCOME last.
 
     Optionally capture the directory identities during the existing traversal,
@@ -544,7 +546,7 @@ def publish_staged_files(stage, job, *, capture_signature=False):
         if linked and path.is_dir() and not path.is_symlink():
             try:stage_dirs[path.relative_to(stage).as_posix()]=publication_directory_stamp(path)
             except (OSError,ValueError):linked=False
-        if path != stage/'REQUEST.json' and (path.is_file() or path.is_symlink()):
+        if (include_request or path != stage/'REQUEST.json') and (path.is_file() or path.is_symlink()):
             sources.append(path)
     dirty=set()
     for source in sorted(sources, key=lambda path: (path == stage/'OUTCOME.json', path)):
@@ -554,7 +556,7 @@ def publish_staged_files(stage, job, *, capture_signature=False):
         name = source.relative_to(stage).as_posix()
         if source.is_symlink() or not source.resolve().is_relative_to(stage.resolve()):
             raise ValueError('Unsafe staged artifact path: '+name)
-        destination = _artifact_destination(job, name)
+        destination = _artifact_destination(job, name, include_request=include_request)
         destination.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.link(source, destination)
@@ -567,7 +569,7 @@ def publish_staged_files(stage, job, *, capture_signature=False):
                 raise
             # Some deployments place jobs on another filesystem. The original
             # atomic installer remains the fallback for that file only.
-            install_files(job, {name: base64.b64encode(source.read_bytes())})
+            install_files(job, {name: base64.b64encode(source.read_bytes())}, include_request=include_request)
             linked=False
         if linked:job_dirs.update(parent.as_posix() for parent in PurePosixPath(name).parents)
         dirty.add(destination.parent)

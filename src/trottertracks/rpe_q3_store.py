@@ -19,7 +19,7 @@ import time
 import uuid
 import zlib
 from .rpe_q3_timing import stamp
-from .rpe_pbs_ledger import QUEUE_NAME, ledger_path
+from .rpe_pbs_ledger import QUEUE_NAME, resolve_ledger
 from .rpe_q3_coordinator import rpc_acquire, rpc_remaining
 from . import rpe_local_audit_pilot as AuditPilot
 
@@ -330,11 +330,16 @@ class JobStore:
     this queue: candidate priority belongs to the existing optimizer.
     """
 
-    def __init__(self, path, *, reuse_connections=False):
+    def __init__(self, path, *, reuse_connections=False, retry_location=False):
         original = Path(path)
         self.distributed_directory = original.parent
-        self.path = (ledger_path(original.parent.parent, write=True)
-                     if original.name == QUEUE_NAME and original.parent.name == 'distributed' else original)
+        self.path, location = original, None
+        if original.name == QUEUE_NAME and original.parent.name == 'distributed':
+            self.path, location = resolve_ledger(original.parent.parent, write=True, retry=retry_location)
+        self.ledger_journal = None
+        if location is not None and location['mode'] == 'LOCAL':
+            from .rpe_pbs_ledger_journal import LedgerJournal
+            self.ledger_journal = LedgerJournal(self.path, self.distributed_directory, location)
         self._journal = _queue_change_journal(self.path)
         self._connection_pid = os.getpid() if reuse_connections else None
         self._idle_dbs = []
@@ -418,8 +423,19 @@ class JobStore:
                 db.execute("""CREATE VIEW IF NOT EXISTS jobs_with_eligibility AS SELECT jobs.*,eligibility_ephemeral.value AS eligibility_ephemeral
                     FROM jobs LEFT JOIN eligibility_ephemeral USING(job_id)""")
                 self._read_jobs='jobs_with_eligibility AS jobs'
+            if self.ledger_journal is not None:
+                self.ledger_journal.initialize(db, location['checkpoint_sequence'])
+
+    def sync_ledger(self, *, timeout=None):
+        if self.ledger_journal is not None:
+            remaining = rpc_remaining()
+            if remaining is not None:
+                timeout = remaining if timeout is None else min(timeout, remaining)
+            self.ledger_journal.sync(timeout=timeout)
 
     def close_connections(self):
+        if self.ledger_journal is not None:
+            self.ledger_journal.close()
         with self._idle_lock:
             self._connection_pid = None
             idle = self._idle_dbs + self._short_idle
@@ -2191,26 +2207,28 @@ class JobStore:
         self._event(db, job_id, 'ACCEPT', dict(host_id=host_id, attempt_id=attempt_id))
         return self._decoded(db.execute(f'SELECT * FROM {self._read_jobs} WHERE job_id=?', (job_id,)).fetchone()), False
 
-    def import_partition_preparation(self, job_id, method, request, contract, origin, *, publish=None):
-        """Register a previously accepted block result, without a new reservation."""
+    def import_partition_preparation(self, job_id, method, request, contract, origin, *, resume=False):
+        """Register an exact previously accepted preparation, including on retry."""
         if (not method.startswith('PREPARATION:') or request.get('request_id') != job_id
                 or origin.get('request_sha256') != digest(request) or origin.get('contract') != contract
                 or not origin.get('attempt_id') or not origin.get('completion_sha256')):
             return False
+        detail = canonical(dict(prior_partition_reuse=True, origin=origin))
         with self._connection(write=True) as db:
+            existing = db.execute("""SELECT state,method,request_sha256,completion_sha256,detail
+                                    FROM jobs WHERE job_id=?""", (job_id,)).fetchone()
+            if existing is not None:
+                return resume and tuple(existing) == ('ACCEPTED', method, origin['request_sha256'],
+                                           origin['completion_sha256'], detail)
             science_key = self._preparation_science_key(request, contract)
-            if (db.execute('SELECT 1 FROM jobs WHERE job_id=?',(job_id,)).fetchone()
-                    or science_key and self._preparation_science_owner(db, science_key)):
+            if science_key and self._preparation_science_owner(db, science_key):
                 return False  # never replace an existing attempt or STOP
-            if publish is not None:
-                publish()
             now = time.time()
             db.execute("""INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,host_id,
                 attempt_id,enqueued_epoch,completed_epoch,updated_epoch,detail,completion_sha256)
                 VALUES(?,?,?,?,?,'ACCEPTED',?,?,?,?,?,?,?)""",
                 (job_id,method,canonical(request),origin['request_sha256'],canonical(contract),
-                 origin['host_id'],origin['attempt_id'],now,now,now,
-                 canonical(dict(prior_partition_reuse=True,origin=origin)),origin['completion_sha256']))
+                 origin['host_id'],origin['attempt_id'],now,now,now,detail,origin['completion_sha256']))
             self._event(db,job_id,'REUSE_PARTITION_PREPARATION',origin)
             if science_key:
                 db.execute('INSERT OR REPLACE INTO preparation_science_owners VALUES (?,?)', (science_key, job_id))
