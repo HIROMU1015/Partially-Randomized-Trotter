@@ -8356,6 +8356,9 @@ class DistributedExecutor(ConcurrentExecutor):
                             continue
                     row = self.store.row(job)
                     if row is None or row['state'] != 'QUEUED':
+                        # A claim, publication or cancellation raced the list.
+                        # Let the next snapshot decide completion or HOLD.
+                        can_progress |= wait
                         continue
                     if self._preparation_dependency_hold(row):
                         ready.append(job)
