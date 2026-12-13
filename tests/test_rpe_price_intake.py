@@ -1,0 +1,180 @@
+"""Synthetic H-chain publication, independent of any production inputs."""
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
+import json
+from threading import Event, get_ident
+from types import SimpleNamespace
+
+import pytest
+
+import run_rpe_hchain_round as driver
+from trottertracks import rpe_hchain_prices as prices
+
+
+def test_price_observations_survive_retry_external_writer_and_restart(tmp_path, monkeypatch):
+    directory = tmp_path/'prices'
+    directory.mkdir()
+    a, b = [dict(id=cid, m=0) for cid in ('a', 'b')]
+    plan = dict(scope=dict(M=0), designs=[dict(mode='DIRECT', anchors=[a, b], holdout=None)],
+                cases=[dict(id=c['id'], rounds=[c]) for c in (a, b)])
+    calls = []
+    def counts(plan, cell, path, index):
+        calls.append(path.name)
+        if len(calls) == 1:
+            raise OSError('temporary')
+        return json.loads(path.read_text())
+    provider = SimpleNamespace(path_count=lambda *_: 3, receipt_counts=counts)
+    def start():
+        return driver.SavedPriceOrdering(provider, plan, tmp_path)
+    ranking = start()
+    estimates = ranking.approximation.estimates
+    (directory/'a-0.json').write_text('{"X":1,"Y":3}')
+    ranking.notify(['prices/a-0.json', 'prices/a-0.events.json.xz'])
+    assert ranking.refresh() and not estimates
+    assert not ranking.refresh() and ranking.partial_prices['a'] == Fraction(4, 3)
+    held = estimates['a']
+    (directory/'b-0.json').write_text('{"X":4,"Y":6}')
+    (directory/'a-1.json').write_text('{"X":-1,"Y":2}')
+    assert not ranking.refresh() and estimates['a'] is held
+    assert estimates['b']['estimated_total_RZ'] == 10
+    assert calls.count('a-0.json') == 2
+    (directory/'a-0.json').unlink()
+    assert not ranking.refresh() and 'a' not in estimates and 'a' not in ranking.partial_prices
+    resumed = start()
+    assert not resumed.refresh() and resumed.approximation.estimates == estimates
+    assert resumed.partial_prices == ranking.partial_prices
+    monkeypatch.setattr(driver.time, 'time_ns', lambda: 2**63)
+    ranking.refresh()
+    monkeypatch.setattr(driver.os, 'scandir', lambda *_: pytest.fail('unchanged directory'))
+    assert not ranking.refresh()
+
+
+def test_reading_designs_keeps_collecting_and_discards_superseded_work(tmp_path):
+    owner = get_ident()
+    reading, received = Event(), Event()
+    adopted = []
+    def fit(subset, run, **kw):
+        assert get_ident() != owner
+        reading.set()
+        assert received.wait(3)
+        return {'stale': {}}, {}
+    def collect():
+        assert get_ident() == owner
+        if not reading.is_set() or received.is_set():
+            return False
+        adopted.append('accepted')
+        received.set()
+        return {'accepted'}
+    with ThreadPoolExecutor(1) as pool:
+        intake = driver.PriceIntake(tmp_path, pool, collect, lambda: False, interval=.01)
+        with pytest.raises(driver.PriceInputsChanged):
+            intake.fit(SimpleNamespace(price_models=fit), dict(designs=list(range(35))),
+                       tmp_path, require_holdout=True)
+        assert intake.retry and adopted == ['accepted']
+        groups = []
+        def current(subset, run, **kw):
+            groups.append(subset['designs'])
+            return dict.fromkeys(groups[-1], 'current'), {}
+        intake = driver.PriceIntake(tmp_path, pool, collect, lambda: False)
+        results, _ = intake.fit(SimpleNamespace(price_models=current), dict(designs=list(range(35))),
+                                tmp_path, require_holdout=True)
+        assert [len(g) for g in groups] == [16, 16, 3] and list(results) == list(range(35))
+        (tmp_path/'prices').mkdir()
+        with pytest.raises(driver.PriceInputsChanged):
+            intake.check(publish=True)
+
+
+def test_partial_publication_preserves_order_and_late_kappa_delivery(tmp_path, monkeypatch):
+    method = 'PR_DF'
+    ids = ['a', 'b', 'c']
+    plan = dict(exploratory_price_cases=ids, designs=[], cases=[dict(id=i, method=method, rounds=[]) for i in ids])
+    provider = SimpleNamespace(select_cases=lambda p, cases: dict(p, cases=cases),
+        ready_batch=lambda p, r, m, done, **kw: dict(p, cases=[c for c in p['cases'] if c['id'] not in done]),
+        price_models=lambda *a, **kw: ({}, {}))
+    spec = dict(methods=[method], max_new_q3_per_method={method:'UNLIMITED'},
+                hchain=dict(common_price_registration=True))
+    expected = {i:dict(M=0, signal_source=i) for i in ids}
+    rows = {i:dict(expected[i], ready=True, configuration_id=i, prices=None) for i in ids}
+    routes = {method:[dict(configuration_ids=ids)]}
+    updates = driver.KappaPriceUpdates()
+    updates.preferred.add('b')
+    published = []
+    def prepare(p, run, plan, case, models, **kw):
+        if published == ['b'] and not (run/'prices').exists():
+            (run/'prices').mkdir()
+        models.check_inputs(publish=True)
+        published.append(case['id'])
+        return [dict(unit_price_RZ=1)]*2, {}, {}
+    monkeypatch.setattr(driver, 'install_signal_ready', lambda *a, **kw:set())
+    monkeypatch.setattr(driver, 'prepared_case', prepare)
+    monkeypatch.setattr(driver, 'same_priced_circuits', lambda *a:True)
+    monkeypatch.setattr(driver, 'request_inputs', lambda *a:None)
+    with ThreadPoolExecutor(1) as pool:
+        for stale in (True, False):
+            intake = driver.PriceIntake(tmp_path, pool, lambda:False, lambda:False)
+            assert driver.install_ready(provider, plan, tmp_path, rows, routes, expected, spec, final=False,
+                                        intake=intake, kappa_updates=updates) == {method}
+            assert intake.retry is stale
+            assert published == (['b'] if stale else ['b','a','c'])
+    assert [updates.incoming.get_nowait()[0] for _ in ids] == published
+    assert updates.incoming.empty() and all(row['prices'] == [1,1] for row in rows.values())
+
+
+def test_negative_evidence_is_specific_to_design_proof_candidate_and_policy(tmp_path, monkeypatch):
+    cell = dict(id='r', m=0, q=3, R_outer=2, actual_step='1')
+    case = dict(id='a', rounds=[cell], kappa='k')
+    plan = dict(adaptive_kappa={'relative': 5})
+    provider = SimpleNamespace(group_key=lambda _: 'g')
+    estimate = dict(features=['one'], coefficients={'one': -1}, domain=dict(route=dict(actual_step='1')))
+    models = prices.PriceModels({('g','X'):dict(estimate=estimate, direct={})}, {})
+    models.designs = {'g': {'mode':'AFFINE_QR'}}
+    calls, held = [], {}
+    monkeypatch.setattr(prices.linear, 'predict', lambda *a: calls.append(1) or -1)
+    def check():
+        with pytest.raises(ValueError, match='Nonpositive'):
+            prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=held)
+    check()
+    check()
+    assert len(calls) == 1
+    models.designs['g']['revision'] = 2
+    check()
+    estimate['calibration'] = [{'source':'new'}]
+    check()
+    case['id'] = 'b'
+    check()
+    plan['adaptive_kappa']['relative'] = None
+    check()
+    models.r_bounds['g'] = (1, 3)
+    check()
+    assert len(calls) == 6
+    held.clear()
+    def unavailable(*a):
+        raise OSError('temporary')
+    monkeypatch.setattr(prices, '_saved_direct_price', unavailable)
+    with pytest.raises(OSError):
+        prices.price_axes(provider, tmp_path, case, models, plan=plan, nonpositive=held)
+    assert not held
+
+
+def test_unrelated_prices_preserve_active_calibration_and_overlap_invalidates_it(tmp_path):
+    names = iter(['other', 'calibration'])
+    directory = tmp_path/'prices'
+    directory.mkdir()
+    def collect():
+        name = next(names)
+        (directory/f'{name}-0.json').touch()
+        return driver.published_cells([f'prices/{name}-0.json'])
+    plan = dict(cases=[dict(rounds=[dict(id='target')])],
+                designs=[dict(anchors=[dict(id='calibration')], adaptive_holdouts=[dict(id='check')])])
+    def progress(provider, plan, run, cache, wait_for_calibration):
+        cache['calibration'] = 'verified'
+        return plan
+    with ThreadPoolExecutor(1) as pool:
+        intake = driver.PriceIntake(tmp_path, pool, collect, lambda:False)
+        cache = {}
+        intake.next_check = 0.
+        assert intake.active_designs(progress, None, plan, cache) == plan['designs']
+        assert intake.arrivals and not intake.retry and cache == {'calibration':'verified'}
+        intake.next_check = 0.
+        with pytest.raises(driver.PriceInputsChanged):
+            intake.check()

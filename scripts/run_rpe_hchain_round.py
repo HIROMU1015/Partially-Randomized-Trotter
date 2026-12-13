@@ -1,10 +1,10 @@
 """Provide scoped H-chain candidates to the ordinary distributed round."""
 import base64
-from collections import Counter, defaultdict
+from collections import ChainMap, Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from itertools import groupby
 import hashlib
 import importlib
@@ -889,6 +889,16 @@ def approximate_price_priorities(plan, worker, screen):
 
 
 
+def directory_stamp(directory):
+    try:
+        st = directory.stat()
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+
+
 class SavedPriceOrdering:
     """Read verified price receipts for queue ranking only.
 
@@ -926,55 +936,85 @@ class SavedPriceOrdering:
                 self.path_counts[cell['id']] = paths
                 for index in range(paths):
                     self.receipt_inputs[f"{cell['id']}-{index}.json"] = (cell, index, paths)
-        self.seen = set()
+        self.by_cell = defaultdict(list)
+        for case in plan['cases']:
+            for cid in dict.fromkeys(cell['id'] for cell in case['rounds']):
+                self.by_cell[cid].append(case)
+        self.seen = {}
+        self.pending = {}
+        self.inventory = None
         self.approximation = SimpleNamespace(estimates={})
 
+    def notify(self, names):
+        for name in names:
+            receipt = name.removeprefix('prices/')
+            if name.startswith('prices/') and receipt in self.receipt_inputs and receipt not in self.seen:
+                self.pending[receipt] = None
+
+    def changed(self):
+        return self.inventory is None or self.inventory != directory_stamp(self.run / 'prices')
+
     def refresh(self, *, limit=256):
-        """Bound receipt parsing per priority refresh; missing evidence is neutral."""
+        """Rank only verified observations. Reconcile other writers and missing files."""
         from fractions import Fraction
-        remaining = False
-        count = 0
-        try:
-            with os.scandir(self.run / 'prices') as entries:
-                for entry in entries:
-                    if entry.name in self.seen or entry.name not in self.receipt_inputs:
-                        continue
-                    if count >= limit:
-                        remaining = True
-                        break
-                    count += 1
-                    # Published receipts are immutable. A corrupt receipt can
-                    # be ignored for advisory ranking without starving later
-                    # valid leaves; ordinary preparation still validates it.
-                    self.seen.add(entry.name)
-                    cell, index, paths = self.receipt_inputs[entry.name]
-                    try:
-                        axes = self.provider.receipt_counts(self.plan, cell, Path(entry.path), index)
-                        if set(axes) != {'X', 'Y'} or any(type(n) is not int or n <= 0 for n in axes.values()):
-                            continue
-                        value = Fraction(sum(axes.values()), paths)
-                        self.observed_prices[cell['id']] += value
-                        self.observed_paths[cell['id']] += 1
-                        if cell['id'] in self.direct_ids:
-                            self.partial_prices[cell['id']] += value
-                    except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
-                        # Never derive a price from an unverified file.
-                        continue
-        except OSError:
-            pass
-        # Compare nominal totals only if every round has a verified price
-        # observation. The observed-path mean is just a scheduling estimate
-        # until all sampled paths are known. Missing rounds use the existing
-        # size-based fallback; their exact partial floors still defer work.
-        self.approximation.estimates = {
-            case['id']: {'estimated_total_RZ': sum(
+        directory = self.run / 'prices'
+        dirty = {}
+
+        def update(name, value, direction):
+            cid = self.receipt_inputs[name][0]['id']
+            self.observed_prices[cid] += direction * value
+            self.observed_paths[cid] += direction
+            if cid in self.direct_ids:
+                self.partial_prices[cid] += direction * value
+                if not self.observed_paths[cid]:
+                    self.partial_prices.pop(cid)
+            for case in self.by_cell.get(cid, ()):
+                dirty[case['id']] = case
+
+        stamp = directory_stamp(directory)
+        if stamp is None or stamp != self.inventory:
+            try:
+                with os.scandir(directory) as entries:
+                    present = dict.fromkeys(e.name for e in entries if e.name in self.receipt_inputs)
+            except FileNotFoundError:
+                present = {}
+            except OSError:
+                return True  # Keep verified observations on transient NFS errors.
+            if stamp != directory_stamp(directory):
+                return True
+            for name in self.seen.keys() - present.keys():
+                update(name, self.seen.pop(name), -1)
+            self.pending = {name: None for name in self.pending if name in present}
+            self.pending.update((name, None) for name in present if name not in self.seen)
+            # Several creates can share one filesystem clock tick. Reconcile
+            # once more on the next refresh before trusting a fresh stamp.
+            self.inventory = None if stamp and time.time_ns()-stamp[-1] < 1_000_000_000 else stamp
+        from itertools import islice
+        for name in list(islice(self.pending, limit)):
+            self.pending.pop(name)
+            cell, index, paths = self.receipt_inputs[name]
+            try:
+                axes = self.provider.receipt_counts(self.plan, cell, directory / name, index)
+                if set(axes) != {'X', 'Y'} or any(type(n) is not int or n <= 0 for n in axes.values()):
+                    continue
+                value = Fraction(sum(axes.values()), paths)
+            except OSError:
+                self.pending[name] = None  # Retry behind the other leaves.
+                continue
+            except (ValueError, KeyError, TypeError, ZeroDivisionError):
+                continue
+            self.seen[name] = value
+            update(name, value, 1)
+        estimates = self.approximation.estimates
+        for cid, case in dirty.items():
+            if not all(self.observed_paths[cell['id']] for cell in case['rounds']):
+                estimates.pop(cid, None)
+                continue
+            estimates[cid] = {'estimated_total_RZ': sum(
                 self.observed_prices[cell['id']] * self.path_counts[cell['id']]
                 * self.nominal_shots[cell['m']] / self.observed_paths[cell['id']]
                 for cell in case['rounds'])}
-            for case in self.plan['cases']
-            if case['rounds'] and all(self.observed_paths[cell['id']] for cell in case['rounds'])
-        }
-        return remaining
+        return bool(self.pending)
 
 
 def saved_price_ordering(provider, plan, run, distributed):
@@ -1434,15 +1474,16 @@ class ScopedSignalReadiness:
         self.retry = set()
         self.inventory = None
 
+    def notify(self, cell):
+        # Wake the inverse mapping even on a same-tick re-publication.
+        # The directory reconciliation still establishes actual presence.
+        if self.cases is not None and cell not in self.signals:
+            self.retry.update(self.by_signal.get(cell, ()))
+
     @staticmethod
     def inventory_key(directory, published):
-        try:
-            st = directory.stat()
-        except OSError:
-            return None
-        # The live producer appends to this dictionary after materialization.
-        # Partial recovery can also install files without a notification.
-        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, len(published))
+        stamp = directory_stamp(directory)
+        return (stamp, len(published)) if stamp else None
 
     def affected(self, cases, signals, excluded):
         if self.cases is not cases:
@@ -1667,10 +1708,118 @@ def drain_kappa_prices(source, log):
     log_kappa_delta(log, epoch=last, selector_applied=count)
 
 
+def published_cells(names):
+    cells = set()
+    for name in names:
+        if name.startswith('signals/') and name.endswith('.json'):
+            cells.add(Path(name).stem)
+        elif name.startswith('prices/') and name.endswith('.json'):
+            cells.add(Path(name).stem.rsplit('-', 1)[0])
+    return cells
+
+
+class PriceInputsChanged(Exception):
+    """Retry unpublished work after the producer has installed new evidence."""
+
+
+class PriceIntake:
+    """One reader for independent RUNs. Only the driver adopts or publishes."""
+
+    def __init__(self, run, pool, collect, stopped, interval=30.):
+        self.run, self.pool, self.collect, self.stopped = run, pool, collect, stopped
+        self.interval = interval
+        self.next_check = time.monotonic() + interval
+        self.generation = self.stamp()
+        self.retry = self.arrivals = False
+        self.dependencies = None
+
+    def bind(self, plan):
+        # A later, unrelated price must not repeatedly restart a long fit.
+        # Anchor and holdout evidence is immutable. Direct alternatives and
+        # matched recoveries can also depend on any selected physical cell.
+        self.dependencies = {cell['id'] for case in plan['cases'] for cell in case['rounds']}
+        for design in plan['designs']:
+            self.dependencies.update(cell['id'] for cell in design['anchors'])
+            for cell in design.get('adaptive_holdouts', ()):
+                self.dependencies.add(cell['id'])
+            if design.get('holdout'):
+                self.dependencies.add(design['holdout']['id'])
+
+    def stamp(self):
+        # Immutable receipts, with the PLAN, recovery map, κ policy and
+        # registration order owned by this driver for the entire call.
+        return tuple(directory_stamp(self.run / name) for name in ('signals', 'prices', 'matched_price_models'))
+
+    def service(self):
+        if time.monotonic() < self.next_check:
+            return False
+        if not self.stopped():
+            before = self.stamp()
+            cells = self.collect()
+            if cells:
+                self.arrivals = True
+                after = self.stamp()
+                if (self.generation == before and None not in after and self.dependencies is not None
+                        and None not in cells and self.dependencies.isdisjoint(cells) and after[2] == before[2]):
+                    self.generation = after
+                else:
+                    self.retry = True
+        self.next_check = time.monotonic() + self.interval
+        return True
+
+    def check(self, *, publish=False):
+        if self.service() or publish:
+            if self.retry or self.stopped() or self.generation != self.stamp():
+                self.retry = True
+                raise PriceInputsChanged
+
+    def read(self, function, *args, **kwargs):
+        # A slow file read must not block adoption. Do not pass rows,
+        # routes or the executor to the reader. Always join before reuse.
+        self.check(publish=True)
+        work = self.pool.submit(function, *args, **kwargs)
+        try:
+            while not work.done():
+                wait([work], timeout=max(0., self.next_check - time.monotonic()))
+                self.service()  # Even a superseded read may still be in flight.
+            result = work.result()
+            self.check(publish=True)
+            return result
+        finally:
+            if not work.done() and not work.cancel():
+                wait([work])
+
+    def active_designs(self, progress, provider, plan, cache):
+        self.bind(plan)
+        active = []
+        for start in range(0, len(plan['designs']), 16):
+            batch = dict(plan, designs=plan['designs'][start:start+16])
+            additions = {}
+            result = self.read(progress, provider, batch, self.run,
+                               cache=ChainMap(additions, cache), wait_for_calibration=True)
+            cache.update(additions)
+            active.extend(result['designs'])
+        return active
+
+    def fit(self, provider, subset, run, *, require_holdout):
+        designs = subset['designs']
+        if len(designs) <= 16:
+            return self.read(provider.price_models, subset, run, require_holdout=require_holdout)
+        # In the common provider each design is independent. Keep the
+        # provider's iteration and last-write order across group boundaries.
+        models, errors = {}, {}
+        for start in range(0, len(designs), 16):
+            batch = dict(subset, designs=designs[start:start+16])
+            fitted, failed = self.read(provider.price_models, batch, run, require_holdout=require_holdout)
+            models.update(fitted)
+            errors.update(failed)
+        return models, errors
+
+
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
                   publish_signals=None, signal_published=None, log=None, signal_readiness=None,
                   ready_marks=None, nonpositive=None, matched_recovery=None, kappa_updates=None,
-                  repriced_methods=None):
+                  repriced_methods=None, intake=None):
     methods = spec["methods"]
     caps = spec["max_new_q3_per_method"]
     finite = [method for method in methods if caps[method] != "UNLIMITED"]
@@ -1694,9 +1843,16 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     # Independent PBS can fill spare slots from any ready priority tier.
     probe_plan = ({key: value for key, value in plan.items() if key != 'exploration_priority'}
                   if ordered_backfill else plan)
+    if not remaining:
+        return changed
     try:
-        ready = (provider.select_cases(plan,remaining) if final else
-                 provider.ready_batch(probe_plan, run, methods, installed, require_all=finite))
+        if intake is not None and not final:
+            ready = intake.read(provider.ready_batch, probe_plan, run, methods, installed, require_all=finite)
+        else:
+            ready = (provider.select_cases(plan,remaining) if final else
+                     provider.ready_batch(probe_plan, run, methods, installed, require_all=finite))
+    except PriceInputsChanged:
+        return changed
     except (OSError,subprocess.CalledProcessError):
         # Preserve a finite method's all-ready contract. Independent unlimited
         # candidate metadata may be recovered separately after a local IO
@@ -1720,6 +1876,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         ready=provider.select_cases(plan,recovered)
     if not ready["cases"]:
         return changed
+    if intake is not None:
+        intake.bind(ready)
     model_dir = run / "price_models"
     model_dir.mkdir(exist_ok=True)
     def models_for(subset):
@@ -1727,8 +1885,15 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         if adaptive_price:
             subset = dict(subset, designs=[d for d in subset['designs']
                            if d.get('adaptive_status') in ('DIRECT', 'VALIDATED')])
-        fitted, errors = provider.price_models(subset, run, require_holdout=not final)
+        if intake is None:
+            fitted, errors = provider.price_models(subset, run, require_holdout=not final)
+        else:
+            fitted, errors = intake.fit(provider, subset, run, require_holdout=not final)
         models = PriceModels(fitted, errors)
+        if intake is not None:
+            models.check_inputs = intake.check
+        models.designs = {provider.group_key(d['anchors'][0]): d for d in subset.get('designs', ())
+                          if d.get('anchors') and d['mode'] != 'DIRECT'}
         if subset.get('pr_price_domain_validation'):
             for design in subset['designs']:
                 anchors = design['anchors']
@@ -1737,6 +1902,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                     values = [cell['R_outer'] for cell in anchors]
                     models.r_bounds[provider.group_key(anchors[0])] = min(values), max(values)
         for key,model in list(models.items()):
+            if intake is not None:
+                intake.check()
             try:
                 if model['estimate'] is not None:
                     if adaptive_price:
@@ -1755,7 +1922,10 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                             # Newly registered axes must point to accessible, verified receipts.
                         else:
                             models[key] = saved
-                    else:provider.retain(path,model)
+                    else:
+                        if intake is not None:
+                            intake.check(publish=True)
+                        provider.retain(path,model)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as error:
                 kind = error.kind if isinstance(error, PriceModelHold) else 'MODEL_EVIDENCE_UNAVAILABLE'
                 models.errors[str(key)] = kind, f'Price model {key}: {error}'
@@ -1763,6 +1933,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         return models
     try:
         shared_models=models_for(ready)
+    except PriceInputsChanged:
+        return changed
     except (OSError,subprocess.CalledProcessError):
         shared_models=None
     ready_cases = ready['cases']
@@ -1780,6 +1952,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     for case in ready_cases:
         cid, method = case["id"], case["method"]
         try:
+            if intake is not None:
+                intake.check()
             models=shared_models if shared_models is not None else models_for(provider.select_cases(ready,[case]))
             axes, entry, route = prepared_case(provider, run, plan, case, models, interpreter=sys.executable,
                                               common_prices=spec.get('hchain', {}).get('common_price_registration') is True,
@@ -1803,6 +1977,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                 one = [1] * (rows[cid]['M'] + 1)
                 request_inputs(dict(route=route, method=method, configuration_id=cid, expected=expected[cid]
                     | {'configuration_id': cid}, N_X=one, N_Y=one, cost=optimizer.enc(sum(prices))))
+        except PriceInputsChanged:
+            break  # Flush the already published prefix, including κ notifications.
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
             reason = str(error)
             kind = price_hold_kind(error)
@@ -3324,6 +3500,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                         plan=plan, worker=worker, pending=pending)
 
         with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="price-evidence") as price_pool,
               periodic_q3_frontier_diagnostics(executor, input_wait_updates is not None, report_frontiers)):
             future = None
             observations = None
@@ -3452,6 +3629,86 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     publish_preparation_priorities()
                 return changed
 
+            signal_order_dirty = False
+
+            def record_signals(names):
+                completed_at = time.monotonic()
+                for name in names:
+                    if name.startswith('signals/') and name.endswith('.json'):
+                        cell = Path(name).stem
+                        signal_published.setdefault(cell, completed_at)
+                        if signal_readiness is not None:
+                            signal_readiness.notify(cell)
+
+            def collect_ready():
+                nonlocal matched_work_dirty, signal_order_dirty, priority_dirty, refresh
+                first_pass = not getattr(executor, '_startup_preparation_pass_logged', False)
+                pass_started, pass_ready, pass_pending = time.monotonic(), 0, len(pending)
+                adopted = set()
+                for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
+                    pass_ready += 1
+                    try:
+                        receipt = publish_preparation(executor, job, run)
+                        if receipt is not None and receipt['status'] == 'PREPARATION_FAILED':
+                            if requests[job]['preparation'].get('reissued_preparation'):
+                                executor.log(event='HCHAIN_PRICE_PREPARATION_REISSUE_FAILED', job=job,
+                                             reason=receipt.get('failure_summary'))
+                            receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
+                    except (QueueConnectionBusy, OSError) as error:
+                        from trottertracks.rpe_pbs_ledger import TRANSIENT_LOCATION_ERRORS
+                        if isinstance(error, OSError) and error.errno not in TRANSIENT_LOCATION_ERRORS:
+                            raise
+                        # Result and retry publication are idempotent. Leave
+                        # this job pending and let other traffic release SQLite.
+                        executor.log(event='PREPARATION_ADOPTION_QUEUE_BUSY' if isinstance(error, QueueConnectionBusy)
+                                     else 'PREPARATION_ADOPTION_IO_RETRY', job=job, reason=str(error))
+                        if isinstance(error, QueueConnectionBusy):
+                            break
+                        continue
+                    if receipt is None:
+                        continue
+                    pending.remove(job)
+                    if receipt['status'] != 'PREPARATION_COMPLETE':
+                        adopted.add(None)  # Unknown/partial changes need the ordinary refresh.
+                    else:
+                        adopted.update(published_cells(receipt.get('artifacts', ())) or {None})
+                    if isinstance(ordering, SavedPriceOrdering):
+                        ordering.notify(receipt.get('artifacts', ()))
+                    if receipt['status'] == 'PREPARATION_COMPLETE' and requests[job]['preparation']['stage'] != 'signal':
+                        matched_work_dirty = True
+                    if startup_timing:
+                        record_signals(receipt.get('artifacts', ()))
+                    signal_order_dirty |= bool(input_waits or published_kappa[1])
+                    priority_dirty = True
+                    refresh = True
+                    if receipt['status'] == 'TECHNICAL_RETRY_PENDING':
+                        replacement = receipt['job_id']
+                        pending.add(replacement)
+                        requests[replacement] = receipt['request']
+                        if (reissues := getattr(executor,'hchain_price_reissues',None)) is not None:
+                            reissues.track_request(replacement, receipt['request'])
+                        if input_wait_updates is not None and (rank := dynamic_ranks.get(job, ranks.get(job))):
+                            dynamic_ranks[replacement] = rank
+                            signal_order_dirty = True
+                        continue
+                    if receipt['status'] == 'PREPARATION_PRUNED':
+                        executor.log(event='HCHAIN_PRICE_PRUNED', job=job)
+                    elif receipt["status"] != "PREPARATION_COMPLETE":
+                        withheld[job] = receipt
+                if first_pass:
+                    # Startup cost of the first result pass (a new node reads cold NFS).
+                    executor._startup_preparation_pass_logged = True
+                    executor.log(event='HCHAIN_STARTUP_PREPARATION_PASS', seconds=time.monotonic()-pass_started,
+                                 pending=pass_pending, ready=pass_ready, remaining=len(pending))
+                return adopted
+
+            def price_intake():
+                if independent_round and pending and exploratory and settings.get('common_price_registration') is True:
+                    intake = PriceIntake(run, price_pool, collect_ready, executor._user_stop_requested)
+                    if None not in intake.generation:
+                        return intake  # Otherwise keep the ordinary synchronous reader.
+                return None
+
             def install_live_ready():
                 nonlocal routes, expected, refresh
                 # The opt-in screened wave uses its original exclusion
@@ -3461,6 +3718,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 def publish_early(candidates, candidate_routes, candidate_expected):
                     live_source.publish(candidates, candidate_routes, candidate_expected, excluded, partial=True)
 
+                intake = price_intake()
                 try:
                     changed = install_ready(provider, plan, run, rows, updated_routes, updated_expected, spec,
                                              final=not pending, excluded=excluded,
@@ -3470,16 +3728,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                              nonpositive=nonpositive_prices,
                                              matched_recovery=matched_recovery,
                                              kappa_updates=getattr(live_source, 'kappa_updates', None),
-                                             repriced_methods=initial_ready)
+                                             repriced_methods=initial_ready, intake=intake)
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise
-                refresh = recover_price_holds()
+                retry = intake is not None and (intake.retry or intake.arrivals)
+                refresh = retry or recover_price_holds()
                 if changed:
                     routes, expected = updated_routes, updated_expected
                     with executor.state.cv:
                         publish_executor_routes()
                 live_source.publish(rows, executor.routes, expected, excluded)
+                if retry:
+                    return  # Keep registration open through the final adoption.
                 if input_wait_updates is not None:
                     publish_input_scope()
                 elif finish_small and not pending:
@@ -3491,11 +3752,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         async_report.poll()
                     except OSError as error:
                         executor.log(event='PBS_REPORT_PUBLICATION_UNAVAILABLE', reason=str(error))
-                signal_order_dirty = False
                 signals_arrived = False
                 if live_kappa:
                     holds = frozenset(getattr(executor, 'execution_holds', {}).get('PR_DF', {}))
-                    signal_order_dirty = prioritize_kappa and holds != held_kappa
+                    signal_order_dirty |= prioritize_kappa and holds != held_kappa
                     held_kappa = holds
                 if rewatch_preparations(executor.store, withheld, pending):
                     signal_order_dirty |= bool(input_waits or published_kappa[1])
@@ -3519,9 +3779,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     except QueueConnectionBusy:
                         published = ()  # The normal completion path also retries contention.
                     if published:
-                        completed_at = time.monotonic()
-                        for name in published:
-                            signal_published.setdefault(Path(name).stem, completed_at)
+                        record_signals(published)
                         executor.log(event='HCHAIN_LIVE_SIGNALS_PUBLISHED', signals=len(published))
                         signals_arrived = True
                         refresh = priority_dirty = True
@@ -3533,55 +3791,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     for job in reissues.retired:
                         withheld.pop(job, None)
                     reissues.retired.clear()
-                first_pass = not getattr(executor, '_startup_preparation_pass_logged', False)
-                pass_started, pass_ready, pass_pending = time.monotonic(), 0, len(pending)
-                for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
-                    pass_ready += 1
-                    try:
-                        receipt = publish_preparation(executor, job, run)
-                        if receipt is not None and receipt['status'] == 'PREPARATION_FAILED':
-                            if requests[job]['preparation'].get('reissued_preparation'):
-                                executor.log(event='HCHAIN_PRICE_PREPARATION_REISSUE_FAILED', job=job,
-                                             reason=receipt.get('failure_summary'))
-                            receipt = recover_failed_batch(executor, job, run, budgets, skip=skip) or receipt
-                    except QueueConnectionBusy:
-                        # Result and retry publication are idempotent. Leave
-                        # this job pending and let other traffic release SQLite.
-                        executor.log(event='PREPARATION_ADOPTION_QUEUE_BUSY', job=job)
-                        break
-                    if receipt is None:
-                        continue
-                    pending.remove(job)
-                    if receipt['status'] == 'PREPARATION_COMPLETE' and requests[job]['preparation']['stage'] != 'signal':
-                        matched_work_dirty = True
-                    if startup_timing:
-                        completed_at = time.monotonic()
-                        for name in receipt.get('artifacts', ()):
-                            if name.startswith('signals/') and name.endswith('.json'):
-                                signal_published.setdefault(Path(name).stem, completed_at)
-                    signal_order_dirty |= bool(input_waits or published_kappa[1])
-                    priority_dirty = True
-                    refresh = True
-                    if receipt['status'] == 'TECHNICAL_RETRY_PENDING':
-                        replacement = receipt['job_id']
-                        pending.add(replacement)
-                        requests[replacement] = receipt['request']
-                        if (reissues := getattr(executor,'hchain_price_reissues',None)) is not None:
-                            reissues.track_request(replacement, receipt['request'])
-                        if input_wait_updates is not None and (rank := dynamic_ranks.get(job, ranks.get(job))):
-                            dynamic_ranks[replacement] = rank
-                            signal_order_dirty = True
-                        continue
-                    if receipt['status'] == 'PREPARATION_PRUNED':
-                        executor.log(event='HCHAIN_PRICE_PRUNED', job=job)
-                    elif receipt["status"] != "PREPARATION_COMPLETE":
-                        withheld[job] = receipt
-                if first_pass:
-                    # Startup cost of the first result pass (a new node reads cold NFS).
-                    executor._startup_preparation_pass_logged = True
-                    executor.log(event='HCHAIN_STARTUP_PREPARATION_PASS', seconds=time.monotonic()-pass_started,
-                                 pending=pass_pending, ready=pass_ready, remaining=len(pending))
-                if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
+                collect_ready()
+                if time.monotonic() - last_priority_refresh >= 30 and (
+                        priority_dirty or isinstance(ordering, SavedPriceOrdering) and ordering.changed()):
                     remaining_prices = ordering.refresh() if ordering is not None else False
                     ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker,
                         screen if screen is not None else ordering,
@@ -3673,6 +3885,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             signal_order_dirty = True
                 if signal_order_dirty:
                     publish_preparation_priorities()
+                    signal_order_dirty = False
                 publish_kappa_progress()
                 if (observations is not None and not observations.empty()
                         and not executor.state.failure and not executor._user_stop_requested()
@@ -3768,8 +3981,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                        and c['id'] not in excluded and rows[c['id']]['prices'] is None}
                         price_plan = provider.select_cases(initial_price_plan,
                                      [c for c in initial_price_plan['cases'] if c['id'] in price_cases])
-                        active = progress(provider, price_plan, run, cache=adaptive_price_cache, wait_for_calibration=True)
-                        plan = dict(initial_price_plan, designs=active['designs'], exploratory_price_cases=price_cases)
+                        intake = price_intake()
+                        if intake is None:
+                            designs = progress(provider, price_plan, run, cache=adaptive_price_cache,
+                                               wait_for_calibration=True)['designs']
+                        else:
+                            try:
+                                designs = intake.active_designs(progress, provider, price_plan, adaptive_price_cache)
+                            except PriceInputsChanged:
+                                continue
+                        plan = dict(initial_price_plan, designs=designs, exploratory_price_cases=price_cases)
                     else:
                         selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
                                                          if c['id'] not in excluded and not rows[c['id']]['ready']])
@@ -3841,13 +4062,18 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         start_search_wave(search_methods, True, installing=True)
                         install_live_ready()
                         continue
+                    intake = price_intake()
                     changed = initial_ready | install_ready(provider, plan, run, rows, routes, expected, spec,
                                                             final=not pending, excluded=excluded,
                                                             signal_published=signal_published,
                                                             log=executor.log if startup_timing else None,
                                                             ready_marks=candidate_ready_marks(executor),
                                                             nonpositive=nonpositive_prices,
-                                                            matched_recovery=matched_recovery)
+                                                            matched_recovery=matched_recovery, intake=intake)
+                    if intake is not None and (intake.retry or intake.arrivals):
+                        initial_ready.update(changed)
+                        refresh = True
+                        continue
                     price_recovered = recover_price_holds()
                     if price_recovered:
                         refresh = True

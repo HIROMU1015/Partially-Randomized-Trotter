@@ -203,6 +203,7 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
     recovered = {}
     matched_recovery = matched_recovery or {}
     previous = {(row['m'], row['axis']): row for row in registered_axes}
+    check = getattr(models, 'check_inputs', None)
     domain_enabled = (bool(getattr(models, 'r_bounds', {}))
                       or (plan or {}).get('pr_price_domain_validation') is True)
 
@@ -218,13 +219,25 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
         bounds = getattr(models, 'r_bounds', {}).get(provider.group_key(cell))
         return bounds is not None and not bounds[0] <= cell['R_outer'] <= bounds[1]
 
-    def failure_signature(cell, estimate):
-        signature = estimate['features'], estimate['coefficients']
-        if outside_domain(cell):
-            return (*signature, models.r_bounds[provider.group_key(cell)])
-        return signature
+    def failure_signature(cell, axis, model):
+        # The recovery queue uses (physical cell, axis); its presence alone
+        # must never suppress a new candidate, design or calibration proof.
+        # Snapshot values, not mutable model dictionaries. Direct receipts
+        # are always checked separately, even for an identical prediction.
+        group = provider.group_key(cell)
+        policy = plan or {}
+        inputs = (case.get('id'), case.get('kappa'), case.get('K'), cell, axis,
+                  group, model, getattr(models, 'r_bounds', {}).get(group),
+                  getattr(models, 'designs', {}).get(group), domain_enabled,
+                  policy.get('price_policy'), policy.get('adaptive_kappa'),
+                  policy.get('matched_pr_all_formulas'), previous.get((cell['m'], axis)),
+                  matched_recovery.get(cell['id']))
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str,
+                                         separators=(',', ':')).encode()).digest()
 
     def hold_reason(cell, axis, outside):
+        if check is not None:
+            check(publish=True)
         if outside:
             return PriceModelHold('OUTSIDE_CALIBRATED_R',
                                   f"PR price outside calibrated R at {cell['m']}/{axis} (R={cell['R_outer']})")
@@ -240,20 +253,21 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                     continue
                 model = models.get((provider.group_key(cell), axis))
                 estimate = (model or {}).get('estimate')
-                if (not estimate or failure_signature(cell, estimate) != nonpositive[key]
+                if (not estimate or failure_signature(cell, axis, model) != nonpositive[key]
                         or estimate['domain']['route']['actual_step'] != cell['actual_step']
                         or cell['id'] in model['direct']):
                     continue
                 preferred = previous_kind(cell, axis)
-                if domain_enabled and preferred in ('MATCHED_MODEL', 'CONDITIONAL_COMPILED_PRICE_MODEL'):
+                if preferred is not None or cell['id'] in matched_recovery:
                     continue
-                saved = None if preferred == 'MATCHED_MODEL' else _saved_direct_price(provider, plan, run, cell, axis)
-                if saved is None and (cell['id'] not in matched_recovery or preferred == 'DIRECT_COMPILED_RZ'):
+                saved = _saved_direct_price(provider, plan, run, cell, axis)
+                if saved is None:
                     raise hold_reason(cell, axis, outside_domain(cell))
-                if saved is not None:
-                    recovered[key] = saved
+                recovered[key] = saved
     axes = []
     for cell in case["rounds"]:
+        if check is not None:
+            check()
         m = cell["m"]
         for axis in ("X", "Y"):
             model = models[provider.group_key(cell), axis]
@@ -297,12 +311,13 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                 price = linear.predict(estimate, features(cell))
                 outside = preferred is None and outside_domain(cell)
                 if price <= 0 or outside:
-                    nonpositive[cell['id'], axis] = failure_signature(cell, estimate)
                     # Reconstruct the original registration on Resume, even
                     # if a different price receipt has since been published.
                     saved = None if preferred == 'MATCHED_MODEL' else _saved_direct_price(provider, plan, run, cell, axis)
                     if saved is None:
-                        raise hold_reason(cell, axis, outside)
+                        reason = hold_reason(cell, axis, outside)
+                        nonpositive[cell['id'], axis] = failure_signature(cell, axis, model)
+                        raise reason
                     price, evidence = saved
                     kind = "DIRECT_COMPILED_RZ"
                 else:
@@ -321,6 +336,8 @@ def price_axes(provider, run, case, models, *, plan=None, nonpositive=None, matc
                 # Preserve the immutable registration after verifying its relocated receipts.
                 entry = registered
             axes.append(entry)
+    if check is not None:
+        check(publish=True)  # Before the driver writes immutable registered prices.
     return axes
 
 
