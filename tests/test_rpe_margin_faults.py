@@ -282,7 +282,7 @@ def draining_compile(request, tmp_path, monkeypatch):
 
     store = JobStore(part/'distributed/QUEUE.sqlite3')
     request = normalize_preparation_request(dict(route={'kind': 'preparation'}, method='HCHAIN',
-        preparation=dict(stage=stage, provider='HCHAIN_SCOPED', artificial=True,
+        preparation=dict(stage=stage, provider='HCHAIN_SCOPED', artificial=True, outputs=['leaf.json'],
                          source={'commit': 'c'*40, 'files': {}})))
     job = request['request_id']
     method = 'PREPARATION:'+stage

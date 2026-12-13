@@ -717,6 +717,16 @@ def configure_allocation_worker(profile, launcher):
             pbs.AllocationWorker = CombinedAllocationWorker
 
 
+def cancel_shutdown_probes():
+    from trottertracks.rpe_process_tags import cancel_adopted_probe
+    try:
+        for task in Path('/proc/self/task').glob('[0-9]*'):
+            for pid in (task/'children').read_text().split():
+                cancel_adopted_probe(int(pid))
+    except (OSError, ValueError):
+        pass  # Retry on the next drain tick.
+
+
 def drain_worker_children():
     """The worker owns the same detached children that the keeper would reap.
 
@@ -736,6 +746,7 @@ def drain_worker_children():
             continue
         except ChildProcessError:
             return
+        cancel_shutdown_probes()
         progress.report(lambda: owned_shutdown_children(os.getpid()))
         time.sleep(.2)
 
@@ -761,6 +772,9 @@ def drain_adopted_worker_children(pending_storage_groups=None, progress=None):
                 if pending and os.getpgid(pid) in pending:
                     continue
                 ended, _ = os.waitpid(pid, os.WNOHANG)
+                if not ended:
+                    from trottertracks.rpe_process_tags import cancel_adopted_probe
+                    cancel_adopted_probe(pid)
                 waiting |= not ended
                 reaped |= bool(ended)
             except (ChildProcessError, ProcessLookupError):
