@@ -15,7 +15,7 @@ from . import rpe_worker_storage as Storage
 from .rpe_readiness_io import NATIVE_READINESS_SECONDS
 from .rpe_host_profiles import select_host_profile as _select_q3_profile, validate_adapter_profile, check_runtime_profile, fixed_q3_command
 from . import rpe_preparation_worker as Preparation
-from .rpe_preparation_artifacts import (Q3_ROUTE_REFERENCE, worker_cache, input_manifest,
+from .rpe_preparation_artifacts import (PollArtifactInventory, Q3_ROUTE_REFERENCE, worker_cache, input_manifest,
                                         hchain_q3_hashes, resolve_hchain_q3)
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -903,6 +903,8 @@ class Worker:
         self._http_slots = threading.BoundedSemaphore(16) if local_pbs else nullcontext()
         self._rpc_backoff = RPCRetryBackoff()
         self.transport = transport or self._http
+        # Direct HTTP (including independent PBS lanes) never uses this hint.
+        self._poll_inventory = PollArtifactInventory(self.profile, digest, event) if transport else None
         self.source_sha = head(self.root)
         self.eligibility_challenges = []
         self.stop = threading.Event(); self.processes = {}; self.reported = {}; self.records = {}
@@ -2653,12 +2655,8 @@ class Worker:
                 event(self.profile, 'TRANSFER_PENDING', job_id=assignment['job_id'], reason=str(error))
 
     def _artifact_inventory_payload(self):
-        hashes=worker_cache(self.profile).hashes()
-        revision=digest(hashes)
-        payload={'artifact_inventory_revision':revision}
-        if getattr(self,'_artifact_inventory_ack',None)!=revision:
-            payload['cached_artifact_sha256']=hashes
-        return payload
+        inventory = getattr(self, '_poll_inventory', None)
+        return inventory.payload(getattr(self, '_artifact_inventory_ack', None)) if inventory else {}
 
     def _poll_assignments(self, acquire):
         pending = getattr(self, '_native_poll_request', None)
@@ -3360,7 +3358,9 @@ def mailbox(profile, action, payload=None):
             report = worker._resource_offer()
             return dict(host_id=worker.host_id, slots=report['slots'], capacity=worker.slots, resource_report=report, source_sha=worker.source_sha,
                         accepting_new_jobs=report.get('storage', {}).get('accepting_new_jobs', True),
-                        cached_prefixes=sorted(cached), cached_artifact_sha256=worker_cache(profile).hashes(),
+                        # A one-shot mailbox has no refresh cycle. The relay
+                        # asks artifacts-missing for the exact selected inputs.
+                        cached_prefixes=sorted(cached),
                         cached_metadata_bundle_sha256=Preparation.cached_metadata_bundle_hashes(profile),
                         attempts=attempts, metadata_only=metadata_only,
                         storage_async_supported=bool(profile.get('storage_limit')))

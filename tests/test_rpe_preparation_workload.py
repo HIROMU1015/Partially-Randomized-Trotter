@@ -292,11 +292,52 @@ def test_artifact_inventory_reuses_unchanged_shard_and_sees_external_changes(tmp
     with monkeypatch.context() as patcher:
         from trottertracks import rpe_preparation_artifacts
         patcher.setattr(rpe_preparation_artifacts.time,'time_ns',lambda:path.parent.stat().st_ctime_ns+2_000_000_000)
-        patcher.setattr(Path,'iterdir',lambda self:pytest.fail('unchanged shard rescanned'))
+        scan = rpe_preparation_artifacts.os.scandir
+        def check_root(directory):
+            assert Path(directory) == cache.root, 'unchanged shard rescanned'
+            return scan(directory)
+        patcher.setattr(rpe_preparation_artifacts.os, 'scandir', check_root)
         assert cache.hashes()==[first]
     added=cache.path(second);added.parent.mkdir(parents=True,exist_ok=True);added.write_bytes(b'second')
     assert cache.hashes()==sorted([first,second])
     path.unlink();assert cache.hashes()==[second]
+
+
+def test_inventory_preserves_file_links_and_skips_disappearing_entries(tmp_path,monkeypatch):
+    from contextlib import nullcontext
+    import os
+    cache = ArtifactCache(tmp_path)
+    shard = tmp_path/'aa'
+    shard.mkdir()
+    regular = shard/('a'*64)
+    regular.touch()
+    (shard/('b'*64)).symlink_to(regular)
+    (shard/('c'*64)).symlink_to(shard/'missing')
+    (shard/('d'*64)).mkdir()
+    (shard/('e'*64)).symlink_to(shard/('d'*64))
+    (shard/('f'*63)).touch()
+    loop = shard/('f'*64)
+    loop.symlink_to(loop)
+    expected = sorted(p.name for p in shard.iterdir() if len(p.name)==64 and p.is_file())
+    assert expected == ['a'*64, 'b'*64]
+    assert cache.hashes() == expected
+    cache = ArtifactCache(tmp_path)
+    scan = os.scandir
+    def removed(*,follow_symlinks):
+        assert not follow_symlinks
+        raise FileNotFoundError()
+    def racing(path):
+        if Path(path) != shard:
+            return scan(path)
+        with scan(path) as entries:
+            return nullcontext([SimpleNamespace(name='0'*64,is_file=removed), *entries])
+    monkeypatch.setattr(os,'scandir',racing)
+    original = Path.is_file
+    def link_only(path):
+        assert path.is_symlink(), 'regular files should use d_type'
+        return original(path)
+    monkeypatch.setattr(Path,'is_file',link_only)
+    assert cache.hashes() == expected
 
 
 def test_forecast_updates_only_changed_group_and_matches_full_rebuild(tmp_path):

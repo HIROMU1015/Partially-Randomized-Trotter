@@ -259,11 +259,20 @@ class ArtifactCache:
                     stable = time.time_ns()-max(revision[-2:])>=1_000_000_000
                     if cached is None or cached[0] != revision or not stable:
                         names = []
-                        for i, path in enumerate(shard.iterdir()):
-                            if check_stop is not None and i % 128 == 0:
-                                check_stop()
-                            if len(path.name) == 64 and path.is_file():
-                                names.append(path.name)
+                        with os.scandir(shard) as entries:
+                            for i, entry in enumerate(entries):
+                                if check_stop is not None and i % 128 == 0:
+                                    check_stop()
+                                if len(entry.name) != 64:
+                                    continue
+                                # d_type suffices for ordinary entries. Follow only
+                                # links, preserving the former Path.is_file semantics.
+                                try:
+                                    if (entry.is_file(follow_symlinks=False)
+                                            or (entry.is_symlink() and Path(entry.path).is_file())):
+                                        names.append(entry.name)
+                                except FileNotFoundError:
+                                    continue  # a single entry disappeared
                         cached = revision,tuple(names)
                     updated[shard]=cached
                 except FileNotFoundError:
@@ -676,3 +685,49 @@ def worker_cache(profile):
     prior = tuple(dict.fromkeys(Path(path).resolve() for path in (
         *((shared,) if shared else ()), *profile.get('prior_artifact_cache_directories', ()))))
     return _worker_cache(root, prior)
+
+
+class PollArtifactInventory:
+    """Optional PBS spool hints. Only the poll thread schedules refreshes."""
+
+    REFRESH_SECONDS = 10.
+
+    def __init__(self, profile, digest, event):
+        self.profile = profile
+        self.digest = digest
+        self.event = event
+        self.thread = None
+        self.next_refresh = 0.
+        self.snapshot = None
+
+    def _refresh(self):
+        try:
+            # Resolving the cache paths and computing the ACK revision can
+            # also be expensive. Publish only a complete, matching pair.
+            hashes = worker_cache(self.profile).hashes()
+            self.snapshot = self.digest(hashes), hashes
+        except Exception as error:
+            with suppress(OSError):
+                self.event(self.profile, 'ARTIFACT_INVENTORY_UNAVAILABLE', reason=str(error))
+        finally:
+            self.next_refresh = time.monotonic() + self.REFRESH_SECONDS
+
+    def payload(self, ack):
+        if self.thread is not None and self.thread.is_alive():
+            return {}
+        if time.monotonic() >= self.next_refresh:
+            # Never join a thread blocked in NFS, even on worker shutdown.
+            self.snapshot = None
+            self.thread = threading.Thread(target=self._refresh, name='artifact-inventory', daemon=True)
+            try:
+                self.thread.start()
+            except RuntimeError:
+                self.next_refresh = time.monotonic() + self.REFRESH_SECONDS
+            return {}
+        if self.snapshot is None:
+            return {}
+        revision, hashes = self.snapshot
+        payload = {'artifact_inventory_revision': revision}
+        if ack != revision:
+            payload['cached_artifact_sha256'] = hashes
+        return payload
