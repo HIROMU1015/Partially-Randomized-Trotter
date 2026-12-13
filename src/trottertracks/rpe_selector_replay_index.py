@@ -6,6 +6,7 @@ and durable unchanged checks are reused. No queue or scientific evidence is
 written here.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from fractions import Fraction
 import hashlib
 import json
@@ -75,7 +76,6 @@ class SelectorReplayIndex:
         self.payload_readers = {}
         self.payload_sizes = {}
         self.audit_readers = {}
-        self.lookup_readers = {}
         self.pending_path = self.directory/'VERIFY_PENDING.jsonl'
         self.pending_stream = None
         self.verified_path = self.directory/f'VERIFIED.{self.context_key}.jsonl'
@@ -192,11 +192,12 @@ class SelectorReplayIndex:
                 method, job, identity, replay_context=self.context_key, replay_version=VERSION)
         if checkpoint_reference is not None:
             try:
-                with self.lock:
-                    record = self._read_reference_metadata(checkpoint_reference, self.lookup_readers)
+                record = self._read_reference_metadata(checkpoint_reference)
                 if record['identity'] == list(identity):
                     answer = self._read_answer(method, VERSION, record)
                     with self.lock:
+                        if self.disabled:
+                            return None
                         if method not in self.entries:
                             self.references[method, job] = checkpoint_reference
                             return answer, checkpoint_reference
@@ -371,18 +372,20 @@ class SelectorReplayIndex:
             except (OSError, ValueError, TypeError):
                 pass  # Only the speedup is lost.
 
-    def _read_reference_metadata(self, reference, readers):
+    def _read_reference_metadata(self, reference, readers=None):
         method, version = reference['method'], reference.get('version', 1)
         context = reference.get('context')
         if version not in (1, 2, VERSION):
             raise ValueError('Unsupported outstanding audit version')
         key = method, version, context
-        stream = readers.get(key)
+        stream = readers.get(key) if readers is not None else None
         if stream is None:
             stream = self._path(method, version, context).open('rb')
-            readers[key] = stream
-        stream.seek(reference['offset'])
-        envelope = json.loads(stream.readline())
+            if readers is not None:
+                readers[key] = stream
+        with (stream if readers is None else nullcontext(stream)):
+            stream.seek(reference['offset'])
+            envelope = json.loads(stream.readline())
         metadata = envelope['entry']
         checksum = reference['sha256']
         if (envelope['sha256'] != checksum or digest(metadata) != checksum
@@ -564,8 +567,7 @@ class SelectorReplayIndex:
                 except OSError:
                     pass
                 self.verified_stream = None
-            for streams in (self.payload_streams, self.streams, self.payload_readers,
-                            self.audit_readers, self.lookup_readers):
+            for streams in (self.payload_streams, self.streams, self.payload_readers, self.audit_readers):
                 for stream in streams.values():
                     try:
                         stream.close()

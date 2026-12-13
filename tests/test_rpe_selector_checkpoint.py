@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 import sqlite3
+import time
 from copy import deepcopy
 from fractions import Fraction
 from threading import Event
@@ -37,9 +39,27 @@ def test_resume_matches_exact_replay_and_registers_the_existing_audit(tmp_path, 
     successor = SelectorReplayIndex(tmp_path, 'plan', 'validator', lambda *_: pytest.fail('unexpected STOP'))
     attach(successor, lambda: [2, 'later accept'])
     monkeypatch.setattr(successor, '_method', lambda *_: pytest.fail('warm checkpoint scanned the whole method'))
+    read_started, release_read = Event(), Event()
+    read_metadata = successor._read_reference_metadata
+
+    def delayed_metadata(*args):
+        if not read_started.is_set():
+            read_started.set()
+            assert release_read.wait(5)
+        return read_metadata(*args)
+
+    monkeypatch.setattr(successor, '_read_reference_metadata', delayed_metadata)
     seen = []
     try:
-        actual, located = successor.lookup(METHOD, 'job', IDENTITY)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(successor.lookup, METHOD, 'job', IDENTITY)
+            try:
+                assert read_started.wait(5)
+                assert successor.lock.acquire(timeout=.25)
+                successor.lock.release()
+            finally:
+                release_read.set()
+            actual, located = pending.result()
         assert (actual, located) == (expected, reference)
         assert successor.verify_later(located, lambda method, answer: seen.append((method, answer)) or True)
         successor.verify_all()
@@ -147,6 +167,21 @@ def test_frontier_is_advisory_and_survives_reopening_the_ledger(tmp_path, local_
                    ('late-job', 'ACCEPT', 1, '{}'))
     assert successor.frontier(METHOD) is None
     assert cp.path.parent == part
+
+
+def test_optional_frontier_skips_a_locked_ledger(tmp_path):
+    store = JobStore(tmp_path/'fixture.sqlite3')
+    checkpoint = SelectorCheckpoint(tmp_path, context={'plan': 'fixed'}, ledger_fence=lambda: ledger_fence(store))
+    summary = {'points': [[-1, 9]], 'scope_counts': {'settled': 1}}
+    checkpoint._publish({}, {METHOD: (ledger_fence(store), summary)})
+    with sqlite3.connect(store.path) as writer:
+        assert writer.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
+        writer.execute('BEGIN EXCLUSIVE')
+        started = time.monotonic()
+        assert checkpoint.frontier(METHOD) is None
+        checkpoint.record_frontier(METHOD, summary)
+        assert time.monotonic() - started < 2
+    assert checkpoint.frontier(METHOD) == summary
 
 
 def test_observing_progress_preserves_order_and_standby(monkeypatch):

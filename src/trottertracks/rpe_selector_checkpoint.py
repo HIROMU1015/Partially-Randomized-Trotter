@@ -15,6 +15,7 @@ from .rpe_q3_store import digest
 VERSION = 1
 BATCH_SIZE = 256
 FLUSH_SECONDS = 5.
+BUSY_TIMEOUT_MS = 50
 # Bound random reads on shared storage before the ordinary sequential replay.
 LOOKUPS_PER_METHOD = 256
 
@@ -116,7 +117,8 @@ class SelectorCheckpoint:
                 return None
             try:
                 if self.reader is None:
-                    self.reader = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=.05,
+                    self.reader = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True,
+                                                  timeout=BUSY_TIMEOUT_MS / 1000,
                                                   check_same_thread=False)
                 result = self.reader.execute(
                     'SELECT offset, checksum FROM answer WHERE context=? AND method=? AND job=? AND identity=?',
@@ -149,7 +151,8 @@ class SelectorCheckpoint:
         view is not authoritative across such a delta.
         """
         try:
-            with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
+            with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True,
+                                         timeout=BUSY_TIMEOUT_MS / 1000)) as db:
                 row = db.execute('SELECT fence, value FROM frontier WHERE context=? AND method=?',
                                  (self.key, method)).fetchone()
             if row is None:
@@ -167,7 +170,7 @@ class SelectorCheckpoint:
 
 def ledger_fence(store):
     """Bind progress to an indexed event, across local-journal and NFS copies."""
-    with store._connection(snapshot=True) as db:
+    with store.bounded_busy_timeout(BUSY_TIMEOUT_MS), store._connection(snapshot=True) as db:
         latest = db.execute('SELECT sequence, job_id, event, epoch, detail '
                             'FROM events ORDER BY sequence DESC LIMIT 1').fetchone()
     return [latest[0], digest(list(latest))] if latest is not None else [0, None]
