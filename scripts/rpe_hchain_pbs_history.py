@@ -23,6 +23,7 @@ from trottertracks.rpe_hchain_preparation_validation import compatible_fixed_pla
 from trottertracks.rpe_q3_evaluation import compatible_provider_contract, same_q3_bounds
 from trottertracks.rpe_q3_coordinator import verified_staged_result, _same_artifact
 from trottertracks.rpe_q3_store import digest
+from trottertracks.rpe_q3_certificate_removal import DIRECTORY, InvalidRemoval, verified_removal
 
 
 def read(path):
@@ -743,14 +744,15 @@ def _adopted_binding(cache, key, request_sha, raw):
 
 
 def _accepted_receipt(stage, folder, request, jid, completion, transfer_cache,
-                      *, adopted_raw=None, request_sha=None, adopted_entry=None):
+                      *, adopted_raw=None, request_sha=None, adopted_entry=None, check_removal=True):
     """The original exact receipt checks, independent of the SQLite cursor."""
     key = str(stage)
     proof = None
+    removed = check_removal and verified_removal(stage, folder, completion)
     # An existing transfer validation hit is needed before reading a memo.
     # In particular, cached source identities cannot authorize new bytes.
     prechecked = False
-    if adopted_entry is not None and adopted_raw is not None:
+    if not removed and adopted_entry is not None and adopted_raw is not None:
         prior_hits = transfer_cache.hits
         if not transfer_cache.verify(stage, folder, completion):
             raise ValueError('Previous PBS Q3 accepted transfer digest differs')
@@ -767,7 +769,9 @@ def _accepted_receipt(stage, folder, request, jid, completion, transfer_cache,
 
     if read(folder/'REQUEST.json') != request:
         raise ValueError('Previous PBS Q3 published request differs')
-    if transfer_cache is None:
+    if removed:
+        valid = True
+    elif transfer_cache is None:
         for name in ('OUTCOME.json','PROCESS_RETURN.json'):
             if not (stage/name).is_file() or not _same_artifact(stage/name, folder/name):
                 raise ValueError('Previous PBS Q3 accepted transfer is missing: '+jid)
@@ -785,7 +789,7 @@ def _accepted_receipt(stage, folder, request, jid, completion, transfer_cache,
         raise ValueError('Previous PBS Q3 has a non-reusable outcome: '+jid)
     # Only an original direct outcome can be summarized by this proof.
     # Collected replacements continue to require the ordinary full checks.
-    if adopted_raw is not None and source == folder/'OUTCOME.json':
+    if not removed and adopted_raw is not None and source == folder/'OUTCOME.json':
         binding = _adopted_binding(transfer_cache, key, request_sha, adopted_raw)
         summary = _adopted_summary(adopted_raw)
         try:
@@ -837,7 +841,7 @@ def _merge_receipt_cache(cache, private, key):
         primary.dirty = True
 
 
-def _ordered_receipts(rows, part, holds, transfer_cache):
+def _ordered_receipts(rows, part, holds, transfer_cache, *, removals=None):
     """Overlap independent shared-FS reads; return in the exact ledger order.
 
     The SQLite cursor, charge/hold handling, CAS input cache and route
@@ -854,7 +858,13 @@ def _ordered_receipts(rows, part, holds, transfer_cache):
     if type(transfer_cache) not in (TransferValidationCache, PredecessorTransferValidationCache):
         for row in rows:
             args = arguments(row)
-            yield row, _accepted_receipt(*args, transfer_cache) if args else None
+            try:
+                result = (_accepted_receipt(*args, transfer_cache,
+                                            check_removal=removals is None or row[7] in removals)
+                          if args else None)
+            except InvalidRemoval as error:
+                result = error
+            yield row, result
         return
 
     memo = getattr(transfer_cache, 'adopted', None)
@@ -863,7 +873,10 @@ def _ordered_receipts(rows, part, holds, transfer_cache):
         row, future, private, key = pending
         if future is None:
             return row, None
-        outcome = future.result()
+        try:
+            outcome = future.result()
+        except InvalidRemoval as error:
+            return row, error
         _merge_receipt_cache(transfer_cache, private, key)
         if memo is not None and len(row) > 8 and row[8] is not None:
             outcome, proof = outcome
@@ -901,6 +914,8 @@ def _ordered_receipts(rows, part, holds, transfer_cache):
                     options = (dict(adopted_raw=row[8], request_sha=row[9],
                                     adopted_entry=memo.entries.get(key))
                                if memo is not None and len(row) > 8 and row[8] is not None else {})
+                    if removals is not None and row[7] not in removals:
+                        options['check_removal'] = False
                     window.append((row, pool.submit(_accepted_receipt, *args, private, **options), private, key))
                 else:
                     window.append((row, None, None, None))
@@ -994,18 +1009,37 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 seed_id = cid if cid in seed_ids else seed_by_family[family_key(by_id[cid])]
                 folder = part/'jobs'/method/jid
                 yield seed_id, request, folder, state, attempt, completion, charge, jid, adopted_raw, sha, deferred
+        # A settled predecessor's removal index is a directory of attempts,
+        # read once per part. An inaccessible index falls back to point checks.
+        try:
+            with os.scandir(part/DIRECTORY) as entries:
+                removals = {entry.name for entry in entries}
+        except FileNotFoundError:
+            removals = set()
+        except OSError:
+            removals = None
+            sealed = sealable = False
+
         def sealed_receipts(rows):
             for row in rows:
                 state, attempt, completion, jid = row[3], row[4], row[5], row[7]
                 summary = None
                 if state == 'ACCEPTED' and attempt and completion and jid not in holds and not row[-1]:
-                    summary = _adopted_summary(row[8])
-                    if summary is None:
-                        raise ValueError('Sealed PBS Q3 history lost its ADOPT summary: '+jid)
+                    if jid in removals:
+                        stage = part/'distributed/transfers'/jid/attempt
+                        try:
+                            summary = _accepted_receipt(stage, row[2], row[1], jid, completion, None)
+                        except InvalidRemoval as error:
+                            summary = error
+                    else:
+                        summary = _adopted_summary(row[8])
+                        if summary is None:
+                            raise ValueError('Sealed PBS Q3 history lost its ADOPT summary: '+jid)
                 yield row, summary
 
         resolved = {}
-        receipts = sealed_receipts(rows()) if sealed else _ordered_receipts(rows(), part, holds, transfer_cache)
+        receipts = (sealed_receipts(rows()) if sealed else
+                    _ordered_receipts(rows(), part, holds, transfer_cache, removals=removals))
         for row, outcome in receipts:
             seed_id, request, folder, state, attempt, completion, charge, jid, adopted_raw, _, deferred = row
             cid = request['configuration_id']
@@ -1034,6 +1068,11 @@ def raw_history(part, seeds, adaptive, *, repaired_attempts=None, input_cache=No
                 continue
             if state != 'ACCEPTED' or not attempt or not completion:
                 raise ValueError('Previous PBS Q3 still has unsettled or non-reusable evidence: '+jid)
+            if isinstance(outcome, InvalidRemoval):
+                sealable = False
+                print(f'Q3_HISTORY_RECEIPT_SKIPPED {jid}: {outcome}', file=sys.stderr)
+                yield seed_id, request, None, None, 1+charge
+                continue
             # CAS references are transport-only; install the exact original JSON.
             route = dict(request['route'])
             read_inline = inputs.inline

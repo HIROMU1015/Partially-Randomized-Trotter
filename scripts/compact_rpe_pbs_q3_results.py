@@ -264,6 +264,10 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         require_ended(part)
         queue, generation, rows = accepted(part)
 
+    from trottertracks.rpe_q3_certificate_removal import DIRECTORY, record_path
+
+    removal_records = (part/DIRECTORY).is_dir()
+
     def process(row, scratch=None):
         method, jid, attempt, completion, request_hash = row
         if (Path(method).name != method or Path(jid).name != jid
@@ -274,6 +278,9 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         if live and not settled_live_attempt(part, jid, attempt, job, now=now, min_age=min_age):
             return dict(unsettled=1)
         try:
+            removed = record_path(stage, job) if removal_records else None
+            if removed is not None and removed.is_file():
+                return {}  # The removal tool owns interrupted or completed retirements.
             archive = retained_proofs(stage, job)
             if restore and not archive:
                 return {}
@@ -328,6 +335,9 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
 
         stage, job, before, prepared, kind = row['publication']
         try:
+            removed = record_path(stage, job)
+            if removed is not None and removed.is_file():
+                return {}
             if before is not None and TransferValidationCache._signature(stage, job) != before:
                 raise ValueError('Accepted Q3 transfer changed before archive publication')
             previous_bytes = archive_bytes(retained_proofs(stage, job))

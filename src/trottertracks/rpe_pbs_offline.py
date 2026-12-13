@@ -3285,11 +3285,13 @@ class OfflineSearch:
                         from ._pipeline_q3_coordinator import _same_artifact, verified_staged_result
                     except ImportError:
                         from .rpe_q3_coordinator import _same_artifact, verified_staged_result
+                    from .rpe_q3_certificate_removal import verified_accepted_result
                     source = part/'distributed/transfers'/job.name/owner['attempt_id']
                     try:
                         verified = (all((source/name).is_file() and _same_artifact(source/name, job/name)
                                         for name in ('OUTCOME.json','PROCESS_RETURN.json'))
-                                    and verified_staged_result(source, job, owner['completion_sha256']))
+                                    and verified_accepted_result(source, job, owner['completion_sha256'],
+                                            verify_original=verified_staged_result))
                     except (OSError, ValueError):
                         verified = False
                     if not verified:
