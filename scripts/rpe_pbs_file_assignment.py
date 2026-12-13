@@ -2437,6 +2437,14 @@ def verify_retired_sessions(root, fixed, retired, directories, crashes):
                 raise ValueError('Invalid retired reservation release')
             if any(pilot.gateway.matches_scheduler_end(proof, path.name, physical, job) for path, proof in proofs):
                 continue
+        elif (pilot.read(directory/'SESSION_END.json') is None
+                and all(pilot.gateway.matches_scheduler_end(proof, path.name, physical, job)
+                        for path, proof in proofs)):
+            # The PBS job ended under the worker without a release or a
+            # session end, and both the reservation and the session recorded
+            # that exact F/X job. On 2026-12-13 the H8 RUN kept such a session
+            # of retired pbs-h8-1 from the earlier named reservation 269673.
+            continue
 
         # A lost named reservation may have neither receipt. Never replace
         # conflicting evidence, or infer an exit from an absent scheduler row.

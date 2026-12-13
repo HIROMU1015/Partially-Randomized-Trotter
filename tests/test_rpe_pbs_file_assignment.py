@@ -4032,6 +4032,7 @@ def test_release_update_retires_a_crashed_host_and_resumes_every_package_on_one_
 
 
 @pytest.mark.parametrize('case', ['local', 'nfs', 'no-release', 'no-end', 'wrong-job', 'owner', 'no-parent',
+    'scheduler-end-only', 'scheduler-end-one-side', 'scheduler-end-wrong-job',
     'lost-local', 'lost-nfs', 'lost-job', 'lost-name', 'lost-running', 'lost-absent', 'lost-reason',
     'lost-owner', 'lost-unknown', 'lost-no-inventory', 'lost-no-detach', 'lost-started', 'lost-binding',
     'lost-bad-code', 'lost-no-stop', 'lost-wrong-plan'])
@@ -4083,11 +4084,22 @@ def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
             put(archive, saved)
         if case == 'lost-binding':
             put(crashed/'SESSION_START.json', dict(job_id='9.other'))
-    if not detached and case != 'no-release':
+    scheduler_end = case.startswith('scheduler-end-')
+    if not detached and case != 'no-release' and not scheduler_end:
         put(retired/'RELEASE.json', dict(epoch=3))
     if not detached and case != 'no-end':
         pilot.gateway.record_scheduler_end(retired, 'wrong' if case == 'wrong-job' else physical[lost]['job_id'],
             dict(job_state='F', Job_Name='RPE'+retired.name[:12]))
+    if scheduler_end:
+        # The PBS job ended under the worker: no release and no session end,
+        # only the exact F record on the reservation and on the session.
+        session = root/'allocations'/assignment.read(retired/'sessions'/next(
+            p.name for p in (retired/'sessions').iterdir()))['directory'].rsplit('/', 1)[-1]
+        (session/'SESSION_END.json').unlink()
+        if case != 'scheduler-end-one-side':
+            pilot.gateway.record_scheduler_end(session,
+                'wrong' if case == 'scheduler-end-wrong-job' else physical[lost]['job_id'],
+                dict(job_state='F', Job_Name='RPE'+retired.name[:12]), physical_token=retired.name)
     if case in ('owner','lost-owner','lost-unknown'):
         part = root/'independent-search/parts'/plan['packages'][1]['id']
         owner = pilot.managed_owner(retired.parents[1])['session']
@@ -4125,12 +4137,13 @@ def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
         put(inbox/'ASSIGNMENT.json', packet)
     def attach():
         return assignment.apply(inbox, generation=target)
-    if case not in ('local', 'nfs', 'lost-local', 'lost-nfs'):
+    if case not in ('local', 'nfs', 'lost-local', 'lost-nfs', 'scheduler-end-only'):
         error = {'lost-no-stop':'detached before start', 'lost-bad-code':'crash inventory',
                  'lost-wrong-plan':'crash inventory', 'owner':'unresolved ownership', 'no-parent':'saved selection', 'lost-owner':'unresolved ownership',
                  'lost-unknown':'unresolved ownership', 'lost-no-detach':'detached before start',
                  'lost-started':'no end evidence', 'lost-reason':'no end evidence',
-                 'lost-no-inventory':'crash inventory', 'lost-binding':'crash inventory'}.get(
+                 'lost-no-inventory':'crash inventory', 'lost-binding':'crash inventory',
+                 'scheduler-end-one-side':'no end evidence', 'scheduler-end-wrong-job':'no end evidence|release and PBS end'}.get(
                      case, 'finished PBS job' if detached else 'release and PBS end|successor selection')
         with pytest.raises(ValueError, match=error):
             attach()
