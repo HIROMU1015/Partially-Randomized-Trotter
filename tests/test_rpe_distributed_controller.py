@@ -111,6 +111,44 @@ class ControllerFailures(unittest.TestCase):
             artificial=dict(weights=[1, 1], scale='1/1000', tau='1'))]}
         self.problem = dict(accuracy=dict(e=1), target=dict(energy_ha=0), rpe=dict(M=1))
 
+    def test_pbs_startup_intervals_on_artificial_resume(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from trottertracks.rpe_startup_history import StartupHistory
+
+        first = self.executor()
+        self.enqueue(first, 'accepted')
+        first.rpc('/v1/complete', self.completion(self.poll(first)['assignments'][0]))
+        self.close_one(first)
+        stream = StringIO()
+        history = StartupHistory(wait_for_executor=True)
+        with redirect_stdout(stream), patch.dict(os.environ, {'RPE_PBS_LOCAL_HORIZON': '{"host":"fixture"}'}):
+            resumed = DistributedExecutor(ROOT, self.run, self.routes, {}, self.problem,
+                optimizer_source=self.source, max_concurrent=2, budgets={'PR_PAULI': 8},
+                distributed=dict(port=0, affinity_wait_seconds=0), startup_history=history)
+            self.executors.append(resumed)
+            self.assertFalse(self.poll(resumed)['assignments'])
+            for name in ('first', 'second'):
+                self.enqueue(resumed, name)
+                self.assertEqual(len(self.poll(resumed)['assignments']), 1)
+        events = [json.loads(line) for line in stream.getvalue().splitlines() if 'PBS_STARTUP_HISTORY' in line]
+        expected = ['open_store', 'accepted_resume_job_keys', 'restore_legacy_jobs', 'resume_setup',
+                    'resume_rows', 'restore_active',
+                    'restore_accepted', 'distributed_start', 'first_poll', 'first_claim']
+        self.assertEqual([r['stage'] for r in events], expected)
+        for event in events:
+            self.assertEqual(event['invocation'], resumed.invocation)
+            if event['stage'] == 'open_store':
+                self.assertLessEqual(event['end_seconds'], 0)
+            else:
+                self.assertLessEqual(0, event['start_seconds'])
+            self.assertLessEqual(event['start_seconds'], event['end_seconds'])
+            self.assertTrue(event['start_utc'].endswith('Z') and event['end_utc'].endswith('Z'))
+        for event in (events[1], events[4]):
+            self.assertEqual(event['accepted'], 1)
+            self.assertIn('read_bytes', event)
+        self.assertEqual(events[-1]['jobs'], 1)
+
     def test_pbs_handoff_preserves_unclaimed_job_for_resume_without_reselection(self):
         first = self.executor()
         queued = self.enqueue(first, 'queued-before-handoff')

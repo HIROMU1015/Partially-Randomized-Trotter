@@ -36,6 +36,7 @@ from .rpe_pbs_ledger import LedgerUnavailable, ledger_path
 from . import rpe_method_optimizer as O
 from .rpe_q3_timing import stamp, compact_queue_reasons, q3_count_cells, q3_horizon_lane
 from .rpe_lock_profile import ProfiledRLock, SharedLockProfile
+from .rpe_startup_history import mark as startup_mark
 try:
     from .rpe_readiness_io import NATIVE_READINESS_SECONDS
 except ImportError:  # A controller-only overlay can retain the older fixed module.
@@ -1060,6 +1061,8 @@ class ConcurrentExecutor(O.Executor):
     def log(self,**event):
         record = dict(UTC=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
                       **stamp(),invocation=self.invocation,method=self.method,**event)
+        if event.get('event') == 'EXECUTOR_START' and getattr(self, 'startup_history', None):
+            self.startup_history.anchor(self.invocation, record['monotonic'])
         pending = getattr(getattr(self.state, 'progress_local', None), 'records', None)
         if pending is not None:
             pending.append(deepcopy(record))
@@ -2654,7 +2657,8 @@ class DistributedExecutor(ConcurrentExecutor):
     def capacity(self, value):
         self._capacity = value
 
-    def __init__(self, *args, distributed, **kwargs):
+    def __init__(self, *args, distributed, startup_history=None, **kwargs):
+        self.startup_history = startup_history
         from .rpe_q3_store import JobStore
         from . import rpe_q3_coordinator as Q
         self.distributed = deepcopy(distributed)
@@ -2807,7 +2811,10 @@ class DistributedExecutor(ConcurrentExecutor):
         self.allocation_config = config
         kwargs['max_concurrent'] = 1 if requested_capacity == 'auto' else requested_capacity
         queue = run/'distributed'/'QUEUE.sqlite3'
+        opening = startup_mark()
         self.store = JobStore(queue, reuse_connections=self.local_pbs_horizon, retry_location=True)
+        if startup_history:
+            startup_history.finish('open_store', opening)
         self.q3_memory_learner = None
         if distributed.get('pbs') and self.distributed['pbs'].get('q3_memory_learning'):
             from .rpe_q3_memory import MemoryLearner
@@ -2891,6 +2898,7 @@ class DistributedExecutor(ConcurrentExecutor):
         self.pbs_manager = None
         self.rpc_server = None
         super().__init__(*args, **kwargs)
+        setup_started = startup_mark()
         if self.local_pbs_horizon:
             self.store.short_operation_condition = self.state.cv
         from .rpe_pbs_attempt_control import controller_rollover_part, local_controller_rollover_run
@@ -2977,7 +2985,11 @@ class DistributedExecutor(ConcurrentExecutor):
                         held_methods=self.pbs_held_methods | (set(self.state.budgets)-self.routes.keys()))
                     if restored:self.log(event='HOST_ELIGIBILITY_RESERVATIONS_RESTORED',count=len(restored))
             self._restore_unreserved_preparation_readiness()
-            active_rows,accepted_rows=self.store.resume_rows()
+            if startup_history:
+                startup_history.finish('resume_setup', setup_started)
+            active_rows, accepted_rows = (startup_history.read('resume_rows', self.store.resume_rows)
+                                          if startup_history else self.store.resume_rows())
+            active_started = startup_mark()
             with self.state.cv:
                 for row in active_rows:
                     if row['method'] in self.pbs_held_methods:
@@ -3003,7 +3015,9 @@ class DistributedExecutor(ConcurrentExecutor):
                         if row is None:continue
                     if row['state'] not in ('CANCELLED', 'ACCEPTED'):
                         self._restore_task(row)
-            publication_started = time.monotonic()
+            if startup_history:
+                startup_history.finish('restore_active', active_started, active=len(active_rows))
+            publication_started = startup_mark()
             # Restore accepted results before exposing the endpoint. An
             # unchanged publication only needs its directory stamps checked.
             # An adopted Q3 result was read from its published job directory;
@@ -3037,7 +3051,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     self.q3_priority_timings.refresh(background=True)
             if self.local_pbs_horizon:
                 self.log(event='PBS_RESUME_ACCEPTED_RESTORED', accepted=len(accepted_rows), adopted_trusted=trusted,
-                         settled_concurrently=len(settled), seconds=time.monotonic()-publication_started)
+                         settled_concurrently=len(settled), seconds=time.monotonic()-publication_started[0])
             if self.q3_memory_learner is not None and self.q3_memory_learner.policy:
                 from .rpe_q3_memory import observation
                 samples = []
@@ -3058,6 +3072,9 @@ class DistributedExecutor(ConcurrentExecutor):
                         self.q3_memory_learner.update_many(samples, owned.values(), self.distributed['pbs'])
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                         self.log(event='Q3_MEMORY_OBSERVATION_FAILED',reason=str(error),batch_size=len(samples))
+            if startup_history:
+                startup_history.finish('restore_accepted', publication_started, accepted=len(accepted_rows))
+            distributed_started = startup_mark()
             from .rpe_pbs_pending_q3 import selected_deliveries
             self._pending_q3_deliveries = (selected_deliveries(run, self.controller_source)
                                            if self._independent_local_host('local') else {})
@@ -3122,6 +3139,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 computation_source=self.computation_source, computation_root=str(self.computation_root),
                 allocation_settings=settings,
                 q3_incumbent_leverage_methods=self.distributed.get('q3_incumbent_leverage_methods', []))
+            if startup_history:
+                startup_history.finish('distributed_start', distributed_started)
         except BaseException:
             with self.state.cv:
                 self.state.closed = True
@@ -3230,8 +3249,14 @@ class DistributedExecutor(ConcurrentExecutor):
         # Keep probing unregistered starts for legacy or incomplete evidence.
         if self.local_pbs_horizon:
             options = {'remember_marker_directories': True} if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1' else {}
-            return super()._restore_legacy_jobs(accepted=self.store.accepted_resume_job_keys(), **options)
-        return super()._restore_legacy_jobs()
+            keys = self.store.accepted_resume_job_keys
+            accepted = self.startup_history.read('accepted_resume_job_keys', keys) if self.startup_history else keys()
+        else:
+            accepted, options = (), {}
+        started = startup_mark()
+        super()._restore_legacy_jobs(accepted=accepted, **options)
+        if self.startup_history:
+            self.startup_history.finish('restore_legacy_jobs', started)
 
     @staticmethod
     def local_only_preparation_providers(distributed):
@@ -10033,6 +10058,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     **({'separate_preparation': True} if separate_preparation else {}))
 
     def _poll(self, host, value):
+        startup = getattr(self, 'startup_history', None)
+        first = startup.first_poll() if startup and startup.poll_pending else None
         started = checkpoint = time.monotonic()
         cpu_started=time.thread_time()
         phases = {}
@@ -10059,6 +10086,8 @@ class DistributedExecutor(ConcurrentExecutor):
             return response
         finally:
             seconds = time.monotonic()-started
+            if first:
+                startup.finish('first_poll', first, host_id=host, observe_only=value.get('observe_only') is True)
             if seconds >= 2:
                 mark('reply')
                 self.log(event='POLL_PHASE_TIMING', host_id=host, seconds=seconds, phases=phases,
@@ -10765,11 +10794,17 @@ class DistributedExecutor(ConcurrentExecutor):
                         max(0., poll_started-last_poll)} if preceding_wait else {}))))
             return registered
 
+        startup = getattr(self, 'startup_history', None)
+        claim_start = None
+
         def persist_claim(db, *, before_commit=None):
+            nonlocal claim_start
             claim_fingerprints = fingerprints
             if native_readiness:
                 claim_fingerprints = {job: facts for job, facts in self._native_worker_facts(planned).items()
                                       if job not in errors and expected[job][0] == facts['request_sha256']}
+            if startup and startup.claim_pending:
+                claim_start = startup_mark()
             result = self.store.claim(host, len(planned), value.get('cached_prefixes', []), list(planned),
                 host_fingerprints=claim_fingerprints, assignment_details=details, expected=expected,
                 expected_owners=owner_snapshot, timings=claim_timings, connection=db,
@@ -11159,6 +11194,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if rejection is not None:
                 return defer_offer('claim', assignments, reason=rejection)
 
+        if claimed and claim_start:
+            startup.claimed(claim_start, host, len(claimed))
         if claim_status['busy']:
             for task in eligible:
                 if task.status == 'QUEUED':
