@@ -171,14 +171,18 @@ def adaptive_point_status(best, settled, *, unavailable=False):
     return 'FEASIBLE' if best is not None else 'NO_FEASIBLE_FOUND'
 
 
-def adaptive_kappa_points(points, *, historical=False):
+def adaptive_kappa_points(points, *, historical=False, relative_percent=None):
     """Endpoint expansion and local refinement on the exact 0.1 grid.
 
+    Optional relative_percent stops at a fraction of the lower endpoint.
+    It never changes the grid, midpoint, or endpoint expansion.
     Points belong to a single fixed width/formula/split and carry the
     completed shot search's cheapest feasible cost. Cost-limited points
     carry a lower bound and may still lead to another κ. Other unresolved
     points must settle before advancing the frontier.
     """
+    if relative_percent is not None and (historical or relative_percent not in (5, 10, 20)):
+        raise ValueError('Expected a relative κ tolerance of 5, 10 or 20 percent on the adaptive grid')
     by_kappa = {KS._frac(p['kappa']): p for p in points}
     missing = [k for k in INITIAL_ABSOLUTE_KAPPA if k not in by_kappa]
     if missing:
@@ -190,7 +194,7 @@ def adaptive_kappa_points(points, *, historical=False):
     def neighbours(kappa):
         if historical:
             return absolute_kappa_steps(kappa, ordered, by_kappa)
-        return _adaptive_kappa_steps(ordered.index(kappa), ordered, by_kappa)
+        return _adaptive_kappa_steps(ordered.index(kappa), ordered, by_kappa, relative_percent)
 
     known = min(((KS._frac(p['best']), k) for k, p in by_kappa.items()
                  if p['status'] in ('FEASIBLE', 'COST_LIMITED') and p.get('best') is not None), default=None)
@@ -221,10 +225,11 @@ def adaptive_kappa_points(points, *, historical=False):
         if any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'PROVISIONAL_FEASIBLE') for p in points):
             return [], 'AWAITING_PROVISIONAL_PRICE'
         return [], 'NO_FEASIBLE_OBSERVED'
-    return list(choices.items()), 'OPEN' if choices else 'REFINED_TO_TENTHS'
+    closed = 'REFINED_TO_TENTHS' if relative_percent is None else 'REFINED_TO_RELATIVE_TOLERANCE'
+    return list(choices.items()), 'OPEN' if choices else closed
 
 
-KAPPA_FAMILY_CLOSED = frozenset({'REFINED_TO_TENTHS', 'NO_FEASIBLE_OBSERVED', 'KAPPA_LIMIT_REACHED'})
+KAPPA_FAMILY_CLOSED = frozenset({'REFINED_TO_TENTHS', 'REFINED_TO_RELATIVE_TOLERANCE', 'NO_FEASIBLE_OBSERVED', 'KAPPA_LIMIT_REACHED'})
 
 
 def kappa_remaining_estimate(points, status):
@@ -260,13 +265,16 @@ def kappa_remaining_estimate(points, status):
     return pending + missing + remaining
 
 
-def _adaptive_kappa_steps(index, ordered, by_kappa):
+def _adaptive_kappa_steps(index, ordered, by_kappa, relative_percent=None):
     """One exact winner's ordinary endpoint or neighbour probes."""
     best = ordered[index]
     if index == len(ordered) - 1:
         return [(2 * best, 'ADAPTIVE_EXTEND_UP')]
     choices = []
     for lo, hi in _kappa_neighbour_intervals(index, ordered):
+        # Use the same lower endpoint regardless of which neighbour requested the split.
+        if relative_percent is not None and 100 * (hi - lo) <= relative_percent * lo:
+            continue
         # All new refined values are exact decimal tenths. Search both sides
         # of the best, preferring the side with the cheaper evaluated neighbour.
         lower, upper = math.floor(10 * lo) + 1, math.ceil(10 * hi) - 1

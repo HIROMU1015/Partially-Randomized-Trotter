@@ -605,3 +605,32 @@ def test_price_domain_setting_conflict_and_legacy_shadow_binding():
     assert scope.price_domain_validation(settings,{})
     assert not scope.price_domain_validation(dict(settings,pr_price_domain_validation=False),{})
     assert not scope.price_domain_validation(dict(settings,plan={'sha256':'c'*64}),{})
+
+
+@pytest.mark.parametrize('percent', [5, 10, 20])
+def test_relative_kappa_uses_lower_endpoint_and_keeps_exact_grid(percent):
+    from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
+    hi = 10 + F(percent, 10)
+    points = [dict(kappa=k, status='FEASIBLE', best=abs(k-10)+1)
+              for k in (1, 2, 4, F(99, 10), 10, hi)]
+    assert W.adaptive_kappa_points(points)[0]
+    assert W.adaptive_kappa_points(points, relative_percent=percent) == ([], 'REFINED_TO_RELATIVE_TOLERANCE')
+    cases = [dict(method='PR_DF', id=str(p['kappa']), formula='2nd', prefix=1,
+                  width_over_h='1', K=2, kappa=p['kappa']) for p in points]
+    rows = [dict(configuration_id=c['id'], best=dict(cost=p['best']), minimum_status='GRID_MINIMUM_CONFIRMED')
+            for c, p in zip(cases, points)]
+    family, = kappa_frontier(cases, {'PR_DF': {'by_configuration':rows}}, relative_percent=percent)
+    assert family['relative_percent'] == percent and family['status'] in W.KAPPA_FAMILY_CLOSED
+    assert W.kappa_remaining_estimate(points, family['status']) == 0
+    points[-1]['kappa'] += F(1, 10)
+    assert W.adaptive_kappa_points(points, relative_percent=percent)[0] == W.adaptive_kappa_points(points)[0]
+    assert W.adaptive_kappa_points(points[:-1], relative_percent=percent)[0] == [(20, 'ADAPTIVE_EXTEND_UP')]
+
+
+def test_relative_kappa_is_local_to_each_competing_interval():
+    points = [dict(kappa=k, status='COST_LIMITED', best=None, cost_lower=1)
+              for k in (1, 2, 4, 10, F(21, 2), 12)]
+    choices, _ = W.adaptive_kappa_points(points, relative_percent=5)
+    assert {k for k, _ in choices} == {F('1.5'), 3, 7, F('11.2'), 24}
+    with pytest.raises(ValueError):
+        W.adaptive_kappa_points(points, historical=True, relative_percent=5)

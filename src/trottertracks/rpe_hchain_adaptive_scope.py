@@ -72,7 +72,7 @@ def unresolved_kappa_hold(row):
             or bool(_kappa_grid_blockers(row, ('INCONCLUSIVE', 'TECHNICAL_HOLD', 'UNKNOWN'))))
 
 
-def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None):
+def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None, relative_percent=None):
     """Next exact κ per physical family, with unresolved results kept separate.
 
     Never treats an incomplete shot search or cost/method hold as an evaluated
@@ -95,7 +95,7 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None):
         families[family].append(point)
     frontier = []
     for (formula, prefix, width, order, horizon), points in sorted(families.items(), key=lambda item: str(item[0])):
-        choices, status = adaptive_kappa_points(points)
+        choices, status = adaptive_kappa_points(points, relative_percent=relative_percent)
         if maximum is not None and any(kappa > maximum for kappa, _ in choices):
             choices = [(kappa, reason) for kappa, reason in choices if kappa <= maximum]
             if not choices:
@@ -104,6 +104,8 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None):
             observe((formula, prefix, width, order, horizon), points, status)
         frontier.append(dict(formula=formula, prefix=prefix, width_over_h=str(width), K=order,
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
+        if relative_percent is not None:
+            frontier[-1]['relative_percent'] = relative_percent
         if horizon is not None:
             frontier[-1]['M'] = horizon
         if any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'DOMINATED_KAPPA_POINT') for p in points):
