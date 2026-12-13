@@ -2168,7 +2168,7 @@ class ConcurrentExecutor(O.Executor):
         # The background boundary reader has a fixed proposal set. Stage
         # its adoption commits before exposing any to the next selector.
         boundary_adoptions = [] if between_cycles and getattr(self.store, 'ledger_journal', None) else None
-        restored=adopted=index_hits=0
+        restored=adopted=index_hits=memo_hits=0
         began=time.monotonic()
         replay_index = getattr(self.state, 'selector_replay_index', None)
         for index, job, prepared in self._prefetched_replays(
@@ -2190,7 +2190,15 @@ class ConcurrentExecutor(O.Executor):
             replay=history.get(job)
             if replay is not None and (hit := self._remembered_replay(job, replay, proposal_for)) is not None:
                 key, answer = hit
+                if answer is None:
+                    # A verified allocation can arrive before its cohort.
+                    # Defer by the cached key without reopening REQUEST.
+                    with self.state.cv:
+                        self.state.scaled_completions[self.method].pop(job, None)
+                        self.state.unmatched_scaled_completions[self.method][job] = key[0]
+                    continue
                 restored += 1
+                memo_hits += 1
                 yield key, answer
                 self._after_replay_yield(job, answer, history)
                 continue
@@ -2334,7 +2342,7 @@ class ConcurrentExecutor(O.Executor):
         if restored or adopted:
             # seconds includes the selector's own work between yielded results.
             self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored,adopted=adopted,
-                     offered=len(jobs),seconds=round(time.monotonic()-began,3),
+                     offered=len(jobs),memo_hits=memo_hits,seconds=round(time.monotonic()-began,3),
                      **({'cycle_boundary': True} if between_cycles else {}))
 
 
@@ -2343,21 +2351,40 @@ class ConcurrentExecutor(O.Executor):
         return tuple(replay.get(name) for name in
                      ('request_sha256', 'completion_sha256', 'attempt_id', 'outcome_status'))
 
-    def _remember_replay(self, job, replay, proposal, request, answer, *, indexed=False):
-        """Keep a fully checked adopted result for later selector boundaries.
+    def _numeric_replay_context(self, proposal):
+        # READY installs a fresh route dict for each candidate. Bind the
+        # effective inputs, not the identity of that temporary dict. The
+        # existing index key covers the pinned evaluator, prepared hashes,
+        # binding, expected M and evaluation policy, excluding placement.
+        try:
+            route = self._replay_route_key(proposal)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            return None
+        if route is None:
+            # Legacy template routes have no semantic index key. Keep the
+            # original object-identity restriction for those only.
+            cid = proposal['configuration_id']
+            rule = self.route(cid)
+            if rule is None:
+                return None
+            route = (id(rule), rule, self.expected_for(cid, rule), getattr(self, 'q3_evaluation_policy', None))
+        return self.method, self.contract, getattr(self, 'computation_source', None), route
 
-        An adopted same-RUN result does not change: its queue row keeps the
-        request and result hashes. Later boundaries reuse this check while
-        the row identity, the route and the proposal match.
-        """
+    def _remember_replay(self, job, replay, proposal, request, answer, *, indexed=False):
+        """Keep verified exact bounds, never a selector's threshold decision."""
+        context = self._numeric_replay_context(proposal)
+        if context is None:
+            return
         cid = proposal['configuration_id']
-        route = self.route(cid)
+        evidence = dict(answer)
+        evidence.pop('status', None)  # Original outcome comes from the accepted row.
+        evidence.pop('scaled_cycle_boundary_attempt', None)
+        evidence.update(calls=0, allocation_rule='RPE_SCALED_SHOTS_V1', same_run_adopted_history=True)
         self.state.scaled_replay_memo[job] = dict(
-            identity=self._replay_identity(replay), route=route,
-            expected=self.expected_for(cid, route), policy=getattr(self, 'q3_evaluation_policy', None),
+            identity=self._replay_identity(replay), context=context,
             key=(cid, O.interleave(request['N_X'], request['N_Y'])), cost=request.get('cost'),
-            request=dict(origin=request.get('origin')),
-            validation=self._transfer_validation_key(proposal, request), answer=answer, indexed=indexed)
+            origin=(request.get('origin') or {}).get('kind'),
+            validation=self._transfer_validation_key(proposal, request), evidence=evidence, indexed=indexed)
 
     def _remembered_replay(self, job, replay, proposal_for):
         memo = self.state.scaled_replay_memo.get(job)
@@ -2367,18 +2394,21 @@ class ConcurrentExecutor(O.Executor):
         if memo.get('indexed') and (index is None or index.disabled):
             return None  # No further use of a disabled optional index.
         key = memo['key']
-        cid = key[0]
+        if replay.get('configuration_id', key[0]) != key[0]:
+            return None
         proposal = proposal_for(key)
-        if proposal is None or self.job_dir(proposal) != job:
-            return None  # the full check records an unmatched result
-        route = self.route(cid)
-        if (route is not memo['route'] or self.expected_for(cid, route) != memo['expected']
-                or getattr(self, 'q3_evaluation_policy', None) != memo['policy']
+        if proposal is None:
+            return key, None
+        if (proposal['configuration_id'], tuple(proposal['vector'])) != key or self.job_dir(proposal) != job:
+            return None
+        if (self._numeric_replay_context(proposal) != memo['context']
                 or (not getattr(self, 'exploratory_cost', False)
                     and (memo['cost'] is None or O.frac(memo['cost']) != proposal['cost']))
-                or self._transfer_validation_key(proposal, memo['request']) != memo['validation']):
+                or self._transfer_validation_key(proposal, dict(origin=dict(kind=memo['origin']))) != memo['validation']):
             return None
-        answer = dict(memo['answer'])
+        # absorb() always classifies these numbers against the current
+        # threshold and uses the current row's price and cutoff.
+        answer = dict(memo['evidence'], status=replay['outcome_status'])
         if replay.get('scaled_cycle_boundary'):
             answer['scaled_cycle_boundary_attempt'] = replay['attempt_id']
         return key, answer
@@ -12482,13 +12512,21 @@ class DistributedExecutor(ConcurrentExecutor):
                 task.validated_transfer = None
         super()._adopt_answer(job, proposal, answer)
         if current and current['state'] == 'ACCEPTED':
-            index = getattr(self.state, 'selector_replay_index', None)
-            if (index is not None and not index.disabled and index.cache_available
-                    and summary is not None and answer.get('source') in ('NEW_Q3_JOB', 'ARTIFICIAL_JOB')
+            if (summary is not None and answer.get('source') in ('NEW_Q3_JOB', 'ARTIFICIAL_JOB')
                     and (current['request'].get('origin') or {}).get('kind') == 'RPE_SCALED_SHOTS_V1'
                     and self.same_route(job, proposal['configuration_id'], request=current['request'])):
-                self._index_adopted_replay(job, dict(current, outcome_status=answer['status']),
-                                           proposal, current['request'], answer)
+                replay = dict(job_id=job.name, configuration_id=proposal['configuration_id'],
+                              request_sha256=current['request_sha256'], completion_sha256=current['completion_sha256'],
+                              attempt_id=current['attempt_id'], outcome_status=answer['status'],
+                              scaled_cycle_boundary=scaled_cycle_boundary)
+                # Only after durable adoption. Width handoffs keep their own
+                # one-shot receipt and cleanup, including across restarts.
+                if not scaled_cycle_boundary and all(self._replay_identity(replay)):
+                    self._remember_replay(job, replay, proposal, current['request'], answer)
+                    if getattr(self, 'scaled_registration_replay', False):
+                        with self.state.cv:
+                            self.state.scaled_adopted_history[self.method][job] = replay
+                self._index_adopted_replay(job, replay, proposal, current['request'], answer)
             self._release_adopted_task(job, current['request_sha256'])
         if (current and current['state'] == 'ACCEPTED' and current.get('host_id') == 'local' and current.get('attempt_id')
                 and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):
