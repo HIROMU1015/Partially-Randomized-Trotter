@@ -2124,18 +2124,29 @@ def test_native_overlay_new_mailbox_action_does_not_use_old_parser(tmp_path,monk
 
 
 def test_artifact_inventory_worker_sends_full_after_ack_loss(tmp_path,monkeypatch):
-    from types import SimpleNamespace
-    worker=object.__new__(W.Worker);worker.profile={'work_dir':str(tmp_path)}
-    hashes=['a'*64];cache=SimpleNamespace(hashes=lambda:list(hashes))
-    monkeypatch.setattr(W,'worker_cache',lambda *_:cache)
-    full=worker._artifact_inventory_payload()
-    assert full['cached_artifact_sha256']==hashes
-    worker._capacity_feedback({'artifact_inventory_ack':full['artifact_inventory_revision']})
-    assert 'cached_artifact_sha256' not in worker._artifact_inventory_payload()
-    hashes.append('b'*64)
-    assert worker._artifact_inventory_payload()['cached_artifact_sha256']==hashes
-    worker._capacity_feedback({})
-    assert worker._artifact_inventory_payload()['cached_artifact_sha256']==hashes
+    from trottertracks.rpe_preparation_artifacts import ArtifactCache
+    profile, _ = fixture(tmp_path)
+    hashes = ['a'*64]
+    monkeypatch.setattr(ArtifactCache,'hashes',lambda self:list(hashes))
+    worker = W.Worker(profile,'',transport=FakeController(None))
+    try:
+        inventory = worker._poll_inventory
+        assert worker._artifact_inventory_payload() == {}
+        inventory.thread.join(2)
+        full = worker._artifact_inventory_payload()
+        assert full['cached_artifact_sha256'] == hashes
+        worker._capacity_feedback({'artifact_inventory_ack':full['artifact_inventory_revision']})
+        assert worker._artifact_inventory_payload() == {'artifact_inventory_revision':W.digest(hashes)}
+        worker._capacity_feedback({})
+        assert worker._artifact_inventory_payload() == full
+        worker._capacity_feedback({'artifact_inventory_ack':full['artifact_inventory_revision']})
+        hashes.append('b'*64)
+        inventory.next_refresh = 0
+        assert worker._artifact_inventory_payload() == {}
+        inventory.thread.join(2)
+        assert worker._artifact_inventory_payload()['cached_artifact_sha256'] == hashes
+    finally:
+        worker.close()
 
 
 def test_fixed_git_blob_cache_keeps_full_sha_and_resolves_locator(monkeypatch):
