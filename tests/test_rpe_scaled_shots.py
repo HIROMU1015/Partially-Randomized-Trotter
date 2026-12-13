@@ -30,6 +30,70 @@ TAU = F(S.EPSILON)**2
 METHODS = ['FULL_PF', 'TRUNCATED_PF', 'PR_PAULI', 'PR_DF']
 
 
+@pytest.mark.parametrize('producer_priority', [False, True])
+def test_later_small_ready_batch_passes_unstarted_larger_history(tmp_path, monkeypatch, producer_priority):
+    from run_rpe_hchain_round import HChainReadySource
+    from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
+    from trottertracks.rpe_preparation_round import ReadySnapshotSource
+
+    method = 'FULL_PF'
+    problem, context, routes = fixture([method], configurations=6)
+    problem['rpe'] = {'M': 0}
+    policy = dict(M=[0], grid=dict(min_k=0, max_k=1, divisor=1), compare_paper=False)
+    problem['search'].update(rule=S.RULE, work_conserving_search=True, controller_parallel=True,
+                             finish_small_scaled_points=True, exploratory_cost=True, max_steps_per_method=None,
+                             native_hchain_horizons=producer_priority, scaled_shots=policy)
+    context['tau'] = TAU
+    context['saved'].table.clear()
+    *earlier, smaller = context['candidates']
+    for candidate in earlier:
+        candidate.update(prices=[F(1), F(1)], terminal_shot_minimum=12)
+    smaller['prices'] = [F(1), F(1)]
+    context['candidates'] = []
+    executor = ConcurrentExecutor(ROOT, tmp_path/'run', routes, {}, problem, budgets={method: None},
+                                  science_approved=True, prior_run_dirs=[tmp_path/'previous'])
+    executor.optimizer_history_directory = tmp_path/'history'
+    executor.hchain_candidate_ready = {c['configuration_id']: (time.monotonic(), None) for c in earlier}
+    source = (HChainReadySource if producer_priority else ReadySnapshotSource)(executor, {})
+    source.publish({c['configuration_id']: c for c in earlier}, routes, {}, set())
+    second_started, published = threading.Event(), threading.Event()
+    events = []
+
+    def prior(view, candidates):
+        ids = {row['configuration_id'] for row in candidates}
+        if earlier[0]['configuration_id'] in ids:
+            assert second_started.wait(5)
+            executor.hchain_candidate_ready[smaller['configuration_id']] = (time.monotonic(), None)
+            source.publish({smaller['configuration_id']: smaller}, routes, {}, set())
+            source.finish_registration()
+            published.set()
+        elif earlier[1]['configuration_id'] in ids:
+            second_started.set()
+            assert published.wait(5)
+        record = dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0),
+                      source='PRIOR_ROUND_JOB', allocation_rule=S.RULE)
+        return {(cid, vector): record for cid in ids for vector in S.allocation_menu(0, policy)}, []
+
+    monkeypatch.setenv('RPE_PBS_INDEPENDENT_PREPARATION', '1')
+    monkeypatch.setattr('trottertracks.rpe_q3_resources.controller_cpu_count', lambda: 8)
+    monkeypatch.setattr(executor.prior_history_inventory, 'configurations_without_prior_jobs', lambda *_: set())
+    monkeypatch.setattr(ConcurrentExecutor, 'prior_records', prior)
+    monkeypatch.setattr(ConcurrentExecutor, 'log', lambda _, **fields: events.append(fields))
+    result = optimize(ROOT, problem, context=context, executor=executor, methods=[method],
+                      max_new={method: 'UNLIMITED'}, ready_source=source)[method]
+    starts = [row for row in events if row['event'] == 'PRIOR_READY_INGEST_START']
+    assert [row['grid_k'] for row in starts] == [1, 1, 0, 1]
+    assert all(row['oldest_ready_seconds'] >= row['delivery_to_submit_seconds'] >= 0 for row in starts)
+    if producer_priority:
+        assert starts[2]['oldest_producer_ready_seconds'] >= starts[2]['delivery_to_submit_seconds']
+    assert {row['batch'] for row in starts} == {
+        row['batch'] for row in events if row['event'] == 'PRIOR_READY_INGEST_END' and row['pool_wait_seconds'] >= 0}
+    assert {row['batch'] for row in starts} == {
+        batch for row in events if row['event'] == 'PRIOR_READY_HISTORY_AVAILABLE' for batch in row['batches']}
+    assert result['evaluated_count'] == 6 * len(S.allocation_menu(0, policy))
+    assert result['new_calls'] == 0
+
+
 def test_late_ready_wave_reuses_the_index_warmed_by_its_first_candidate(tmp_path, monkeypatch):
     from trottertracks.rpe_optimizer_concurrent import ConcurrentExecutor, optimize
     from trottertracks.rpe_plan_history_cache import HistoryCache
@@ -2824,5 +2888,9 @@ def test_no_ready_heads_diagnostic_names_why_unresolved_groups_wait():
     assert run(events.append) == expected  # display only
     idle = next(row for row in events if row['reason'] == 'NO_READY_HEADS')
     assert idle['unresolved_why'] == {'prices_unknown': 3, 'candidate_not_ready': 1}
+    assert idle['input_waiting_groups'] == {'register:known_prices_or_exploratory': 3,
+                                             'register:candidate_not_ready': 1}
+    assert idle['in_progress_blocker_groups'] == {}
+    assert len(idle['input_wait_examples']) == 4
     sample = next(item for item in idle['unresolved'] if item['configuration'] == 'needs-signal')
     assert sample['needs'] == ('SIGNAL',) and sample['open_points']

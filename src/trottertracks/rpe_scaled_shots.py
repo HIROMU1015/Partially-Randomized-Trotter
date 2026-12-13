@@ -571,14 +571,15 @@ PROGRESS_UNRESOLVED = frozenset({'PENDING', 'INPUT_WAITING', 'TECHNICAL_HOLD', '
                                  'INCONCLUSIVE'})
 
 
-def group_progress(group, best, dominated):
+def group_progress(group, best, dominated, *, blockers=None):
     """Classify one configuration's grid search for progress display only.
 
     ``settled``: no unresolved grid point can still undercut the cheapest PASS
     (the same competitor rule as the final summary), or every point is
     resolved. Points the method incumbent already dominates do not count.
     The other classes are ``input_waiting`` (inputs or prices pending),
-    ``in_progress`` (some point resolved) and ``not_started``.
+    ``in_progress`` (some point advanced beyond PENDING or INPUT_WAITING)
+    and ``not_started``.
     """
     if group['candidate'].get('unsupported_horizon'):
         return 'outside_domain'
@@ -591,6 +592,13 @@ def group_progress(group, best, dominated):
         if (status in PROGRESS_UNRESOLVED and k is not None and not dominated(group, row)
                 and (best is None or row['cost'] is None or (row['cost'], k) < (best['cost'], best['smallest_grid_k']))):
             blocked = True
+            if blockers is not None:
+                if row.get('reason') == 'INHERITED_Q3_HOLD':
+                    blockers.add('INHERITED_Q3_HOLD')
+                elif row.get('recovery_job_id'):
+                    blockers.add('EXACT_RECOVERY')
+                else:
+                    blockers.add(status)
     if not blocked and not group.get('adaptive_wait'):
         return 'settled'
     if not group['ready']:
@@ -1506,8 +1514,25 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         return handoff
     next_progress = 0.
     diagnostic_counts = {}
+    diagnostic_waits = {}
+    input_wait_examples = []
     last_diagnostic = None
     next_diagnostic = 0.
+
+    def input_wait_condition(group):
+        candidate = group['candidate']
+        if candidate.get('history_pending'):
+            return 'stage_history:prior_validation_pending'
+        if candidate.get('execution_needs'):
+            return 'register:execution_needs'
+        if not candidate['ready']:
+            return 'register:candidate_not_ready'
+        return 'register:known_prices_or_exploratory'
+
+    def input_wait_sample(group, condition):
+        c = group['candidate']
+        return dict(configuration=c['configuration_id'], source=c.get('source_configuration_id'),
+                    condition=condition, needs=tuple(c.get('execution_needs') or c.get('needs', ()))[:3])
 
     def report_search_progress():
         nonlocal next_progress
@@ -1516,11 +1541,25 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         started = monotonic()
         next_progress = started + SEARCH_PROGRESS_SECONDS
         counts = dict.fromkeys(('settled', 'outside_domain', 'in_progress', 'input_waiting', 'not_started'), 0)
+        diagnose = on_frontier_diagnostic is not None
+        progress_blockers, waiting_inputs = Counter(), Counter()
+        input_wait_examples.clear()
         for group in groups.values():
-            counts[group_progress(group, best_for(group, True), cutoff.dominates)] += 1
+            blockers = set() if diagnose and group['ready'] else None
+            progress = group_progress(group, best_for(group, True), cutoff.dominates, blockers=blockers)
+            counts[progress] += 1
+            if diagnose and progress == 'in_progress':
+                progress_blockers.update(blockers or ('ADAPTIVE_WAIT',))
+            if diagnose and progress == 'input_waiting':
+                condition = input_wait_condition(group)
+                waiting_inputs[condition] += 1
+                if len(input_wait_examples) < 5:
+                    input_wait_examples.append(input_wait_sample(group, condition))
         counts['not_registered'] = len(pending_initial) + len(pending_ready_tiers)
-        if on_frontier_diagnostic is not None:
+        if diagnose:
             diagnostic_counts.update(counts)
+            diagnostic_waits.update(in_progress_blocker_groups=dict(progress_blockers),
+                                    input_waiting_groups=dict(waiting_inputs))
         total = sum(counts.values())
         if on_search_progress is not None:
             on_search_progress(dict(configurations=counts, total=total,
@@ -1539,24 +1578,14 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         last_diagnostic, next_diagnostic = signature, stamp + 15
         k, horizon = point if point is not None else (None, None)
         history = waiting_history.get(point, {})
-        samples = []
-        for group in islice(chain(history.values(), input_wait), 20):
-            c = group['candidate']
-            if c.get('history_pending'):
-                condition = 'stage_history:prior_validation_pending'
-            elif c.get('execution_needs'):
-                condition = 'register:execution_needs'
-            elif not c['ready']:
-                condition = 'register:candidate_not_ready'
-            else:
-                condition = 'register:known_prices_or_exploratory'
-            samples.append(dict(configuration=c['configuration_id'], source=c.get('source_configuration_id'),
-                                condition=condition, needs=tuple(c.get('execution_needs') or c.get('needs', ()))[:3]))
+        samples = [input_wait_sample(group, input_wait_condition(group))
+                   for group in islice(chain(history.values(), input_wait), 20)]
         ready, missing = readiness_by_horizon.get(horizon, (0, 0))
         record = dict(reason=reason, grid_k=k if k != float('inf') else None, M=horizon,
             ready_candidates=ready, missing_candidates=missing, blocking_at_point=len(history)+len(input_wait),
             ready_heads=len(heads), initial_pending=len(pending_initial), scope_counts=diagnostic_counts.copy(),
-            ready_pending=len(pending_ready_registrations)+len(pending_ready_tiers), inputs=samples)
+            ready_pending=len(pending_ready_registrations)+len(pending_ready_tiers), inputs=samples,
+            input_wait_examples=list(input_wait_examples), **diagnostic_waits)
         if unresolved is not None:
             # Why nothing is executable: the first unresolved groups and the
             # condition that keeps each out of the heads (display only).

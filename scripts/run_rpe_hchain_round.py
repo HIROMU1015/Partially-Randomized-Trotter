@@ -5,7 +5,8 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
-from itertools import groupby
+from heapq import heappop, heappush
+from itertools import count, groupby, islice
 import hashlib
 import importlib
 import json
@@ -17,7 +18,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
 
@@ -33,9 +34,92 @@ from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
-from trottertracks.rpe_preparation_round import ReadySnapshotSource as HChainReadySource
+from trottertracks.rpe_preparation_round import ReadySnapshotSource, install_ready_candidates
 from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports, report_handoff_for_run
 from trottertracks.rpe_search_view import publish_search_view
+
+
+class HChainReadySource(ReadySnapshotSource):
+    """Expose bounded same-point deliveries without taking later READY rows."""
+
+    def __init__(self, executor, rows):
+        super().__init__(executor, rows)
+        self.publication_lock = Lock()
+        self.published_at = {}
+        self.tracked_methods = set()
+        self.pending_points = {}
+
+    def publish(self, rows, routes, expected, excluded, *, partial=False):
+        if not self.tracked_methods:
+            return super().publish(rows, routes, expected, excluded, partial=partial)
+        with self.publication_lock:
+            with self.lock:
+                counts = {method: len(self.pending.get(method, {})) for method in self.tracked_methods}
+            super().publish(rows, routes, expected, excluded, partial=partial)
+            stamp = time.monotonic()
+            with self.lock:
+                for method, before in counts.items():
+                    pending = self.pending.get(method, {})
+                    for cid in islice(reversed(pending), max(0, len(pending) - before)):
+                        self.published_at[cid] = stamp
+
+    def subscribe_by_point(self, method, view, *, order, limit):
+        with self.publication_lock:
+            self.tracked_methods.add(method)
+        queued, indexed = [], set()
+        points = Counter()
+        sequence = count()
+
+        def take(max_point):
+            with self.publication_lock, self.lock:
+                pending = self.pending.get(method, {})
+                # Newly published IDs form a suffix of the insertion-ordered
+                # map. The producer keeps the remaining rows and their scope.
+                arrivals = []
+                for cid in reversed(pending):
+                    if cid in indexed:
+                        break
+                    arrivals.append(cid)
+                for cid in reversed(arrivals):
+                    point = order(pending[cid])
+                    heappush(queued, (point, next(sequence), cid))
+                    points[point] += 1
+                    indexed.add(cid)
+                self.pending_points[method] = points
+                point = queued[0][0] if queued else None
+                if point is None or (max_point is not None and point > max_point):
+                    return [], None, {}, point
+                rows, stamps = [], {}
+                while queued and queued[0][0] == point and len(rows) < limit:
+                    _, _, cid = heappop(queued)
+                    indexed.remove(cid)
+                    rows.append(pending.pop(cid))
+                    points[point] -= 1
+                    if (stamp := self.published_at.pop(cid, None)) is not None:
+                        stamps[cid] = stamp
+                routes, expected = self.routes.copy(), self.expected.copy()
+                if not points[point]:
+                    del points[point]
+                next_point = queued[0][0] if queued else None
+            added, deferred = install_ready_candidates(view, method, rows, routes, expected)
+            if deferred:
+                with self.lock:
+                    due = time.monotonic() + 1
+                    for cid in deferred:
+                        self.sent.discard(cid)
+                        self.retry_after[cid] = due
+            return added, None, stamps, next_point
+
+        return lambda: self.has_new(method), take
+
+    def diagnostic_delivery(self, method, configurations):
+        with self.lock:
+            details = super().diagnostic_delivery(method, configurations)
+            if (points := self.pending_points.get(method)) is not None:
+                details['unindexed'] = max(0, details['queued'] - sum(points.values()))
+                details['earliest_points'] = [[k if math.isfinite(k) else None, M, points[k, M]]
+                                              for k, M in sorted(points)[:3]]
+        return details
 
 
 def selected_plan(settings, problem, methods):
@@ -1062,6 +1146,9 @@ def log_q3_frontier_diagnostics(executor, methods, frontiers, source, rows, sign
     for method in methods:
         detail = dict(frontiers.get(method, dict(reason='SELECTOR_STARTUP')))
         blockers = detail.pop('inputs', ())
+        examples = detail.pop('input_wait_examples', ())
+        if not blockers:
+            blockers = examples
         if (io := detail.pop('selection_io', None)) is not None:
             detail['selection_io'] = io.snapshot()
         inputs, seen = [], set()
@@ -1151,9 +1238,16 @@ def log_q3_frontier_diagnostics(executor, methods, frontiers, source, rows, sign
         detail.update(delivery=delivery, inputs=inputs, active=queue.get('active'), capacity=queue.get('capacity'),
                       queue=queue.get('active_jobs', {}).get(method, {}),
                       queue_reasons=Counter(queue.get('queued_task_reasons', {})).most_common(5))
+        detail['input_sample_states'] = dict(Counter(
+            f"{item['kind']}:{item.get('producer') or item['state']}" for item in inputs))
         # Keep this event bounded even if a producer reports verbose text.
-        while inputs and len(json.dumps(detail, ensure_ascii=False).encode()) > 4500:
-            inputs.pop()
+        if 'unresolved' in detail:
+            detail['unresolved'] = list(detail['unresolved'])
+        while len(json.dumps(detail, ensure_ascii=False).encode()) > 4500:
+            sample = detail.get('unresolved') or inputs
+            if not sample:
+                break
+            sample.pop()
         executor.for_method(method).log(event='Q3_FRONTIER_DIAGNOSTIC', **detail)
 
 

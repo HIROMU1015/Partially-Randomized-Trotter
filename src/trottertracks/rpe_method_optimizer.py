@@ -2204,6 +2204,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                              and not (policy.get('adaptive_bounds') or policy.get('adaptive_boundaries')))
 
         def history_order(candidate):
+            if 'M' not in candidate:  # READY rows may precede horizon normalization.
+                candidate = dict(candidate, M=problem['rpe']['M'])
             return scaled.fixed_grid_start(candidate, policy) if fixed_small_order else candidate['M']
 
         history_io = None
@@ -2304,10 +2306,25 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             history_pool = None
             ready_history = {}
             ready_history_configurations = {}
+            from heapq import heapify, heappop, heappush
+            from itertools import count
             from threading import Event
+            from typing import NamedTuple
+
+            class LateBatch(NamedTuple):
+                point: tuple
+                number: int
+                candidates: list
+                snapshot: object
+                versions: dict
+                received: float
+                ready_at: float | None
+                published_at: float | None
+
             abandon_history = Event()
             initial_batches = deque()
-            late_batches = deque()
+            late_batches = []
+            batch_numbers = count()
 
             def ready_batches(candidates, maximum, *, bound_receipts=False):
                 # A cohort need not wait for checks from a later shot point.
@@ -2336,14 +2353,17 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             initial_batches.extend(ready_batches(initial_ready, 4 if history_io is not None else 8))
             recheck_initial_index = check_history_index and bool(initial_batches)
             recheck_late_index = False
+            late_index_checked = False
             late_batch_limit = 16 if check_history_index else 1 if history_io is not None else 8
             # A resumed controller publishes the whole READY backlog at once.
             # Small cohorts keep a new arrival from waiting behind an old one,
             # but a large backlog then needs hundreds of selector wakeups.
             backlog_batch_limit = 128 if check_history_index else late_batch_limit
 
+            bulk_arrival = 512
+
             def arrival_batch_limit(count):
-                return backlog_batch_limit if count >= 512 else late_batch_limit
+                return backlog_batch_limit if count >= bulk_arrival else late_batch_limit
             # A second late cohort can pass while the first is still reading.
             # Broaden that window only for fixed unlimited searches with
             # indexed history. Initial and late reads keep the same pool size.
@@ -2352,26 +2372,37 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
             late_lanes = [('late', i) for i in range(history_lanes if late_io is not None else base_late_window)]
             history_pool_capacity = history_lanes + base_late_window
             if ready_source is not None:
-                pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
+                producer = getattr(ready_source, 'executor', ex)
                 registrations_pending = getattr(ready_source, 'registrations_pending', lambda: False)
                 registration_scope = getattr(ready_source, 'input_registration_scope', None)
                 scope_revision = getattr(ready_source, 'input_registration_revision', lambda: None)
                 seen_scope_revision = scope_revision()
                 overlap_late_cohorts = budget is None and len(late_lanes) > 1
+                prioritize_late_history = check_history_index and overlap_late_cohorts
+                point_subscription = None
+                if prioritize_late_history and search.get('native_hchain_horizons') is True:
+                    point_subscription = getattr(ready_source, 'subscribe_by_point', None)
+                if point_subscription is not None:
+                    pending_ready, take_ready = point_subscription(name, ex, order=history_order, limit=bulk_arrival)
+                else:
+                    pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
                 ready_versions = Counter()
 
                 def ready_knowledge(added, saved_snapshot):
                     return ingest(initial_knowledge(saved_snapshot or context['saved'], added, start),
                                   added, extra_results)
 
-                def validate_ready(view, added, saved_snapshot, initial_batch=False):
+                def validate_ready(view, added, saved_snapshot, initial_batch=False, timing=None):
+                    worker_started = time.monotonic()
                     saved = ready_knowledge(added, saved_snapshot)
                     began = time.perf_counter()
                     prior_saved, refused = view.prior_records(added)
                     seconds = time.perf_counter()-began
                     view.log(event='PRIOR_READY_INGEST_END', seconds=seconds,
                              configurations=len(added), reused=len(prior_saved),
-                             lane='initial' if initial_batch else 'late')
+                             lane='initial' if initial_batch else 'late',
+                             **(dict(timing, pool_wait_seconds=worker_started-timing['submitted_monotonic'])
+                                if timing is not None else {}))
                     fresh = {key: value for key, value in prior_saved.items() if key not in saved}
                     if initial_batch:
                         scoped = [row for row in refused if row['reason'] != 'CONFIGURATION_NOT_IN_THIS_ROUND']
@@ -2402,7 +2433,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 def can_take_ready():
                     # A finite method keeps its original cohort order because
                     # READY order can decide which candidate spends the budget.
-                    return (not late_batches and late_slot_available()
+                    return ((prioritize_late_history or not late_batches) and late_slot_available()
                             and (overlap_late_cohorts or not any(lane in ready_history for lane in late_lanes)))
 
                 def ready_pending():
@@ -2415,12 +2446,16 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     with ex.state.cv:
                         ex.state.cv.notify_all()
 
-                def stage_history(lane, added, saved_snapshot=None):
+                def stage_history(lane, added, saved_snapshot=None, *, versions=None, number=None,
+                                  received=None, ready_at=None, published_at=None):
                     initial = lane[0] == 'initial'
                     if initial:
                         added = [c for c in added if not ready_versions[c['configuration_id']]]
-                        if not added:
-                            return
+                    elif versions is not None:
+                        added = [c for c in added
+                                 if versions[c['configuration_id']] == ready_versions[c['configuration_id']]]
+                    if not added:
+                        return
                     view = ex.for_method(name)
                     view.routes, view.expected = dict(ex.routes), dict(ex.expected)
                     view.prior_ready_history_cancelled = abandon_history.is_set
@@ -2430,9 +2465,26 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         # Routes in this cohort often refer to the same fixed
                         # configuration, signal and template across assignments.
                         view.prior_route_reader = Reader(getattr(view, 'root', root))
-                    view.log(event='PRIOR_READY_INGEST_START', configurations=len(added), lane=lane[0])
+                    timing = {}
+                    if history_io is not None:
+                        point = history_order(added[0]) if finish_small else None
+                        if point is not None and not fixed_small_order:
+                            point = (None, point)
+                        began = time.monotonic()
+                        timing = dict(batch=next(batch_numbers) if number is None else number,
+                                      M=point[1] if point is not None else None,
+                                      grid_k=point[0] if point is not None and point[0] != float('inf') else None,
+                                      submitted_monotonic=began)
+                        if received is not None:
+                            timing['delivery_to_submit_seconds'] = began - received
+                        if ready_at is not None:
+                            timing['oldest_ready_seconds'] = began - ready_at
+                        if published_at is not None:
+                            timing['oldest_producer_ready_seconds'] = began - published_at
+                    view.log(event='PRIOR_READY_INGEST_START', configurations=len(added), lane=lane[0], **timing)
                     def validate_snapshot():
-                        return (*validate_ready(view, added, saved_snapshot, initial), versions)
+                        return (*validate_ready(view, added, saved_snapshot, initial, timing or None), versions,
+                                timing.get('batch'), time.monotonic())
 
                     future = history_pool.submit(validate_snapshot)
                     ready_history[lane] = future
@@ -2484,7 +2536,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if preparing is None:
                             return None
                         return preparing.union(
-                            (c['configuration_id'] for batch, _ in late_batches for c in batch),
+                            (c['configuration_id'] for batch in late_batches for c in batch.candidates),
                             *(ids for (kind, _), ids in ready_history_configurations.items() if kind == 'late'))
 
                 ex.ready_pending = ready_pending
@@ -2495,15 +2547,16 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     return bool(ready_history) or ready_pending()
 
                 def refresh_ready():
-                    nonlocal recheck_initial_index, recheck_late_index
+                    nonlocal recheck_initial_index, recheck_late_index, late_index_checked
                     if rollover_requested is not None and rollover_requested():
                         return [], {}
                     completed = []
+                    history_available = []
                     completed_late = False
                     for lane in (*late_lanes, *initial_lanes):
                         future = ready_history.get(lane)
                         if future is not None and future.done():
-                            checked, known, seconds, versions = future.result()
+                            checked, known, seconds, versions, number, finished = future.result()
                             if lane[0] == 'initial' and history_io is not None:
                                 change = history_io.observe(dict(status='PASS', readiness_seconds=seconds),
                                                             inflight=initial_inflight(), maximum=history_lanes)
@@ -2518,6 +2571,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             del ready_history[lane]
                             del ready_history_configurations[lane]
                             completed.append((checked, known, versions))
+                            if number is not None:
+                                history_available.append((number, finished))
                             completed_late |= lane[0] == 'late'
                     if recheck_initial_index and completed:
                         recheck_initial_index = False
@@ -2536,26 +2591,45 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs), lane='initial')
                     if recheck_late_index and completed_late and late_batches:
                         recheck_late_index = False
+                        late_index_checked = True
                         # A cold directory index may now prove that many
-                        # queued candidates have no predecessor. The pending
-                        # batches share the READY snapshot of one arrival.
-                        saved_snapshot = late_batches[0][1]
-                        unchecked = [c for batch, _ in late_batches for c in batch]
+                        # queued candidates have no predecessor. Each batch
+                        # keeps the READY snapshot that supplied its inputs.
+                        unchecked = [c for batch in late_batches for c in batch.candidates
+                                     if batch.versions[c['configuration_id']] == ready_versions[c['configuration_id']]]
                         no_prior_jobs = without_prior_jobs(unchecked)
                         if no_prior_jobs:
-                            direct = [c for c in unchecked if c['configuration_id'] in no_prior_jobs]
-                            late_batches.clear()
-                            remaining = [c for c in unchecked if c['configuration_id'] not in no_prior_jobs]
-                            late_batches.extend((batch, saved_snapshot) for batch in ready_batches(
-                                remaining, arrival_batch_limit(len(remaining)), bound_receipts=True))
-                            completed.append((direct, ready_knowledge(direct, saved_snapshot),
-                                              {cid: ready_versions[cid] for cid in no_prior_jobs}))
+                            remaining, direct_by_snapshot = [], {}
+                            for batch in late_batches:
+                                current = [c for c in batch.candidates
+                                           if batch.versions[c['configuration_id']] == ready_versions[c['configuration_id']]]
+                                direct = [c for c in current if c['configuration_id'] in no_prior_jobs]
+                                waiting = [c for c in current if c['configuration_id'] not in no_prior_jobs]
+                                if direct:
+                                    _, candidates, versions = direct_by_snapshot.setdefault(
+                                        id(batch.snapshot), (batch.snapshot, [], {}))
+                                    candidates.extend(direct)
+                                    versions.update((c['configuration_id'], batch.versions[c['configuration_id']])
+                                                    for c in direct)
+                                if waiting:
+                                    remaining.append(batch._replace(candidates=waiting))
+                            for snapshot, candidates, versions in direct_by_snapshot.values():
+                                completed.append((candidates, ready_knowledge(candidates, snapshot), versions))
+                            late_batches[:] = remaining
+                            heapify(late_batches)
                             ex.log(event='PRIOR_READY_NO_MATCH', configurations=len(no_prior_jobs),
                                    lane='late', after_index=True)
-                    # Only the selector installs new routes. A free lane can
-                    # check its own snapshot while another finishes an older one.
+                    # View one new delivery before filling the free lanes.
+                    # Running reads keep their routes and finish normally.
+                    producer_point = None
                     if can_take_ready() and pending_ready():
-                        arrived, saved_snapshot = take_ready()
+                        received = time.monotonic()
+                        published = {}
+                        if point_subscription is not None:
+                            arrived, saved_snapshot, published, producer_point = take_ready(
+                                late_batches[0].point if late_batches else None)
+                        else:
+                            arrived, saved_snapshot = take_ready()
                         if arrived and search.get('rule') == 'RPE_SCALED_SHOTS_V1':
                             arrived = scaled.horizon_candidates(arrived, problem, policy, ex, context.get('catalog'))
                         ids = {candidate['configuration_id'] for candidate in arrived}
@@ -2571,21 +2645,35 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         if arrived and history_pool is None:
                             checked, known, _ = validate_ready(ex, arrived, saved_snapshot)
                             completed.append((checked, known, {cid:ready_versions[cid] for cid in ids}))
-                        else:
-                            # Keep subsequent cohorts bounded, with one validation in
-                            # flight per lane. Older cohorts cannot occupy the late lane.
+                        elif arrived:
                             if finish_small:
                                 arrived.sort(key=history_order)
+                            ready_marks = getattr(producer, 'hchain_candidate_ready', {})
                             for batch in ready_batches(arrived, arrival_batch_limit(len(arrived)),
                                                        bound_receipts=check_history_index):
-                                late_batches.append((batch, saved_snapshot))
-                            recheck_late_index = check_history_index and len(late_batches) > 1
+                                point = history_order(batch[0]) if prioritize_late_history else ()
+                                versions = {c['configuration_id']: ready_versions[c['configuration_id']] for c in batch}
+                                marks = (ready_marks.get(c['configuration_id'])
+                                         or ready_marks.get(c.get('source_configuration_id')) for c in batch)
+                                ready_at = min((mark[0] for mark in marks if mark is not None), default=None)
+                                stamps = (published.get(c['configuration_id'])
+                                          or published.get(c.get('source_configuration_id')) for c in batch)
+                                published_at = min((stamp for stamp in stamps if stamp is not None), default=None)
+                                heappush(late_batches, LateBatch(point, next(batch_numbers), batch, saved_snapshot,
+                                                                versions, received, ready_at, published_at))
+                            recheck_late_index = (check_history_index and not late_index_checked
+                                                  and len(late_batches) > 1)
                     if history_pool is not None:
                         for lane in late_lanes:
                             if not late_slot_available():
                                 break
-                            if lane not in ready_history and late_batches:
-                                stage_history(lane, *late_batches.popleft())
+                            while lane not in ready_history and late_batches:
+                                if producer_point is not None and late_batches[0].point > producer_point:
+                                    break
+                                batch = heappop(late_batches)
+                                stage_history(lane, batch.candidates, batch.snapshot, versions=batch.versions,
+                                              number=batch.number, received=batch.received, ready_at=batch.ready_at,
+                                              published_at=batch.published_at)
                         for lane in initial_lanes:
                             if initial_inflight() >= initial_window():
                                 break
@@ -2599,6 +2687,11 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     if added:
                         ids = {c['configuration_id'] for c in added}
                         cands[:] = [c for c in cands if c['configuration_id'] not in ids] + added
+                    if history_available:
+                        now = time.monotonic()
+                        ex.log(event='PRIOR_READY_HISTORY_AVAILABLE',
+                               batches=[number for number, _ in history_available], configurations=len(added),
+                               oldest_completion_seconds=now - min(finished for _, finished in history_available))
                     return added, saved
             log = None
             if executor is not None:

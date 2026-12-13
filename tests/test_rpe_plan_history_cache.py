@@ -946,6 +946,24 @@ class ConcurrentExecutor:
         cache = [e for e in events if e['event'] == 'PRIOR_HISTORY_CACHE']
         self.assertEqual(cache[0]['scanned'], 0)
 
+    def test_foreign_absence_hint_keeps_each_import_check_and_expires_after_lookup(self):
+        self.executor.prior_history_inventory = HistoryInventory()
+        self.addCleanup(self.executor.prior_history_inventory.close)
+        for shots in (4, 5, 6):
+            path = self.evidence(shots)/'REQUEST.json'
+            request = json.loads(path.read_bytes())
+            request['origin'] = dict(request.get('origin') or {}, defer_until_selected=True)
+            path.write_text(json.dumps(request))
+        with patch.object(self.cache, '_absence_ledger', return_value=None) as owners, patch(
+                'trottertracks.rpe_accepted_history.can_import_q3_history', return_value=False) as importable:
+            for _ in range(2):
+                known, _, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+                assert not known
+                assert stats['lookup_timing']['absence_owner_checks'] == 1
+                assert stats['lookup_timing']['absence_owner_skips'] == 2
+            assert owners.call_count == 2
+            assert importable.call_count == 6
+
     def test_only_new_changed_and_identity_invalidated_evidence_is_revalidated(self):
         job = self.evidence(4)
         self.cache.prior_records(self.executor, self.candidates)

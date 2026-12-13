@@ -1437,6 +1437,7 @@ class HistoryCache:
         stopped = None
         request_configurations = executor.prior_request_configurations
         inventory = None if details else getattr(executor, 'prior_history_inventory', None)
+        cpu_started = time.thread_time() if inventory is not None else None
         seeds = inventory.index_seeds(self, executor) if inventory is not None else ()
         validator = _validator(executor)
         contexts, route_contexts, comparisons = {}, {}, {}
@@ -1451,14 +1452,17 @@ class HistoryCache:
         # so that a later adoption always shows up as a changed row.
         absence_deferred = {}
         absence_blocked = set()
+        unavailable_absence_parts = set()
 
         def flush():
             if writes:
                 def publish():
                     self.db.executemany('INSERT OR REPLACE INTO evidence VALUES (?, ?, ?, ?)',
                                         ((job, *row) for job, row in writes.items()))
+                began = time.monotonic()
                 self._write_optional(publish)
                 writes.clear()
+                timings['evidence_flush_seconds'] += time.monotonic() - began
 
         def save(key, signature, context, payload):
             writes[key] = (_json(signature), context, _pack(payload))
@@ -1476,7 +1480,11 @@ class HistoryCache:
                        candidate_metadata_seconds=0., stop_seconds=0., prefetch_seconds=0.,
                        export_owner_seconds=0., export_owner_batches=0, export_owner_grouped_jobs=0,
                        route_seconds=0., route_early_rejections=0,
-                       validation_seconds=0., reuse_seconds=0., cost_seconds=0.)
+                       validation_seconds=0., reuse_seconds=0., cost_seconds=0.,
+                       absence_owner_seconds=0., absence_owner_checks=0, absence_owner_skips=0,
+                       deferred_import_seconds=0., deferred_import_checks=0,
+                       unresolved_seconds=0., unresolved_checks=0,
+                       absence_write_seconds=0., evidence_flush_seconds=0.)
         export_reader = getattr(executor, 'prior_export_record', None)
         batch_exports = getattr(executor, 'prior_export_records', None)
         early_route_rejection = None
@@ -1724,6 +1732,7 @@ class HistoryCache:
             for offset, (job, observed_request) in enumerate(jobs):
                 if offset % 16 == 0:
                     publish_verified()
+                    unavailable_absence_parts.clear()
                     if inventory is not None and stopped is not None and stopped(force=True):
                         stats['interrupted'] = True
                         break
@@ -1779,6 +1788,7 @@ class HistoryCache:
                 if 'OUTCOME.json' not in present:
                     # Do not convert raw persistence absence into a new trial
                     # when an existing central adoption and summary match.
+                    began = time.monotonic()
                     try:
                         if resolved_job(job) not in held and hasattr(executor,'accepted_summary'):
                             q=O.load_json(request_path);cid=q['configuration_id'];candidate=ready.get(cid)
@@ -1790,8 +1800,14 @@ class HistoryCache:
                                                                       O.cost(proposal['vector'],candidate['prices']))
                                     if record_reuse is not None:record_reuse(job)
                                     continue
-                    except (OSError,ValueError,KeyError,TypeError):pass
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
+                    finally:
+                        timings['unresolved_checks'] += 1
+                        timings['unresolved_seconds'] += time.monotonic() - began
+                    began = time.monotonic()
                     stats['current_unresolved'].append(_current_unresolved(job))
+                    timings['unresolved_seconds'] += time.monotonic() - began
                     continue
                 if held and resolved_job(job) in held:
                     refused.append(dict(job=str(job), reason='PRIOR_Q3_PERSISTENCE_HOLD'))
@@ -1845,8 +1861,21 @@ class HistoryCache:
                         continue
                     save(key, signature, '', cached)
                 cid = request.get('configuration_id')
-                if track_absence and (request.get('origin') or {}).get('defer_until_selected') is True:
-                    ledger = self._absence_ledger(executor, [job])
+                deferred = (request.get('origin') or {}).get('defer_until_selected') is True
+                if track_absence and deferred:
+                    part = job.parents[2]
+                    ledger = None
+                    if part in unavailable_absence_parts:
+                        timings['absence_owner_skips'] += 1
+                    else:
+                        began = time.monotonic()
+                        ledger = self._absence_ledger(executor, [job])
+                        timings['absence_owner_seconds'] += time.monotonic() - began
+                        timings['absence_owner_checks'] += 1
+                        if ledger is None:
+                            # Only skip repeated refusals to cache absence.
+                            # Owned rows and positive imports stay current.
+                            unavailable_absence_parts.add(part)
                     absence_deferred[job] = None if ledger is None else ledger[job.name]
                     if ledger is None:
                         absence_blocked.add(cid)
@@ -1870,7 +1899,16 @@ class HistoryCache:
                     refused.append(dict(job=str(job), reason=unavailable_reason(cid)))
                     continue
                 try:
-                    if not can_import_q3_history(job, request):
+                    if deferred:
+                        began = time.monotonic()
+                        try:
+                            importable = can_import_q3_history(job, request)
+                        finally:
+                            timings['deferred_import_seconds'] += time.monotonic() - began
+                            timings['deferred_import_checks'] += 1
+                    else:
+                        importable = can_import_q3_history(job, request)
+                    if not importable:
                         continue
                     if cid not in contexts:
                         cache_context(cid)
@@ -1988,8 +2026,10 @@ class HistoryCache:
             for _, future in pending.values():
                 future.cancel()
         if track_absence and not stats['interrupted']:
+            began = time.monotonic()
             self._record_absences(executor, ready, known, refused, absence_jobs, job_configurations,
                                   absence_observed, absence_deferred, absence_blocked, contexts, cache_context)
+            timings['absence_write_seconds'] += time.monotonic() - began
         flush()
         stats.update(known_records=len(known), refused_records=len(refused), wall_seconds=time.monotonic() - started)
         stats['lookup_timing'] = timings
@@ -1998,6 +2038,7 @@ class HistoryCache:
         stats['cache_busy_writes'] = self._busy_writes
         if inventory is not None and (stats['wall_seconds'] >= 2 or timings['route_early_rejections']):
             executor.log(event='PRIOR_HISTORY_LOOKUP_TIMING', seconds=stats['wall_seconds'],
+                         thread_cpu_seconds=time.thread_time() - cpu_started,
                          scanned=stats['scanned_jobs'], memory_hits=stats['memory_hits'],
                          cache_hits=stats['cache_hits'], validated=stats['validated_jobs'],
                          invalidated=stats['invalidated_jobs'], parsed=stats['parsed_jobs'],

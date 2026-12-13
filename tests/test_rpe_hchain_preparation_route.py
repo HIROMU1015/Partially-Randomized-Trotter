@@ -2118,3 +2118,32 @@ def test_cross_version_sample_disables_only_its_stage(tmp_path):
     assert all(store.row(job)['completion_sha256'] == 'a'*64 for job in stage_by_job)
     ScienceSamples(executor,tmp_path,dict(signal='UNLIMITED', audit='UNLIMITED'))
     assert store.preparation_exact_stages == {'signal'}
+def test_priority_ready_delivery_leaves_higher_points_and_preserves_order(monkeypatch):
+    from threading import Condition
+    from run_rpe_hchain_round import HChainReadySource
+
+    method = 'PR_DF'
+    executor = SimpleNamespace(state=SimpleNamespace(cv=Condition()))
+    source = HChainReadySource(executor, {})
+    monkeypatch.setattr('run_rpe_hchain_round.install_ready_candidates',
+                        lambda view, method, rows, routes, expected: (list(rows), []))
+    pending, take = source.subscribe_by_point(method, object(), order=lambda row: row['point'], limit=2)
+
+    def publish(*entries):
+        source.publish({key: dict(configuration_id=key, method=method, ready=True, point=point)
+                        for key, point in entries}, {}, {}, set())
+
+    publish(('late-point-a', (0, 10)), ('late-point-b', (0, 10)))
+    assert take((0, 9)) == ([], None, {}, (0, 10))
+    publish(('early-point-a', (0, 9)), ('early-point-b', (0, 9)), ('early-point-c', (0, 9)))
+    rows, _, stamps, remaining = take((0, 9))
+    assert [row['configuration_id'] for row in rows] == ['early-point-a', 'early-point-b']
+    assert {*stamps} == {'early-point-a', 'early-point-b'}
+    assert remaining == (0, 9)
+    diagnostic = source.diagnostic_delivery(method, ['late-point-a', 'early-point-c'])
+    assert diagnostic['earliest_points'] == [[0, 9, 1], [0, 10, 2]]
+    assert diagnostic['sampled'] == {'late-point-a': 'QUEUED', 'early-point-c': 'QUEUED'}
+    assert pending()
+    assert [r['configuration_id'] for r in take(None)[0]] == ['early-point-c']
+    assert [r['configuration_id'] for r in take(None)[0]] == ['late-point-a', 'late-point-b']
+    assert not pending()
