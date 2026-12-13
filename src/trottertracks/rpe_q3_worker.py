@@ -1195,7 +1195,8 @@ class Worker:
         return self.work
 
     def _capacity_feedback(self, response):
-        self._artifact_inventory_ack = response.get('artifact_inventory_ack')
+        if (inventory := getattr(self, '_poll_inventory', None)) is not None:
+            inventory.feedback(response)
         ack = response.get('preparation_observation_ack') or {}
         terminal = getattr(self, '_terminal_preparation_observations', {})
         if ack:
@@ -2676,7 +2677,7 @@ class Worker:
 
     def _artifact_inventory_payload(self):
         inventory = getattr(self, '_poll_inventory', None)
-        return inventory.payload(getattr(self, '_artifact_inventory_ack', None)) if inventory else {}
+        return inventory.payload() if inventory else {}
 
     def _poll_assignments(self, acquire):
         pending = getattr(self, '_native_poll_request', None)

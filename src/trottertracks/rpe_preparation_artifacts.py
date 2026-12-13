@@ -699,6 +699,15 @@ class PollArtifactInventory:
         self.thread = None
         self.next_refresh = 0.
         self.snapshot = None
+        self.sent_revision = None
+        self.ack = None
+
+    def feedback(self, response):
+        # A poll without a revision cannot solicit an ACK. Keep the last
+        # confirmed revision until a poll actually advertises one again.
+        if self.sent_revision is not None:
+            ack = response.get('artifact_inventory_ack')
+            self.ack = ack if ack == self.sent_revision else None
 
     def _refresh(self):
         try:
@@ -712,7 +721,8 @@ class PollArtifactInventory:
         finally:
             self.next_refresh = time.monotonic() + self.REFRESH_SECONDS
 
-    def payload(self, ack):
+    def payload(self):
+        self.sent_revision = None
         if self.thread is not None and self.thread.is_alive():
             return {}
         if time.monotonic() >= self.next_refresh:
@@ -727,7 +737,8 @@ class PollArtifactInventory:
         if self.snapshot is None:
             return {}
         revision, hashes = self.snapshot
+        self.sent_revision = revision
         payload = {'artifact_inventory_revision': revision}
-        if ack != revision:
+        if self.ack != revision:
             payload['cached_artifact_sha256'] = hashes
         return payload
