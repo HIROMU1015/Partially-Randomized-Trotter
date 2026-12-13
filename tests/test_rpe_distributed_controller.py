@@ -1124,9 +1124,11 @@ class ControllerFailures(unittest.TestCase):
         assert len(ex.rpc('/v1/poll', offer)['assignments']) == 1
 
     def test_native_claim_retired_during_commit_is_left_for_rollover_recovery(self):
+        from trottertracks.rpe_startup_history import StartupHistory
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
         task = self.enqueue(ex, 'handoff-during-native-commit')
+        ex.startup_history = StartupHistory()
         writing, release = threading.Event(), threading.Event()
         transaction = ex.store._transaction
 
@@ -1140,7 +1142,8 @@ class ControllerFailures(unittest.TestCase):
 
         offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
                      native_readiness_checked_at={})
-        with (patch.object(ex.store, '_transaction', side_effect=slow_commit),
+        with (patch.object(ex.startup_history, 'finish', wraps=ex.startup_history.finish) as finish,
+              patch.object(ex.store, '_transaction', side_effect=slow_commit),
               ThreadPoolExecutor(max_workers=1) as pool):
             pending = pool.submit(ex.rpc, '/v1/poll', offer)
             try:
@@ -1154,10 +1157,14 @@ class ControllerFailures(unittest.TestCase):
         assert owner['state'] == 'ASSIGNED' and owner['attempt_id']
         assert not (task.job/'LAUNCH.json').exists()
         assert ex.state.metrics['launched'] == 0
+        claim, = [c for c in finish.call_args_list if c.args[0] == 'first_claim']
+        assert claim.kwargs['jobs'] == 1 and claim.kwargs['registered'] == 0
 
     def test_native_claim_rolls_back_when_stop_arrives_before_commit(self):
+        from trottertracks.rpe_startup_history import StartupHistory
         with patch.dict(os.environ, RPE_PBS_LOCAL_HORIZON='{"deadline":null}'):
             ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.startup_history = StartupHistory()
         assert ex.store.short_operation_condition is ex.state.cv
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
         task = self.enqueue(ex, 'stop-during-native-write')
@@ -1177,6 +1184,7 @@ class ControllerFailures(unittest.TestCase):
         assert reply['assignments'] == []
         assert ex.store.row(task.job.name)['state'] == 'CANCELLED'
         assert not [row for row in ex.store.events() if row['event'] == 'ASSIGN']
+        assert ex.startup_history.claim_pending
 
     def test_native_snapshot_can_read_in_background_and_reuse_its_result(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
