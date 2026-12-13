@@ -163,6 +163,37 @@ _DIRECT_OFFER_SECONDS = 10.
 _REUSE_HISTORY = {}
 
 
+class _NativeFacts(dict):
+    """Controller-owned observation. Never accept a digest from the wire."""
+    __slots__ = ('sha256',)
+
+    def __init__(self, facts):
+        from .rpe_q3_coordinator import digest
+        super().__init__(deepcopy(dict(facts)))
+        self.sha256 = digest(self)
+
+
+def _same_native_facts(left, right):
+    if isinstance(left, _NativeFacts) and isinstance(right, _NativeFacts):
+        # Python equality alone conflates e.g. 1 and True in a report.
+        return left.sha256 == right.sha256
+    return left == right
+
+
+def _observed_eligible(store, row, host, fingerprints):
+    """Advisory checks only. The transaction still hashes current facts."""
+    job = row['job_id']
+    facts = fingerprints.get(job)
+    saved = row['eligibility']
+    if saved and isinstance(facts, _NativeFacts):
+        return (store.eligible(row.get('request', {}), saved, request_sha256=row['request_sha256'])
+                and host in saved['eligible_host_ids']
+                and facts.get('request_sha256') == row['request_sha256']
+                and facts.sha256 == saved['host_fingerprints'][host])
+    return store.eligible(row.get('request', {}), saved, host, fingerprints, job,
+                          request_sha256=row['request_sha256'])
+
+
 def reuse_history(path):
     """Incremental diagnostic index, shared by executor instances of a run."""
     path = Path(path).resolve()
@@ -2051,7 +2082,7 @@ class ConcurrentExecutor(O.Executor):
         # The background boundary reader has a fixed proposal set. Stage
         # its adoption commits before exposing any to the next selector.
         boundary_adoptions = [] if between_cycles and getattr(self.store, 'ledger_journal', None) else None
-        restored=adopted=index_hits=0
+        restored=adopted=index_hits=memo_hits=0
         began=time.monotonic()
         replay_index = getattr(self.state, 'selector_replay_index', None)
         for index, job, prepared in self._prefetched_replays(
@@ -2073,7 +2104,15 @@ class ConcurrentExecutor(O.Executor):
             replay=history.get(job)
             if replay is not None and (hit := self._remembered_replay(job, replay, proposal_for)) is not None:
                 key, answer = hit
+                if answer is None:
+                    # A verified allocation can arrive before its cohort.
+                    # Defer by the cached key without reopening REQUEST.
+                    with self.state.cv:
+                        self.state.scaled_completions[self.method].pop(job, None)
+                        self.state.unmatched_scaled_completions[self.method][job] = key[0]
+                    continue
                 restored += 1
+                memo_hits += 1
                 yield key, answer
                 self._after_replay_yield(job, answer, history)
                 continue
@@ -2217,7 +2256,7 @@ class ConcurrentExecutor(O.Executor):
         if restored or adopted:
             # seconds includes the selector's own work between yielded results.
             self.log(event='Q3_ADOPTED_HISTORY_RESTORED',restored=restored,adopted=adopted,
-                     offered=len(jobs),seconds=round(time.monotonic()-began,3),
+                     offered=len(jobs),memo_hits=memo_hits,seconds=round(time.monotonic()-began,3),
                      **({'cycle_boundary': True} if between_cycles else {}))
 
 
@@ -2226,21 +2265,40 @@ class ConcurrentExecutor(O.Executor):
         return tuple(replay.get(name) for name in
                      ('request_sha256', 'completion_sha256', 'attempt_id', 'outcome_status'))
 
-    def _remember_replay(self, job, replay, proposal, request, answer, *, indexed=False):
-        """Keep a fully checked adopted result for later selector boundaries.
+    def _numeric_replay_context(self, proposal):
+        # READY installs a fresh route dict for each candidate. Bind the
+        # effective inputs, not the identity of that temporary dict. The
+        # existing index key covers the pinned evaluator, prepared hashes,
+        # binding, expected M and evaluation policy, excluding placement.
+        try:
+            route = self._replay_route_key(proposal)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            return None
+        if route is None:
+            # Legacy template routes have no semantic index key. Keep the
+            # original object-identity restriction for those only.
+            cid = proposal['configuration_id']
+            rule = self.route(cid)
+            if rule is None:
+                return None
+            route = (id(rule), rule, self.expected_for(cid, rule), getattr(self, 'q3_evaluation_policy', None))
+        return self.method, self.contract, getattr(self, 'computation_source', None), route
 
-        An adopted same-RUN result does not change: its queue row keeps the
-        request and result hashes. Later boundaries reuse this check while
-        the row identity, the route and the proposal match.
-        """
+    def _remember_replay(self, job, replay, proposal, request, answer, *, indexed=False):
+        """Keep verified exact bounds, never a selector's threshold decision."""
+        context = self._numeric_replay_context(proposal)
+        if context is None:
+            return
         cid = proposal['configuration_id']
-        route = self.route(cid)
+        evidence = dict(answer)
+        evidence.pop('status', None)  # Original outcome comes from the accepted row.
+        evidence.pop('scaled_cycle_boundary_attempt', None)
+        evidence.update(calls=0, allocation_rule='RPE_SCALED_SHOTS_V1', same_run_adopted_history=True)
         self.state.scaled_replay_memo[job] = dict(
-            identity=self._replay_identity(replay), route=route,
-            expected=self.expected_for(cid, route), policy=getattr(self, 'q3_evaluation_policy', None),
+            identity=self._replay_identity(replay), context=context,
             key=(cid, O.interleave(request['N_X'], request['N_Y'])), cost=request.get('cost'),
-            request=dict(origin=request.get('origin')),
-            validation=self._transfer_validation_key(proposal, request), answer=answer, indexed=indexed)
+            origin=(request.get('origin') or {}).get('kind'),
+            validation=self._transfer_validation_key(proposal, request), evidence=evidence, indexed=indexed)
 
     def _remembered_replay(self, job, replay, proposal_for):
         memo = self.state.scaled_replay_memo.get(job)
@@ -2250,18 +2308,21 @@ class ConcurrentExecutor(O.Executor):
         if memo.get('indexed') and (index is None or index.disabled):
             return None  # No further use of a disabled optional index.
         key = memo['key']
-        cid = key[0]
+        if replay.get('configuration_id', key[0]) != key[0]:
+            return None
         proposal = proposal_for(key)
-        if proposal is None or self.job_dir(proposal) != job:
-            return None  # the full check records an unmatched result
-        route = self.route(cid)
-        if (route is not memo['route'] or self.expected_for(cid, route) != memo['expected']
-                or getattr(self, 'q3_evaluation_policy', None) != memo['policy']
+        if proposal is None:
+            return key, None
+        if (proposal['configuration_id'], tuple(proposal['vector'])) != key or self.job_dir(proposal) != job:
+            return None
+        if (self._numeric_replay_context(proposal) != memo['context']
                 or (not getattr(self, 'exploratory_cost', False)
                     and (memo['cost'] is None or O.frac(memo['cost']) != proposal['cost']))
-                or self._transfer_validation_key(proposal, memo['request']) != memo['validation']):
+                or self._transfer_validation_key(proposal, dict(origin=dict(kind=memo['origin']))) != memo['validation']):
             return None
-        answer = dict(memo['answer'])
+        # absorb() always classifies these numbers against the current
+        # threshold and uses the current row's price and cutoff.
+        answer = dict(memo['evidence'], status=replay['outcome_status'])
         if replay.get('scaled_cycle_boundary'):
             answer['scaled_cycle_boundary_attempt'] = replay['attempt_id']
         return key, answer
@@ -3835,7 +3896,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if examined[lane] >= window:
                     continue
                 examined[lane] += 1
-                value = self._preparation_forecast('local', row, include_hchain=True).get('seconds')
+                value = self._preparation_forecast('local', row, include_hchain=True, time_only=True).get('seconds')
                 if type(value) in (int, float) and math.isfinite(value) and value > 0:
                     by_lane[lane].append((index, value, task))
             for measured in by_lane.values():
@@ -5178,8 +5239,7 @@ class DistributedExecutor(ConcurrentExecutor):
             return (row is not None and row['state'] == 'QUEUED' and row['method'] not in self.pbs_held_methods
                     and (inflight or {}).get(row['job_id']) != row['request_sha256']
                     and host in (row['eligibility'] or {}).get('eligible_host_ids', ())
-                    and not self.store.eligible(row.get('request', {}), row['eligibility'], host, fingerprints,
-                                                row['job_id'], request_sha256=row['request_sha256']))
+                    and not _observed_eligible(self.store, row, host, fingerprints))
 
         # Cache only metadata already visited. A durable write invalidates
         # its job even if local task membership has not caught up yet.
@@ -5545,7 +5605,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     ack[sample['attempt_id']]=digest(sample)
         return ack
 
-    def _preparation_forecast(self, host, row, *, include_hchain=False):
+    def _preparation_forecast(self, host, row, *, include_hchain=False, time_only=False):
         from .rpe_q3_resources import PreparationForecastIndex
         observations = self.distributed.get('preparation_resource_observations')
         if not observations or not row['request'].get('preparation'):return {}
@@ -5560,6 +5620,9 @@ class DistributedExecutor(ConcurrentExecutor):
         if include_hchain and row['request']['preparation'].get('provider')=='HCHAIN_SCOPED':
             from .rpe_q3_resources import preparation_workload
             workload = preparation_workload(row['request'], artifact_cache=getattr(self,'artifact_cache',None))
+            if time_only:
+                seconds = cached[1].price_seconds(workload, runtime.get('task_cpu_count'), host)
+                return {'seconds': math.ceil(seconds)} if seconds else {}
             return cached[1].forecast_workload(workload, cpu_count=runtime.get('task_cpu_count'),
                                                host=host, prefer_pss=prefer_pss)
         return cached[1].forecast(row['request'], cpu_count=runtime.get('task_cpu_count'), host=host,
@@ -5756,7 +5819,7 @@ class DistributedExecutor(ConcurrentExecutor):
             if growth_backfill:
                 predicted=None
                 if row['request'].get('preparation'):
-                    predicted=self._preparation_forecast(host,row,include_hchain=True).get('seconds')
+                    predicted=self._preparation_forecast(host,row,include_hchain=True,time_only=True).get('seconds')
                 elif runtime and estimate_q3 is not None:
                     predicted=estimate_q3(row['request'], runtime)
                 if type(predicted) in (int,float) and math.isfinite(predicted) and predicted>0:
@@ -5823,8 +5886,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 wait_counts['RESOURCE_FORECAST_WAIT'] += 1
                 continue
             eligibility = row['eligibility'] or {}
-            fresh = self.store.eligible(row['request'], row['eligibility'], host, fingerprints, row['job_id'],
-                                        request_sha256=row['request_sha256'])
+            fresh = _observed_eligible(self.store, row, host, fingerprints)
             if native and fresh:
                 fresh = fingerprints.get(row['job_id'], {}).get('request_sha256') == row['request_sha256']
             live_fit = self._fits_host_preparation_forecast(host, row, live=True)
@@ -6889,6 +6951,7 @@ class DistributedExecutor(ConcurrentExecutor):
         size = len(pending)
         if not size:
             self.preparation_probe_offsets.pop(host, None)
+            self._probe_requirement_keys = {}
             return []
         start = self.preparation_probe_offsets.get(host, 0) % size
         # Fill the current offer. Even a busy host can check the next request
@@ -6942,29 +7005,52 @@ class DistributedExecutor(ConcurrentExecutor):
         # or profile change still requires an ordinary request-bound probe.
         from .rpe_preparation_worker import (
             select_preparation_profile, check_required_adapter)
-        from .rpe_q3_coordinator import digest
         native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
                         and self._native_readiness_enabled(host))
         capability_cache = {}
+        # Revalidate each distinct capability against the current profile.
+        # Keys are interned within a scan. Their identities remain live in
+        # previous_keys, so repeat holds need no manifest tuple hashing.
+        checked_keys = {}
+        previous_keys = getattr(self, '_probe_requirement_keys', {})
+        requirement_keys = {}
         configured = None
 
-        def still_incompatible(record):
-            nonlocal configured
-            if not native_local or not preparation_adapter_mismatch(record, {host}):
-                return False
-            spec = record['request'].get('preparation') or {}
+        def requirement_key(spec):
             required = spec.get('required_adapter_files')
             if (spec.get('provider') != 'HCHAIN_SCOPED' or spec.get('stage') not in ('compile', 'audit')
                     or not isinstance(required, dict) or not required):
-                return False
+                return None
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in required.items()):
-                return False
+                return None
             source_commit = (spec.get('source') or {}).get('commit')
             required_commit = spec.get('required_adapter_commit')
             if not isinstance(source_commit, str) or (required_commit is not None and not isinstance(required_commit, str)):
+                return None
+            return (spec['stage'], source_commit, 'required_adapter_commit' in spec,
+                    required_commit, tuple(sorted(required.items())),
+                    json.dumps(spec.get('output_versions'), sort_keys=True, separators=(',', ':')))
+
+        def still_incompatible(job, record, decision, request_sha, failure):
+            nonlocal configured
+            if not native_local or host in decision.get('eligible_host_ids', ()):
                 return False
-            key = (spec['stage'], source_commit, 'required_adapter_commit' in spec,
-                   required_commit, tuple(sorted(required.items())), digest(spec.get('output_versions')))
+            old = previous_keys.get(job)
+            spec = (record.get('request') or {}).get('preparation') or {}
+            if (old is not None and old[0] == request_sha and old[1] is spec
+                    and old[3] is failure and isinstance(failure, str)):
+                key = old[2]
+                if len(requirement_keys) < 16384:
+                    requirement_keys[job] = old
+                known_result = checked_keys.get(id(key))
+                if known_result is not None:
+                    return known_result
+            else:
+                if not preparation_adapter_mismatch(record, {host}):
+                    return False
+                key = requirement_key(spec)
+                if key is None:
+                    return False
             if configured is None:
                 try:
                     configured = self._configured_preparation_profile(host)
@@ -6981,26 +7067,42 @@ class DistributedExecutor(ConcurrentExecutor):
                         check_required_adapter(spec, selected.get('preparation_adapter_manifest'), configured)
                     except ValueError as error:
                         incompatible = str(error) == 'Selected preparation adapter does not provide the requested common capability'
-                capability_cache[key] = incompatible
-            return capability_cache[key]
+                capability_cache[key] = key, incompatible
+            shared_key, incompatible = capability_cache[key]
+            checked_keys[id(shared_key)] = incompatible
+            if request_sha and job not in requirement_keys and len(requirement_keys) < 16384:
+                requirement_keys[job] = (request_sha, spec, shared_key, failure)
+            return incompatible
 
         next_batch = len(preferred) or batch
         while keys := list(islice(rotated, next_batch)):
             next_batch = batch
-            group = [(job, priority, record) for job,priority in keys
-                     if (priority or job not in prefetched) and (record := pending.get(job)) is not None]
-            records = {job:record for job,_,record in group}
             before = len(challenges)
-            def skip_before_read(job):
-                record = records[job]
-                request_sha = (record.get('decision') or {}).get('request_sha256')
-                return (still_incompatible(record)
-                        or (request_sha and (inflight or {}).get(job) == request_sha)
-                        or (host in record.get('failures', {}) and
-                            checked_at - record.get('failure_epochs', {}).get(host, 0) < 60))
-
-            excluded = {job for job in records if skip_before_read(job)}
-            candidates = [job for job in records if job not in excluded]
+            # Only survivors need a state read or a second pass. Keep the
+            # rotation position even when a long rejected prefix is skipped.
+            group, records = [], {}
+            for job, priority in keys:
+                if not priority and job in prefetched:
+                    continue
+                record = pending.get(job)
+                if record is None:
+                    continue
+                if not priority:
+                    examined += 1
+                decision = record.get('decision') or {}
+                request_sha = decision.get('request_sha256')
+                if request_sha and inflight and inflight.get(job) == request_sha:
+                    continue
+                failures = record.get('failures', {})
+                if host in failures:
+                    if still_incompatible(job, record, decision, request_sha, failures[host]):
+                        continue
+                    if checked_at - record.get('failure_epochs', {}).get(host, 0) < 60:
+                        continue
+                records[job] = record
+                group.append((job, priority, record, examined))
+            candidates = list(records)
+            excluded = set()
             # With both the request-bound native PASS and the exact accepted
             # report, the ordinary loop skips absent and QUEUED rows; it also
             # skips all other states except CANCELLED. For a wide retained
@@ -7028,12 +7130,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 states.update((job, (None, 'CANCELLED')) for job in cancelled)
             else:
                 states = self.store.preparation_states(candidates) if candidates else {}
-            for job_id, priority, record in group:
-                if not priority:
-                    examined += 1
-                    if job_id in prefetched:
-                        continue
-                if job_id in excluded:
+            for job_id, priority, record, position in group:
+                if job_id in excluded or (not priority and job_id in prefetched):
                     continue
                 # An identical request under an active worker check should
                 # leave room for the next candidate to be prepared.
@@ -7082,6 +7180,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         if hold is not None:self.preparation_holds[job_id]=hold
                     continue
                 if len(challenges) == target:
+                    examined = position
                     break
             if len(challenges) == target:
                 break
@@ -7095,6 +7194,8 @@ class DistributedExecutor(ConcurrentExecutor):
             with self.state.cv:
                 self._save_preparation_pending(changed)
         self.preparation_probe_offsets[host] = (start + examined) % size
+        if native_local:
+            self._probe_requirement_keys = requirement_keys
         if not challenges and not resting and examined >= size:
             previous = memo[2] if memo is not None and memo[1] == signature else 0
             delay = min(PREPARATION_EMPTY_SCAN_MAX_SECONDS,
@@ -9456,6 +9557,11 @@ class DistributedExecutor(ConcurrentExecutor):
                             ('usable_results', 'adopted_results', 'decision_wait_seconds'))
             feedback = snapshot._capacity_feedback(host, history=history, queue_rows=rows,
                                                    ready_preparations=readiness, advisory_only=True, ordered_queue=queue)
+            # An index first built on the shallow snapshot must reach the
+            # owner for the next measurement delta and feedback wave.
+            cached = getattr(snapshot, '_preparation_forecast_index', None)
+            if cached is not None and cached[0] is self.distributed.get('preparation_resource_observations'):
+                self._preparation_forecast_index = cached
             with state.cv:
                 if not (state.closed or state.failure):
                     state.live_ready_feedback = feedback
@@ -10149,6 +10255,16 @@ class DistributedExecutor(ConcurrentExecutor):
             raise ValueError('Readiness observations must map job IDs to check results')
         reusable_allocation = AuditPilot.unified_binding((getattr(self, 'distributed', None) or {}).get('local_worker') or {})
         changed = False
+        # New observations are published by replacement. Avoid serializing
+        # repeated reports or holding the readiness lock during JSON hashing.
+        incoming = {}
+        for job, proof in observations.items():
+            at = proof['checked_at']
+            old = self.native_readiness.get(job)
+            if type(at) in (float, int) and (old is None or old['checked_at'] < at):
+                facts = proof['facts']
+                incoming[job] = (dict(proof, facts=_NativeFacts(facts))
+                                 if isinstance(facts, dict) else proof)
         with rpc_lock(self.native_readiness_lock):
             now = time.monotonic()
             cutoff = now - NATIVE_READINESS_SECONDS
@@ -10156,7 +10272,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 if ((old['checked_at'] <= cutoff and not old.get('reusable'))
                         or (old.get('pending_preparation') and not self._native_preparation_request_pending(job, old))):
                     del self.native_readiness[job]
-            for job, proof in observations.items():
+            for job, proof in incoming.items():
                 checked_at = proof['checked_at']
                 sha, facts = proof['request_sha256'], proof['facts']
                 if (type(checked_at) not in (float, int) or not cutoff < checked_at <= now
@@ -10173,7 +10289,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     pending_preparation = (reusable and facts['schema'] == 'RPE_PREPARATION_CURRENT_HOST_FINGERPRINT_V1'
                                            and self._native_preparation_request_pending(job, proof))
                     self.native_readiness[job] = dict(proof, reusable=reusable, pending_preparation=pending_preparation)
-                    changed |= previous is None or previous['facts'] != facts
+                    changed |= previous is None or not _same_native_facts(previous['facts'], facts)
             # An allocation-bound preparation PASS may already be reused
             # indefinitely on this fixed allocation. Do not evict it simply
             # because there are more queued preparation requests than the
@@ -10817,7 +10933,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if (row['detail'].get('prelaunch_recovery') is True
                     or self._preparation_request(row['request']) is not None and saved is not None
                     or (saved and 'input_hashes' in saved and host in saved['eligible_host_ids']
-                        and (facts is None or Q.digest(facts) == saved['host_fingerprints'].get(host)))):
+                        and (facts is None or (facts.sha256 if isinstance(facts, _NativeFacts) else Q.digest(facts))
+                             == saved['host_fingerprints'].get(host)))):
                 decision = saved
             else:
                 # Queue admission bound the fixed controller SOURCE. The
@@ -11352,7 +11469,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 elif self.distributed.get('host_admission') is not None and (
                         self._host_admission_policy() != (latest_policy, latest_error)):
                     rejection = 'QUEUE_SNAPSHOT_CHANGED'
-                elif any(current_fingerprints.get(job) != claim_fingerprints.get(job) for job in selected_ids):
+                elif any(not _same_native_facts(current_fingerprints.get(job), claim_fingerprints.get(job))
+                         for job in selected_ids):
                     rejection = 'READINESS_CHANGED'
                 elif not s.cv.acquire(blocking=False):
                     # Some queue writers acquire the condition before SQLite.
@@ -12095,13 +12213,21 @@ class DistributedExecutor(ConcurrentExecutor):
                 task.validated_transfer = None
         super()._adopt_answer(job, proposal, answer)
         if current and current['state'] == 'ACCEPTED':
-            index = getattr(self.state, 'selector_replay_index', None)
-            if (index is not None and not index.disabled and index.cache_available
-                    and summary is not None and answer.get('source') in ('NEW_Q3_JOB', 'ARTIFICIAL_JOB')
+            if (summary is not None and answer.get('source') in ('NEW_Q3_JOB', 'ARTIFICIAL_JOB')
                     and (current['request'].get('origin') or {}).get('kind') == 'RPE_SCALED_SHOTS_V1'
                     and self.same_route(job, proposal['configuration_id'], request=current['request'])):
-                self._index_adopted_replay(job, dict(current, outcome_status=answer['status']),
-                                           proposal, current['request'], answer)
+                replay = dict(job_id=job.name, configuration_id=proposal['configuration_id'],
+                              request_sha256=current['request_sha256'], completion_sha256=current['completion_sha256'],
+                              attempt_id=current['attempt_id'], outcome_status=answer['status'],
+                              scaled_cycle_boundary=scaled_cycle_boundary)
+                # Only after durable adoption. Width handoffs keep their own
+                # one-shot receipt and cleanup, including across restarts.
+                if not scaled_cycle_boundary and all(self._replay_identity(replay)):
+                    self._remember_replay(job, replay, proposal, current['request'], answer)
+                    if getattr(self, 'scaled_registration_replay', False):
+                        with self.state.cv:
+                            self.state.scaled_adopted_history[self.method][job] = replay
+                self._index_adopted_replay(job, replay, proposal, current['request'], answer)
             self._release_adopted_task(job, current['request_sha256'])
         if (current and current['state'] == 'ACCEPTED' and current.get('host_id') == 'local' and current.get('attempt_id')
                 and os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'):

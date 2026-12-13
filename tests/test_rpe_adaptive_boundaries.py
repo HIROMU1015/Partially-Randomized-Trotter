@@ -136,15 +136,16 @@ def test_memory_waiting_adapter_is_routed_only_to_a_host_that_fits(monkeypatch):
     assert resources.fixed_pf_compile_memory_floor(request) == 25*gib
     profiles = {host: dict(resource_report=dict(resources=dict(allowed_memory_bytes=size*gib,
                     machine_mem_available_bytes=size*gib))) for host, size in [('local', 30), ('local0-wsl', 15)]}
-    executor = SimpleNamespace(hosts=profiles, _preparation_forecast=lambda *a: {},
+    executor = SimpleNamespace(hosts=profiles, distributed={}, _preparation_forecast=lambda *a: {},
                                _fits_preparation_storage=lambda *a: True)
     fit = DistributedExecutor._fits_host_preparation_forecast
-    assert fit(executor, 'local', dict(request=request), live=True)
-    assert not fit(executor, 'local0-wsl', dict(request=request), live=True)
-    assert not fit(executor, 'local0-wsl', dict(request=request), live=False)
+    job = dict(method='PREPARATION:compile', request=request)
+    assert fit(executor, 'local', job, live=True)
+    assert not fit(executor, 'local0-wsl', job, live=True)
+    assert not fit(executor, 'local0-wsl', job, live=False)
     request['preparation']['inputs'].clear()
     assert resources.fixed_pf_compile_memory_floor(request) is None
-    assert fit(executor, 'local0-wsl', dict(request=request), live=True)
+    assert fit(executor, 'local0-wsl', job, live=True)
 
 
 def test_price_refresh_only_requotes_selected_and_installed_candidates():

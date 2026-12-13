@@ -2507,11 +2507,32 @@ class Worker:
                                                        -max(0.,clock['epoch']-record['epoch']))
         return windows[attempt]
 
+    def _transfer_expired(self, attempt, assignment):
+        deadline = self._transfer_retry_window(attempt, assignment)
+        if deadline is None or time.monotonic() < deadline:
+            return False
+        if not hasattr(self, '_expired_transfers'):
+            self._expired_transfers = set()
+        if attempt not in self._expired_transfers:
+            event(self.profile, 'TRANSFER_RETRY_EXPIRED', job_id=assignment['job_id'],
+                  attempt_id=assignment['attempt_id'], disposition='SAME_RUN_SUCCESSOR')
+            self._expired_transfers.add(attempt)
+        return True
+
     def _service_attempt(self, attempt, assignment, *, transfer=True):
         outside=getattr(self,'outside_current_run',None)
         if outside is None:
             outside=self.outside_current_run={}
         if attempt in outside:
+            # A controller can reject the state report before the usual
+            # delivery check. A replacement poller still has the local receipt.
+            if transfer and getattr(self, 'host_id', None) == 'local' and self.profile.get('local_result_manifest') is True:
+                try:
+                    if (read(attempt/'WORKER_STATE.json')['state'] == 'COMPLETED_PENDING_TRANSFER'
+                            and self._transfer_expired(attempt, assignment)):
+                        return
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass  # Continue exact ownership reconciliation.
             now=time.monotonic()
             if now<outside[attempt]:return
             # A durable owner can reappear after controller reattachment even
@@ -2598,18 +2619,10 @@ class Worker:
             if not hasattr(self,'_transfer_backoff'):self._transfer_backoff={}
             deadline,delay=self._transfer_backoff.get(attempt,(0,1))
             try:
-                maximum = self._transfer_retry_window(attempt, assignment)
+                if self._transfer_expired(attempt, assignment):
+                    return
             except (OSError, ValueError, KeyError, TypeError):
                 return  # a later observation can read the exact local receipt
-            if maximum is not None and time.monotonic() >= maximum:
-                expired = getattr(self, '_expired_transfers', None)
-                if expired is None:
-                    expired = self._expired_transfers = set()
-                if attempt not in expired:
-                    expired.add(attempt)
-                    event(self.profile, 'TRANSFER_RETRY_EXPIRED', job_id=assignment['job_id'],
-                          attempt_id=assignment['attempt_id'], disposition='SAME_RUN_SUCCESSOR')
-                return
             if time.monotonic()<deadline:return
             try:
                 started = time.monotonic()
@@ -2915,6 +2928,7 @@ class Worker:
 
     def pending(self, *, handoff=False):
         owners = []
+        expired = getattr(self, '_expired_transfers', ())
         if handoff:
             from .rpe_pbs_pending_q3 import completed_local
         preparations = isinstance(handoff, dict) and handoff.get('preparations') is True
@@ -2922,6 +2936,8 @@ class Worker:
             if attempt in self._terminal_resources:
                 continue
             state = read(attempt/'WORKER_STATE.json')
+            if not handoff and state['state'] == 'COMPLETED_PENDING_TRANSFER' and attempt in expired:
+                continue  # Stop polling only. Preserve the receipt and its owner.
             if state['state'] not in ('TRANSFERRED','SUPERSEDED','UNKNOWN'):
                 if (handoff and getattr(self, '_handoff_preparations_only', False)
                         and not Preparation.is_preparation(self.records[attempt])):
@@ -3175,7 +3191,7 @@ class Worker:
                 first_tick = False
                 if acquire:
                     polled = True
-                if (drain or once or self.stop.is_set()) and not self.pending():
+                if release is None and (drain or once or self.stop.is_set()) and not self.pending():
                     break
                 if release is not None and not self.pending(handoff=release):
                     # close() joins already-started RPCs, cancels queued

@@ -70,7 +70,7 @@ def owned_shutdown_children(pid):
                 try:
                     fields = (path/'stat').read_text().rsplit(')', 1)[1].split()
                     state, cpu_ticks = fields[0], int(fields[11])+int(fields[12])
-                    args = (path/'cmdline').read_bytes().split(b'\0')
+                    args = [] if state == 'D' else (path/'cmdline').read_bytes().split(b'\0')
                     command = (path/'comm').read_text().strip()
                 except (OSError, IndexError, ValueError):
                     continue
@@ -308,6 +308,11 @@ def register(profile, attempt, assignment, write_once):
     if os.getsid(0) != pid or allocation.get('job_id') != os.environ['PBS_JOBID']:
         return
     scope = {name: assignment[name] for name in IDENTITY}
+    try:
+        fields = Path('/proc/self/stat').read_bytes().rsplit(b')', 1)[1].split()
+        scope['supervisor_start_ticks'] = int(fields[19])
+    except (OSError, IndexError, ValueError):
+        pass  # Without a start bound, D-state ownership remains ambiguous.
     write_once(attempt/OWNER, dict(scope, allocation_dir=str(directory), token=directory.name,
         pbs_job_id=allocation['job_id'], clock_id=stamp()['clock_id'], supervisor_pid=pid))
 
@@ -550,14 +555,23 @@ def group_has_live_members(group):
     return False
 
 
+def _probe_bound(owners):
+    clock = stamp()['clock_id']
+    bounds = [owner.get('supervisor_start_ticks') for owner in owners if owner.get('clock_id') == clock]
+    if len(bounds) == len(owners) and bounds and all(type(t) is int and t > 0 for t in bounds):
+        return dict(since=min(bounds))
+    return {}
+
+
 def detached_child_remains(owner, *, wait=True):
     """A still-tagged descendant may have changed its process group or session."""
-    return process_tag_remains(ATTEMPT_ENV+'='+attempt_tag(owner), wait=wait)
+    return process_tag_remains(ATTEMPT_ENV+'='+attempt_tag(owner), wait=wait, **_probe_bound([owner]))
 
 
 def detached_children_remain(owners):
     """One bounded scan for the tagged descendants of several ended attempts."""
-    return process_tags_remain(ATTEMPT_ENV+'='+attempt_tag(owner) for owner in owners)
+    owners = list(owners)
+    return process_tags_remain((ATTEMPT_ENV+'='+attempt_tag(owner) for owner in owners), **_probe_bound(owners))
 
 
 def exit_evidence(attempt, assignment, profile, session_ended):

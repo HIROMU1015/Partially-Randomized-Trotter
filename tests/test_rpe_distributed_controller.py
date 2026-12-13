@@ -1061,6 +1061,26 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(assignment['job_id'], task.job.name)
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'], assignment['attempt_id'])
 
+    def test_native_poll_reuses_the_controller_digest_for_saved_candidates(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        jobs = [self.enqueue(ex, f'native-digest-{i}').job.name for i in range(3)]
+        observations = {}
+        for job in jobs:
+            sha = ex.store.row(job)['request_sha256']
+            facts = dict(request_sha256=sha, files={'runner': job})
+            ex.store.set_eligibility(job, dict(request_sha256=sha, input_hashes=[], eligible_host_ids=['local'],
+                                               host_fingerprints={'local': Q.digest(facts)}))
+            observations[job] = dict(checked_at=time.monotonic(), request_sha256=sha, facts=facts)
+        ex._record_native_readiness(observations)
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        with patch.object(Q, 'digest', wraps=Q.digest) as hashed:
+            assignment, = ex.rpc('/v1/poll', offer)['assignments']
+        assert assignment['job_id'] in jobs
+        assert not any(call.args[0] == proof['facts'] for call in hashed.call_args_list
+                       for proof in observations.values())
+
     def test_native_claim_does_not_hold_queue_during_sqlite_write(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
@@ -4411,6 +4431,132 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(restored[1]['source'],'ACCEPTED_CENTRAL_SUMMARY')
         self.assertEqual(restored[1]['calls'],0)
         self.assertEqual(resumed.store.row(task.job.name)['adopted_epoch'],adoption)
+
+    def test_numeric_replay_survives_ready_route_copy_and_reclassifies_without_io(self):
+        from trottertracks.rpe_preparation_round import install_ready_candidates
+
+        proposals, jobs = self._seed_selector_replay_index(('a', 'b'))
+        ex = self.executor()
+        first = ex.for_method('PR_PAULI')
+        first.q3_time_priority = True
+        first.recover_scaled_completions()
+        original = list(first.read_scaled_completions(proposals.get))
+        self.assertEqual(len(original), 2)
+        adopted = [ex.store.row(j.name)['adopted_epoch'] for j in jobs]
+        view = ex.for_method('PR_PAULI')
+        view.q3_time_priority = view.exploratory_cost = True
+        installed, deferred = install_ready_candidates(view, view.method,
+            [dict(configuration_id=c) for c in ('a', 'b')], ex.routes, ex.expected)
+        self.assertEqual((len(installed), deferred), (2, []))
+        self.assertIsNot(view.route('a'), first.route('a'))
+        self.assertNotIn('status', ex.state.scaled_replay_memo[jobs[0]]['evidence'])
+        with patch.object(O, 'load_json', side_effect=AssertionError('reopened request/return')), \
+                patch.object(O, 'job_outcome', side_effect=AssertionError('reopened outcome')), \
+                patch.object(view, 'same_route', side_effect=AssertionError('revalidated job')):
+            view.recover_scaled_completions()
+            self.assertEqual(list(view.read_scaled_completions(lambda key: None)), [])
+            view.refresh_scaled_completions({'a', 'b'})
+            self.assertEqual(list(view.read_scaled_completions(proposals.get)), original)
+            for price in (5, 7):
+                view.recover_scaled_completions()
+                rows = list(view.read_scaled_completions(lambda k: dict(proposals[k], cost=Fraction(price))))
+                self.assertEqual(rows, original)
+                for key, evidence in rows:
+                    self.assertEqual(S._classification(evidence, Fraction(1, 500)), O.PASS)
+                    self.assertEqual(S._classification(evidence, Fraction(1, 501)), O.FAIL)
+                    self.assertEqual(evidence['calls'], 0)
+        # A changed effective route invalidates only that configuration,
+        # even when the route object is mutated in place.
+        view.route('a')['artificial'] = dict(view.route('a')['artificial'], scale='2/1000')
+        view.recover_scaled_completions()
+        with patch.object(O, 'load_json', wraps=O.load_json) as load:
+            remaining = list(view.read_scaled_completions(proposals.get))
+        self.assertEqual([key[0] for key, _ in remaining], ['b'])
+        self.assertEqual({args.args[0].parent for args in load.call_args_list}, {jobs[0]})
+        self.assertEqual([ex.store.row(j.name)['adopted_epoch'] for j in jobs], adopted)
+
+    def test_numeric_replay_binds_hchain_inputs_and_pinned_evaluator(self):
+        from trottertracks.rpe_preparation_artifacts import HCHAIN_CAS_INPUTS
+
+        view = self.executor().for_method('PR_DF')
+        cid = 'df'
+        rule = dict(kind='hchain_scoped_q3', configuration_ids=[cid], view_commit='a'*40,
+                    input_storage=HCHAIN_CAS_INPUTS, price_independent=True, interpreter='/first/python',
+                    configurations={cid: dict(configuration=dict(sha256='c'*64), signal_packet=dict(sha256='b'*64))})
+        view.routes = {view.method: O.snapshot_q3_routes([rule])}
+        view.expected = {cid: dict(M=1)}
+        proposal = dict(self.proposal(cid), origin=dict(kind=S.RULE))
+        key = cid, proposal['vector']
+        job = view.job_dir(proposal)
+        request = dict(N_X=[1,1], N_Y=[1,1], origin=proposal['origin'], cost=O.enc(proposal['cost']))
+        replay = dict(configuration_id=cid, request_sha256='d'*64, completion_sha256='e'*64,
+                      attempt_id='first', outcome_status='INCONCLUSIVE')
+        evidence = dict(status='INCONCLUSIVE', MSE_lower=Fraction(0), MSE_upper=Fraction(1, 2**4000))
+        view._remember_replay(job, replay, proposal, request, evidence)
+        view.routes = deepcopy(view.routes)
+        view.route(cid)['interpreter'] = '/second/python'
+        lookup = lambda: view._remembered_replay(job, replay, {key: proposal}.get)
+        self.assertEqual(lookup()[1]['MSE_upper'], evidence['MSE_upper'])
+        for fields, change in ((view.expected[cid], dict(M=2)), (view.route(cid), dict(view_commit='f'*40)),
+                               (view.route(cid)['configurations'][cid]['signal_packet'], dict(sha256='0'*64)),
+                               (replay, dict(request_sha256='1'*64)), (replay, dict(attempt_id='second'))):
+            with patch.dict(fields, change):
+                self.assertIsNone(lookup())
+        self.assertIsNotNone(lookup())
+
+    def test_new_adoption_seeds_registration_without_second_read(self):
+        ex = self.executor()
+        view = ex.for_method('PR_PAULI')
+        view.q3_time_priority = True
+        view.recover_scaled_completions(by_registration=True)
+        proposal = dict(self.proposal('streamed'), origin=dict(kind=S.RULE, M=1))
+        task = view._enqueue(proposal, demand=True)
+        assignment, = self.poll(ex)['assignments']
+        ex.rpc('/v1/complete', self.completion(assignment))
+        (_, live), = view.read_scaled_completions(lambda key: proposal)
+        self.assertEqual(live['calls'], 1)
+        epoch = ex.store.row(task.job.name)['adopted_epoch']
+        with patch.object(ex.store, 'adopted_scaled_results_for_jobs', side_effect=AssertionError('ledger reread')), \
+                patch.object(O, 'load_json', side_effect=AssertionError('job reread')):
+            view.refresh_scaled_completions({'streamed'}, proposals=[proposal])
+            (_, again), = view.read_scaled_completions(lambda key: proposal)
+        self.assertEqual(again, dict(live, calls=0, same_run_adopted_history=True))
+        self.assertEqual(ex.store.row(task.job.name)['adopted_epoch'], epoch)
+        self.assertEqual(ex.store.counts('PR_PAULI'), 1)
+
+    def test_selector_replay_decisions_match_cold_warm_and_resume(self):
+        proposals, _ = self._seed_selector_replay_index(('candidate',))
+        def select(view, price):
+            view.q3_time_priority = view.exploratory_cost = True
+            view.recover_scaled_completions()
+            candidate = dict(configuration_id='candidate', name='candidate', method=view.method, ready=True,
+                             needs=[], key={}, M=1, prices=[Fraction(price)]*4)
+            search = dict(exploratory_cost=True, scaled_shots=dict(M=[1], compare_paper=False,
+                          grid=dict(min_k=-5, max_k=0, divisor=1)))
+            offered = []
+            def backend(row):
+                offered.append((row['configuration_id'], row['vector']))
+                return dict(status=O.PASS, MSE_lower=Fraction(0), MSE_upper=Fraction(0),
+                            source='ARTIFICIAL', calls=1)
+            knowledge = {}
+            result = S.run(view.method, [candidate], knowledge, SimpleNamespace(answer=backend), search,
+                           Fraction(S.EPSILON)**2, None, read_completed=view.read_scaled_completions)
+            key, = proposals
+            self.assertEqual(knowledge[key]['status'], O.FAIL)
+            self.assertEqual(knowledge[key]['cost'], 4*price)
+            self.assertTrue(offered)
+            self.assertNotIn(key, offered)
+            return offered, knowledge, result['by_configuration'], result['stop_reason'], result['new_calls']
+        ex = self.executor()
+        view = ex.for_method('PR_PAULI')
+        cold = select(view, 1)
+        view.routes = deepcopy(view.routes)
+        with patch.object(O, 'load_json', side_effect=AssertionError('reopened job')):
+            self.assertEqual(cold, select(view, 1))
+            repriced = select(view, 3)
+        self.close_one(ex)
+        successor = self.executor().for_method('PR_PAULI')
+        self.assertEqual(repriced, select(successor, 3))
 
     def _seed_selector_replay_index(self, names):
         first = self.executor()
