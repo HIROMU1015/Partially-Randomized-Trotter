@@ -2959,6 +2959,8 @@ class DistributedExecutor(ConcurrentExecutor):
         try:
             if self.store.ledger_journal is not None:
                 self.store.ledger_journal.start(self.log)
+            if self.local_pbs_horizon:
+                self.store.start_job_summary()
             self.state.allocation_auto = requested_capacity == 'auto'
             self.state.allocation_capacity = kwargs['max_concurrent']
             self.state.allocation_start = time.monotonic()
@@ -12434,14 +12436,9 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _metrics_snapshot(self, reused):
         result = super().metrics()
-        rows = self.store.metric_rows(); by_host = {}
-        for row in rows:
-            if row['host_id'] is None: continue
-            counts = by_host.setdefault(row['host_id'], dict(assigned=0, launched=0, completed=0, adopted=0, reused=0))
-            counts['assigned'] += 1
-            counts['launched'] += row['started_epoch'] is not None
-            counts['completed'] += row['state'] == 'ACCEPTED'
-            counts['adopted'] += row['adopted_epoch'] is not None
+        lost = [job.name for job, task in self.state.tasks.items()
+                if getattr(task, 'error', None) == 'WORKER_CONTACT_LOST']
+        by_host, rows = self.store.metric_snapshot(lost)
         for host, count in reused.items():
             if host in by_host:
                 by_host[host]['reused'] = count

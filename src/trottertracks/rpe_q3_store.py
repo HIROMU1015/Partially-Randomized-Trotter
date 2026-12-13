@@ -347,6 +347,111 @@ def _queue_change_journal(path):
         return _CHANGE_JOURNALS.setdefault(os.path.realpath(path), _QueueChangeJournal())
 
 
+# Keep the original predicates (including SQL NULL and JSON boolean semantics)
+# common to legacy reads, the one-time copy and all subsequent writers.
+_METRIC_FIELDS = 'job_id,method,host_id,attempt_id,state,started_epoch,adopted_epoch'
+_PREPARATION = """CASE WHEN json_extract(request,'$.route.kind')='preparation'
+                       THEN json_type(request,'$.preparation')='object' ELSE 0 END"""
+_TECHNICAL = """method NOT LIKE 'PREPARATION:%'
+    AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1
+    AND (state='UNKNOWN' OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')"""
+_METRIC_ORDER = 'ORDER BY enqueued_epoch,job_id'
+
+
+def _create_job_summary(db):
+    # Additive only. In particular, jobs.* and the LOCAL outbox/replay column
+    # lists must not acquire derived fields. Old controllers fire these same
+    # triggers. Publish the schema, triggers and initial cursor atomically.
+    db.execute("""CREATE TABLE job_summary_v1(
+        job_id TEXT UNIQUE, method TEXT, host_id TEXT, attempt_id TEXT, state TEXT,
+        started_epoch REAL, adopted_epoch REAL, enqueued_epoch REAL, is_preparation INTEGER,
+        technical INTEGER, PRIMARY KEY(enqueued_epoch,job_id)) WITHOUT ROWID""")
+    db.execute('CREATE INDEX technical_v1 ON job_summary_v1(job_id) WHERE technical=1')
+    db.execute("CREATE INDEX unknown_v1 ON job_summary_v1(enqueued_epoch,job_id) WHERE state='UNKNOWN'")
+    db.execute("""CREATE TABLE host_totals_v1(host_id TEXT PRIMARY KEY, assigned INTEGER,
+        launched INTEGER, completed INTEGER, adopted INTEGER) WITHOUT ROWID""")
+    db.execute("""CREATE TABLE summary_cursor_v1(epoch REAL, job TEXT, ready INTEGER)""")
+    db.execute('INSERT INTO summary_cursor_v1 VALUES(NULL,NULL,0)')
+    db.execute(f"""CREATE VIEW summary_source_v1 AS SELECT {_METRIC_FIELDS},enqueued_epoch,
+        ({_PREPARATION}) AS is_preparation, ({_TECHNICAL}) AS technical FROM jobs""")
+    add = """INSERT INTO host_totals_v1
+        SELECT NEW.host_id,1,NEW.started_epoch IS NOT NULL,NEW.state='ACCEPTED',NEW.adopted_epoch IS NOT NULL
+        WHERE NEW.host_id IS NOT NULL
+        ON CONFLICT(host_id) DO UPDATE SET assigned=assigned+1,launched=launched+excluded.launched,
+            completed=completed+excluded.completed,adopted=adopted+excluded.adopted;"""
+    remove = """UPDATE host_totals_v1 SET assigned=assigned-1,launched=launched-(OLD.started_epoch IS NOT NULL),
+        completed=completed-(OLD.state='ACCEPTED'),adopted=adopted-(OLD.adopted_epoch IS NOT NULL)
+        WHERE host_id=OLD.host_id;"""
+    changed = """WHEN OLD.host_id IS NOT NEW.host_id
+        OR (OLD.started_epoch IS NULL) != (NEW.started_epoch IS NULL)
+        OR (OLD.state='ACCEPTED') != (NEW.state='ACCEPTED')
+        OR (OLD.adopted_epoch IS NULL) != (NEW.adopted_epoch IS NULL)"""
+    for event, change in [('INSERT', add), ('DELETE', remove), ('UPDATE', remove + add)]:
+        db.execute(f"""CREATE TRIGGER host_{event}_v1 AFTER {event} ON job_summary_v1
+            {changed if event == 'UPDATE' else ''} BEGIN {change} END""")
+    # Explicit DELETE also handles INSERT OR REPLACE (journal replay), where
+    # SQLite need not fire a DELETE trigger on the replaced jobs row.
+    for action, event, key in (
+        ('add', 'INSERT', 'NEW'),
+        ('move', 'UPDATE OF job_id,enqueued_epoch,request', 'OLD'),
+        ('remove', 'DELETE', 'OLD'),
+    ):
+        insert = '' if action == 'remove' else """
+            INSERT INTO job_summary_v1 SELECT * FROM summary_source_v1 WHERE job_id=NEW.job_id;"""
+        db.execute(f"""CREATE TRIGGER summary_{action}_v1 AFTER {event} ON jobs BEGIN
+            DELETE FROM job_summary_v1 WHERE job_id={key}.job_id;
+            {insert} END""")
+    # Ordinary state transitions neither read request nor rewrite the job_id
+    # index. Untouched rows beyond the cursor will be read at their new state.
+    fields = 'method,host_id,attempt_id,state,started_epoch,adopted_epoch'
+    db.execute(f"""CREATE TRIGGER summary_change_v1 AFTER UPDATE OF {fields},detail ON jobs BEGIN
+        UPDATE job_summary_v1 SET ({fields},technical)=(
+            SELECT {fields},technical FROM summary_source_v1 WHERE job_id=NEW.job_id)
+            WHERE enqueued_epoch=NEW.enqueued_epoch AND job_id=NEW.job_id;
+        END""")
+
+
+def _summary_batch(db, limit):
+    # Deferred WAL transaction. Do the large JSON reads before acquiring
+    # the writer slot. A concurrent commit invalidates the snapshot on
+    # upgrade, so no obsolete row (including a deletion) can be published.
+    db.execute('BEGIN')
+    cursor = db.execute('SELECT epoch,job,ready FROM summary_cursor_v1').fetchone()
+    if cursor is None:
+        raise sqlite3.DatabaseError('missing queue summary cursor')
+    epoch, job, ready = cursor
+    if ready:
+        db.commit()
+        return True
+    where = '' if job is None else 'WHERE (enqueued_epoch,job_id)>(?,?)'
+    rows = db.execute(f'SELECT * FROM summary_source_v1 {where} {_METRIC_ORDER} LIMIT ?',
+                      (limit,) if job is None else (epoch,job,limit)).fetchall()
+    if rows:
+        # New and rescheduled rows may already contribute to totals.
+        db.executemany('INSERT INTO job_summary_v1 VALUES (?,?,?,?,?,?,?,?,?,?) '
+                       'ON CONFLICT(job_id) DO NOTHING', rows)
+        epoch, job = rows[-1]['enqueued_epoch'], rows[-1]['job_id']
+    ready = len(rows) < limit
+    db.execute('UPDATE summary_cursor_v1 SET epoch=?,job=?,ready=?', (epoch, job, ready))
+    db.commit()
+    return ready
+
+
+def _check_summary_space(path):
+    # Long readers can pin WAL pages. Reserve headroom for ordinary
+    # transactions and checkpointing even if the copy has to be deferred.
+    space = os.statvfs(path)
+    if space.f_bavail * space.f_frsize < 128 * 1024**2:
+        raise OSError('low free space during queue summary backfill')
+
+
+def _summary_diagnostic(error):
+    try:
+        print(f'Queue summary v1 deferred, using jobs: {error}', file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
 class JobStore:
     """One local database per controller run; safe across threads/processes.
 
@@ -375,6 +480,8 @@ class JobStore:
         self._busy_timeout = threading.local()
         self.split_eligibility=False
         self._read_jobs='jobs'
+        self._summary_ready = False
+        self._summary_thread = None
         self._owned_lock=threading.Lock()
         self._owned_snapshot=None
         self._adopted_scaled_lock=threading.Lock()
@@ -475,6 +582,60 @@ class JobStore:
                 self._read_jobs='jobs_with_eligibility AS jobs'
             if self.ledger_journal is not None:
                 self.ledger_journal.initialize(db, location['checkpoint_sequence'])
+            # Reuse a completed copy on the first query after resume. Do not
+            # race the background thread and accidentally start a full scan.
+            if reuse_connections:
+                try:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='summary_cursor_v1'").fetchone():
+                        self._summary_ready = bool(db.execute('SELECT 1 FROM summary_cursor_v1 WHERE ready=1').fetchone())
+                except sqlite3.Error as exc:
+                    _summary_diagnostic(exc)
+
+    def start_job_summary(self):
+        """Only the live PBS controller starts maintenance, never a handoff copy."""
+        if self._summary_ready or self._summary_thread is not None:
+            return
+        try:
+            self._summary_stop = threading.Event()
+            self._summary_thread = threading.Thread(target=self._fill_job_summary, daemon=True,
+                                                    name='queue-summary')
+            self._summary_thread.start()
+        except (OSError, RuntimeError) as exc:
+            self._summary_thread = None
+            _summary_diagnostic(exc)
+
+    def _fill_job_summary(self):
+        try:
+            with closing(_open_queue_connection(self.path, reuse=False, busy=250)) as db:
+                db.set_progress_handler(self._summary_stop.is_set, 2000)
+                initialized = False
+                limit = 512
+                until_space_check = 0
+                while not self._summary_stop.is_set():
+                    if until_space_check <= 0:
+                        _check_summary_space(self.path)
+                        until_space_check = 8192
+                    try:
+                        if not initialized:
+                            db.execute('BEGIN IMMEDIATE')
+                            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='summary_cursor_v1'").fetchone():
+                                _create_job_summary(db)
+                            db.commit()
+                            initialized = True
+                        if _summary_batch(db, limit):
+                            self._summary_ready = True
+                            return
+                        until_space_check -= limit
+                        limit = min(limit * 2, 512)
+                    except sqlite3.OperationalError as exc:
+                        db.rollback()
+                        if getattr(exc, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                            raise
+                        limit = max(1, limit // 2)
+                        self._summary_stop.wait(.05)
+        except (sqlite3.Error, OSError) as exc:
+            if not self._summary_stop.is_set():
+                _summary_diagnostic(exc)
 
     def sync_ledger(self, *, timeout=None):
         if self.ledger_journal is not None:
@@ -484,6 +645,10 @@ class JobStore:
             self.ledger_journal.sync(timeout=timeout)
 
     def close_connections(self):
+        if self._summary_thread is not None:
+            self._summary_stop.set()
+            self._summary_thread.join()
+            self._summary_thread = None
         if self.ledger_journal is not None:
             self.ledger_journal.close()
         with self._idle_lock:
@@ -1320,15 +1485,46 @@ class JobStore:
             return active,accepted
 
     def metric_rows(self):
-        # Requests and scientific evidence can be large. The driver only
-        # needs routing and accounting fields when taking a progress snapshot.
+        # advance_cycle still needs all rows in enqueue order.
         with self._connection() as db:
-            return db.execute("""
-                SELECT job_id, method, host_id, attempt_id, state, started_epoch, adopted_epoch,
-                       (CASE WHEN json_extract(request, '$.route.kind') = 'preparation'
-                             THEN json_type(request, '$.preparation') = 'object' ELSE 0 END) AS is_preparation
-                FROM jobs ORDER BY enqueued_epoch, job_id
-            """).fetchall()
+            if self._summary_ready:
+                try:
+                    return db.execute(f"""SELECT {_METRIC_FIELDS},is_preparation
+                        FROM job_summary_v1 {_METRIC_ORDER}""").fetchall()
+                except sqlite3.Error as exc:
+                    self._summary_ready = False
+                    _summary_diagnostic(exc)
+            return db.execute(f"""SELECT {_METRIC_FIELDS},({_PREPARATION}) AS is_preparation
+                FROM jobs {_METRIC_ORDER}""").fetchall()
+
+    def metric_snapshot(self, lost):
+        """Host counts and possible unresolved rows from one queue snapshot."""
+        if self._summary_ready:
+            try:
+                with self._connection(snapshot=True) as db:
+                    hosts = {row['host_id']:dict(assigned=row['assigned'], launched=row['launched'],
+                             completed=row['completed'], adopted=row['adopted'], reused=0)
+                             for row in db.execute('SELECT * FROM host_totals_v1 WHERE assigned>0')}
+                    rows = db.execute(f"""SELECT {_METRIC_FIELDS},is_preparation FROM job_summary_v1
+                        WHERE job_id IN (
+                            SELECT job_id FROM job_summary_v1 INDEXED BY unknown_v1 WHERE state='UNKNOWN'
+                            UNION ALL SELECT value FROM json_each(?))
+                        {_METRIC_ORDER}""", (json.dumps(lost),)).fetchall()
+                    return hosts, rows
+            except sqlite3.Error as exc:
+                self._summary_ready = False
+                _summary_diagnostic(exc)
+        rows = self.metric_rows()
+        hosts = {}
+        for row in rows:
+            if row['host_id'] is None:
+                continue
+            counts = hosts.setdefault(row['host_id'], dict(assigned=0, launched=0, completed=0, adopted=0, reused=0))
+            counts['assigned'] += 1
+            counts['launched'] += row['started_epoch'] is not None
+            counts['completed'] += row['state'] == 'ACCEPTED'
+            counts['adopted'] += row['adopted_epoch'] is not None
+        return hosts, rows
 
     def prelaunch_rejections(self):
         with self._connection() as db:
@@ -1399,13 +1595,19 @@ class JobStore:
 
     def technical_q3_candidates(self):
         with self._connection() as db:
+            if self._summary_ready:
+                try:
+                    # Look up full rows through the original view so split
+                    # eligibility and the exact owner evidence stay intact.
+                    return [self._decoded(row) for row in db.execute(f"""
+                        SELECT * FROM {self._read_jobs} WHERE job_id IN (
+                            SELECT job_id FROM job_summary_v1 INDEXED BY technical_v1 WHERE technical=1)
+                        ORDER BY updated_epoch,job_id""")]
+                except sqlite3.Error as exc:
+                    self._summary_ready = False
+                    _summary_diagnostic(exc)
             return [self._decoded(row) for row in db.execute(f"""
-                SELECT * FROM {self._read_jobs} WHERE method NOT LIKE 'PREPARATION:%'
-                AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1
-                AND (state='UNKNOWN'
-                     OR state='ACCEPTED' AND json_extract(detail,'$.outcome_status')='UNKNOWN')
-                ORDER BY updated_epoch,job_id
-            """)]
+                SELECT * FROM {self._read_jobs} WHERE {_TECHNICAL} ORDER BY updated_epoch,job_id""")]
 
     def plan_technical_q3_retry(self, job_id, attempt_id, directory):
         """Check cooldown before inspecting files, without holding a writer transaction."""
