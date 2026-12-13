@@ -213,6 +213,8 @@ def validate_fleet(plan, sessions, retired=()):
         raise ValueError('Duplicate PBS session token')
     bindings = [spec['profile']['pbs'] for spec in sessions.values()]
     if any(p.get('offline_common_controller') for p in bindings):
+        if any(p.get('adaptive_kappa_rule') != bindings[0].get('adaptive_kappa_rule') for p in bindings):
+            raise ValueError('Independent fleet requires one adaptive κ rule')
         releases = {(p.get('worker_source'),p.get('worker_root')) for p in bindings}
         if len(releases) != 1 or not all(p.get('offline_common_controller') is True for p in bindings):
             raise ValueError('Independent fleet requires one common controller release')
@@ -1463,10 +1465,16 @@ def validate_release_update(update):
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
                               'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter', 'shadow_determination',
                               'handoff_completed_q3', 'handoff_completed_preparations',
-                              'keep_common_preparation_adapter', 'local_ledger'} - JOURNAL_OPTIONS.keys()
+                              'keep_common_preparation_adapter', 'local_ledger', 'adaptive_kappa_rule'} - JOURNAL_OPTIONS.keys()
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
+    if 'adaptive_kappa_rule' in update:
+        try:
+            from rpe_pbs_paths import adaptive_kappa_percent
+        except ImportError:
+            from trottertracks.rpe_pbs_paths import adaptive_kappa_percent
+        adaptive_kappa_percent(update)
     if 'local_ledger' in update and type(update['local_ledger']) is not bool:
         raise ValueError('Local ledger selection must be explicitly boolean')
     journal_options({key: update[key] for key in JOURNAL_OPTIONS.keys() & update.keys()})
@@ -1602,6 +1610,13 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
         # watermarks are explicit, so raising the limit does not raise them.
         quota.update(deepcopy(update['storage_limit']))
 
+    if 'adaptive_kappa_rule' in update:
+        settings = (plan or {}).get('round', {}).get('hchain') or {}
+        rule = update['adaptive_kappa_rule']
+        if (settings.get('adaptive_kappa') is not True or uses_fixed_h2_shot_grid(plan)
+                or pbs.get('adaptive_kappa_rule', rule) != rule):
+            raise ValueError('Expected an adaptive H-chain RUN without a different active κ rule')
+        pbs['adaptive_kappa_rule'] = deepcopy(rule)
     if 'shadow_determination' in update:
         if not plan or not plan.get('round', {}).get('hchain'):
             raise ValueError('Shadow determination requires a fixed H-chain round')

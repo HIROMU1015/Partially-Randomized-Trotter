@@ -4022,3 +4022,41 @@ def test_selector_index_handoff_cancels_backlog_and_successor_drains(tmp_path):
         assert not successor.pending_path.exists()
     finally:
         successor.close()
+
+
+def test_relative_kappa_is_a_one_way_round_override_on_the_same_plan(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from trottertracks import rpe_pbs_offline as offline
+    plan = independent_fixture(tmp_path/'run')
+    unit = offline.pbs_units(plan)[0]
+    fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
+    fixed['hchain'] = plan['round']['hchain'] = dict(case_ids=['fixed-case'], adaptive_kappa=True)
+    monkeypatch.setattr(offline, 'restrict_round', lambda *_: deepcopy(fixed))
+    part = tmp_path/'independent-search/parts'/unit['id']
+    part.mkdir(parents=True)
+    profile = dict(host_id='pbs0', slots=4, dp_workers=2, root='/fixed', slot_policy={},
+                   pbs=dict(worker_root=str(ROOT),worker_source='a'*40))
+    offline.select_common_controller(profile)
+    search = object.__new__(offline.OfflineSearch)
+    search.plan, search.profile, search.independent, search.claim = plan, profile, True, None
+    search.environment = {}
+    search._entry = lambda: tmp_path/'entry.py'
+    search._recover_fixed_input_failure = lambda *_: None
+    search._controller_command = lambda _: ['artificial']
+    search.popen = lambda *args, **kwargs: SimpleNamespace()
+    assert search._start_part(part, unit, 4)
+    old = read(part/'ROUND.json')
+    rule = dict(version=1,relative_percent=5)
+    profile['pbs']['adaptive_kappa_rule'] = rule
+    assert search._start_part(part, unit, 4)
+    new = read(part/'ROUND.json')
+    assert new['hchain'].pop('adaptive_kappa_rule') == rule
+    assert new == old and 'adaptive_kappa_rule' not in plan['round']['hchain']
+    assert search._start_part(part, unit, 4)
+    for later in (dict(rule,relative_percent=10),None):
+        if later:
+            profile['pbs']['adaptive_kappa_rule'] = later
+        else:
+            del profile['pbs']['adaptive_kappa_rule']
+        with pytest.raises(ValueError,match='part inputs changed'):
+            search._start_part(part, unit, 4)

@@ -302,10 +302,12 @@ def _adaptive_kappa_steps(index, ordered, by_kappa, relative_percent=None):
 
 def plan_adaptive(families, points, s):
     """Shared policy; the ordinary family dispatcher owns numerical generation."""
+    from .rpe_pbs_paths import adaptive_kappa_percent
+    percent = adaptive_kappa_percent(s)
     proposals, decisions, report = [], [], {}
     for key in sorted(families, key=str):
         mine = [p for p in points if p['family'] == key]
-        choices, status = adaptive_kappa_points(mine)
+        choices, status = adaptive_kappa_points(mine, relative_percent=percent)
         represented = {families[key].R(KS._frac(p['kappa'])): p for p in mine}
         selected_schedules = set()
         for kappa, reason in choices:

@@ -1475,6 +1475,12 @@ def part_documents(plan, part, profile, path):
             # A distinct transport profile can raise the old two-lane
             # default without editing the fixed scientific ROUND or quota.
             distributed.update(deepcopy(supply))
+        if 'adaptive_kappa_rule' in nested:
+            from .rpe_pbs_paths import adaptive_kappa_percent
+            adaptive_kappa_percent(nested)
+            if common_root is None or (spec.get('hchain') or {}).get('adaptive_kappa') is not True:
+                raise ValueError('Relative κ requires an adaptive H-chain controller')
+            spec['hchain']['adaptive_kappa_rule'] = deepcopy(nested['adaptive_kappa_rule'])
         shadow = nested.get('offline_shadow_determination')
         if shadow is not None:
             from .rpe_hchain_live_shadow import validate_shadow_settings
@@ -2924,6 +2930,10 @@ class OfflineSearch:
                                 'q3_time_priority', 'q3_incumbent_leverage_methods'):
                         if key in current:
                             settings[key] = deepcopy(current[key])
+                    if spec.get('hchain') and 'adaptive_kappa_rule' in self.profile.get('pbs', {}):
+                        # One-way activation. A changed or removed rule must not
+                        # silently reopen a family on the same saved ROUND.
+                        migrated['hchain'].setdefault('adaptive_kappa_rule', data['hchain']['adaptive_kappa_rule'])
                     if (spec.get('hchain') and 'offline_shadow_determination' in self.profile.get('pbs',{})):
                         shadow = data['hchain']['shadow_determination']
                         # SHADOW never changes phase-one decisions. Its new
@@ -3905,7 +3915,7 @@ def compact_block_report(report):
                 'comparison_delta_RZ','paper_comparison_pending','promising','adaptive_shots')
     method_fields=('method','best','stop_reason','new_calls','evaluated_count','budget','evaluation_summary','hchain_search_stop')
     result={key:report[key] for key in ('schema','optimizer_source','scope_owner','ready','price_pruned','inherited','adaptive_kappa_frontier','adaptive_case_ids',
-        'adaptive_kappa_aliases','adaptive_price_calibration','matched_pr_price','held_tasks','fixed_case_selection') if key in report}
+        'adaptive_kappa_aliases','adaptive_kappa_rule','adaptive_kappa_activation','adaptive_price_calibration','matched_pr_price','held_tasks','fixed_case_selection') if key in report}
     result['resume_records_exported']=False
     if 'report_phase' in report:result['report_phase']=report['report_phase']
     if 'exact_result_source' in report:result['exact_result_source']=report['exact_result_source']
@@ -4210,6 +4220,16 @@ def merge_partition_reports(plan, central, remote, coverage, scope_map=None):
                 result[field] = [dict(row, partition_owner=owner)
                     for owner, report in [('central', central or {}), *remote.items()]
                     for row in report.get(field, [])]
+        activations = {owner: report['adaptive_kappa_activation']
+                       for owner, report in [('central', central or {}), *remote.items()]
+                       if 'adaptive_kappa_activation' in report}
+        if activations:
+            result.pop('adaptive_kappa_activation', None)
+            result['adaptive_kappa_activations'] = activations
+            result['adaptive_kappa_rules'] = {owner: report.get('adaptive_kappa_rule')
+                for owner, report in [('central', central or {}), *remote.items()]
+                if report.get('adaptive_kappa_frontier')}
+            result.pop('adaptive_kappa_rule', None)
         if any('matched_pr_price' in report for report in reports):
             matched = {}
             for owner, report in [('central', central or {}), *remote.items()]:

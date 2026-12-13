@@ -139,6 +139,9 @@ class AdaptiveCases:
         self.cases, self.aliases, self.schedules, self.ids = [], {}, {}, set()
         self.cases_by_family, self.family_by_id = defaultdict(list), {}
         record = json.loads(self.path.read_bytes()) if self.path.is_file() else None
+        self.rule = (record or {}).get('adaptive_kappa_rule')
+        self.activation = (record or {}).get('adaptive_kappa_activation')
+        self.retired_ids = set((self.activation or {}).get('extra_case_ids', ()))
         if record is not None:
             if record['fixed_plan_sha256'] != self.fixed_sha or record['seed_ids'] != self.seed_ids:
                 raise ValueError('Adaptive case state belongs to another fixed partition')
@@ -165,13 +168,77 @@ class AdaptiveCases:
                         raise ValueError('Saved adaptive case differs from its fixed family')
                     self._add(case)
                 self.waves.append(wave)
+            if self.rule is not None or self.activation is not None:
+                from .rpe_pbs_paths import adaptive_kappa_percent
+                percent = adaptive_kappa_percent(record)
+                prior = (self.activation or {}).get('prior_waves')
+                if (percent is None or type(prior) is not int or not 0 <= prior <= len(self.waves)
+                        or self.retired_ids and not self.retired_ids <= self.redundant_midpoints(percent, prior_waves=prior)):
+                    raise ValueError('Invalid saved adaptive κ transition')
 
     def save(self):
         from .rpe_local0_search import write
         state = dict(fixed_plan_sha256=self.fixed_sha, seed_ids=self.seed_ids, waves=self.waves)
+        if self.rule is not None:
+            state.update(adaptive_kappa_rule=self.rule, adaptive_kappa_activation=self.activation)
         if self.protected_seeds is not None:
             state['protected_seed_ids'] = self.protected_seeds
         write(self.path, state, compact=True)
+
+    rule = activation = None
+    retired_ids = frozenset()
+
+    @property
+    def relative_percent(self):
+        return self.rule['relative_percent'] if self.rule else None
+
+    @property
+    def search_cases(self):
+        return [c for c in self.cases if c['id'] not in self.retired_ids] if self.retired_ids else self.cases
+
+    def redundant_midpoints(self, percent, *, prior_waves=None):
+        """Only the last addition per family can still be waiting for its first decision.
+
+        Earlier waves already supplied evidence. Preserve endpoints, expansions,
+        aliases (including their owners) and any non-bisection grid requests.
+        """
+        from bisect import bisect_left
+        from .rpe_schedule_search import _kappa_midpoint
+        latest = {}
+        for wave in self.waves[:prior_waves]:
+            groups = defaultdict(set)
+            for case in wave:
+                groups[family_key(case)].add(case['id'])
+            latest.update(groups)
+        later = {c['id'] for wave in self.waves[prior_waves:] for c in wave} if prior_waves is not None else set()
+        shared = set(self.aliases) | set(self.aliases.values())
+        redundant = set()
+        for key, family in self.cases_by_family.items():
+            if key not in latest:
+                continue
+            added = latest[key]
+            grid = sorted(_frac(c['kappa']) for c in family if c['id'] not in added and c['id'] not in later)
+            for case in family:
+                if case['id'] not in added or case['id'] in shared:
+                    continue
+                k = _frac(case['kappa'])
+                i = bisect_left(grid, k)
+                if (0 < i < len(grid) and _kappa_midpoint(grid[i-1], grid[i], None) == k
+                        and _kappa_midpoint(grid[i-1], grid[i], percent) is None):
+                    redundant.add(case['id'])
+        return redundant
+
+    def activate(self, rule, invocation, extra_ids):
+        from datetime import datetime, timezone
+        if self.rule is not None:
+            if self.rule != rule:
+                raise ValueError('Changing the active κ rule would reopen saved families')
+            return
+        self.rule = dict(rule)
+        self.retired_ids = set(extra_ids)
+        self.activation = dict(invocation=invocation, utc=datetime.now(timezone.utc).isoformat(),
+                               prior_waves=len(self.waves), extra_case_ids=sorted(extra_ids))
+        self.save()
 
     @property
     def seed_ids(self):
@@ -189,7 +256,9 @@ class AdaptiveCases:
             self.cases_by_family[family].append(case)
             self.family_by_id[case['id']] = family
             key = family, physical_schedule(case)
-            if key in self.schedules and not preserve:
+            if self.schedules.get(key) in self.retired_ids and case['id'] not in self.retired_ids:
+                self.schedules[key] = case['id']
+            elif key in self.schedules and not preserve:
                 self.aliases[case['id']] = self.schedules[key]
             else:
                 self.schedules.setdefault(key, case['id'])
@@ -198,7 +267,12 @@ class AdaptiveCases:
 
     def frontier(self, results, *, families=None, relative_percent=None):
         maximum = self.plan["scope"].get("maximum_kappa")
-        cases = self.cases if families is None else (c for key in families for c in self.cases_by_family[key])
+        if self.rule is not None:
+            if relative_percent is not None and relative_percent != self.relative_percent:
+                raise ValueError('Frontier differs from the active κ rule')
+            relative_percent = self.relative_percent
+        cases = self.search_cases if families is None else (
+            c for key in families for c in self.cases_by_family[key] if c['id'] not in self.retired_ids)
         observe = self._observe_family
         if relative_percent is not None:
             observe = partial(observe, relative_percent=relative_percent)
@@ -247,7 +321,8 @@ class AdaptiveCases:
         assessed = sum(statuses.values())
         closed = sum(n for status, n in statuses.items() if status in KAPPA_FAMILY_CLOSED)
         known = bounded_settled + remaining
-        return dict(families=len(self.families), assessed=assessed, unassessed=len(self.families) - assessed,
+        return dict(**({'relative_percent': self.relative_percent} if self.rule else {}),
+                    families=len(self.families), assessed=assessed, unassessed=len(self.families) - assessed,
                     closed=closed, by_status=dict(sorted(statuses.items())),
                     kappa_points_settled=settled, kappa_points_pending=pending,
                     kappa_points_remaining_estimate=remaining, families_without_bound=extending,
@@ -261,7 +336,7 @@ class AdaptiveCases:
 
         families = {self.family_by_id[cid] for cid in updated_ids if cid in self.family_by_id}
         ids = {self.aliases.get(case['id'], case['id'])
-               for family in families for case in self.cases_by_family[family]}
+               for family in families for case in self.cases_by_family[family] if case['id'] not in self.retired_ids}
         outcomes = []
         for cid in sorted(ids - excluded):
             if cid in settled:
@@ -285,7 +360,7 @@ class AdaptiveCases:
         ranks = {}
         configurations = {} if configurations is None else configurations
         for family in families:
-            ids = {self.aliases.get(case['id'], case['id']) for case in self.cases_by_family[family]}
+            ids = {self.aliases.get(case['id'], case['id']) for case in self.cases_by_family[family] if case['id'] not in self.retired_ids}
             pending, costs = set(), []
             held = False
             for cid in ids:

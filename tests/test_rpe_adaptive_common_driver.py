@@ -48,7 +48,8 @@ def fixture(system):
 
 
 @pytest.mark.parametrize('system', ['H4','H6','H8'])
-def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,monkeypatch):
+@pytest.mark.parametrize('percent', [None, 5])
+def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,monkeypatch,percent):
     plan, mapper = fixture(system)
     plan_path=tmp_path/'PLAN.json';write(plan_path,plan)
     settings=dict(plan=dict(path=str(plan_path),sha256=hashlib.sha256(plan_path.read_bytes()).hexdigest()),
@@ -59,6 +60,8 @@ def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,mo
     problem=dict(problem={'system':system,'binding':plan['binding']},target={'energy_ha':-1.},rpe={'M':0},
                  accuracy={'epsilon_E_decimal':'0.00159360010199040'}, methods={'PR_DF':{'family':'PR'}})
     run=tmp_path/'run';run.mkdir()
+    if percent:
+        settings['adaptive_kappa_rule'] = dict(version=1, relative_percent=percent)
     calls=[];queued={};dynamic=[]
     registered_while_selecting = Event()
     cache=ArtifactCache(run/'cas')
@@ -102,6 +105,7 @@ def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,mo
         calls.append([_frac(c['kappa_value']) for c in context['candidates'] if c['ready']])
         return {'PR_DF':dict(stop_reason='SCALED_SHOT_GRID_COMPLETE',by_configuration=points)}
 
+    executor.invocation = "fixture-1"
     executor.submit_preparation=submit
     executor.configure_preparation_graph=register
     executor.ready_preparations=lambda jobs,**_:sorted(jobs)
@@ -120,7 +124,18 @@ def test_ordinary_controller_advances_and_resumes_same_family(system,tmp_path,mo
     monkeypatch.setattr(prices,'designs',lambda *_:[])
     driver.run_round(ROOT,run,problem,spec,[],make_executor=lambda *a:(executor,optimize))
     report=load(run/'ROUND_RESULT.json')
-    assert report['adaptive_kappa_frontier'][0]['status']=='REFINED_TO_TENTHS'
+    family, = report['adaptive_kappa_frontier']
+    if percent:
+        assert family['status'] == 'REFINED_TO_RELATIVE_TOLERANCE'
+        assert family['relative_percent'] == percent
+        assert report['adaptive_kappa_rule'] == settings['adaptive_kappa_rule']
+        assert report['adaptive_kappa_activation']['invocation'] == 'fixture-1'
+        assert report['adaptive_kappa_activation']['prior_waves'] == 0
+        assert report['adaptive_kappa_activation']['utc']
+    else:
+        assert family['status'] == 'REFINED_TO_TENTHS'
+        assert 'adaptive_kappa_rule' not in report and 'relative_percent' not in family
+    executor.invocation = "fixture-2"
     assert any(Fraction(8) in wave for wave in calls)
     assert len(dynamic)==len(set(dynamic))>0
     assert load(run/'SEARCH_TERMINATION.json')['reason']=='HCHAIN_SCOPE_COMPLETE'
@@ -305,3 +320,111 @@ def test_legacy_seed_deduplication_pins_evidence_and_replays_old_checkpoints(tmp
     assert AdaptiveCases(*args,preserve_seed=True).aliases == new.aliases
     write(checkpoint, dict(fixed_plan_sha256='fixed',seed_ids=new.seed_ids,waves=[]))
     assert AdaptiveCases(*args,preserve_seed=True,protected_seeds=protected).aliases == {}
+
+
+def test_switch_preserves_evidence_and_owners_and_retires_only_exclusive_work(tmp_path):
+    from trottertracks.rpe_hchain_decision_replay import replay_decisions, wave_choices
+    from trottertracks.rpe_hchain_determination import apply_frontier
+    plan, worker = fixture('H8')
+    path = tmp_path/'ADAPTIVE_CASES.json'
+    state = AdaptiveCases(plan, plan['cases'], worker, path, 'fixed')
+    def add(k):
+        c = mapped_case(plan, plan['cases'][0], k, worker, plan['adaptive_kappa_mapper'])
+        state._add(c)
+        state.waves.append([c])
+        return c
+    for k in (8, '3.9', '4.2'):
+        add(k)
+    case = add('4.1')
+    state.save()
+    cid, cell = case['id'], case['rounds'][0]['id']
+    rows = [dict(configuration_id=c['id'], M=0, best=dict(cost=1+abs(_frac(c['kappa'])-4)),
+                 minimum_status='GRID_MINIMUM_CONFIRMED') for c in state.cases if c != case]
+    results = {'PR_DF':dict(by_configuration=rows)}
+    assert state.frontier(results)[0]['status'] == 'WAITING_FOR_POINT'
+    assert state.redundant_midpoints(5) == {cid}
+    store = JobStore(tmp_path/'QUEUE.sqlite3')
+    def reserve(job, stage=None, targets=()):
+        req = dict(request_id=job, artificial=True)
+        if stage:
+            req.update(original_contract=dict(scope_owner=plan['owner']),
+                       preparation=dict(provider='HCHAIN_SCOPED', stage=stage,
+                            outputs=[f'signals/{x}.json' if stage=='signal' else f'prices/{x}-0.json'
+                                     for x in targets or [cell]]))
+        else:
+            req['configuration_id'] = cid
+        assert store.reserve('PREPARATION:'+stage if stage else 'PR_DF',job,req,20,True)
+        return req
+    for name in ('done','owned','queued'):
+        reserve(name)
+    for name in ('signal', 'compile', 'audit'):
+        reserve(name, name)
+    reserve('mixed','signal',[cell,plan['cases'][0]['rounds'][0]['id']])
+    owned = {r['job_id']: r for r in store.claim('worker',2,allowed_jobs=['done','owned'])}
+    store.complete_hashed('worker','done',owned['done']['attempt_id'],owned['done']['request_sha256'],'a'*64)
+    old = store.row('done')
+    store.update('worker','owned',owned['owned']['attempt_id'],'RUNNING',{'pid':10})
+    executor = SimpleNamespace(store=store, run_dir=tmp_path, invocation='first', state=SimpleNamespace(
+        cv=Condition(),tasks={}), preparation_pending={}, discard_pending_preparation=lambda _:None,
+        _user_stop_requested=lambda:False, kappa_resume_rows=store.resume_rows()[0])
+    rule = dict(version=1,relative_percent=5)
+    assert driver.activate_kappa_rule(state, executor, rule, {cid}, {}) == {cell}
+    assert store.row('done') == old and store.row('mixed')['state']=='QUEUED'
+    for job in ('queued','compile','signal','audit'):
+        assert store.row(job)['state']=='CANCELLED'
+    assert not store.claim('other',1,allowed_jobs=['owned','queued'])
+    assert store.row('owned')['state']=='RUNNING'
+    store.complete_hashed('worker','owned',owned['owned']['attempt_id'],owned['owned']['request_sha256'],'b'*64)
+    assert store.row('owned')['state']=='ACCEPTED'
+    assert store.row('owned')['completion_sha256']=='b'*64
+    restored = AdaptiveCases(plan,plan['cases'],worker,path,'fixed')
+    assert restored.retired_ids == {cid} and restored.waves == state.waves
+    assert restored.advance(results) == []
+    assert restored.progress()['closed']==1 and restored.progress()['kappa_points_remaining_estimate']==0
+    family, = restored.frontier(results)
+    assert family['status']=='REFINED_TO_RELATIVE_TOLERANCE'
+    assert replay_decisions(restored.cases,{},rows,relative_percent=5,extra_ids={cid})[1] == [family]
+    groups = {'PR_DF/0':dict(phase1_complete=True)}
+    apply_frontier(groups,[dict(family,M=0)])
+    assert groups['PR_DF/0']['open_kappa_families']==0
+    assert groups['PR_DF/0']['adaptive_kappa_rule']==rule
+    waves = [[cid]]
+    assert wave_choices(state.cases,waves,{},rows,relative_percent=5,prior_waves=1)[0]['proposed']
+    assert not wave_choices(state.cases,waves,{},rows,relative_percent=5)[0]['proposed']
+    with pytest.raises(ValueError,match='reopen'):
+        restored.activate(dict(rule,relative_percent=10),'later',set())
+
+
+def test_relative_update_validation_and_persistence():
+    import rpe_pbs_file_assignment as assignment
+    from trottertracks.rpe_pbs_paths import adaptive_kappa_percent
+    plan = dict(round=dict(hchain=dict(adaptive_kappa=True)))
+    old = dict(profile=dict(pbs=dict(offline_common_controller=True)))
+    for value in (None,True,0,1,'5',5.0,15,5,10,20):
+        u = dict(worker_source='f'*40,worker_root='/fixed',
+                 adaptive_kappa_rule=dict(version=1,relative_percent=value))
+        if type(value) is not int or value not in (5,10,20):
+            with pytest.raises(ValueError):
+                assignment.validate_release_update(u)
+            continue
+        new = assignment.updated_worker_spec(old,'token',u,plan=plan)
+        assert adaptive_kappa_percent(new['profile']['pbs'])==value
+        with pytest.raises(ValueError,match='live controller'):
+            assignment.validate_release_update(dict(u,keep_running_attempts=True))
+        del u['adaptive_kappa_rule']
+        later = assignment.updated_worker_spec(new,'next',u,plan=plan)
+        assert adaptive_kappa_percent(later['profile']['pbs'])==value
+    assert adaptive_kappa_percent(old['profile']['pbs']) is None
+
+
+@pytest.mark.parametrize('lo,hi', [('1.7','1.9'), ('2','2.2'), ('4','4.2'), ('10','10.5'), ('10','10.6')])
+def test_relative_selection_is_subset_of_existing_tenths(lo,hi):
+    from trottertracks.rpe_schedule_search import adaptive_kappa_points
+    lo, hi = Fraction(lo), Fraction(hi)
+    points = [dict(status='FEASIBLE',kappa=k,best=1+abs(k-lo)) for k in sorted({1,2,4,lo,hi})]
+    old, _ = adaptive_kappa_points(points)
+    new, _ = adaptive_kappa_points(points,relative_percent=5)
+    assert set(new) <= set(old)
+    if lo < 2:
+        assert new == old
+    assert any(lo < k < hi for k, _ in new) == (100*(hi-lo) > 5*lo)

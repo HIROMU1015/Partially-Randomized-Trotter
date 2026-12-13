@@ -3060,6 +3060,10 @@ class DistributedExecutor(ConcurrentExecutor):
             # unchanged publication only needs its directory stamps checked.
             # An adopted Q3 result was read from its published job directory;
             # the queue row is trusted and its links are not walked again.
+            if distributed.get('hchain_kappa_transition'):
+                # Consumed before the initial priority fence opens. Reuse these
+                # rows instead of scanning the ledger for obsolete requests.
+                self.kappa_resume_rows = active_rows
             trusted = 0
             deferred_publication = []
             from .rpe_pbs_ledger_journal import JournalPending

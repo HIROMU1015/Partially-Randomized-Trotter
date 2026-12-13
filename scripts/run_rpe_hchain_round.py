@@ -673,6 +673,124 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     return changed
 
 
+def kappa_inputs(cases, worker, settings, *, policy=None):
+    """Physical targets needed by any of these cases, including price probes."""
+    from trottertracks.rpe_hchain_adaptive_price import designs, matched_designs
+
+    signals = {cell['id'] for c in cases for cell in c['rounds']}
+    prices = signals.copy()
+    if cases and settings.get('adaptive_price_calibration'):
+        probes = designs(cases, worker)
+        if settings.get('matched_pr_price'):
+            probes.extend(matched_designs(cases, worker,
+                all_formulas=policy is not None or settings.get('matched_pr_all_formulas', False),
+                domain_validation=policy is not None or settings.get('pr_price_domain_validation', False),
+                policy=policy).values())
+        for design in probes:
+            prices.update(cell['id'] for cell in (*design['anchors'], design.get('holdout'),
+                          *design.get('adaptive_holdouts', ())) if cell is not None)
+    return signals, prices
+
+
+def activate_kappa_rule(adaptive, executor, rule, candidates, settings, *, policy=None):
+    """Retire only still-pending legacy splits before opening the first poll.
+
+    Use the ordinary resume snapshot and readiness map, never the accepted
+    history. Save the transition first so an interrupted cancellation is
+    idempotent on resume. A mixed batch or an owned attempt stays intact.
+    """
+    active = getattr(executor, 'kappa_resume_rows', ())
+    if hasattr(executor, 'kappa_resume_rows'):
+        del executor.kappa_resume_rows
+    invocation = getattr(executor, 'invocation', None)
+    if not candidates or 'PR_DF' in getattr(executor, 'pbs_held_methods', ()):
+        adaptive.activate(rule, invocation, ())
+        return set()
+    physical = adaptive.physical_cases
+    worker = adaptive.worker
+    # Only a physical target exclusive to retired cases can be withdrawn.
+    # Match both an ordinary compile and a validation/audit of the same cell.
+    by_case = {c['id']: kappa_inputs([c], worker, settings, policy=policy)
+               for c in physical if c['id'] in candidates}
+    retained = [c for c in physical if c['id'] not in candidates]
+    signals, prices = kappa_inputs(retained, worker, settings, policy=policy)
+    owners = (defaultdict(set), defaultdict(set))
+    for cid, inputs in by_case.items():
+        for index, retained_cells in enumerate((signals, prices)):
+            for cell in inputs[index] - retained_cells:
+                owners[index][cell].add(cid)
+    requests = {job: entry['request'] for job, entry in getattr(executor, 'preparation_pending', {}).items()}
+    requests.update((row['job_id'], row['request']) for row in active
+                    if row['method'] == 'PR_DF' or row['method'].startswith('PREPARATION:'))
+    jobs = {}
+    extra = set()
+    protected = {h.get('configuration_id') for h in getattr(executor, 'prior_q3_holds', ())}
+    for job, request in requests.items():
+        prep = request.get('preparation')
+        if prep is None:
+            cid = request.get('configuration_id')
+            if cid in candidates:
+                jobs[job] = {cid}
+                extra.add(cid)
+            continue
+        if (request.get('original_contract', {}).get('scope_owner') != adaptive.plan['owner']
+                or prep.get('provider') != 'HCHAIN_SCOPED' or prep.get('supersedes_preparation')
+                or prep.get('comparison_of') or prep.get('stage') not in ('signal', 'compile', 'audit')):
+            continue
+        kind = int(prep['stage'] != 'signal')
+        targets = ({Path(name).stem for name in prep['outputs']} if not kind else
+                   {Path(name).stem.rsplit('-', 1)[0] for name in prep['outputs']})
+        if targets and targets <= owners[kind].keys():
+            jobs[job] = set().union(*(owners[kind][target] for target in targets))
+            extra.update(jobs[job])
+    for row in active:
+        if row['state'] == 'UNKNOWN' or row['detail'].get('prelaunch_recovery'):
+            protected.update(jobs.get(row['job_id'], ()))
+    adaptive.activate(rule, invocation, extra - protected)
+    from trottertracks.rpe_pbs_ledger import TRANSIENT_LOCATION_ERRORS
+    from trottertracks.rpe_q3_store import QueueConnectionBusy
+    for job, ids in jobs.items():
+        if executor._user_stop_requested():
+            break
+        if not ids <= adaptive.retired_ids:
+            continue
+        try:
+            retire_kappa_job(executor, job, requests[job], adaptive.relative_percent)
+        except (QueueConnectionBusy, OSError, sqlite3.OperationalError) as exc:
+            if not (isinstance(exc, QueueConnectionBusy) or getattr(exc, 'errno', None) in TRANSIENT_LOCATION_ERRORS
+                    or getattr(exc, 'sqlite_errorcode', None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                                                                  sqlite3.SQLITE_IOERR_READ)):
+                raise
+            executor.log(event='KAPPA_CANCEL_DEFERRED', job=job, reason=str(exc))
+    # Replay the original batches verbatim if even one physical cell remains.
+    return {cell for cell, uses in owners[0].items() if uses <= adaptive.retired_ids}
+
+
+def retire_kappa_job(executor, job, request, percent):
+    """Recheck ownership under the normal lock, one job at a time."""
+    with executor.state.cv:
+        row = executor.store.row(job)
+        if row is not None:
+            if (row.get('attempt_id') is not None or row['detail'].get('prelaunch_recovery')
+                    or row['request'] != request):
+                return
+            reason = dict(reason='ADAPTIVE_KAPPA_RELATIVE_STOP', relative_percent=percent)
+            if row['state'] == 'QUEUED':
+                task = executor.state.tasks.get(executor.run_dir/'jobs'/row['method']/job)
+                if task is not None:
+                    if task.status != 'QUEUED':
+                        return
+                    executor._cancel(task, cancellation=reason)
+                elif not executor.store.cancel(row['method'], job, cancellation=reason):
+                    return
+                if executor.store.row(job)['state'] != 'CANCELLED':
+                    return
+            elif row['state'] != 'CANCELLED' or row['detail'].get('cancellation') != reason:
+                return
+        if 'preparation' in request:
+            executor.discard_pending_preparation(job)
+
+
 def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False, start_wave=0):
     """Replay batches from candidate waves, independent of receipt arrival.
 
@@ -681,6 +799,7 @@ def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False,
     """
     seen = {c['id'] for case in adaptive.seed for c in case['rounds']}
     phase_weights, phase_limit = signal_batch_policy(plan, worker)
+    retired = getattr(adaptive, 'retired_signals', ())
     for index, wave in enumerate(adaptive.waves):
         candidates = [case for case in wave if case['id'] not in adaptive.aliases]
         cells = {c['id']: c for case in candidates for c in case['rounds'] if c['id'] not in seen}
@@ -695,7 +814,8 @@ def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False,
         for _, same_M in groupby(ordered, key=horizon):
             entries = (('signal', cell, 0) for cell in same_M)
             for batch in split_preparation_batches(entries, {'signal': size}, phase_weights, phase_limit):
-                yield packet_plan, batch
+                if not all(cell['id'] in retired for _, cell, _ in batch):
+                    yield packet_plan, batch
 
 
 def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, budgets, seen, pending, requests, *,
@@ -2234,6 +2354,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     # exploratory/registration flags are true. Omit a false field from
     # preparation packets to preserve their pre-existing request identity.
     plan = scope.effective_price_domain_plan(settings, plan)
+    from trottertracks.rpe_pbs_paths import adaptive_kappa_percent
+    percent = adaptive_kappa_percent(settings)
     cost_incumbents = legacy_io.method_cost_incumbents_with_peers(root, settings, plan, problem, spec["methods"])
     rows = {case["id"]: candidate(plan, case) for case in cases}
     from trottertracks.rpe_pbs_offline import fixed_case_selection
@@ -2365,6 +2487,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                      preserve_seed=bool(settings.get('legacy')), protected_seeds=protected)
         if protected is not None and not checkpoint.exists():
             adaptive.save()
+        if adaptive.rule is not None and settings.get('adaptive_kappa_rule') != adaptive.rule:
+            raise ValueError('Cannot remove or change the active κ rule on resume')
         cases = adaptive.physical_cases
         rows = {case['id']: candidate(full_plan, case) for case in cases}
     if settings.get('adaptive_price_calibration') is True:
@@ -2487,6 +2611,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         legacy_io.seed_local_worker(legacy, distributed)
     # Runtime-only start fence: the durable graph and scientific scope never change.
     distributed = dict(distributed, hchain_initialize_priority=True)
+    transition = set()
+    if adaptive is not None and percent is not None:
+        transition = adaptive.retired_ids if adaptive.rule else adaptive.redundant_midpoints(percent)
+        if transition:
+            distributed['hchain_kappa_transition'] = True
     finish_small = distributed.get('finish_small_scaled_points') is True
     if held_results:
         distributed['pbs_held_methods'] = list(held_results)
@@ -2607,8 +2736,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         changed = determination_backend.collect() if determination_backend is not None else False
         if same_wave and not changed:
             return
-        physical = {c['id']:c for c in cases}
-        revisions.register(provider,full_plan,[c for c in cases if c['id'] in rows],rows,all_methods=True)
+        physical = {c['id']:c for c in cases if adaptive is None or c['id'] not in adaptive.retired_ids}
+        revisions.register(provider,full_plan,[c for c in physical.values() if c['id'] in rows],rows,all_methods=True)
         source = [row for group in method_rows for row in group]
         if determination_backend is not None:
             determination_backend.update_inputs(full_plan,physical,source)
@@ -2625,7 +2754,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
                 from trottertracks.rpe_kappa_schedule import _frac
                 maximum = adaptive.plan['scope'].get('maximum_kappa')
-                frontier = kappa_frontier(adaptive.cases, projected, adaptive.aliases,
+                frontier = kappa_frontier(adaptive.search_cases, projected, adaptive.aliases,
+                                         relative_percent=percent,
                                          maximum=None if maximum is None else _frac(maximum))
             else:
                 frontier = adaptive.frontier(projected)
@@ -2637,7 +2767,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         determination_rows.update((r['configuration_id'], r) for r in updated if 'determination_kappa' in r)
         from fractions import Fraction
         from rpe_hchain_q3 import EPSILON
-        logical = adaptive.cases if adaptive is not None else cases
+        logical = adaptive.search_cases if adaptive is not None else cases
         geometry = grid_geometry(logical, source, adaptive.aliases if adaptive is not None else None)
         estimates = determination_price_estimates(executor, full_plan, physical, settings)
         decided = decision_wave.plan(groups, physical, revisions.current, estimates=estimates,
@@ -2742,7 +2872,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         started = time.monotonic()
         document=dict(methods=results, scope_owner=plan["owner"], fixed_case_selection=selection,
               ready=[cid for cid, row in rows.items() if row["ready"]], held_tasks=withheld, inherited=inherited,
-              price_pruned=sorted(excluded))
+              price_pruned=sorted(excluded - adaptive.retired_ids if adaptive is not None else excluded))
         if independent_round:
             document['report_policy'] = reporting
             if target is not None:
@@ -2764,9 +2894,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             frontier_started = time.monotonic()
             outcomes = {**results, **held_results}
             outcomes = revised_outcomes(outcomes)
-            document['adaptive_kappa_frontier'] = adaptive.frontier(outcomes) if adaptive is not None else kappa_frontier(cases, outcomes)
+            document['adaptive_kappa_frontier'] = (adaptive.frontier(outcomes) if adaptive is not None
+                                                   else kappa_frontier(cases, outcomes, relative_percent=percent))
             timing['frontier_seconds'] = time.monotonic() - frontier_started
         if adaptive is not None:
+            if adaptive.rule is not None:
+                document.update(adaptive_kappa_rule=adaptive.rule, adaptive_kappa_activation=adaptive.activation)
             document['adaptive_case_ids'] = [c['id'] for wave in adaptive.waves for c in wave]
             document['adaptive_kappa_aliases'] = dict(adaptive.aliases)
         if initial_price_plan is not None:
@@ -2870,6 +3003,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         previous_method_state = state
         return dict(mode='deferred' if render is None else 'asynchronous', generation=generation)
     try:
+        if adaptive is not None and percent is not None:
+            adaptive.retired_signals = activate_kappa_rule(adaptive, executor, settings['adaptive_kappa_rule'],
+                transition, dict(settings, pr_price_domain_validation=full_plan.get('pr_price_domain_validation', False)),
+                policy=revisions.policy if revisions is not None else None)
+            excluded.update(adaptive.retired_ids)
         budgets = distributed["preparation"]["budgets"]
         graph_path = run / "distributed" / "PREPARATION_GRAPH.json"
         if adaptive is not None and adaptive.waves and not graph_path.is_file() and not inherited_adaptive_only:
@@ -3137,8 +3275,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     publish_executor_routes()
                 prices = {cid: row["prices"] for cid, row in rows.items() if row["ready"]}
                 context = dict(candidates=deepcopy([row for cid, row in rows.items() if cid not in excluded]),
-                               scope_excluded=[dict(configuration_id=cid,reason=('PROVEN_RECEIPT_COST_FLOOR'
-                                               if cid in receipt_pruned else 'SAVED_PRICE_SCREEN'))
+                               scope_excluded=[dict(configuration_id=cid,reason=('ADAPTIVE_KAPPA_RELATIVE_STOP'
+                                               if adaptive is not None and cid in adaptive.retired_ids else
+                                               'PROVEN_RECEIPT_COST_FLOOR' if cid in receipt_pruned else 'SAVED_PRICE_SCREEN'))
                                                for cid in excluded],
                                tau=optimizer.tau(problem),
                                expected=dict(expected), saved=optimizer.SavedBackend([], prices),
@@ -3561,6 +3700,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 if (best := value.get('scaled_shots', {}).get('all_M_best')) is None
                                 or best['configuration_id'] in seed_ids}
                         excluded = screen.update(screened_results)
+                        if adaptive is not None:
+                            excluded.update(adaptive.retired_ids)
                         retire_pruned_batches(executor, pending, requests, screen.state["skip_price_cells"],
                                               withheld=withheld, readiness_owner=plan["owner"])
                         priority_dirty = True

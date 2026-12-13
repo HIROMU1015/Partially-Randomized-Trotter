@@ -12,6 +12,18 @@ def hydrogen_chain(value):
     return isinstance(value, str) and re.fullmatch(r'H[1-9][0-9]*', value) is not None
 
 
+def adaptive_kappa_percent(settings):
+    """The same versioned controller override in UPDATE, ROUND and replay."""
+    if 'adaptive_kappa_rule' not in settings:
+        return None
+    rule = settings['adaptive_kappa_rule']
+    if (not isinstance(rule, dict) or set(rule) != {'version', 'relative_percent'}
+            or type(rule['version']) is not int or rule['version'] != 1
+            or type(rule['relative_percent']) is not int or rule['relative_percent'] not in (5, 10, 20)):
+        raise ValueError('Invalid adaptive κ rule: expected version 1 and 5, 10 or 20 percent')
+    return rule['relative_percent']
+
+
 def uses_fixed_h2_shot_grid(plan):
     problem = plan.get('problem') or {}
     return (problem.get('problem', {}).get('system') == 'H2'

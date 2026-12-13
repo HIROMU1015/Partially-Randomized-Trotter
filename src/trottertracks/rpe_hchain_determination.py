@@ -144,11 +144,17 @@ def record_wave(directory, policy_hash, groups):
 
 def replay_phase1(snapshot, prices, current):
     from .rpe_hchain_adaptive_scope import kappa_frontier
+    from .rpe_hchain_decision_replay import replay_kappa_settings
     cells = prices['cells']
     cases = {cid: dict(c, rounds=[cells[i] for i in c['rounds']]) for cid,c in prices['physical_cases'].items()}
     anchors = {f'PR_DF/{m}':cid for m,cid in prices.get('leaders',{}).items()}
+    rule = replay_kappa_settings(snapshot)
+    for cid in rule['extra_ids']:
+        cases.pop(cid, None)
     groups, rows = phase1_wave(cases, snapshot['rows'], current,historical_incumbents=anchors)
-    frontier = kappa_frontier(snapshot['cases'], {'PR_DF':dict(by_configuration=rows)}, snapshot['aliases'])
+    frontier = kappa_frontier([c for c in snapshot['cases'] if c['id'] not in rule['extra_ids']],
+                              {'PR_DF':dict(by_configuration=rows)}, snapshot['aliases'],
+                              relative_percent=rule['relative_percent'])
     apply_frontier(groups,frontier)
     return groups, frontier
 
@@ -159,6 +165,8 @@ def apply_frontier(groups, frontier):
                             if r.get('M') is not None and r['status'] not in KAPPA_FAMILY_CLOSED)
     for key,g in groups.items():
         g['open_kappa_families'] = open_families[key]
+        if key.startswith('PR_DF/') and frontier and 'relative_percent' in frontier[0]:
+            g['adaptive_kappa_rule'] = dict(version=1, relative_percent=frontier[0]['relative_percent'])
         if open_families[key]:
             g['phase1_complete'] = False
         g['version'] = digest({k:v for k,v in g.items() if k!='version'})

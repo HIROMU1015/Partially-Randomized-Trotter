@@ -309,8 +309,9 @@ def replay_price_evidence(snapshot, prices, directory):
                        N_X=a['N_X'],N_Y=a['N_Y'])
             feasible.setdefault(cid,[]).append(entry)
     priority=decide_price_groups(cases,snapshot['rows'],selected)
-    from .rpe_hchain_decision_replay import wave_choices
+    from .rpe_hchain_decision_replay import replay_kappa_settings, wave_choices
     projected = decision_rows(snapshot['rows'],cases,selected)
-    history = wave_choices(snapshot['cases'], snapshot['waves'], snapshot['aliases'], projected)
+    history = wave_choices(snapshot['cases'], snapshot['waves'], snapshot['aliases'], projected,
+                           **replay_kappa_settings(snapshot))
     return dict(feasible=feasible,price_groups=priority, kappa_history=history,
                 stages=dict(Counter(r['stage'] for r in selected.values())),policy=policy.sha256)

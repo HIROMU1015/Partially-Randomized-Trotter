@@ -23,6 +23,7 @@ COMMON_MODULES = {
     'trottertracks/_pipeline_q3_coordinator.py': 'rpe_q3_coordinator.py',
     'trottertracks/_pipeline_release_deployment.py': '_pipeline_release_deployment.py',
     'trottertracks/rpe_dry_check_recovery.py': 'rpe_dry_check_recovery.py',
+    'trottertracks/rpe_pbs_paths.py': 'rpe_pbs_paths.py',
     'trottertracks/rpe_pbs_offline.py': 'rpe_pbs_offline.py',
     'trottertracks/rpe_pbs_ledger.py': 'rpe_pbs_ledger.py',
     'trottertracks/rpe_pbs_ledger_journal.py': 'rpe_pbs_ledger_journal.py',

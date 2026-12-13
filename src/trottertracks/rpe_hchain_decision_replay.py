@@ -74,14 +74,23 @@ def replay_grid(row, prices, *, baseline=False):
     return out, (chosen[1], chosen[2]) if chosen else (None,set()), cutoff
 
 
-def replay_decisions(cases, aliases, rows):
+def replay_kappa_settings(snapshot):
+    from .rpe_pbs_paths import adaptive_kappa_percent
+    activation = snapshot.get('adaptive_kappa_activation', {})
+    return dict(relative_percent=adaptive_kappa_percent(snapshot),
+                prior_waves=activation.get('prior_waves', 0),
+                extra_ids=set(activation.get('extra_case_ids', ())))
+
+
+def replay_decisions(cases, aliases, rows, *, relative_percent=None, extra_ids=()):
     """Run the same method/horizon shortlist and κ selector used by the controller."""
     order = exploratory_order((r['best']['cost'],r['M'],r['configuration_id']) for r in rows if r.get('best'))
-    frontier = kappa_frontier(cases, {'PR_DF': {'by_configuration':rows}}, aliases)
+    frontier = kappa_frontier([c for c in cases if c['id'] not in extra_ids],
+                              {'PR_DF': {'by_configuration':rows}}, aliases, relative_percent=relative_percent)
     return order, frontier
 
 
-def wave_choices(cases, waves, aliases, rows):
+def wave_choices(cases, waves, aliases, rows, *, relative_percent=None, prior_waves=0, extra_ids=()):
     """Re-run the selector at each observed expansion, using only its then-existing κ points.
 
     The caller supplies a fixed snapshot of evaluation evidence. This is a retrospective
@@ -104,7 +113,11 @@ def wave_choices(cases, waves, aliases, rows):
             previous = {p['id'] for p in indexed[family]}
             if previous.intersection(c['id'] for c in new):
                 raise ValueError('Duplicate κ point in recorded waves')
-            decision, = kappa_frontier(indexed[family], results, aliases)
+            # The switch takes effect only after the last legacy wave.
+            active = number >= prior_waves
+            prefix = [c for c in indexed[family] if not active or c['id'] not in extra_ids]
+            decision, = kappa_frontier(prefix, results, aliases,
+                                       relative_percent=relative_percent if active else None)
             choices.append(dict(wave=number, family=family,
                                 recorded=[str(_frac(c['kappa'])) for c in new],
                                 proposed=decision['next'], status=decision['status']))
@@ -116,6 +129,7 @@ def replay_snapshot(snapshot):
     """Verify a saved exploratory snapshot first, then evaluate its revised axis prices."""
     cases, aliases = snapshot['cases'], snapshot['aliases']
     rows = snapshot['rows']
+    rule = replay_kappa_settings(snapshot)
 
     def evaluate(prices, *, baseline):
         evaluated = []
@@ -132,9 +146,10 @@ def replay_snapshot(snapshot):
             if lower is not None:
                 intervals[cid] = dict(lower=str(lower), upper=None if missing else str(lower),
                                       missing_axes=sorted(missing))
-        order, frontier = replay_decisions(cases, aliases, evaluated)
+        order, frontier = replay_decisions(cases, aliases, evaluated, relative_percent=rule['relative_percent'],
+                                           extra_ids=rule['extra_ids'])
         order = [dict(item, cost=str(item['cost'])) for item in order]
-        history = wave_choices(cases, snapshot['waves'], aliases, evaluated)
+        history = wave_choices(cases, snapshot['waves'], aliases, evaluated, **rule)
         return dict(order=order, frontier=frontier, history=history, intervals=intervals, cutoffs=dict(cutoffs))
 
     for prices in (snapshot['old_prices'], snapshot['revised_prices']):
