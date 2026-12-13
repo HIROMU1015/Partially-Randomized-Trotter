@@ -2459,12 +2459,18 @@ class ConcurrentExecutor(O.Executor):
                             and t.demand and t.rule['kind'] == 'preparation'):
                         continue
                     self._cancel(t, cancellation=dict(reason='EXECUTOR_CLOSE'))
+            detach_ended = getattr(self, '_detach_ended_pressure_tasks', None) if self.method is None else None
+            next_detach = 0.
             while (any(t.status=='RUNNING'and(self.method is None or t.view.method==self.method)for t in s.tasks.values())
                    or (self.wait_for_running and any(self.method is None or job.parent.name==self.method for job in s.external))):
                 # The independent distributed executor owns claims in SQLite.
                 # Its detached supervisors carry on under the same keeper.
                 if self._controller_rollover_requested():
                     break
+                if detach_ended is not None and time.monotonic() >= next_detach:
+                    next_detach = time.monotonic() + 5
+                    if detach_ended():
+                        continue
                 s.cv.wait(.1)
             if self.method is not None:return
             s.closed=True;s.cv.notify_all()
@@ -12036,6 +12042,40 @@ class DistributedExecutor(ConcurrentExecutor):
                       preparation_readiness_pending={job:dict(stage=value['request']['preparation']['stage'],eligible_host_ids=value['decision']['eligible_host_ids'],failures=value.get('failures',{}))for job,value in self.preparation_pending.items() if self.store.row(job) is None},
                       actual_OS_host_count='recorded by integration harness; host IDs alone do not establish separate machines')
         return result
+
+    def _detach_ended_pressure_tasks(self):
+        """Stop draining attempts the memory pilot already ended, when no requeue may follow.
+
+        Requeueing is withheld under a user STOP or a failure, so such a task would
+        stay RUNNING in memory and the drain would never finish. Only the
+        in-memory wait ends: the UNKNOWN row, its owner and attempt stay in the
+        ledger, and the next controller requeues them. Called with the state lock.
+        """
+        from .rpe_q3_recovery import ended_pressure_attempt
+
+        s = self.state
+        if self.method is not None or not (s.failure or self._user_stop_requested()):
+            return 0
+        detached = 0
+        for job, task in list(s.tasks.items()):
+            if task.status != 'RUNNING':
+                continue
+            try:
+                row = self.store.row(job.name)
+            except (OSError, sqlite3.Error, ValueError):
+                continue  # read again on the next check
+            if not ended_pressure_attempt(row) or s.tasks.get(job) is not task or task.status != 'RUNNING':
+                continue
+            s.active -= 1
+            del s.tasks[job]
+            s.external.pop(job, None)
+            s.pids.pop(job, None)
+            detached += 1
+            self.log(event='ENDED_PRESSURE_ATTEMPT_DETACHED', job=job.name, attempt_id=row['attempt_id'],
+                     state=row['state'], owner_preserved=True, automatic_retry=False)
+        if detached:
+            s.cv.notify_all()
+        return detached
 
     def finish(self):
         rollover = self._controller_rollover_requested()
