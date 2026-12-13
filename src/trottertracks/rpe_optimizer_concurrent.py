@@ -8260,19 +8260,10 @@ class DistributedExecutor(ConcurrentExecutor):
         if not job_ids:
             return []
         local_watch = not wait and DistributedExecutor._independent_local_host(self, 'local')
-        while not (self.state.closed or self.state.failure or stop_requested()):
+
+        def read_once():
             if local_watch and hasattr(self.store, 'preparation_state_view'):
-                try:
-                    view = self.store.preparation_state_view(job_ids, getattr(self, '_watch_view', None))
-                except (OSError, sqlite3.OperationalError) as error:
-                    from .rpe_q3_store import QueueConnectionBusy
-                    code = (getattr(error, 'sqlite_errorcode', 0) or 0) & 255
-                    if not isinstance(error, (QueueConnectionBusy, OSError)) and code not in (
-                            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR):
-                        raise
-                    self.log(event='PREPARATION_WATCH_RETRY', reason=str(error))
-                    self._watch_view = None
-                    return []  # No result or HOLD inferred. Retry on the next poll.
+                view = self.store.preparation_state_view(job_ids, getattr(self, '_watch_view', None))
                 self._watch_view = view
                 states = view[2]
             else:
@@ -8294,7 +8285,7 @@ class DistributedExecutor(ConcurrentExecutor):
                              if state == 'ACCEPTED' and
                              (self.run_dir/'jobs'/method/job/'OUTCOME.json').is_file()]
                 if completed:
-                    return completed
+                    return completed, False
             ready = []
             can_progress = False
             # Reuse indexed paths for queued leaves, including their local
@@ -8365,6 +8356,31 @@ class DistributedExecutor(ConcurrentExecutor):
                     ready.append(job)
                 else:
                     can_progress |= pending is not None
+            return ready, can_progress
+
+        while not (self.state.closed or self.state.failure or stop_requested()):
+            try:
+                ready, can_progress = read_once()
+            except (OSError, sqlite3.OperationalError) as error:
+                if not local_watch:
+                    raise
+                from .rpe_pbs_ledger import TRANSIENT_LOCATION_ERRORS
+                from .rpe_q3_store import QueueConnectionBusy
+                if isinstance(error, OSError):
+                    transient = error.errno in TRANSIENT_LOCATION_ERRORS
+                else:
+                    code = getattr(error, 'sqlite_errorcode', 0) or 0
+                    transient = isinstance(error, QueueConnectionBusy) or (code & 255) in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR)
+                    if code in (sqlite3.SQLITE_IOERR_CORRUPTFS, sqlite3.SQLITE_IOERR_DATA, sqlite3.SQLITE_IOERR_AUTH):
+                        raise
+                if not transient:
+                    raise
+                # A partial scan proves neither readiness nor HOLD. Leave the
+                # caller's pending set intact and retry from a fresh listing.
+                self._watch_view = None
+                self.log(event='PREPARATION_WATCH_RETRY', reason=str(error))
+                return []
             if ready or not wait or not can_progress:
                 return ready
             # Some admission deadlines and STOPs are set outside this
