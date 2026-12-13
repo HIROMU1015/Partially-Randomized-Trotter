@@ -225,3 +225,16 @@ def test_q3_ranking_uses_successful_same_class_times_only_when_stocked(replay):
     for _ in range(20):
         P.record_q3_duration(sample, 90)
     assert len(sample['q3_durations']) == 15 and sample['q3_median_seconds'] == 90
+
+
+def test_faster_ramp_does_not_displace_waiting_q3_checks(replay):
+    rows = [dict(job=f'p{i}', seconds=1, cpu=1, age=500, **{'class':'preparation:audit'}) for i in range(10)]
+    rows += demand(*([COLD]*10))
+    trend = [(i, 88*G) for i in range(-4, 2)]
+    before, _ = replay(rows, free=88, samples=())
+    after, _ = replay(rows, free=88, samples=(), priority=True, trend=trend)
+    assert after['jobs'][:2] == ['q0', 'q1']
+    assert after[P.LIVE_SELECTION_BUDGET]['preflights'] == before[P.LIVE_SELECTION_BUDGET]['preflights'] == 7
+    active = [owner(i, kind=COLD) for i in range(5)]
+    assert len(replay(rows, samples=(), free=88, active=active)[1]) == 3
+    assert len(replay(rows, samples=(), free=88, active=active, trend=trend, priority=True)[1]) == 5

@@ -799,6 +799,13 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     if stable and launch_window < memory_window:
         share = pbs_headroom(allocation, resources) * binding['memory_bytes'] // allocation['memory_bytes']
         funded = min(compile_memory, share - guard - unseen_compile) // guard - len(preflight)
+        if any(row.get(PHASED_Q3) and retry_fits(row.get('retry'), free, count, guard)
+               for row in demand):
+            # Ordinary and phased starts share the outer admission limit.
+            # Accelerate existing permits without taking new checks away
+            # from a mixed wave to start additional preparation instead.
+            ready_permits = sum(job[PHASED_Q3] == 'ready' for job in preflight)
+            funded = min(funded, len(starting) + ready_permits)
         launch_window = max(launch_window, min(launch_window + 2, memory_window, funded))
     budget = max(0, launch_window-len(starting))
     # A signal burst can finish before the ordinary launch observation and
