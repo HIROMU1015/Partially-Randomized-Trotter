@@ -987,6 +987,49 @@ class JobStore:
                 self._allocation_owner_inputs.update((key,value) for key,value in result.items() if key in active)
         return result
 
+    @staticmethod
+    def _queue_changes(db, revision):
+        """A missing span invalidates the projection, never the underlying work."""
+        current = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
+        if revision is None or current < revision:
+            return current, None
+        if current == revision:
+            return current, set()
+        changed = set()
+        for sequence, job in db.execute(
+                'SELECT sequence,job_id FROM events WHERE sequence>? ORDER BY sequence', (revision,)):
+            revision += 1
+            if sequence != revision:
+                return current, None
+            changed.add(job)
+        return current, changed
+
+    def queue_invalidations(self, revision):
+        with self._connection(snapshot=True) as db:
+            return self._queue_changes(db, revision)
+
+    def preparation_state_view(self, job_ids, previous=None):
+        """Compact watcher projection. Include absent IDs so new reservations wake it."""
+        revision, watched, states = previous or (None, frozenset(), {})
+        ids = frozenset(job_ids)
+        with self._connection(snapshot=True) as db:
+            current, changed = self._queue_changes(db, revision)
+            if changed is None:
+                needed, result = ids, {}
+            else:
+                needed = (changed & ids) | (ids - watched)
+                if not needed and ids == watched:
+                    return current, watched, states
+                result = states.copy()
+                for job in (watched - ids) | needed:
+                    result.pop(job, None)
+            if needed:
+                result.update((job, (method, state)) for job, method, state in db.execute(
+                    f"SELECT job_id, method, CASE WHEN {_PREPARATION_RETRY_CANDIDATE} "
+                    "THEN 'TECHNICAL_RETRY_CANDIDATE' ELSE state END FROM jobs "
+                    "WHERE job_id IN (SELECT value FROM json_each(?))", (json.dumps(list(needed)),)))
+            return current, ids, result
+
     def queue_rows_delta(self, job_ids, revision, known):
         """Read only queue rows whose durable state changed since the last poll.
 
@@ -995,9 +1038,9 @@ class JobStore:
         """
         ids = set(job_ids)
         with self._connection(snapshot=True) as db:
-            current = db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]
-            changed = (set(known)|ids if revision is None or current < revision else
-                       {row[0] for row in db.execute('SELECT DISTINCT job_id FROM events WHERE sequence>?',(revision,))})
+            current, changed = self._queue_changes(db, revision)
+            if changed is None:
+                changed = set(known) | ids
             needed = sorted((changed & ids) | (ids-set(known)))
             result = {}
             for start in range(0,len(needed),500):

@@ -1091,6 +1091,70 @@ class ControllerFailures(unittest.TestCase):
             assignment, = pending.result(timeout=3)['assignments']
         assert ex.store.row(task.job.name)['attempt_id'] == assignment['attempt_id']
 
+    def test_distributed_monitor_shutdown_and_startup_failure_leave_no_dispatcher(self):
+        before = set(threading.enumerate())
+        with patch.object(Q, 'serve', side_effect=OSError('synthetic startup failure')):
+            with self.assertRaisesRegex(OSError, 'synthetic startup'):
+                self.executor()
+        ex = self.executor()
+        assert ex.dispatcher is None and ex.monitor.is_alive()
+        self.close_one(ex)
+        assert not ex.monitor.is_alive()
+        assert not [t for t in set(threading.enumerate()) - before
+                    if t.name in ('rpe-job-dispatch', 'rpe-owned-process-monitor')]
+
+    def test_price_change_during_native_claim_then_cancel_and_retry(self):
+        from trottertracks.rpe_optimizer_concurrent import transition_task
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        ex.set_hchain_preparation_priority({'leaf': (1,)})
+        task = self.enqueue(ex, 'stale')
+        writing, release = threading.Event(), threading.Event()
+        transaction = ex.store._transaction
+
+        @contextmanager
+        def slow_begin(db, **kwargs):
+            if kwargs.get('write') and kwargs.get('claim_timings') is not None:
+                writing.set()
+                assert release.wait(5)
+            with transaction(db, **kwargs):
+                yield db
+
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={})
+        with patch.object(ex.store, '_transaction', side_effect=slow_begin), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(ex.rpc, '/v1/poll', offer)
+            try:
+                assert writing.wait(3)
+                ex.set_hchain_preparation_priority({'leaf': (0,)})
+            finally:
+                release.set()
+            assert future.result(timeout=3)['dispatch_deferred'] == 'QUEUE_SNAPSHOT_CHANGED'
+        with ex.state.cv:
+            prior = ex.state.tasks.read_generation()
+            ex.store.cancel(task.view.method, task.job.name)
+            transition_task(ex.state, task, 'CANCELLED')
+            assert task.job.name not in ex.state.tasks.read_generation().queued
+            assert prior.observed[task.job].status == 'QUEUED'
+        current = self.enqueue(ex, 'fresh')
+        start = threading.Barrier(2)
+
+        def poll():
+            start.wait(timeout=3)
+            return ex.rpc('/v1/poll', dict(offer))['assignments']
+
+        with ThreadPoolExecutor(2) as pool:
+            polls = [pool.submit(poll) for _ in range(2)]
+            replies = [future.result(timeout=5) for future in polls]
+        replies.append(ex.rpc('/v1/poll', offer)['assignments'])
+        attempts = {(a['job_id'], a['attempt_id']) for result in replies for a in result}
+        assert attempts == {(current.job.name, ex.store.row(current.job.name)['attempt_id'])}
+        # Let the asynchronous statistics reader close its SQLite handle
+        # before the fixture deletes the temporary directory.
+        with ex.state.cv:
+            assert ex.state.cv.wait_for(lambda: not getattr(ex.state, 'queue_observation_active', False), 5)
+        assert [e['job_id'] for e in ex.store.events() if e['event'] == 'ASSIGN'] == [current.job.name]
+
     def test_native_claim_discards_an_offer_replaced_during_sqlite_wait(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
