@@ -11621,10 +11621,16 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = claim_rows.get(task.job.name)
                 if task.status != 'QUEUED' or row is None or row['state']!='QUEUED':continue
-                if (getattr(self, 'parallel_terminal', False) and row['method'] == 'PREPARATION:determination'
-                        and (not screening or row['job_id'] not in live_positions or queued_count(s, 'q3')
-                             or claimed_foreground or not self._screen_dispatch_allowed(row, report))):
-                    continue
+                if row['method'] == 'PREPARATION:determination':
+                    if getattr(self, 'parallel_terminal', False):
+                        if (not screening or row['job_id'] not in live_positions or queued_count(s, 'q3')
+                                or claimed_foreground or not self._screen_dispatch_allowed(row, report)):
+                            continue
+                    elif (row['job_id'] in getattr(self, 'parallel_cost_bytes', {})
+                          and row['job_id'] not in live_offer.get('cost_screen_jobs', ())):
+                        # A queued parallel owner can outlive the selector. Never
+                        # substitute it into a slot reserved for a cheaper job.
+                        continue
                 if unified and ((live_budget is None and row['job_id'] not in live_positions)
                         or not AuditPilot.retry_fits(
                         (row.get('detail') or {}).get(AuditPilot.LIVE_RETRY), live_offer['free_bytes'], len(owned_now),

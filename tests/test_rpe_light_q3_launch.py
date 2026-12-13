@@ -259,3 +259,19 @@ def test_parallel_cost_charges_unseen_growth_and_yields_to_normal_work(replay):
     assert live['cost_screen_owners'] == ['owner'] and not live['jobs']
     live, _ = replay([cost,*demand(Q)], free=120, screen=peaks)
     assert live['jobs'] == ['q0']
+
+
+def test_pending_cost_offer_reserves_future_peak_before_next_response(replay):
+    cost = dict(job='screen', cpu=1, age=0, parallel_terminal=True,
+                **{'class':'preparation:determination'})
+    first, _ = replay([cost], free=120, screen={'screen':96*G})
+    assert first['jobs'] == ['screen']
+    # New feedback may no longer carry the original queue. The reservation
+    # must come from the offer that is still awaiting its assignment reply.
+    pending = dict(slots=1, resource_report=dict(pbs_live_headroom=first))
+    ordinary = [dict(job=str(i),cpu=1,age=0,**{'class':'preparation:compile'}) for i in range(3)]
+    second, _ = replay(ordinary, free=120, pending=pending)
+    assert second['compile_memory_bytes'] <= 16*G
+    assert len(second['jobs']) <= 1
+    after, _ = replay(ordinary, free=120)
+    assert len(after['jobs']) > 1

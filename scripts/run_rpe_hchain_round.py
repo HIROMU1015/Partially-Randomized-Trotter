@@ -4214,9 +4214,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             # or ordinary preparation is still issuing work.
                             from rpe_hchain_auto_screen import AutoScreen
                             idle_marker.unlink(missing_ok=True)
-                            executor.parallel_terminal = False
-                            automatic = (parallel and parallel.engine) or AutoScreen(
+                            automatic = parallel.ensure_engine() if parallel else AutoScreen(
                                 run, executor, settings, full_plan, provider)
+                            executor.parallel_terminal = False
                             try:
                                 physical = {c['id']: c for c in cases if c['id'] not in excluded
                                             and (adaptive is None or c['id'] not in adaptive.retired_ids)}

@@ -546,6 +546,10 @@ class ParallelTerminal:
                     # Only a pre-issued parallel owner carries a peak estimate.
                     # Work issued in the final pass waits for that pass on resume.
                     if not (self.cost_enabled and prior and action['kind'] in engine.option['actions']):
+                        # A deferred owner still owns its physical cells, including
+                        # aliases of a configuration retired since submission.
+                        if self.cost_enabled:
+                            self.cost.blocked.update(physical_ids(action))
                         self.deferred += 1
                         continue
                     self.peaks[job] = json.loads(prior)['peak']
@@ -649,17 +653,22 @@ class ParallelTerminal:
             prefix = 'PHASE1_SCREEN' if getattr(self, 'cost_enabled', False) else 'TERMINAL_SCREEN'
             self.executor.log(event=prefix + ('_DISABLED' if self.disabled else '_RETRY'), reason=str(error))
 
-    def _poll(self, excluded, retired):
-        engine = self.engine
-        if self.stopped() or self.executor.state.failure or self.executor._user_stop_requested():
-            return
-        if engine is None:
+    def ensure_engine(self):
+        # Resume can reach the final pass without a single parallel poll.
+        # Restore the owners and their full input map before removing the fence.
+        if self.engine is None:
             engine = self.factory()
             try:
                 self.restore(engine)
             except Exception:
                 engine.close()
                 raise
+        return self.engine
+
+    def _poll(self, excluded, retired):
+        if self.stopped() or self.executor.state.failure or self.executor._user_stop_requested():
+            return
+        engine = self.ensure_engine()
         if self.running:
             active = {a['id'] for a in engine.collect(only=self.running)}
             finished = self.running.keys() - active

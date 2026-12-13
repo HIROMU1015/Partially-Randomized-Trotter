@@ -564,10 +564,47 @@ def test_only_cost_owners_restore_when_parallel_terminal_disabled(tmp_path):
             action = dict(id=rid,kind=kind,configuration_id='c',allocation='a',physical_id='c')
             db.execute("INSERT INTO work VALUES(?,?,?,'SUBMITTED',?,?,?)",
                        (rid,'PR_DF/0','a',rid+'-job',json.dumps(action),prior))
-    feed = ParallelTerminal(engine,cases('c').values(),lambda:False)
+    # Skip the ordinary loop on restart. Direct entry to the final pass
+    # must still have the retired owner's inputs and its peak reservation.
+    engine.close()
+    feed = ParallelTerminal(None, cases('c').values(), lambda:False, executor=executor,
+                            factory=lambda:AutoScreen(tmp_path,executor,settings,dict(owner='fixture'),None))
+    engine = feed.ensure_engine()
+    assert feed.ensure_engine() is engine
     assert feed.deferred == 2
     assert executor.parallel_terminal_jobs == {'early-job'}
     assert executor.parallel_cost_bytes == {'early-job':17<<30}
     engine.initialize({}, {}, {})
     assert not engine.cases and 'c' in engine.backend.cases
+    engine.close()
+
+
+@pytest.mark.parametrize('kind', ['STRICT_CLOSURE', 'PRICE'])
+def test_final_owner_blocks_parallel_alias_after_restart(tmp_path, kind):
+    data = cases('retired', 'new')
+    for c in data.values():
+        c['rounds'][0]['id'] = 'shared'
+    executor = SimpleNamespace(state=SimpleNamespace(failure=None), _user_stop_requested=lambda:False)
+    live = attach_offer(executor)
+    live['compile_memory_bytes'] = 100 << 30
+    settings = dict(plan=dict(sha256='p'), phase1_screening=dict(
+        plan_sha256='p', actions=KINDS, parallel_cost=True, budget=4))
+    engine = AutoScreen(tmp_path,executor,settings,dict(owner='fixture', scope=dict(price_paths=8)),None)
+    owner = dict(id='old',configuration_id='retired',allocation='a',kind=kind)
+    if kind == 'PRICE':
+        owner.update(physical_id='shared')
+    else:
+        owner.update(physical_rounds=['shared'],rounds=['0'])
+    with engine.wave.connection() as db:
+        db.execute("INSERT INTO work VALUES(?,?,?,'SUBMITTED',?,?,NULL)",
+                   ('old','PR_DF/0','a','old-job',json.dumps(owner)))
+    sent = []
+    engine.backend.submit = lambda rid, a: sent.append(a['kind']) or 'duplicate'
+    feed = ParallelTerminal(engine,data.values(),lambda:False)
+    for axis in 'XY':
+        engine.prices.current['shared',axis] = dict(stage='P1', point=100)
+    proof = {'0':dict(status='WITHIN_STRICT_TOLERANCE')} if kind == 'PRICE' else {}
+    feed.cost.observe(dict(signal_closure=proof),dict(row('new',1,PASS)['allocations'][0],configuration_id='new'))
+    feed.poll(set(),{'retired'})
+    assert not feed.disabled and feed.deferred == 1 and sent == []
     engine.close()

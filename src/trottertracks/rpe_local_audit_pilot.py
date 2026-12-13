@@ -686,8 +686,11 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     if paced and free is not None:
         # Determination runs in the generic lane, but its compilation may
         # grow long after startup. Reserve the peak not yet visible in PSS.
-        if screen_peaks:
-            growth = 0
+        # A pending poll can complete during this measurement. Its offered
+        # jobs are not in occupied yet, even if queue feedback has changed.
+        growth = (pending_poll['resource_report']['pbs_live_headroom'].get('cost_screen_bytes', 0)
+                  if pending_slots else 0)
+        if screen_peaks or growth:
             for job in occupied:
                 owner = job.get('job_id')
                 if owner in screen_peaks:
@@ -1125,7 +1128,9 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                   admitted_task_classes=list(quota), admitted_task_class_slots=dict(quota),
                   stage='PBS_LIVE_HEADROOM', reasons=[reason],
                   pbs_live_headroom=dict(jobs=chosen, free_bytes=free, guard_bytes=guard, occupied=count,
-                                         **({'cost_screen_jobs': cost_jobs} if cost_jobs else {}),
+                                         **(dict(cost_screen_jobs=cost_jobs,
+                                                 cost_screen_bytes=sum(screen_peaks[j] for j in cost_jobs))
+                                            if cost_jobs else {}),
                                          **({'cost_screen_owners': cost_owners} if cost_owners else {}),
                                          memory_scope=scope, part_free_bytes=lane_free,
                                          compile_memory_bytes=compile_memory,
