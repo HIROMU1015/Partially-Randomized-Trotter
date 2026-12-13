@@ -38,8 +38,7 @@ def worker_files(root, kinds=KINDS):
     return {name: hashlib.sha256((Path(root) / name).read_bytes()).hexdigest() for name in names}
 
 
-def configure(selected, settings, option, root, commit):
-    """Only a new independent profile explicitly requesting screening gets a route."""
+def validate_settings(settings, option, root):
     if (not root or not settings or settings.get('shadow_determination')
             or not isinstance(option, dict)
             or set(option) - {'parallel_terminal', 'parallel_cost'} != {'plan_sha256','risk_view','actions','budget'}
@@ -54,6 +53,11 @@ def configure(selected, settings, option, root, commit):
             or option['budget'] != 'UNLIMITED' and not (
                 type(option['budget']) is int and option['budget'] > 0)):
         raise ValueError('Invalid independent phase-one screening settings')
+
+
+def configure(selected, settings, option, root, commit):
+    """Only a new independent profile explicitly requesting screening gets a route."""
+    validate_settings(settings, option, root)
     from .rpe_phase2_decision import policy_for
     risk = policy_for('', {})['risk_source']
     source = settings['provider_source']['commit']

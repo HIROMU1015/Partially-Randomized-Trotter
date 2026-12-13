@@ -1465,7 +1465,7 @@ def validate_release_update(update):
                               'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
                               'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter', 'shadow_determination',
                               'handoff_completed_q3', 'handoff_completed_preparations',
-                              'keep_common_preparation_adapter', 'local_ledger', 'adaptive_kappa_rule'} - JOURNAL_OPTIONS.keys()
+                              'keep_common_preparation_adapter', 'local_ledger', 'adaptive_kappa_rule', 'phase1_screening'} - JOURNAL_OPTIONS.keys()
             or not re.fullmatch(r'[0-9a-f]{40}', update.get('worker_source', ''))
             or not Path(update.get('worker_root', '')).is_absolute()):
         raise ValueError('Use an explicit fixed common transport release')
@@ -1617,6 +1617,17 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
                 or pbs.get('adaptive_kappa_rule', rule) != rule):
             raise ValueError('Expected an adaptive H-chain RUN without a different active κ rule')
         pbs['adaptive_kappa_rule'] = deepcopy(rule)
+    if 'phase1_screening' in update:
+        from trottertracks.rpe_phase1_screening import validate_settings
+        screening = update['phase1_screening']
+        settings = (plan or {}).get('round', {}).get('hchain')
+        validate_settings(settings, screening, update['worker_root'])
+        if (pbs.get('offline_phase1_screening', screening) != screening
+                or settings.get('phase1_screening', screening) != screening):
+            raise ValueError('Incompatible continued screening policy')
+        pbs['offline_phase1_screening'] = deepcopy(screening)
+    if 'offline_phase1_screening' in pbs and ('shadow_determination' in update or pbs.get('offline_shadow_determination')):
+        raise ValueError('Independent screening cannot share a SHADOW determination')
     if 'shadow_determination' in update:
         if not plan or not plan.get('round', {}).get('hchain'):
             raise ValueError('Shadow determination requires a fixed H-chain round')

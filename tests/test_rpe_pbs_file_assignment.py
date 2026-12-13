@@ -4281,3 +4281,24 @@ def test_pending_q3_reads_stopped_resume_selection_envelopes(tmp_path, monkeypat
     save('user-stop', dict(resume=stopped, prior_shared_stop=None))
     with pytest.raises(ValueError, match='Multiple successor selections'):
         pending.selected_deliveries(part, 'new')
+
+
+def test_screening_release_preserves_plan_and_preparation():
+    pbs = dict(offline_common_controller=True, use_common_preparation_adapter=True,
+               worker_root='/previous', worker_source='a'*40)
+    before = dict(token='a'*32, profile=dict(pbs=pbs))
+    plan = dict(round=dict(hchain=dict(plan=dict(sha256='a'*64))))
+    screening = dict(plan_sha256='a'*64, risk_view='/fixed/risk', budget='UNLIMITED',
+                     actions=['TERMINAL', 'STRICT_CLOSURE', 'PRICE'], parallel_terminal=True, parallel_cost=True)
+    update = dict(worker_root='/fixed', worker_source='c'*40, phase1_screening=screening,
+                  keep_common_preparation_adapter=True)
+    result = assignment.updated_worker_spec(before, 'b'*32, update, plan=plan)
+    selected = result['profile']['pbs']
+    assert selected['offline_phase1_screening'] == screening
+    assert selected['preparation_common_release']['worker_root'] == '/previous'
+    assert 'offline_phase1_screening' not in pbs and 'phase1_screening' not in plan['round']['hchain']
+    for invalid in (dict(plan_sha256='d'*64), dict(actions=['HIGH_PRECISION']), dict(budget=0)):
+        with pytest.raises(ValueError):
+            assignment.updated_worker_spec(before, 'b'*32, dict(update, phase1_screening=dict(screening, **invalid)), plan=plan)
+    with pytest.raises(ValueError, match='Incompatible'):
+        assignment.updated_worker_spec(result, 'd'*32, dict(update, phase1_screening=dict(screening, budget=1)), plan=plan)
