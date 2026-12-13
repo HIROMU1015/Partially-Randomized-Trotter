@@ -715,3 +715,26 @@ def test_repeated_preparation_failure_refreshes_timer_without_rewriting_request(
         ex._refresh_pending_preparation('worker',{'job':(record,None,'changed error')},poll_started=1)
         assert save.call_count==2
         assert read_preparation_readiness(tmp_path)['job']['failures']=={'worker':'changed error'}
+
+
+def test_startup_publications_are_checked_concurrently_and_only_intact_ones_skip(tmp_path, monkeypatch):
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor, STARTUP_PUBLICATION_WORKERS
+    from trottertracks import rpe_q3_coordinator as Q
+    from unittest.mock import Mock
+    ex=object.__new__(DistributedExecutor);ex.run_dir=tmp_path
+    rows=[]
+    for index in range(2*STARTUP_PUBLICATION_WORKERS+3):
+        row={'job_id':f'q{index:03d}','method':'METHOD','attempt_id':'a','state':'ACCEPTED'}
+        stage=tmp_path/'distributed/transfers'/row['job_id']/'a';stage.mkdir(parents=True)
+        for name in ('OUTCOME.json','PROCESS_RETURN.json','raw.json'):(stage/name).write_text('{}')
+        Q.publish_staged_files(stage,tmp_path/'jobs/METHOD'/row['job_id'])
+        rows.append(row)
+    broken=rows[5];(tmp_path/'jobs/METHOD'/broken['job_id']/'raw.json').unlink()
+    missing=rows[7];(tmp_path/'jobs/METHOD'/missing['job_id']/'OUTCOME.json').unlink()
+    repair=Mock(wraps=Q.publish_staged_files);monkeypatch.setattr(Q,'publish_staged_files',repair)
+    settled=ex._settled_startup_publications(rows)
+    assert settled=={(r['job_id'],'a') for r in rows if r not in (broken,missing)}
+    repair.assert_not_called()
+    assert ex._settled_startup_publications(rows[:STARTUP_PUBLICATION_WORKERS])==set()  # small: serial path
+    ex._publish_transfer(broken,startup=True);repair.assert_called_once()
+    assert (tmp_path/'jobs/METHOD'/broken['job_id']/'raw.json').samefile(tmp_path/'distributed/transfers'/broken['job_id']/'a/raw.json')

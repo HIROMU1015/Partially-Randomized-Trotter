@@ -23,6 +23,8 @@ import threading
 import time
 import uuid
 
+from .rpe_pbs_ledger import ledger_path
+
 from .rpe_q3_coordinator import atomic_json, _sync_directory
 from .rpe_q3_timing import stamp
 from .rpe_preparation_artifacts import file_digest, worker_cache
@@ -2118,17 +2120,19 @@ def _local_controller_layout(policy, spool, roots):
     if spool != worker:
         return None
     central = run/'distributed/artifacts'
-    database = run/'distributed/QUEUE.sqlite3'
     if (not all(path.is_absolute() and path.resolve() == path
                 and any(path.is_relative_to(root) for root in roots)
-                for path in (run, worker, cache, central, database))
-            or not cache.is_relative_to(worker) or not database.is_file()):
+                for path in (run, worker, cache, central))
+            or not cache.is_relative_to(worker)):
+        return None
+    database = ledger_path(run, write=False)
+    if database.resolve() != database or not database.is_file():
         return None
     return run, cache, central
 
 
 def _local_preparation_received(run, assignment):
-    database = run/'distributed/QUEUE.sqlite3'
+    database = ledger_path(run, write=False)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
         return db.execute("""SELECT 1 FROM jobs WHERE job_id=? AND attempt_id=?
             AND request_sha256=? AND host_id='local' AND state='ACCEPTED'
@@ -3834,7 +3838,7 @@ def _compact_ended_provider_copies(pbs_runs, roots, target, *, excluded_paths=()
                 if read(handoff).get('reason') != 'PBS_BLOCK_HANDOFF' or not generation:
                     continue
                 spec = read(part/'ROUND.json')
-                queue = part/'distributed/QUEUE.sqlite3'
+                queue = ledger_path(part, write=False, require_ended=True)
                 if queue.resolve() != queue or not queue.is_file():
                     continue
                 journals = [queue.with_name(queue.name+suffix) for suffix in ('-wal', '-journal')]
@@ -4405,10 +4409,10 @@ def share_independent_q3_copies(spools, roots, target, *, attempt=None, excluded
         if (part.resolve() != part or not any(part.is_relative_to(root) for root in monitored)
                 or _overlaps_exclusion(part/'jobs', excluded)):
             continue
-        database = part/'distributed/QUEUE.sqlite3'
-        if not database.is_file() or database.resolve() != database:
-            continue
         try:
+            database = ledger_path(part, write=False)
+            if not database.is_file() or database.resolve() != database:
+                continue
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
                 if attempt is None:
                     markers = spool.glob('*/*/WORKER_STATE.json')

@@ -30,6 +30,7 @@ from run_rpe_hchain_preparation import (
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_prices import PriceModelHold, PriceModels, same_relocated_model
 from trottertracks import rpe_method_optimizer as optimizer
+from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks import rpe_scaled_shots as scaled
 from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_preparation_round import ReadySnapshotSource as HChainReadySource
@@ -2160,6 +2161,65 @@ class PredecessorQ3Recovery:
         return self.result
 
 
+
+STARTUP_PREFETCH_DIRECTORIES = ('cases', 'signals', 'prices', 'price_models', 'matched_price_models',
+                                'technical-stop-history')
+
+
+def start_startup_prefetch(run, *, workers=16, batch=256):
+    """Read the round's small startup inputs in parallel to warm the page cache.
+
+    Startup then verifies them serially (signal inputs, price records). On a
+    node that has not read them yet, each NFS open costs ~11 ms, so 21k cases
+    took tens of minutes; 24 parallel readers warmed 56k files in 41 s. This
+    reads only, never blocks startup, and is a no-op cost on a warm node.
+    """
+    def paths():
+        for name in STARTUP_PREFETCH_DIRECTORIES:
+            for directory, _, files in os.walk(run/name):
+                for file in files:
+                    yield os.path.join(directory, file)
+
+    def read(chunk):
+        count = size = 0
+        for path in chunk:
+            try:
+                with open(path, 'rb') as stream:
+                    while block := stream.read(1 << 20):
+                        size += len(block)
+                count += 1
+            except OSError:
+                pass
+        return count, size
+
+    def warm():
+        started = time.monotonic()
+        files = size = 0
+        try:
+            with ThreadPoolExecutor(workers, thread_name_prefix='startup-prefetch') as pool:
+                pending, chunk = [], []
+                for path in paths():
+                    chunk.append(path)
+                    if len(chunk) == batch:
+                        pending.append(pool.submit(read, chunk))
+                        chunk = []
+                    if len(pending) >= 4*workers:
+                        done = pending.pop(0).result()
+                        files, size = files+done[0], size+done[1]
+                if chunk:
+                    pending.append(pool.submit(read, chunk))
+                for future in pending:
+                    done = future.result()
+                    files, size = files+done[0], size+done[1]
+        except OSError:
+            pass
+        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='prefetch', files=files, bytes=size,
+                              seconds=round(time.monotonic()-started, 3))), flush=True)
+
+    thread = Thread(target=warm, name='startup-prefetch', daemon=True)
+    thread.start()
+    return thread
+
 def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
     settings = spec["hchain"]
     plan, cases = selected_plan(settings, problem, spec["methods"])
@@ -2289,7 +2349,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         checkpoint = run/'ADAPTIVE_CASES.json'
         protected = None
         if (settings.get('deduplicate_untried_legacy_seeds') is True and not checkpoint.exists()
-                and not any((run/name).exists() for name in ('distributed/QUEUE.sqlite3','jobs','ROUND_RESULT.json','ROUND_RESULT.json.gz'))):
+                and not (ledger_path(run, write=False, retry=True).exists()
+                         or any((run/name).exists() for name in ('jobs','ROUND_RESULT.json','ROUND_RESULT.json.gz')))):
             from rpe_hchain_pbs_history import protected_seed_ids
             protected = protected_seed_ids(settings, full_plan, seed_cases, pbs_history, extra, spec['executor'])
         if pbs_history:
@@ -2406,7 +2467,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     receipt_skip_cells = set()
     from rpe_hchain_preparation_reuse import keeper_resource_predecessors, seed_prior_worker_resources
     resource_settings = settings
-    if (allocation := os.environ.get('RPE_HCHAIN_RESOURCE_ALLOCATION')) and not (run/'distributed/QUEUE.sqlite3').is_file():
+    if (allocation := os.environ.get('RPE_HCHAIN_RESOURCE_ALLOCATION')) and not ledger_path(run, write=False, retry=True).is_file():
         predecessors = keeper_resource_predecessors({'pbs':{'allocation_dir':allocation}})
         if predecessors:
             resource_settings = dict(settings, pbs_preparation_predecessors=[
@@ -2427,6 +2488,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         distributed['pbs_held_methods'] = list(held_results)
     spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     startup_timing = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+    if startup_timing:
+        start_startup_prefetch(run)
     executor_started = time.monotonic()
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
     if enable_index := getattr(executor, 'enable_selector_replay_index', None):
@@ -3212,7 +3275,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     for job in reissues.retired:
                         withheld.pop(job, None)
                     reissues.retired.clear()
+                first_pass = not getattr(executor, '_startup_preparation_pass_logged', False)
+                pass_started, pass_ready, pass_pending = time.monotonic(), 0, len(pending)
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
+                    pass_ready += 1
                     try:
                         receipt = publish_preparation(executor, job, run)
                         if receipt is not None and receipt['status'] == 'PREPARATION_FAILED':
@@ -3252,6 +3318,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         executor.log(event='HCHAIN_PRICE_PRUNED', job=job)
                     elif receipt["status"] != "PREPARATION_COMPLETE":
                         withheld[job] = receipt
+                if first_pass:
+                    # Startup cost of the first result pass (a new node reads cold NFS).
+                    executor._startup_preparation_pass_logged = True
+                    executor.log(event='HCHAIN_STARTUP_PREPARATION_PASS', seconds=time.monotonic()-pass_started,
+                                 pending=pass_pending, ready=pass_ready, remaining=len(pending))
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
                     remaining_prices = ordering.refresh() if ordering is not None else False
                     ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker,

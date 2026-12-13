@@ -15,6 +15,7 @@ import tempfile
 
 from run_rpe_hchain_preparation import leaves, partial_signal_outputs, planned_inputs, preparation_request
 from trottertracks.rpe_preparation_artifacts import ArtifactCache
+from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_completion_acceptance import preparation_result_manifest
 from trottertracks import rpe_hchain_preparation_validation as validation
@@ -408,7 +409,7 @@ def _recover_inconclusive_resource_classes(prior, work, profile, *, physical_hos
     """Re-read accepted operational receipts missing in an older slot cache."""
     from trottertracks import rpe_q3_resources as resources
     from trottertracks.rpe_q3_worker import safe_id
-    database = prior/'distributed/QUEUE.sqlite3'
+    database = ledger_path(prior, write=False)
     result = {}
     try:
         with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
@@ -527,7 +528,7 @@ def _recover_completed_preparation_classes(prior, profile, current, known, *, ph
     result = {}
     try:
         cache=ArtifactCache(prior/'distributed/artifacts')
-        with read_ended_pbs_queue(prior/'distributed/QUEUE.sqlite3') as db:
+        with read_ended_pbs_queue(ledger_path(prior, write=False)) as db:
             for kind, group in candidates.items():
                 # A stale/missing largest sample must not discard smaller
                 # valid samples of the same class. Use the maximum valid one.
@@ -577,7 +578,7 @@ def seed_prior_worker_resources(run, settings, distributed, prior_run_dirs=(), *
     work = Path(profile['work_dir']).resolve()
     if not work.is_relative_to(run):
         return 0  # do not seed a shared/live worker directory
-    existing=(run/'distributed/QUEUE.sqlite3').is_file()
+    existing=(ledger_path(run, write=False)).is_file()
     if existing and not resume_existing:
         return 0
     # The independent controller runs under its part OWNER lock. Keep the
@@ -809,7 +810,7 @@ def reuse_prior_leaves(executor,plan,settings,budgets,run):
             break
         if prior==run or (not terminal_pbs and not _positive_end(prior)):
             rejected['PREDECESSOR_NOT_ENDED']+=1;continue
-        db=prior/'distributed/QUEUE.sqlite3'; root=prior/'distributed/artifacts'
+        db=ledger_path(prior, write=False); root=prior/'distributed/artifacts'
         if not db.is_file() or not root.is_dir():
             rejected['PREDECESSOR_QUEUE_OR_CAS_MISSING']+=1;continue
         wal=Path(str(db)+'-wal')

@@ -57,7 +57,9 @@ def main():
             from trottertracks.rpe_pbs_offline import verify_q3_storage_adapter
 
             verify_q3_storage_adapter(**json.load(sys.stdin))
+        from trottertracks.rpe_pbs_ledger import LEDGER_PROTOCOL
         print(json.dumps(dict(status='PASS', source=source, fixed_root=str(context.fixed_root),
+                              local_ledger_protocol=LEDGER_PROTOCOL,
                               entry=entry, imports=[m.__name__ for m in modules],
                               controller_rollover_protocol=rpe_pbs_attempt_control.CONTROLLER_ROLLOVER_PROTOCOL)))
         return

@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .rpe_pbs_ledger import ledger_path
+
 PROVIDERS = {'DF_DESCRIPTOR', 'DF_SIGNALS', 'DF_CALIBRATION', 'PF_SIGNALS'}
 
 
@@ -25,7 +27,7 @@ def verify_attempts(parent, job_ids):
             or read(parent/'distributed/relay/STATUS.json').get('stopped') is not True):
         raise ValueError('Preparation repair requires the selected, ended normal-stop parent')
     verified = {}
-    with sqlite3.connect((parent/'distributed/QUEUE.sqlite3').as_uri()+'?mode=ro', uri=True) as db:
+    with sqlite3.connect((ledger_path(parent, write=False)).as_uri()+'?mode=ro', uri=True) as db:
         for job_id in job_ids:
             row = db.execute('SELECT method,state,host_id,attempt_id,request_sha256,request '
                              'FROM jobs WHERE job_id=?', (job_id,)).fetchone()

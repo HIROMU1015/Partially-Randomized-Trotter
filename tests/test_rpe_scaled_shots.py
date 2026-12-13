@@ -2801,3 +2801,28 @@ def test_staged_registration_rollover_does_not_register_remaining_tiers(monkeypa
     successor = S.run(method,candidates,{},SimpleNamespace(answer=lambda row: passed),mode,TAU,None,**common)
     assert len(successor['by_configuration']) == len(candidates)
     assert len(cohorts) == 6
+
+
+def test_no_ready_heads_diagnostic_names_why_unresolved_groups_wait():
+    search = dict(exploratory_cost=False,
+                  scaled_shots=dict(M=[0], grid=dict(min_k=-1, max_k=0, divisor=1), compare_paper=False))
+    method = 'FULL_PF'
+    candidates = [dict(method=method, configuration_id=f'priced-later-{i}', name=f'p{i}', M=0,
+                       ready=True, needs=[], key={}, prices=None) for i in range(3)]
+    candidates.append(dict(method=method, configuration_id='needs-signal', name='s', M=0,
+                           ready=False, needs=['SIGNAL'], key={}, prices=None))
+    events = []
+
+    def unexpected_answer(*_):
+        pytest.fail('An unpriced fixed-price candidate must not be dispatched')
+
+    def run(observe=None):
+        return S.run(method, deepcopy(candidates), {}, SimpleNamespace(answer=unexpected_answer),
+                     search, TAU, None, await_ready=lambda: False, on_frontier_diagnostic=observe)
+
+    expected = run()
+    assert run(events.append) == expected  # display only
+    idle = next(row for row in events if row['reason'] == 'NO_READY_HEADS')
+    assert idle['unresolved_why'] == {'prices_unknown': 3, 'candidate_not_ready': 1}
+    sample = next(item for item in idle['unresolved'] if item['configuration'] == 'needs-signal')
+    assert sample['needs'] == ('SIGNAL',) and sample['open_points']

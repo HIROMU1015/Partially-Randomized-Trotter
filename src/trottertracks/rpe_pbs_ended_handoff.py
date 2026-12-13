@@ -13,6 +13,8 @@ import re
 import shutil
 import sqlite3
 
+from .rpe_pbs_ledger import ledger_path
+
 from .rpe_q3_coordinator import digest
 
 
@@ -84,7 +86,7 @@ def source_parts(source, problem):
 
 @contextmanager
 def ledger(part):
-    with closing(sqlite3.connect((part/'distributed/QUEUE.sqlite3').resolve().as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+    with closing(sqlite3.connect(ledger_path(part, write=False, require_ended=True).resolve().as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
         db.row_factory = sqlite3.Row
         yield db
 

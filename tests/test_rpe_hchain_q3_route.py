@@ -2346,9 +2346,10 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
     # v11 also covers the merged a42657 _same_bound_pair: it reads decimal text exactly as
     # before and only adds 0x text (new RUNs), so every history an existing v11 seal
     # vouches for still passes (2026-12-10 merge of the HEXZ and hex-report branches).
+    # Ended queues use ledger_path with identical row and proof checks.
     # Live HEXZ preserves the original bytes. Attempts with removal records
     # take the receipt path even on a v11 seal hit. All other v11 receipts
     # keep their existing validation, so the persisted format is unchanged.
-    pinned = {'hchain-pbs-history-seal-v11': '250b45709909bed865b8f250f42634669963372bedada9c520cb3b28f7e2122e'}
+    pinned = {'hchain-pbs-history-seal-v11': 'a0bcfdd75a7601e8c00b81faae9acaabb1f17a6afd8e1d842c22c089c64468c1'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source

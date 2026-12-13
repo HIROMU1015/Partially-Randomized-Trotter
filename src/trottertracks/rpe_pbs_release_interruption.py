@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import sqlite3
 
+from .rpe_pbs_ledger import ledger_path
+
 from . import rpe_pbs_attempt_control as attempt_control
 from .rpe_q3_worker import atomic, read
 from .rpe_q3_recovery import potential_scientific_evidence, retry_blocked_by_detail
@@ -323,7 +325,7 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
             or part!=root/'independent-search/parts'/part.name or part.resolve()!=part
             or not any(_current_drain(root,part,token,update) for token in sessions.values())):
         return []
-    queue=part/'distributed/QUEUE.sqlite3'
+    queue=ledger_path(part, write=False)
     if not queue.is_file():
         return []
     requested=[]

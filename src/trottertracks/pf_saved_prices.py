@@ -13,6 +13,8 @@ import sqlite3
 import subprocess
 import threading
 
+from .rpe_pbs_ledger import ledger_path
+
 
 _AUDIT_OUTPUTS = (
     '*AUDIT.RESULT.json',
@@ -552,7 +554,7 @@ def owner_document(path):
 @lru_cache(maxsize=16)
 def accepted_signal_publications(run, revision):
     """Index the accepted signal heads of one fixed prior run."""
-    ledger = run/'distributed/QUEUE.sqlite3'
+    ledger = ledger_path(run, write=False)
     with closing(sqlite3.connect(ledger.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         rows = db.execute("SELECT job_id, request FROM jobs WHERE method='PREPARATION:signal' "
                           "AND state='ACCEPTED' AND json_extract(request, '$.preparation.provider')='PF_SIGNALS'"
@@ -577,8 +579,8 @@ def archived_signal_owner(waves, commit):
     """Find the owner of a legacy locator even if its Git object was pruned."""
     for wave in waves:
         run = wave.parent
-        ledger = run/'distributed/QUEUE.sqlite3'
         try:
+            ledger = ledger_path(run, write=False)
             info = ledger.stat()
             wal = ledger.with_name(ledger.name+'-wal')
             revision = (info.st_mtime_ns, wal.stat().st_mtime_ns if wal.is_file() else None)
@@ -599,7 +601,7 @@ def distributed_owner_return(directory, marker, stage):
         return 'UNKNOWN', None
     expected['preparation'].pop('dependencies', None)
     for base in directory.parents:
-        ledger = base/'distributed/QUEUE.sqlite3'
+        ledger = ledger_path(base, write=False)
         if not ledger.is_file():
             continue
         with closing(sqlite3.connect(ledger.resolve().as_uri()+'?mode=ro', uri=True, timeout=2)) as db:

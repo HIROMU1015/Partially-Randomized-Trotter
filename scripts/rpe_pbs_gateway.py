@@ -901,7 +901,8 @@ def handle(root, value, finished=None, scheduler=None):
         return dict(managed_keeper=True, mode='run-per-host', worker_session_replacement=True,
                     managed_run_handoff=True, managed_afterany_successor=True, named_reservations=True,
                     response_consumption_receipts=True, partition_handoff_protocol=1,
-                    partition_contact_protocols=[1,2], unstarted_fence=True, compressed_block_reports=True)
+                    partition_contact_protocols=[1,2], unstarted_fence=True, compressed_block_reports=True,
+                    local_ledger_protocol=1)
     if action in ('reserve_nodes', 'reserved_nodes_status', 'release_reserved_node'):
         from rpe_pbs_pilot import reserved_nodes_action
         return reserved_nodes_action(root, value)

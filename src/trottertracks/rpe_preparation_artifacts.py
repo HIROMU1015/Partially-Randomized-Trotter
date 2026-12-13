@@ -630,6 +630,11 @@ def read_preparation_readiness(directory, database=None):
     directory = Path(directory)
     if database is None:
         path = (directory/'QUEUE.sqlite3').resolve()
+        part = directory.parent
+        if (directory.name == 'distributed' and part.parent.name == 'parts'
+                and part.parents[1].name == 'independent-search'):
+            from .rpe_pbs_ledger import ledger_path
+            path = ledger_path(part, write=False).resolve()
         if path.is_file():
             with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
                 return read_preparation_readiness(directory, db)

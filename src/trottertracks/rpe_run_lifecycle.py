@@ -24,6 +24,8 @@ from pathlib import Path
 import re
 import time
 
+from .rpe_pbs_ledger import ledger_path
+
 END_RECORD = 'RUN_END.json'
 HOLD_RECORD = 'RUN_HOLD.json'
 LIFECYCLE_RECORD = 'RUN_LIFECYCLE.json'
@@ -321,7 +323,7 @@ def superseded_proofs(part):
 
     part = Path(part)
     worker = part/'worker'
-    if not worker.is_dir() or worker.is_symlink() or not (part/'distributed/QUEUE.sqlite3').is_file():
+    if not worker.is_dir() or worker.is_symlink() or not ledger_path(part, write=False).is_file():
         return []
     with ledger(part) as db:
         accepted = {row['job_id']: row['attempt_id']

@@ -9,6 +9,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+from .rpe_pbs_ledger import ledger_path
+
 from .pf_distributed_preparation import git, read
 from .pr_price_rules import GitReader
 from .rpe_release_registry import write
@@ -68,7 +70,7 @@ def saved_parent_signals(root, run, candidates, methods, prior_runs=()):
     collected = {}
     conflicts = set()
     for origin in dict.fromkeys(Path(p).resolve() for p in (run, *prior_runs)):
-        db = origin/'distributed'/'QUEUE.sqlite3'
+        db = ledger_path(origin, write=False)
         bases = [base for base in candidate_roots(origin/'pf_auto') if base.is_dir()]
         if not db.is_file() or not bases:
             continue
@@ -193,7 +195,7 @@ def collected_signal(owners, parent, output):
     if len(matches) != 1:
         raise PreparationWait('Conflicting terminal signal owners: '+str(matches))
     prior, job = matches[0]
-    db = prior/'distributed'/'QUEUE.sqlite3'
+    db = ledger_path(prior, write=False)
     if not db.is_file():
         raise PreparationWait('Waiting for the original queue ledger at '+str(prior))
     from contextlib import closing

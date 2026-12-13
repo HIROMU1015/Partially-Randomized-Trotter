@@ -14,6 +14,8 @@ import sys
 import time
 import threading
 
+from .rpe_pbs_ledger import ledger_path
+
 from . import rpe_method_optimizer as O
 from . import rpe_q3_coordinator as Q
 
@@ -477,7 +479,7 @@ def current_queue_states(prior_run_dirs):
              'COMPLETED_PENDING_TRANSFER', 'ACCEPTED', 'CANCELLED'}
     states, seen = [], set()
     for prior in prior_run_dirs:
-        path = (Path(prior) / 'distributed/QUEUE.sqlite3').resolve()
+        path = ledger_path(prior, write=False).resolve()
         if path in seen or not path.exists():
             continue
         seen.add(path)

@@ -7,8 +7,10 @@ substituted for its original evidence locator or hashes.
 """
 from collections import OrderedDict, defaultdict
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import closing
 from copy import copy
 import ast
+import fcntl
 import multiprocessing
 from dataclasses import dataclass
 from fractions import Fraction
@@ -182,16 +184,418 @@ def _hashes(job, signature):
 def _validation_digest(path):
     """Fingerprint validation code, not unrelated scheduling function bodies.
 
-    Keep module constants/imports and follow referenced local functions and
-    methods conservatively. The shared catalog's display/aggregation and
+    Follow the referenced module constants, imports, functions and methods.
+    The shared catalog's display/aggregation and
     the signal pipeline's unrelated calculation functions are not readers
     of saved Q3 evidence; include the actual reader/parser and its closure.
     """
     return _validation_digest_bytes(path.name, path.read_bytes())
 
 
+def _assignment_bindings(node, immutable):
+    """Return names of a simple binding, or None if evaluation can have effects."""
+    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        return None
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    if not all(isinstance(target, ast.Name) for target in targets):
+        return None  # mutation, unpacking or a descriptor may affect another name
+
+    def literal(value):
+        if isinstance(value, ast.Name):
+            return value.id in immutable
+        if isinstance(value, ast.Constant):
+            return True
+        if isinstance(value, ast.Tuple):
+            return all(literal(item) for item in value.elts)
+        if isinstance(value, ast.UnaryOp):
+            return literal(value.operand)
+        if isinstance(value, ast.BinOp):
+            return literal(value.left) and literal(value.right)
+        return False
+
+    names = [target.id for target in targets]
+    value = node.value
+    augmented = isinstance(node, ast.AugAssign)
+    known_immutable = literal(value) and (not augmented or names[0] in immutable)
+    plain_container = ((isinstance(value, (ast.List, ast.Set, ast.Tuple))
+                        and all(literal(item) for item in value.elts))
+                       or (isinstance(value, ast.Dict) and all(literal(item) for item in value.keys + value.values)))
+    simple = known_immutable or (not augmented and (plain_container or value is None or isinstance(value, ast.Name)))
+    if isinstance(node, ast.AnnAssign):
+        simple = simple and isinstance(node.annotation, (ast.Name, ast.Constant))
+    # An annotation without a value does not rebind the global.
+    if value is not None:
+        immutable.difference_update(names)
+        if known_immutable:
+            immutable.update(names)
+    return names if simple else None
+
+
 @lru_cache(maxsize=16)
 def _validation_digest_bytes(filename, raw, *, prune_imports=True):
+    classes = {'rpe_method_optimizer.py': {'Executor'},
+               'rpe_optimizer_concurrent.py': {'ConcurrentExecutor', 'DistributedExecutor'},
+               'saved_rpe_cost_catalog.py': set(),
+               'baseline_signal_pipeline.py': set()}
+    if filename not in classes:
+        return hashlib.sha256(raw).hexdigest()
+    tree = ast.parse(raw)
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    if filename=='saved_rpe_cost_catalog.py':
+        roots={'Reader','frac'}
+    elif filename=='baseline_signal_pipeline.py':
+        roots={'blob'}
+    else:
+        roots = set(REUSE_HOOKS) | {'_same_fixed_data', 'job_outcome', 'for_method',
+                                   'route_supports_configuration', 'split', 'interleave', 'load_json'}
+    definitions = defaultdict(list)
+    global_names = set()
+    immutable = set()
+    selected = []
+    for node in tree.body:
+        bindings = _assignment_bindings(node, immutable) if prune_imports else None
+        if bindings is not None:
+            for name in bindings:
+                definitions[name].append(node)
+                global_names.add(name)
+            continue
+        if isinstance(node, funcs):
+            definitions[node.name].append(node)
+            global_names.add(node.name)
+            immutable.discard(node.name)
+        elif isinstance(node, ast.ClassDef):
+            immutable.discard(node.name)
+            if node.name not in classes[filename]:
+                definitions[node.name].append(node)
+                global_names.add(node.name)
+                continue
+            # Include inheritance and class-level declarations as well.
+            selected.append(ast.copy_location(ast.ClassDef(name=node.name, bases=node.bases, keywords=node.keywords,
+                                         decorator_list=node.decorator_list,
+                                         body=[n for n in node.body if not isinstance(n, funcs)]), node))
+            for member in node.body:
+                if isinstance(member, funcs):
+                    definitions[member.name].append(member)
+        else:
+            selected.append(node)
+            # A conditional binding or an arbitrary statement can overwrite
+            # the values used to recognize a later simple augmented assignment.
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names):
+                    immutable.clear()
+                else:
+                    immutable.difference_update(alias.asname or alias.name.split('.')[0] for alias in node.names)
+            elif not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+                immutable.clear()
+
+    used = set()
+    def visit(node):
+        for dep in ast.walk(node):
+            if isinstance(dep, ast.Name) and isinstance(dep.ctx, ast.Load):
+                used.add(dep.id)
+                if dep.id in global_names:
+                    roots.add(dep.id)
+            elif isinstance(dep, ast.Attribute):
+                receiver = dep.value
+                if ((isinstance(receiver, ast.Name) and receiver.id in
+                     {'self', 'view', 'cls', 'Executor', 'ConcurrentExecutor', 'DistributedExecutor', 'O'})
+                        or (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name)
+                            and receiver.func.id == 'super')):
+                    roots.add(dep.attr)
+
+    if prune_imports:
+        for node in selected:
+            visit(node)
+    seen = set()
+    included = set(selected)
+    while roots:
+        name = roots.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for node in definitions.get(name, ()):
+            if node not in included:
+                selected.append(node)
+                included.add(node)
+                visit(node)
+    if prune_imports and (used & {'globals', 'locals', 'eval', 'exec', '__import__', '__annotations__'} or any(
+            isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names)
+            for node in tree.body)):
+        selected = tree.body  # names looked up at runtime cannot be traced statically
+    elif prune_imports:
+        filtered = []
+        for node in selected:
+            if isinstance(node, ast.Import):
+                aliases = [a for a in node.names if a.name.split('.')[0] not in sys.stdlib_module_names
+                           or (a.asname or a.name.split('.')[0]) in used]
+                node = ast.copy_location(ast.Import(names=aliases), node)
+            elif isinstance(node, ast.ImportFrom) and node.module != '__future__' and (
+                    node.level or (node.module or '').split('.')[0] in sys.stdlib_module_names):
+                # Relative imports here belong to this package. Unused
+                # bindings can change with unrelated controller refactors.
+                aliases = [alias for alias in node.names if (alias.asname or alias.name) in used]
+                node = ast.copy_location(ast.ImportFrom(module=node.module, names=aliases, level=node.level), node)
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and not node.names:
+                continue
+            filtered.append(node)
+        selected = filtered
+    return hashlib.sha256('\n'.join(ast.dump(n, include_attributes=False) for n in
+                                  sorted(selected, key=lambda n: n.lineno)).encode()).hexdigest()
+
+
+def _validator(executor):
+    # The canonical exact parser and fixed Git-blob reader remain part of
+    # validator identity, not the unrelated catalog/reporting code.
+    paths = {Path(inspect.getfile(value)).resolve() for value in (O, O.Reader, O.frac, O.blob)}
+    for cls in type(executor).__mro__:
+        try:
+            path = Path(inspect.getfile(cls)).resolve()
+        except (TypeError, OSError):
+            continue  # Builtin base classes have no source file.
+        if cls.__module__ == __package__ + '.rpe_optimizer_concurrent':
+            hooks = {name for name in REUSE_HOOKS if name in vars(cls)}
+            # The known distributed wrapper logs validated reuse. The
+            # ordinary Executor still decides which exact result is valid.
+            if cls.__name__ == 'ConcurrentExecutor' and not hooks:
+                continue
+            if cls.__name__ == 'DistributedExecutor' and hooks in ({'ingest'}, {'ingest', 'scope_unknown'}):
+                try:
+                    wrapper = textwrap.dedent(inspect.getsource(cls.ingest))
+                    scope = (textwrap.dedent(inspect.getsource(cls.scope_unknown))
+                             if 'scope_unknown' in hooks else None)
+                except (TypeError, OSError):
+                    wrapper = None
+                if wrapper == DISTRIBUTED_INGEST_WRAPPER and (scope is None or
+                        hashlib.sha256(scope.encode()).hexdigest() == DISTRIBUTED_UNKNOWN_SCOPE_SHA256):
+                    continue
+        paths.add(path)
+    known = {__package__ + '.rpe_method_optimizer', __package__ + '.rpe_optimizer_concurrent'}
+    standard = all(cls is object or (cls.__module__ in known and cls.__name__ in
+                   ('Executor', 'ConcurrentExecutor', 'DistributedExecutor')) for cls in type(executor).__mro__)
+    return {str(p): _validation_digest(p) if standard else hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(paths)}
+
+
+def _validator_sources(paths):
+    # A fixed overlay may be installed under a new deployment directory.
+    return sorted((Path(path).parent.name, Path(path).name, sha) for path, sha in paths.items())
+
+
+def pbs_local_history_path(cache):
+    """The compute-local directory for this PBS job and validator namespace."""
+    from .rpe_pbs_ledger import PBS_SCRATCH_ROOT
+    from .rpe_worker_storage import _local_storage_roots
+
+    job = os.environ.get('PBS_JOBID', '')
+    if not re.fullmatch(r'[0-9][A-Za-z0-9_.-]*', job):
+        return None
+    scratch = PBS_SCRATCH_ROOT / f'pbs.{job}'
+    if not _trusted_local_cache(scratch, directory=True) or not _local_storage_roots([scratch]):
+        return None
+    return scratch/f'rpe-prior-q3-{os.getuid()}'/job/(cache.parents[3].name+'-'+cache.name)
+
+
+def _history_cache_version(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError(f'Untrusted history cache file: {path}')
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _history_cache_files(path):
+    return tuple(_history_cache_version(file) for file in
+                 (path, path.with_name(path.name+'-wal'), path.with_name(path.name+'-shm'),
+                  path.with_name(path.name+'-journal')))
+
+
+def _backup_history_cache(source, destination, *, local=False):
+    busy_since = None
+
+    def progress(status, _remaining, _total):
+        nonlocal busy_since
+        if status not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            busy_since = None
+        elif busy_since is None:
+            busy_since = time.monotonic()
+        elif time.monotonic() - busy_since >= 2:
+            raise TimeoutError(f'History cache backup is busy: {source}')
+
+    # Keep the SQL connection read-only while letting SQLite close its own
+    # WAL/SHM handles. Opening a clean WAL DB with mode=ro can leave newly
+    # created sidecars behind and make it unsafe to replace on drain.
+    with (closing(sqlite3.connect(source.as_uri()+'?mode=rw', uri=True, timeout=1)) as before,
+          closing(sqlite3.connect(destination, timeout=1)) as after):
+        before.execute('PRAGMA query_only=ON')
+        before.backup(after, pages=512, progress=progress, sleep=.05)
+        mode = 'wal' if local else 'delete'
+        if after.execute(f'PRAGMA journal_mode={mode}').fetchone()[0] != mode:
+            raise ValueError(f'Could not checkpoint history cache: {destination}')
+    destination.chmod(0o600)
+
+
+class _PBSHistoryCache:
+    """Own this host's disposable cache until the history readers have closed."""
+
+    def __init__(self, shared, log):
+        self.shared = shared
+        self.log = log
+        self.scratch = None
+        self.path = shared
+        self.shared_versions = {}
+        self.local_versions = {}
+        lease = shared/'.local-cache.lock'
+        self.lease = os.open(lease, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            if not _trusted_local_cache(lease):
+                raise ValueError(f'Untrusted history cache lock: {lease}')
+            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(self.lease)
+            raise
+
+    def note(self, event, **fields):
+        try:
+            self.log(event=event, **fields)
+        except OSError:
+            pass  # cache telemetry is optional too
+
+    def stage(self, directory):
+        for path in (directory.parent.parent, directory.parent, directory):
+            path.mkdir(mode=0o700, exist_ok=True)
+            if not _trusted_local_cache(path, directory=True) or path.stat().st_mode & 0o077:
+                raise ValueError(f'Untrusted PBS history cache directory: {path}')
+
+        scratch = tempfile.TemporaryDirectory(prefix='session-', dir=directory)
+        target = Path(scratch.name)
+        files = sorted(self.shared.glob('*.sqlite3'))
+        try:
+            self.shared_versions = {src.name: _history_cache_files(src) for src in files}
+            if files:
+                with ThreadPoolExecutor(max_workers=min(3, len(files))) as pool:
+                    list(pool.map(lambda src: _backup_history_cache(src, target/src.name, local=True), files))
+            self.local_versions = {src.name: _history_cache_files(target/src.name) for src in files}
+        except BaseException:
+            scratch.cleanup()
+            raise
+        self.scratch, self.path = scratch, target
+        self.note('PRIOR_HISTORY_LOCAL_CACHE', databases=len(files))
+
+    def _publish(self, source):
+        from .rpe_q3_coordinator import _sync_directory
+
+        expected = self.shared_versions.get(source.name, (None,)*4)
+        destination = self.shared/source.name
+        if _history_cache_files(destination) != expected or any(expected[1:]):
+            raise ValueError('Shared history cache changed or has its own SQLite journal')
+        with tempfile.TemporaryDirectory(prefix='.history-cache-', dir=self.shared) as directory:
+            temporary = Path(directory)/source.name
+            _backup_history_cache(source, temporary)
+            with temporary.open('rb') as stream:
+                os.fsync(stream.fileno())
+            if _history_cache_files(destination) != expected:
+                raise ValueError('Shared history cache changed during backup')
+            temporary.replace(destination)
+            _sync_directory(self.shared)
+
+    def close(self):
+        lease, self.lease = self.lease, None
+        if lease is None:
+            return
+        try:
+            if self.scratch is not None:
+                for source in sorted(self.path.glob('*.sqlite3')):
+                    try:
+                        if _history_cache_files(source) != self.local_versions.get(source.name):
+                            self._publish(source)
+                            self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVED', database=source.name)
+                    except (OSError, ValueError, sqlite3.Error) as error:
+                        self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', database=source.name, reason=str(error))
+        except OSError as error:
+            self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', reason=str(error))
+        finally:
+            try:
+                if self.scratch is not None:
+                    self.scratch.cleanup()
+            except OSError as error:
+                self.note('PRIOR_HISTORY_LOCAL_CACHE_SAVE_FAILED', reason=str(error))
+            finally:
+                os.close(lease)
+
+
+def optimizer_history_directory(run, executor):
+    """Share a disposable cache between compatible continuations.
+
+    An independent PBS controller uses its job's local SQLite copy when it
+    can own the host's shared snapshot. Evidence checks still decide reuse.
+    """
+    run=Path(run).resolve()
+    fallback=run/'cache'/'prior-q3'
+    try:
+        from .rpe_pbs_paths import run_molecule
+        host = socket.gethostname().split('.')[0].lower()
+        independent = (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+                       and run.parent.name == 'parts' and run.parent.parent.name == 'independent-search'
+                       and run_molecule(run.parents[2]) and re.fullmatch(r'[a-zA-Z0-9_-]+',host))
+        if independent:
+            # SQLite caches stay per physical host to avoid simultaneous
+            # foreign-node SQLite readers/writers on the PBS shared FS.
+            state = run.parents[3]
+            if state.stat().st_uid != os.getuid():
+                return fallback
+            base = state/'cache'/'prior-q3-v1'/host
+        else:
+            config=json.loads((run/'CONTROLLER_CONFIG.json').read_text())
+            state=Path(config['state_directory']).resolve(strict=True)
+            registry=json.loads((state/'RUNS.json').read_text())
+            registered=Path(registry[run.name]['run_directory']).resolve(strict=True)
+            if registered!=run or state.stat().st_uid!=os.getuid():
+                return fallback
+            base = state/'cache'/'prior-q3-v1'
+        # Share storage between continuations with the same validator.
+        # The exact route/context check still decides whether a cached row
+        # can be reused; a different checkout path need not create a DB.
+        identity=dict(schema=SCHEMA,python=list(sys.version_info[:2]),
+                      validator=_validator_sources(_validator(executor)))
+        namespace=hashlib.sha256(_json(identity).encode()).hexdigest()
+        cache=base/namespace
+        cache.mkdir(mode=0o700,parents=True,exist_ok=True)
+        # The cache contains locally generated binary exact values; never
+        # select a remotely supplied or shared-writable directory.
+        if not _trusted_local_cache(cache, directory=True):
+            return fallback
+        for file in cache.glob('*.sqlite3'):
+            if not _trusted_local_cache(file):
+                return fallback
+        if independent and os.environ.get('PBS_JOBID'):
+            inventory = getattr(executor, 'prior_history_inventory', None)
+            if inventory is None:
+                return fallback  # No paired shutdown to hold the shared namespace's lease.
+            if inventory.pbs_cache is None:
+                try:
+                    inventory.pbs_cache = _PBSHistoryCache(cache, executor.log)
+                except (OSError, ValueError):
+                    # Another controller on this host can be saving to the
+                    # shared namespace. Use the part's existing NFS fallback.
+                    return fallback
+                try:
+                    if (local := pbs_local_history_path(cache)) is not None:
+                        inventory.pbs_cache.stage(local)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    inventory.pbs_cache.note('PRIOR_HISTORY_LOCAL_CACHE_UNAVAILABLE', reason=str(error))
+            return inventory.pbs_cache.path
+        return cache
+    except (OSError,ValueError,KeyError,TypeError):
+        return fallback
+
+
+# The released validator digest up to b1ccfefc7a (H4 2026-12-12). Saved
+# evidence rows carry these values; reproduce them exactly so a release that
+# only changes the digest algorithm can recognise its own unchanged sources.
+@lru_cache(maxsize=16)
+def _validation_digest_bytes_v1(filename, raw, *, prune_imports=True):
     classes = {'rpe_method_optimizer.py': {'Executor'},
                'rpe_optimizer_concurrent.py': {'ConcurrentExecutor', 'DistributedExecutor'},
                'saved_rpe_cost_catalog.py': set(),
@@ -267,123 +671,20 @@ def _validation_digest_bytes(filename, raw, *, prune_imports=True):
                                   sorted(selected, key=lambda n: n.lineno)).encode()).hexdigest()
 
 
-def _validator(executor):
-    # The canonical exact parser and fixed Git-blob reader remain part of
-    # validator identity, not the unrelated catalog/reporting code.
-    paths = {Path(inspect.getfile(value)).resolve() for value in (O, O.Reader, O.frac, O.blob)}
-    for cls in type(executor).__mro__:
-        try:
-            path = Path(inspect.getfile(cls)).resolve()
-        except (TypeError, OSError):
-            continue  # Builtin base classes have no source file.
-        if cls.__module__ == __package__ + '.rpe_optimizer_concurrent':
-            hooks = {name for name in REUSE_HOOKS if name in vars(cls)}
-            # The known distributed wrapper logs validated reuse. The
-            # ordinary Executor still decides which exact result is valid.
-            if cls.__name__ == 'ConcurrentExecutor' and not hooks:
-                continue
-            if cls.__name__ == 'DistributedExecutor' and hooks in ({'ingest'}, {'ingest', 'scope_unknown'}):
-                try:
-                    wrapper = textwrap.dedent(inspect.getsource(cls.ingest))
-                    scope = (textwrap.dedent(inspect.getsource(cls.scope_unknown))
-                             if 'scope_unknown' in hooks else None)
-                except (TypeError, OSError):
-                    wrapper = None
-                if wrapper == DISTRIBUTED_INGEST_WRAPPER and (scope is None or
-                        hashlib.sha256(scope.encode()).hexdigest() == DISTRIBUTED_UNKNOWN_SCOPE_SHA256):
-                    continue
-        paths.add(path)
-    known = {__package__ + '.rpe_method_optimizer', __package__ + '.rpe_optimizer_concurrent'}
-    standard = all(cls is object or (cls.__module__ in known and cls.__name__ in
-                   ('Executor', 'ConcurrentExecutor', 'DistributedExecutor')) for cls in type(executor).__mro__)
-    return {str(p): _validation_digest(p) if standard else hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted(paths)}
 
-
-def _validator_sources(paths):
-    # A fixed overlay may be installed under a new deployment directory.
-    return sorted((Path(path).parent.name, Path(path).name, sha) for path, sha in paths.items())
-
-
-def pbs_local_history_path(cache):
-    """Optional compute-local copy for this named job and validator namespace."""
-    from .rpe_worker_storage import _local_storage_roots
-
-    job = os.environ.get('PBS_JOBID', '')
-    if not re.fullmatch(r'[0-9][A-Za-z0-9_.-]+', job):
-        return None
-    scratch = Path(tempfile.gettempdir()).resolve()
-    if not _local_storage_roots([scratch]):
-        return None
-    return scratch/f'rpe-prior-q3-{os.getuid()}'/job/(cache.parents[3].name+'-'+cache.name)
-
-
-def optimizer_history_directory(run, executor):
-    """Use one disposable local cache for registered central continuations.
-
-    The full exact source/route/context check below remains the reuse
-    authority. A non-central worker, unregistered fixture, or unavailable
-    cache keeps its original run-local path.
-    """
-    run=Path(run).resolve()
-    fallback=run/'cache'/'prior-q3'
-    try:
-        from .rpe_pbs_paths import run_molecule
-        host = socket.gethostname().split('.')[0].lower()
-        independent = (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
-                       and run.parent.name == 'parts' and run.parent.parent.name == 'independent-search'
-                       and run_molecule(run.parents[2]) and re.fullmatch(r'[a-zA-Z0-9_-]+',host))
-        if independent:
-            # SQLite caches stay per physical host to avoid simultaneous
-            # foreign-node SQLite readers/writers on the PBS shared FS.
-            state = run.parents[3]
-            if state.stat().st_uid != os.getuid():
-                return fallback
-            base = state/'cache'/'prior-q3-v1'/host
-        else:
-            config=json.loads((run/'CONTROLLER_CONFIG.json').read_text())
-            state=Path(config['state_directory']).resolve(strict=True)
-            registry=json.loads((state/'RUNS.json').read_text())
-            registered=Path(registry[run.name]['run_directory']).resolve(strict=True)
-            if registered!=run or state.stat().st_uid!=os.getuid():
-                return fallback
-            base = state/'cache'/'prior-q3-v1'
-        # Share storage between continuations with the same validator.
-        # The exact route/context check still decides whether a cached row
-        # can be reused; a different checkout path need not create a DB.
-        identity=dict(schema=SCHEMA,python=list(sys.version_info[:2]),
-                      validator=_validator_sources(_validator(executor)))
-        namespace=hashlib.sha256(_json(identity).encode()).hexdigest()
-        cache=base/namespace
-        cache.mkdir(mode=0o700,parents=True,exist_ok=True)
-        info=cache.stat()
-        # The cache contains locally generated binary exact values; never
-        # select a remotely supplied or shared-writable directory.
-        if cache.resolve()!=cache or info.st_uid!=os.getuid() or info.st_mode & 0o022:
-            return fallback
-        for file in cache.glob('*.sqlite3'):
-            item=file.lstat()
-            if file.is_symlink() or item.st_uid!=os.getuid() or item.st_mode & 0o022:
-                return fallback
-        if independent:
-            try:
-                local = pbs_local_history_path(cache)
-                if local is not None and local.resolve(strict=True) == local:
-                    contents = list(local.glob('*.sqlite3'))
-                    owned = (local.parent.parent, local.parent, local, *contents)
-                    metadata = [p.lstat() for p in owned]
-                    if (contents and all(info.st_uid == os.getuid() and not info.st_mode & 0o077
-                                         and not stat.S_ISLNK(info.st_mode) for info in metadata)):
-                        # Staged before startup by the assigned node. It is a
-                        # disposable copy of the same validator namespace;
-                        # the ordinary marker/context checks remain authority.
-                        executor.log(event='PRIOR_HISTORY_LOCAL_CACHE', databases=len(contents))
-                        return local
-            except OSError:
-                pass  # An unavailable local cache only restores shared I/O.
-        return cache
-    except (OSError,ValueError,KeyError,TypeError):
-        return fallback
+# Reviewed equivalences between validator sources whose only difference does
+# not change which saved result is accepted. Keyed by the current digest of
+# the old source and of the new source. Each entry must name its review.
+REVIEWED_VALIDATOR_EQUIVALENCE = {
+    # Executor.prior_terminal_unknown reads the prior part's queue through
+    # ledger_path() (the location record) instead of the fixed NFS path. With
+    # an NFS ledger both read the same file; with a local ledger the record
+    # names the live ledger. The selected row, its fields and every check are
+    # unchanged (b1ccfefc7a -> cf755e161c, reviewed by chat 12, 2026-12-13).
+    ('rpe_method_optimizer.py',
+     'bdde88b86dac7b207c4409a1e21acf66e32523b370300a9c022a275eccaab8e7',
+     '7361eff495712084f85c50462acd42e44389cd975bf9030506e585fe1642c0df'),
+}
 
 
 def _legacy_validator_digests(path, signature):
@@ -394,7 +695,8 @@ def _legacy_validator_digests(path, signature):
     if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != signature:
         raise ValueError('Validator source changed while reading')
     name=Path(path).name
-    legacy={_validation_digest_bytes(name,raw,prune_imports=False)}
+    legacy={_validation_digest_bytes(name,raw,prune_imports=False),
+            _validation_digest_bytes_v1(name,raw),_validation_digest_bytes_v1(name,raw,prune_imports=False)}
     if name in ('saved_rpe_cost_catalog.py','baseline_signal_pipeline.py'):
         legacy.add(hashlib.sha256(raw).hexdigest())
     return legacy,_validation_digest_bytes(name,raw)
@@ -426,7 +728,8 @@ def _same_validator(old, new):
             legacy, normalized = _legacy_validator_digests(path,signature)
         except (OSError, ValueError, SyntaxError):
             return False
-        if sha not in legacy or normalized != expected:
+        if sha not in legacy or (normalized != expected and
+                (Path(path).name, normalized, expected) not in REVIEWED_VALIDATOR_EQUIVALENCE):
             return False
     return True
 
@@ -563,6 +866,7 @@ class HistoryInventory:
     """Share lightweight history lookups and exact cache hits within an invocation."""
 
     def __init__(self):
+        self.pbs_cache = None
         self.lock = threading.Lock()
         self.pending = {}
         self.directories = {}
@@ -642,6 +946,8 @@ class HistoryInventory:
         for pool in pools:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
+        if self.pbs_cache is not None:
+            self.pbs_cache.close()
 
     def index(self, directory, history, *, stopped=None, seeds=()):
         version = _directory_version(directory)
@@ -867,13 +1173,17 @@ class HistoryCache:
         # on this physical host; never borrow the evidence payloads.
         host = socket.gethostname().split('.')[0].lower()
         host_base = run.parents[3]/'cache'/'prior-q3-v1'/host
+        namespace_path = self.path.parent
+        cache = getattr(getattr(executor, 'prior_history_inventory', None), 'pbs_cache', None)
+        if cache is not None and namespace_path == cache.path:
+            namespace_path = cache.shared
         siblings = []
         try:
-            if (self.path.parent.parent != host_base or host_base.resolve() != host_base
+            if (namespace_path.parent != host_base or host_base.resolve() != host_base
                     or host_base.stat().st_uid != os.getuid()):
                 return legacy
             for namespace in host_base.iterdir():
-                if (namespace == self.path.parent or not re.fullmatch(r'[0-9a-f]{64}', namespace.name)
+                if (namespace == namespace_path or not re.fullmatch(r'[0-9a-f]{64}', namespace.name)
                         or not _trusted_local_cache(namespace, directory=True)):
                     continue
                 seed = namespace/self.path.name
@@ -1008,12 +1318,12 @@ class HistoryCache:
             return {}
         if store is None:
             return None
-        own = Path(store.path).resolve()
-        # Resolve each distinct queue path once: every job of one package
+        directory = getattr(store, 'distributed_directory', None) or Path(store.path).parent
+        own = directory.parent.resolve()
+        # Resolve each distinct part path once: every job of one package
         # shares it, and a realpath walks every NFS path component (H4
         # 2026-12-12: the ready-history lane spent half its samples here).
-        if any(queue.resolve() != own
-               for queue in {job.parents[2]/'distributed'/'QUEUE.sqlite3' for job in jobs}):
+        if any(part.resolve() != own for part in {job.parents[2] for job in jobs}):
             return None
         rows = store.attempt_owners([job.name for job in jobs])
         return {job.name: (None if (row := rows.get(job.name)) is None else

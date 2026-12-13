@@ -385,9 +385,10 @@ def run_live_proof_maintenance(policy, namespace, stop, schedule, state, *, scri
                 result['parts'][part.name] = dict(not_local=1)
                 continue
             state[part.name] = counts['next_job_id']  # None: the next pass starts over.
-            if any(counts.get(key) for key in ('archived', 'failures')):
+            if counts.get('status') == 'DEFERRED' or any(counts.get(key) for key in ('archived', 'failures')):
                 result['parts'][part.name] = {key: counts[key] for key in
-                                              ('archived', 'reclaimed_bytes', 'retained_bytes', 'failures', 'unsettled')}
+                                              ('archived', 'reclaimed_bytes', 'retained_bytes', 'failures',
+                                               'unsettled', 'status', 'reason', 'detail') if key in counts}
         if stop() and result['status'] == 'CHECKED':
             result['status'] = 'STOPPED'
     except Exception as error:  # Optional maintenance; the regular pass continues.

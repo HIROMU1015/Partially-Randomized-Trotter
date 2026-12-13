@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT/'src'))
 
 # Verify the actual allocation and fixed update before the drain modifies
 # any session. The same bounded probe distinguishes attachment from startup.
-PROBE = r"""
+PROBE = (ROOT/'src/trottertracks/rpe_pbs_ledger.py').read_text() + r"""
 import hashlib,json,math,os,socket,sqlite3,subprocess,sys,time
 from contextlib import closing,redirect_stdout
 from pathlib import Path
@@ -121,6 +121,13 @@ if optional and optional[0] in apply_modes:
         from rpe_pbs_file_assignment import apply
         with redirect_stdout(sys.stderr):
             apply(packet,generation=packet.parent.parent)
+    elif ((Path(destination)/'ASSIGNMENT.json').is_file()
+          and json.loads((Path(destination)/'ASSIGNMENT.json').read_bytes())
+          .get('spec',{}).get('profile',{}).get('pbs',{}).get('local_ledger') is True):
+        # Only the resident keeper inbox can activate a local ledger. Its
+        # attachment is observed below; an attached apply here would only
+        # fail and park the packet behind a HOLD the keeper skips.
+        pass
     else:
         subprocess.run([sys.executable,'-B',str(entry),'--apply',destination],
                        check=True,stdout=subprocess.DEVNULL)
@@ -260,10 +267,12 @@ if (task_wait or target_jobs) and active(report) and not report['end'] and not r
             part=Path(root)/'independent-search/parts'/pkg['id']
             if not target_jobs and (read(part/'BLOCK_STATUS.json') or {}).get('host_id')!=host:
                 continue
-            path=part/'distributed/QUEUE.sqlite3'
-            if not clocks or not path.is_file():
+            if not clocks:
                 continue
             try:
+                path=ledger_path(part, write=False)
+                if not path.is_file():
+                    continue
                 with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
                     db.execute('BEGIN')
                     high=db.execute('SELECT coalesce(max(sequence),0) FROM events').fetchone()[0]

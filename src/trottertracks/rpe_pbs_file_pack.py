@@ -31,6 +31,8 @@ import tarfile
 import tempfile
 import time
 
+from .rpe_pbs_ledger import ledger_path
+
 SCHEMA = 'RPE_PBS_FILE_PACK_V1'
 STORE = 'storage-packs'
 LEVEL = 10
@@ -218,7 +220,7 @@ def _live_queue(part):
     import sqlite3
     from contextlib import closing
 
-    queue = part/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(part, write=False)
     if not queue.is_file() or queue.is_symlink():
         return {}
     with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:

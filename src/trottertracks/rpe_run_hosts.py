@@ -9,6 +9,8 @@ import json
 from pathlib import Path, PurePosixPath
 import sqlite3
 
+from .rpe_pbs_ledger import ledger_path
+
 
 def non_pbs_hosts(distributed):
     local = distributed.get('local_worker') or {}
@@ -98,7 +100,7 @@ def _paused_and_drained(run, host):
     admission = run/'HOST_ADMISSION.json'
     if not admission.is_file() or _load(admission).get('hosts', {}).get(host, {}).get('accepting') is not False:
         return False
-    db = run/'distributed/QUEUE.sqlite3'
+    db = ledger_path(run, write=False)
     if not db.is_file(): return False
     try:
         with sqlite3.connect(db.resolve().as_uri()+'?mode=ro', uri=True, timeout=2) as connection:

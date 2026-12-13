@@ -1,7 +1,7 @@
 """Partition a fixed search and reconcile the PBS allocation's local work."""
 from collections import Counter, defaultdict
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from functools import lru_cache
 import os
@@ -20,6 +20,7 @@ import time
 
 from .rpe_pbs_paths import offline_controller_command, offline_controller_release, uses_fixed_h2_shot_grid
 from .rpe_q3_worker import atomic, digest, read
+from .rpe_pbs_ledger import QUEUE_NAME, LedgerLocationBusy, LedgerUnavailable, ledger_path, read_ledger_location
 from .rpe_saved_report import (read_method_checkpoint, report_revision, report_sha256, resume_checkpoint, saved_report_methods, saved_report_path,
                                 write_methods_sidecar)
 
@@ -359,7 +360,7 @@ def register_local_handoff_completion(plan,directory):
             if set(report.get('adaptive_case_ids', [])) != {c['id'] for wave in adaptive.waves for c in wave}:
                 raise ValueError('Local child adaptive case report differs from its fixed family state')
             hchain_case_ids.update(c['id'] for c in adaptive.physical_cases)
-    database=child/'distributed'/'QUEUE.sqlite3'
+    database=ledger_path(child, write=False)
     if not database.is_file():raise ValueError('Local child has no durable queue')
     caps=dict(spec['max_new_q3_per_method'])
     caps.update({'PREPARATION:'+stage:cap for stage,cap in spec['executor']['distributed'].get('preparation',{}).get('budgets',{}).items()})
@@ -406,7 +407,7 @@ def register_local_handoff_completion(plan,directory):
     # Check the parent and any sibling transferred child before publishing.
     other_queues=[path for path in directory.parent.glob('*/child-run/distributed/QUEUE.sqlite3') if path!=database]
     if directory.parent.name=='partition-handoffs' and directory.parent.parent.name=='pbs':
-        other_queues.append(directory.parents[3]/'distributed'/'QUEUE.sqlite3')
+        other_queues.append(ledger_path(directory.parents[3], write=False))
     for other in other_queues:
         if not other.is_file():continue
         with closing(sqlite3.connect(other.resolve().as_uri()+'?mode=ro',uri=True)) as db:
@@ -1550,7 +1551,7 @@ def queue_has_owned_work(queue, methods=None):
 
 
 def held_methods_quiescent(path, methods):
-    queue = path/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(path, write=False)
     if not queue.is_file():
         return not (path/'worker').exists() and not (path/'jobs').exists()
     if queue_has_owned_work(queue, methods):
@@ -1952,7 +1953,7 @@ class OfflineSearch:
             if (read(prior/'STATE.json').get('clock_id') != clock
                     or read(prior/'CONTROLLER_ROLLOVER.json').get('protocol') != scope['protocol']
                     or not poller_allocation_ended(prior, job)
-                    or queue_has_owned_work(part/'distributed'/'QUEUE.sqlite3')):
+                    or queue_has_owned_work(ledger_path(part, write=False))):
                 return
             if (self._rollover_stopped() or not poller_lock_held(part/'worker'/'WORKER.lock')
                     or saved_poller_owner(part) != owner):
@@ -1985,7 +1986,7 @@ class OfflineSearch:
                     or poller_exit != dict(pid=daemon['pid'], controller_pid=predecessor_pid,
                                           returncode=0, reason='CONTROLLER_ROLLOVER')):
                 return False
-            queue = distributed/'QUEUE.sqlite3'
+            queue = ledger_path(part, write=False)
             with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
                 owners = db.execute("""SELECT job_id,attempt_id,request_sha256,host_id,state FROM jobs
                     WHERE state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER')
@@ -2156,7 +2157,7 @@ class OfflineSearch:
                     or (self.directory/'STOP_REQUESTED.json').exists()
                     or read(self.part/'STOP_REQUESTED.json').get('reason') != 'PBS_BLOCK_HANDOFF'):
                 return False
-            queue = self.part/'distributed/QUEUE.sqlite3'
+            queue = ledger_path(self.part, write=False)
             if not queue.is_file():
                 return False
             with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
@@ -2249,9 +2250,9 @@ class OfflineSearch:
                         or (self.directory/'STOP_REQUESTED.json').exists()
                         or control.get('stop') is not True or control.get('transport_release_update') != update):
                     return None
-                queue = part/'distributed/QUEUE.sqlite3'
+                queue = ledger_path(part, write=False)
                 counts = {}
-                with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                with self._export_ledger(part, queue) as db:
                     for method,state,total in db.execute('SELECT method,state,count(*) FROM jobs GROUP BY 1,2'):
                         counts.setdefault(method,{})[state] = total
                 # The ordinary final inventory independently checks ownership
@@ -2271,7 +2272,7 @@ class OfflineSearch:
                     atomic(path,status)
                     self.revision += 1
                 return True
-        except BlockingIOError:
+        except (BlockingIOError, TimeoutError):
             return False
         except sqlite3.OperationalError as error:
             if sqlite_busy(error):
@@ -2394,7 +2395,7 @@ class OfflineSearch:
     def _input_revision(self, part, *, child_exit=False):
         # Use the logical queue revision rather than WAL mtime: opening a new
         # process or checkpointing SQLite is not evidence of new inputs.
-        db = part/'distributed'/'QUEUE.sqlite3'
+        db = ledger_path(part, write=False)
         queue = None
         owned = []
         if db.is_file():
@@ -2548,6 +2549,13 @@ class OfflineSearch:
                 self._record_controller_rollover('HOLD', update=controller_release,
                     reason='CONTROLLER_EXITED_WITH_OWNERS')
                 return True
+            if time.monotonic() < getattr(self, '_ledger_finish_retry', 0):
+                return True
+            try:
+                self._finish_part_ledger(self.part, stop, release_update)
+            except (OSError, sqlite3.OperationalError):
+                self._ledger_finish_retry = time.monotonic()+5
+                raise
             deferred = self._defer_release_export(self.part, release_update) if stop and release_update else None
             if deferred is False:
                 return True  # retry only this ended child's lightweight coverage
@@ -2566,6 +2574,16 @@ class OfflineSearch:
             if self.independent and not (self.part/'SEARCH_TERMINATION.json').exists():
                 self.retry_after[self.part.name] = time.monotonic()+30
             self.process, self.part = None, None
+        if stop and getattr(self, '_local_ledger_parts', ()):
+            if time.monotonic() < getattr(self, '_ledger_finish_retry', 0):
+                return True
+            try:
+                self._finish_idle_ledgers(release_update)
+            except (OSError, sqlite3.OperationalError):
+                self._ledger_finish_retry = time.monotonic()+5
+                raise
+            if self._local_ledger_parts:
+                return True
         if (stop or self._selector_index_restart_held() or (self.independent and not partition_contact_valid(self.plan,contact))
                 or (not self.independent and not disconnected) or not (runnable or startup_storage_sample)
                 or self.parts_dir is None or not self.storage_ready
@@ -2647,7 +2665,7 @@ class OfflineSearch:
         hchain_wait = isinstance(wait,dict) and wait.get('reason') == 'NO_RESERVED_WORK'
         if not hchain_wait and (not state.is_file() or not read(state).get('recovery_wait')):
             return
-        database = self.part/'distributed'/'QUEUE.sqlite3'
+        database = ledger_path(self.part, write=False)
         if hchain_wait and not database.is_file():
             return
         if database.is_file():
@@ -2712,7 +2730,7 @@ class OfflineSearch:
             return
         if any((path/'jobs').glob('*/*')) or any(path.rglob('SCIENTIFIC_STARTING.json')):
             return
-        db = path/'distributed/QUEUE.sqlite3'
+        db = ledger_path(path, write=False)
         if db.is_file():
             with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as connection:
                 if connection.execute('SELECT 1 FROM jobs LIMIT 1').fetchone():
@@ -2768,6 +2786,36 @@ class OfflineSearch:
             '    setattr(trottertracks,name,module)\n'
             'runpy.run_path(entry,run_name="__main__")')
         return command+['-c',bootstrap,str(entry),str(entry.parents[1]),json.dumps(modules)]
+
+    def _finish_part_ledger(self, part, stop, release_update):
+        if not self.independent or part not in getattr(self, '_local_ledger_parts', ()):
+            return
+        if not stop and not (part/'SEARCH_TERMINATION.json').exists():
+            return
+        from .rpe_pbs_ledger_lifecycle import close_local_ledger, drain_local_journal
+
+        update = release_update or {}
+        nfs = update.get('local_ledger') is False
+        keep_local = (release_update and not nfs and self.profile['host_id'] not in update.get('retired_hosts', ())
+                      and not (self.directory/'STOP_REQUESTED.json').exists())
+        if keep_local:
+            location = read_ledger_location(part)
+            if location and location['state'] == 'ACTIVE':
+                drain_local_journal(part, location)
+        else:
+            close_local_ledger(part, nfs=nfs)
+        self._local_ledger_parts.discard(part)
+
+    def _finish_idle_ledgers(self, release_update):
+        for part in sorted(getattr(self, '_local_ledger_parts', ())):
+            if lane_claimed(part):
+                continue
+            with (part/'OWNER.lock').open('a+b') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                self._finish_part_ledger(part, True, release_update)
 
     def _start_part(self, path, part, batch, *, rollover_marker=None, startup_storage_sample=None):
         stop_marker = path/'STOP_REQUESTED.json'
@@ -3010,9 +3058,25 @@ class OfflineSearch:
                 self.claim = None
                 self.recheck_at = time.monotonic()+30
                 return False
-            if self.independent and (path/'distributed/QUEUE.sqlite3').is_file():
-                from .rpe_q3_store import JobStore
-                JobStore(path/'distributed/QUEUE.sqlite3').restore_handoff_reservations(path,held_methods=held_methods)
+        pbs_profile = self.profile.get('pbs') or {}
+        if self.independent and pbs_profile.get('local_ledger') is True:
+            from .rpe_pbs_ledger_lifecycle import open_local_ledger
+
+            open_local_ledger(path, pbs_profile['allocation_dir'], pbs_profile.get('local_ledger_journal', {}))
+            if not hasattr(self, '_local_ledger_parts'):
+                self._local_ledger_parts = set()
+            self._local_ledger_parts.add(path)
+        elif self.independent and pbs_profile.get('local_ledger') is False:
+            location = read_ledger_location(path)
+            if location and location['mode'] == 'LOCAL':
+                if location['state'] != 'ENDED':
+                    raise LedgerUnavailable('The owner has not completed the local-ledger shutdown')
+                from .rpe_pbs_ledger_lifecycle import close_local_ledger
+
+                close_local_ledger(path, nfs=True)
+        if stopped and self.independent and ledger_path(path, write=False).is_file():
+            from .rpe_q3_store import JobStore
+            JobStore(path/'distributed/QUEUE.sqlite3').restore_handoff_reservations(path,held_methods=held_methods)
         (path/'HCHAIN_IDLE_WAIT.json').unlink(missing_ok=True)
         command = self._controller_command(entry)+[
                    '--problem', str(path/'PROBLEM.json'), '--round', str(path/'ROUND.json'),
@@ -3119,15 +3183,29 @@ class OfflineSearch:
 
     def export(self, part, *, max_seconds=None):
         """Publish fixed completed results without racing another allocation."""
-        if self.independent:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            with (self.directory/'EXPORT.lock').open('a+b') as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if max_seconds is not None else 0))
-                except BlockingIOError:
-                    return None
-                return self._export(part, max_seconds=max_seconds)
-        return self._export(part, max_seconds=max_seconds)
+        from .rpe_pbs_ledger_journal import JournalPending
+
+        try:
+            if self.independent:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                with (self.directory/'EXPORT.lock').open('a+b') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if max_seconds is not None else 0))
+                    except BlockingIOError:
+                        return None
+                    return self._export(part, max_seconds=max_seconds)
+            return self._export(part, max_seconds=max_seconds)
+        except (LedgerLocationBusy, JournalPending):
+            return None  # The next scheduled export retries the same receipts.
+
+    @contextmanager
+    def _export_ledger(self, part, queue):
+        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            if queue != part/'distributed'/QUEUE_NAME:
+                from .rpe_pbs_ledger_journal import require_flushed_snapshot
+                db.execute('BEGIN')
+                require_flushed_snapshot(db)
+            yield db
 
     def _export(self, part, *, max_seconds=None):
         manifest = self.directory/'RESULTS.json'
@@ -3157,9 +3235,9 @@ class OfflineSearch:
 
     def _accepted_export_jobs(self, part, known, *, delta=False):
         """Follow committed acceptance events from the independent H-chain controller."""
-        queue = part/'distributed/QUEUE.sqlite3'
         if not independent_plan(self.plan):
             return None
+        queue = ledger_path(part, write=False)
         if not queue.is_file():
             return {}  # No owner can be verified until the original queue is available.
         cache = getattr(self, '_export_queues', None)
@@ -3168,8 +3246,9 @@ class OfflineSearch:
         info = queue.stat()
         identity = info.st_dev, info.st_ino
         saved, cursor, waiting = cache.get(part, (None, 0, {}))
-        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
-            db.execute('BEGIN')
+        with self._export_ledger(part, queue) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
             cold = saved != identity
             if cold and 'sequence' not in {row[1] for row in db.execute('PRAGMA table_info(events)')}:
                 cold = True  # Older queues need a fresh owner snapshot on each pass.
@@ -3287,11 +3366,17 @@ class OfflineSearch:
                         from .rpe_q3_coordinator import _same_artifact, verified_staged_result
                     from .rpe_q3_certificate_removal import verified_accepted_result
                     source = part/'distributed/transfers'/job.name/owner['attempt_id']
+                    from .rpe_q3_retention import reused_accepted_transfer_check
                     try:
+                        def check_original(stage, destination, completion):
+                            return (reused_accepted_transfer_check(part, job.name, owner['attempt_id'],
+                                                                   completion, stage, destination)
+                                    or verified_staged_result(stage, destination, completion))
+
                         verified = (all((source/name).is_file() and _same_artifact(source/name, job/name)
                                         for name in ('OUTCOME.json','PROCESS_RETURN.json'))
                                     and verified_accepted_result(source, job, owner['completion_sha256'],
-                                            verify_original=verified_staged_result))
+                                            verify_original=check_original))
                     except (OSError, ValueError):
                         verified = False
                     if not verified:
@@ -3305,13 +3390,13 @@ class OfflineSearch:
                 continue
             origin = None
             if self.independent and method.startswith('PREPARATION-'):
-                db = part/'distributed'/'QUEUE.sqlite3'
+                db = ledger_path(part, write=False)
                 if not db.is_file():
                     incomplete += 1
                     continue
                 if preparation_rows is None:
                     try:
-                        with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as connection:
+                        with self._export_ledger(part, db) as connection:
                             preparation_rows = {item[0]: item[1:] for item in connection.execute(
                                 'SELECT job_id,request_sha256,contract,attempt_id,completion_sha256,state '
                                 "FROM jobs WHERE method LIKE 'PREPARATION:%' AND state IN ('ACCEPTED','CANCELLED')")}
@@ -3373,10 +3458,10 @@ class OfflineSearch:
             getattr(self, 'export_pending', {}).pop(key, None)
             if self.independent and not method.startswith('PREPARATION-'):
                 if retry_charges_by_job is None:
-                    queue=part/'distributed/QUEUE.sqlite3'
+                    queue=ledger_path(part, write=False)
                     retry_charges_by_job={}
                     if queue.is_file():
-                        with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro',uri=True)) as connection:
+                        with self._export_ledger(part, queue) as connection:
                             if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
                                 retry_charges_by_job=dict(connection.execute("SELECT job_id,sum(json_extract(detail,'$.charged')) FROM events WHERE event='Q3_TECHNICAL_REQUEUED' GROUP BY job_id"))
                 if retry_charges_by_job.get(job.name):records[key]['technical_retry_charges']=retry_charges_by_job[job.name]
@@ -3452,7 +3537,7 @@ class OfflineSearch:
             except ImportError:
                 from .rpe_host_profiles import q3_cpu_measurement_key
                 from .rpe_q3_resources import valid_q3_execution_receipt
-            with closing(sqlite3.connect((part/'distributed'/'QUEUE.sqlite3').resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            with self._export_ledger(part, ledger_path(part, write=False)) as db:
                 row = db.execute('SELECT attempt_id,host_id,request_sha256,state,eligibility FROM jobs WHERE job_id=?',(job,)).fetchone()
             if not row or row[3]!='ACCEPTED' or row[2]!=digest(request):return None
             sample = read(transfer/row[0]/'Q3_EXECUTION_RESOURCES.json')
@@ -3621,7 +3706,11 @@ class OfflineSearch:
         path = self.directory/'COVERAGE.json'
         status = read(path) if path.exists() else dict(changes=0, parts={})
         marker = part/'SEARCH_TERMINATION.json'
-        db = part/'distributed'/'QUEUE.sqlite3'
+        from .rpe_pbs_ledger_journal import JournalPending
+        try:
+            db = ledger_path(part, write=False)
+        except LedgerLocationBusy:
+            return
         counts = {}
         technical_holds = []
         termination = read(marker) if marker.is_file() else None
@@ -3630,8 +3719,9 @@ class OfflineSearch:
             from contextlib import closing
 
             try:
-                with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro', uri=True,timeout=1)) as connection:
-                    connection.execute('BEGIN')
+                with self._export_ledger(part, db) as connection:
+                    if not connection.in_transaction:
+                        connection.execute('BEGIN')
                     for method, state, total in connection.execute("SELECT method,state,count(*) FROM jobs GROUP BY 1,2"):
                         counts.setdefault(method, {})[state] = total
                     if termination and self.independent:
@@ -3645,6 +3735,8 @@ class OfflineSearch:
                     if self.independent and policy is not None:
                         seconds=queued_independent_q3_seconds(connection,policy,self.profile['host_id'],part=part)
                         self.waiting_estimate=dict(part=part.name,seconds=seconds,epoch=time.time())
+            except JournalPending:
+                return
             except sqlite3.OperationalError as error:
                 if not sqlite_busy(error):
                     raise
@@ -3731,7 +3823,8 @@ def _advance_lane(worker, search, control):
             from .rpe_q3_worker import event
             search._report_refresh_after = time.monotonic()+30
             event(worker.profile, 'PBS_INDEPENDENT_REPORT_REFRESH_PENDING', reason=str(error))
-    if search.process is None and not search.pending() and coverage.is_file():
+    if (search.process is None and not getattr(search, '_local_ledger_parts', ())
+            and not search.pending() and coverage.is_file()):
         saved = read(coverage).get('parts', {})
         if (all_parts_finished(search.plan, saved)
                 and all(saved[p['id']].get('export_owner_reconciled') for p in pbs_units(search.plan))):
@@ -3790,7 +3883,7 @@ def _advance_lane(worker, search, control):
         from .rpe_q3_worker import event
         search.recheck_at = time.monotonic()+30
         event(worker.profile, 'PBS_INDEPENDENT_BLOCK_PENDING', reason=str(error))
-        busy = search.process is not None
+        busy = search.process is not None or bool(stopping and getattr(search, '_local_ledger_parts', ()))
     if search.process is not None:
         return busy, True
     # Until the first usable storage reading, keep the independent backlog

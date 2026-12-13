@@ -417,8 +417,12 @@ class _ForecastObservationIndex:
 class Q3PriorityTimings:
     """Shared, periodically refreshed advisory timing index for one local RUN."""
 
-    def __init__(self, run, history, *, class_only=False):
-        self.queue = Path(run).resolve() / 'distributed' / 'QUEUE.sqlite3'
+    def __init__(self, run, history, *, class_only=False, queue=None):
+        # The fixed Q3 adapter also loads this file standalone for clock stamps.
+        from .rpe_pbs_ledger import ledger_path
+
+        self.queue = (Path(queue) if queue is not None
+                      else ledger_path(Path(run).resolve(), write=False, retry=True))
         self.history = Path(history)
         self.class_only = class_only
         self.lock = Lock()
@@ -515,8 +519,11 @@ def forecast_q3_queue(run, *, job_ids=()):
     """
     from .rpe_host_profiles import q3_cpu_measurement_key
 
-    directory = Path(run).resolve() / 'distributed'
-    queue = directory / 'QUEUE.sqlite3'
+    from .rpe_pbs_ledger import ledger_path
+
+    run = Path(run).resolve()
+    directory = run / 'distributed'
+    queue = ledger_path(run, write=False)
     job_ids = tuple(dict.fromkeys(job_ids))
     sql = """SELECT job_id,method,request,eligibility,state,host_id,assigned_epoch
              FROM jobs WHERE method NOT LIKE 'PREPARATION:%'"""

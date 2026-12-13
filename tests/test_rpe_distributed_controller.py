@@ -4807,6 +4807,30 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(self.executor(publication_check_index=True).publication_checks.read('j'*20, 'a'*32),
                          dict(completion_sha256='0'*64, stage={}, job={}))
 
+    def test_accepted_publication_records_member_identities_for_export_reuse(self):
+        from trottertracks.rpe_q3_retention import reused_accepted_transfer_check
+        executor = self.executor()
+        task = self.enqueue(executor, 'first')
+        assigned = self.poll(executor)['assignments'][0]
+        payload = self.completion(assigned)
+        payload['files']['raw/RESULT.json'] = base64.b64encode(b'ARTIFICIAL raw evidence\n').decode()
+        executor.rpc('/v1/complete', payload)
+        row = executor.store.row(assigned['job_id'])
+        stage = self.run/'distributed'/'transfers'/assigned['job_id']/assigned['attempt_id']
+        marker = self.run/'distributed'/'publication_checks'/assigned['job_id']/(assigned['attempt_id']+'.json')
+        self.assertIsInstance(json.loads(marker.read_text()).get('transfer_snapshot'), str)
+        check = lambda completion=row['completion_sha256']: reused_accepted_transfer_check(
+            self.run, assigned['job_id'], assigned['attempt_id'], completion, stage, task.job)
+        self.assertTrue(check())
+        self.assertFalse(check('0'*64))
+        # Any rewrite of an accepted member, even with the same size, is a new identity.
+        raw = stage/'raw/RESULT.json'
+        before = raw.stat()
+        raw.write_bytes(b'ARTIFICIAL raw EVIDENCE\n')
+        os.utime(raw, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertFalse(check())
+        self.close_one(executor)
+
     def test_controller_restart_publishes_accepted_staging_without_new_attempt(self):
         executor = self.executor()
         proposal = self.proposal('first')
@@ -4847,6 +4871,18 @@ class ControllerFailures(unittest.TestCase):
             if path.parent == task.job and path.name in ('LAUNCH.json','STARTING.json'):
                 raise AssertionError('accepted ledger job must not be scanned as legacy work')
             return exists(path)
+        with patch.dict(os.environ,{'RPE_PBS_LOCAL_HORIZON':'{"fixture":true}'}), \
+             patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
+             patch.object(Path,'rglob',no_transfer_walk), patch.object(Path,'exists',no_legacy_probe):
+            resumed=self.executor()
+        self.close_one(resumed)
+        # A new PBS node mounts the same share under another st_dev. The
+        # server-side inode and times still identify the unchanged entries.
+        moved=json.loads(marker.read_text())
+        for root in ('stage','job'):
+            for stamp in moved[root].values():
+                stamp[0]+=1000
+        marker.write_text(json.dumps(moved))
         with patch.dict(os.environ,{'RPE_PBS_LOCAL_HORIZON':'{"fixture":true}'}), \
              patch('trottertracks.rpe_optimizer_concurrent.time.time_ns',return_value=stable), \
              patch.object(Path,'rglob',no_transfer_walk), patch.object(Path,'exists',no_legacy_probe):
@@ -5147,6 +5183,51 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(answer['calls'], 0)
         self.assertEqual(successor.store.row(task.job.name)['adopted_epoch'], before['adopted_epoch'])
         self.assertEqual(successor.store.counts('PR_PAULI'), 1)
+
+    def test_second_fast_driver_cannot_open_the_same_part(self):
+        owner = self.executor()
+        with self.assertRaisesRegex(ValueError, 'fast driver already owns'):
+            self.executor()
+        task = self.enqueue(owner, 'first-owner')
+        assignment, = self.poll(owner)['assignments']
+        self.assertEqual(assignment['job_id'], task.job.name)
+
+    def test_width_boundary_publishes_adoptions_after_one_journal_sync(self):
+        from trottertracks.rpe_pbs_ledger_journal import LedgerJournal, sequences
+
+        executor = self.executor()
+        executor.state.width_boundary_adoption = True
+        view = executor.for_method('PR_PAULI')
+        proposed = {}
+        for name in ('boundary-first', 'boundary-second'):
+            proposal = dict(self.proposal(name), origin=dict(kind=S.RULE, M=1))
+            task = view._enqueue(proposal, demand=True)
+            assignment, = self.poll(executor)['assignments']
+            executor.rpc('/v1/complete', self.completion(assignment))
+            proposed[task.job] = proposal
+        store = executor.store
+        journal = LedgerJournal(store.path, executor.run_dir/'distributed',
+                                dict(generation=1, checkpoint_sequence=0))
+        with store._connection() as db:
+            journal.initialize(db, 0)
+        store.ledger_journal = journal
+        real_sync = journal.sync
+
+        def check_before_publication(**kwargs):
+            self.assertTrue(all(store.row(job.name)['adopted_epoch'] for job in proposed))
+            self.assertFalse(view.width_boundary_candidates({'boundary-first', 'boundary-second'}))
+            self.assertFalse(set(proposed) & executor.state.adopted_jobs)
+            real_sync(**kwargs)
+
+        with patch.object(journal, 'sync', side_effect=check_before_publication) as sync:
+            answers = list(view.read_scaled_completions(None, boundary_proposals=proposed, stopped=lambda: False))
+            sync.assert_called_once()
+        self.assertEqual([key[0] for key, _ in answers], ['boundary-first', 'boundary-second'])
+        self.assertEqual(view.width_boundary_candidates({'boundary-first', 'boundary-second'}),
+                         {'boundary-first', 'boundary-second'})
+        with store._connection() as db:
+            self.assertEqual(sequences(db), (4, 4))
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE event='ADOPT'").fetchone()[0], 2)
 
     def test_width_boundary_leaves_unverified_results_to_the_selector(self):
         executor = self.executor()

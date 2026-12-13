@@ -26,6 +26,11 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
     from trottertracks.rpe_pbs_paths import RESERVED_NODES, decode_run_path, encode_run_path, run_molecule, runs_base, worker_git_environment, reap_worker_zombies
 
+try:
+    from rpe_pbs_ledger import KEEPER_LEDGER_ENV, LEDGER_PROTOCOL
+except ModuleNotFoundError:
+    from trottertracks.rpe_pbs_ledger import KEEPER_LEDGER_ENV, LEDGER_PROTOCOL
+
 
 TERMINAL = {'F', 'X', 'SUBMIT_REJECTED', 'SUBMIT_LOST','RELEASED_UNSUBMITTED', 'HISTORY_ABSENT_NODE_LOCK_FREE'}
 SUBMIT_RECHECK_SECONDS = 30
@@ -1382,6 +1387,8 @@ def serve(generation):
     deadline = float('inf') if remaining is None else time.monotonic() + remaining
     with retry_session_io((generation/'NODE.lock').open, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        retry_session_io(atomic, generation/'KEEPER_CAPABILITIES.json',
+                         dict(job_id=job_id, local_ledger_protocol=LEDGER_PROTOCOL))
         if predecessor and generation_spec.get('retain_predecessor'):
             retire_predecessor(pool, generation, predecessor, job_id, retain=True)
         elif predecessor:
@@ -1431,7 +1438,9 @@ def serve(generation):
                 returncode = 127
                 if time.monotonic() < deadline:
                     try:
-                        with subprocess.Popen(command, stdout=out, stderr=err, env=worker_git_environment()) as worker:
+                        environment = worker_git_environment()
+                        environment[KEEPER_LEDGER_ENV] = str(LEDGER_PROTOCOL)
+                        with subprocess.Popen(command, stdout=out, stderr=err, env=environment) as worker:
                             while True:
                                 try:
                                     returncode = worker.wait(timeout=5)

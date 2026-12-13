@@ -61,7 +61,7 @@ def test_settle_preparation_exactly_once(attempt, tmp_path):
     assert accepted['request_sha256'] == sha and accepted['request'] == request
     assert accepted['adopted_epoch'] is None
     assert (worker/'OUTCOME.json').read_bytes() == (job/'OUTCOME.json').read_bytes()
-    assert settle.accepted_result(accepted, stage, job, worker, execute=True) == 'ALREADY_ACCEPTED'
+    assert settle.accepted_result(accepted, stage, job, worker, execute=True, store=store) == 'ALREADY_ACCEPTED'
     assert store.adopt(name)
     assert not store.adopt(name)
     with store._connection() as db:
@@ -70,7 +70,7 @@ def test_settle_preparation_exactly_once(attempt, tmp_path):
     (stage/'PREPARATION_RECEIPT.json').unlink()
     write(stage/'PREPARATION_RECEIPT.json', {'changed': True})
     with pytest.raises(ValueError, match='hash'):
-        settle.accepted_result(store.row(name), stage, job, worker, execute=True)
+        settle.accepted_result(store.row(name), stage, job, worker, execute=True, store=store)
 
 
 def test_released_memory_attempt_preserves_original_and_requeues(attempt):

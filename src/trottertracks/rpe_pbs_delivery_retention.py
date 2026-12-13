@@ -16,6 +16,8 @@ import time
 from contextlib import ExitStack, nullcontext
 from functools import lru_cache
 
+from .rpe_pbs_ledger import LedgerUnavailable, ledger_path
+
 from .rpe_delivery_archive import archive_cache_bundles, sync_path
 from .rpe_preparation_retention import archive_bundle_ref, file_sha256
 
@@ -69,8 +71,9 @@ def _require_normally_ended(part):
 
 
 def _reference_generation(part):
-    paths = [part/'distributed'/name for name in ('QUEUE.sqlite3','QUEUE.sqlite3-wal',
-                                                'QUEUE.sqlite3-journal','PREPARATION_PENDING.json')]
+    queue = ledger_path(part, write=False)
+    paths = [queue, *(queue.with_name(queue.name + suffix) for suffix in ('-wal', '-journal')),
+             part/'distributed/PREPARATION_PENDING.json']
     rows = []
     for path in paths:
         try:
@@ -100,7 +103,7 @@ def _cached_references(part, generation):
 
 
 def referenced_hashes(part, *, immutable=False):
-    db = part/'distributed/QUEUE.sqlite3'
+    db = ledger_path(part, write=False, require_ended=immutable)
     if db.resolve() != db or not db.is_file():
         raise ValueError('Missing original queue: '+str(db))
     if immutable:
@@ -131,7 +134,7 @@ def referenced_hashes(part, *, immutable=False):
 
 def protected_delivery_hashes(part, *, immutable=False, terminal=None):
     """Retain unresolved ownership and output artifacts, not disposable delivery encoding."""
-    db = part/'distributed/QUEUE.sqlite3'
+    db = ledger_path(part, write=False, require_ended=immutable)
     refs = set()
     with closing(sqlite3.connect(db.as_uri()+'?mode=ro'+('&immutable=1' if immutable else ''),uri=True,timeout=5)) as connection:
         connection.row_factory=sqlite3.Row
@@ -257,11 +260,15 @@ def candidates(part, preserve_referenced=False, *, active=False, max_bundles=Non
     if completion_only:hashes.intersection_update(terminal)
     if not hashes-refs:return []
     other_terminal=set()
-    for database in sorted(part.parents[3].glob('*/independent-search/parts/*/distributed/QUEUE.sqlite3')):
+    for other in sorted(part.parents[3].glob('*/independent-search/parts/*')):
         _check_inventory_stop()
-        other = database.parent.parent
         if other != part:
-            all_refs=_cached_references(other,_reference_generation(other))
+            try:
+                if not ledger_path(other, write=False).is_file():
+                    continue
+                all_refs=_cached_references(other,_reference_generation(other))
+            except LedgerUnavailable:
+                return []  # A peer's stale checkpoint cannot authorize removal.
             if not ((hashes-refs)&all_refs):continue
             # Other active or unproved RUNs retain every reference. Normal
             # completed RUNs need not pin a separate private delivery file

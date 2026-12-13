@@ -62,6 +62,7 @@ for _path in map(str, (Path(__file__).resolve().parent, Path(__file__).resolve()
         sys.path.insert(0, _path)
 
 from trottertracks import rpe_run_lifecycle as lifecycle
+from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks import rpe_run_seal as seal
 
 SCHEMA = 'RPE_RUN_LIFECYCLE_V1'
@@ -113,7 +114,7 @@ def write_progress(run, progress):
 
 
 def uncheckpointed_ledger(part):
-    queue = part/'distributed/QUEUE.sqlite3'
+    queue = ledger_path(part, write=False, require_ended=True)
     return any(path.is_symlink() or path.exists() and path.stat().st_size
                for path in (queue.with_name(queue.name+'-wal'), queue.with_name(queue.name+'-journal')))
 
@@ -121,7 +122,8 @@ def uncheckpointed_ledger(part):
 def accepted_jobs(part):
     from rpe_hchain_preparation_reuse import read_ended_pbs_queue
 
-    with read_ended_pbs_queue(part/'distributed/QUEUE.sqlite3', require_local_snapshot=True) as connection:
+    queue = ledger_path(part, write=False, require_ended=True)
+    with read_ended_pbs_queue(queue, require_local_snapshot=True) as connection:
         return {row[0] for row in connection.execute("SELECT job_id FROM jobs WHERE state='ACCEPTED'")}
 
 

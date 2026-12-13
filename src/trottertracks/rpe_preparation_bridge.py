@@ -22,6 +22,8 @@ from collections import OrderedDict
 from weakref import WeakValueDictionary
 import runpy
 
+from .rpe_pbs_ledger import ledger_path
+
 from .rpe_metadata_bundle import bundle_heads, git, unbundle_objects, compact_controller_import_packs
 from .rpe_preparation_artifacts import artifact_path, df_calibration_receipt, file_digest
 
@@ -1313,7 +1315,7 @@ class DistributedPreparationBridge:
             owner = Path(plan['prior_run']).resolve()
             if owner not in {path.resolve() for path in self.executor.prior_run_dirs}:
                 raise ValueError('Preparation predecessor is outside the fixed prior runs: '+job)
-            database = owner/'distributed'/'QUEUE.sqlite3'
+            database = ledger_path(owner, write=False)
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 row = JobStore._decoded(db.execute('SELECT * FROM jobs WHERE job_id=?', (job,)).fetchone())

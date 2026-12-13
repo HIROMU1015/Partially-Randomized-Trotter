@@ -22,6 +22,8 @@ import sys
 import threading
 import time
 
+from .rpe_pbs_ledger import ledger_path
+
 from . import pr_candidate_selection as Selection
 from .pr_step_price_registry import PRICE_SOURCE_CONFLICT, PRICE_EXTRAPOLATION_HOLD, QUOTE_POLICY_REVISION
 
@@ -2749,7 +2751,7 @@ class Completion:
     def horizon_q3_owner(self, configuration_id):
         executor = self.stage_executor.executor
         for run in dict.fromkeys((Path(executor.run_dir), *map(Path, getattr(executor, 'prior_run_dirs', ())))):
-            database = run/'distributed/QUEUE.sqlite3'
+            database = ledger_path(run, write=False)
             if database.is_file():
                 try:
                     with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=2) as db:
@@ -3071,8 +3073,8 @@ class Completion:
         for root in (self.directory, *self.df_price_owner_roots()):
             if not marker.resolve().is_relative_to(root.resolve()):
                 continue
-            database = root.parent/'distributed/QUEUE.sqlite3'
             try:
+                database = ledger_path(root.parent, write=False)
                 submitted = read(marker)
                 job_id = submitted['job_id']
                 stage = marker.name.removesuffix('.DISTRIBUTED.json')
@@ -4034,7 +4036,7 @@ class Completion:
                 identity=value(record['configuration'])['id']
             pairs.append([record['method'],identity])
         if not pairs:return set()
-        path=self.directory.parent/'distributed/QUEUE.sqlite3'
+        path=ledger_path(self.directory.parent, write=False)
         if not path.is_file():return set()
         try:
             with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
@@ -4181,7 +4183,7 @@ class Completion:
                     # owner; reconcile it as its own immutable attempt.
                     if existing_q3_owners is None:
                         import sqlite3
-                        db_path = self.directory.parent/'distributed/QUEUE.sqlite3'
+                        db_path = ledger_path(self.directory.parent, write=False)
                         existing_q3_owners = set()
                         if db_path.is_file():
                             from contextlib import closing

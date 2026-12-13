@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import rpe_pbs_file_assignment as assignment
+from trottertracks.rpe_pbs_ledger import ledger_path
 
 
 def warm_history_files(paths, limit=32 * 1024**2, file_limit=8 * 1024**2):
@@ -42,7 +43,7 @@ def history_files(part, settings):
         if previous in seen or str(previous) not in seal.entries:
             continue
         seen.add(previous)
-        yield previous/'distributed/QUEUE.sqlite3'
+        yield ledger_path(previous, write=False)
 
 
 def warm_width_route_inputs(root, part):
@@ -130,7 +131,7 @@ def warmup(allocation, job, host, source):
     # publication. A controller seeing a miss still rebuilds normally.
     load_catalog_cached(fixed, problem, part/'preparation/saved-catalog')
     report = dict(status='WARMED', part=part.name, catalog=True)
-    if (part/'distributed/QUEUE.sqlite3').is_file():
+    if (ledger_path(part, write=False)).is_file():
         os.environ['GIT_NO_LAZY_FETCH'] = '1'
         report['route_inputs_warmed'] = warm_width_route_inputs(fixed, part)
     return report
