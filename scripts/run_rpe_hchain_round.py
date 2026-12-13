@@ -36,6 +36,7 @@ from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_preparation_round import ReadySnapshotSource as HChainReadySource
 from trottertracks.rpe_pbs_attempt_control import controller_rollover_for_run, defer_rollover_reports, report_handoff_for_run
 from trottertracks.rpe_search_view import publish_search_view
+from trottertracks.rpe_startup_history import StartupHistory, mark as startup_mark
 
 
 def selected_plan(settings, problem, methods):
@@ -2103,10 +2104,11 @@ class PredecessorQ3Recovery:
     answer after join() is re-ingested against the complete identity.
     """
     def __init__(self, history, plan, sources, run, rows, routes, expected, existing, *,
-                 seed_aliases, input_cache, background):
+                 seed_aliases, input_cache, background, startup_history=None):
         self.history, self.sources, self.background = history, sources, background
         self.rows, self.routes, self.expected = rows, routes, expected
-        self.started = time.monotonic()
+        self.startup = startup_history or StartupHistory()
+        self.started = startup_mark()
         self.cache = history.predecessor_transfer_cache(run, sources)
         if background:
             # recover() only updates candidate rows and adds routes and
@@ -2131,7 +2133,7 @@ class PredecessorQ3Recovery:
                                       seed_aliases=seed_aliases, input_cache=input_cache,
                                       transfer_cache=self.cache)
         self.cache.save()
-        self.seconds = time.monotonic()-self.started
+        self.ended = startup_mark()
         return result
 
     def join(self, executor):
@@ -2150,14 +2152,14 @@ class PredecessorQ3Recovery:
                                       if k not in expected_before or expected_before[k] != v})
         recovered, holds, _ = self.result
         sealed = getattr(self.cache, 'sealed', None)
-        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='q3', predecessors=len(self.sources),
+        self.startup.finish('q3', self.started, end=self.ended, predecessors=len(self.sources),
                               recovered=len(recovered), transfer_cache_hits=self.cache.hits,
                               transfer_cache_misses=self.cache.misses,
                               adopted_receipt_hits=getattr(getattr(self.cache,'adopted',None),'hits',0),
                               sealed_predecessors=getattr(sealed, 'hits', 0),
                               unsealed_predecessors=getattr(sealed, 'misses', 0),
-                              background=self.background, seconds=round(self.seconds, 3),
-                              join_wait_seconds=round(time.monotonic()-waited, 3))), flush=True)
+                              background=self.background,
+                              join_wait_seconds=round(time.monotonic()-waited, 3))
         return self.result
 
 
@@ -2166,7 +2168,7 @@ STARTUP_PREFETCH_DIRECTORIES = ('cases', 'signals', 'prices', 'price_models', 'm
                                 'technical-stop-history')
 
 
-def start_startup_prefetch(run, *, workers=16, batch=256):
+def start_startup_prefetch(run, *, workers=16, batch=256, startup_history=None):
     """Read the round's small startup inputs in parallel to warm the page cache.
 
     Startup then verifies them serially (signal inputs, price records). On a
@@ -2193,7 +2195,7 @@ def start_startup_prefetch(run, *, workers=16, batch=256):
         return count, size
 
     def warm():
-        started = time.monotonic()
+        started = startup_mark()
         files = size = 0
         try:
             with ThreadPoolExecutor(workers, thread_name_prefix='startup-prefetch') as pool:
@@ -2213,16 +2215,21 @@ def start_startup_prefetch(run, *, workers=16, batch=256):
                     files, size = files+done[0], size+done[1]
         except OSError:
             pass
-        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='prefetch', files=files, bytes=size,
-                              seconds=round(time.monotonic()-started, 3))), flush=True)
+        (startup_history or StartupHistory()).finish('prefetch', started, files=files, bytes=size)
 
     thread = Thread(target=warm, name='startup-prefetch', daemon=True)
     thread.start()
     return thread
 
-def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None, pbs_held_methods=()):
+def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False, partition=None,
+              pbs_held_methods=(), startup_history=None):
+    history_log = startup_history or StartupHistory()
     settings = spec["hchain"]
+    plan_started = startup_mark()
     plan, cases = selected_plan(settings, problem, spec["methods"])
+    if startup_history is not None:
+        history_log.finish('plan', plan_started, cases=len(cases))
+        make_executor = partial(make_executor, startup_history=startup_history)
     # Absence means the legacy price contract, even when all ordinary
     # exploratory/registration flags are true. Omit a false field from
     # preparation packets to preserve their pre-existing request identity.
@@ -2324,26 +2331,23 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     inherited_adaptive_only = False
     if any(settings.get(k) for k in ('pbs_continuation_parent','pbs_preparation_predecessors','pbs_q3_predecessors')):
         import rpe_hchain_pbs_history as pbs_history_io
-        coverage_started = time.monotonic()
+        coverage_started = startup_mark()
         pbs_history_io.check_predecessor_coverage(settings)
-        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='coverage',
-                              seconds=round(time.monotonic()-coverage_started, 3))), flush=True)
+        history_log.finish('coverage', coverage_started)
     if settings.get('pbs_q3_predecessors'):
         pbs_history = list(pbs_history_io.predecessors(
             settings, full_plan, worker, evaluation_policy=spec['executor'].get('q3_evaluation_policy'),
             selected_seed_ids=(case['id'] for case in seed_cases)))
         # Earlier RUNs' adopted PASS costs (all packages) may only lower the
         # method ceilings, through the same exact gate as same-RUN peer hints.
-        ceilings_started = time.monotonic()
+        ceilings_started = startup_mark()
         hints = legacy_io.predecessor_cost_hints([part for ref, part, _, _ in pbs_history
                                                    if 'h2_q3_owner' not in ref and 'q3_owner' not in ref],
                                                   spec['methods'])
         adopted = legacy_io.merge_cost_hints(cost_incumbents, hints, root, settings, plan, problem, spec['methods'],
                                              ended=True)
-        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='cost_incumbents', hints=len(hints),
-                              adopted=adopted, ceilings={m: optimizer.jsonable(r['cost'])
-                                                         for m, r in sorted(cost_incumbents.items())},
-                              seconds=round(time.monotonic()-ceilings_started, 3))), flush=True)
+        history_log.finish('cost_incumbents', ceilings_started, hints=len(hints), adopted=adopted,
+                           ceilings={m: optimizer.jsonable(r['cost']) for m, r in sorted(cost_incumbents.items())})
     if settings.get('adaptive_kappa') is True and 'PR_DF' in spec['methods']:
         from trottertracks.rpe_hchain_adaptive_scope import AdaptiveCases
         checkpoint = run/'ADAPTIVE_CASES.json'
@@ -2436,7 +2440,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                       and all(v == 'UNLIMITED' for v in spec['max_new_q3_per_method'].values()))
         recovery = PredecessorQ3Recovery(pbs_history_io, full_plan, pbs_history, run, rows, routes, expected, extra,
                                          seed_aliases=adaptive.aliases if adaptive is not None else (),
-                                         input_cache=history_inputs, background=background)
+                                         input_cache=history_inputs, background=background, startup_history=history_log)
         if not background:
             pbs_holds = apply_recovery(recovery.join(None))
             recovery = None
@@ -2489,14 +2493,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     startup_timing = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
     if startup_timing:
-        start_startup_prefetch(run)
-    executor_started = time.monotonic()
+        start_startup_prefetch(run, startup_history=history_log)
+    executor_started = startup_mark()
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
     if enable_index := getattr(executor, 'enable_selector_replay_index', None):
         enable_index(settings['plan']['sha256'])
     if startup_timing:
-        print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='executor',
-                              seconds=round(time.monotonic()-executor_started, 3))), flush=True)
+        history_log.finish('executor', executor_started)
     if adaptive is not None:
         executor.adaptive_kappa_required = True
     if legacy is not None:
@@ -2892,14 +2895,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             from rpe_hchain_preparation_reuse import reuse_prior_leaves
             reuse_plan = (provider.select_cases(plan,[c for c in plan['cases'] if not rows[c['id']]['ready']])
                           if pbs_history and adaptive is not None else preparation_plan)
-            reuse_started = time.monotonic()
+            reuse_started = startup_mark()
             reused = reuse_prior_leaves(executor,reuse_plan,settings,budgets,run)
             if pbs_history:
-                print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='preparation', reused=reused,
-                                      seconds=round(time.monotonic()-reuse_started, 3))), flush=True)
+                history_log.finish('preparation', reuse_started, reused=reused)
         from trottertracks.rpe_preparation_queue import load_preparation_graph
         from trottertracks.rpe_q3_store import QueueConnectionBusy
-        priorities_started = time.monotonic()
+        priorities_started = startup_mark()
         graph = (load_preparation_graph(graph_path) if graph_path.exists()
                  else task_graph(executor, graph_plan, run, worker, settings, budgets)
                  if preparation_plan["cases"] else dict(tasks=[]))
@@ -2924,8 +2926,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         install_preparation_priorities(executor, ranks)
         if startup_timing:
             # New claims, including restored QUEUED rows, start from here.
-            print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='priorities', tasks=len(graph['tasks']),
-                                  seconds=round(time.monotonic()-priorities_started, 3))), flush=True)
+            history_log.finish('priorities', priorities_started, tasks=len(graph['tasks']))
         last_priority_refresh = time.monotonic()
         priority_dirty = ordering is not None
         last_ordering_report = None

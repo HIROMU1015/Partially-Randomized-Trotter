@@ -1286,3 +1286,48 @@ def test_retirement_indexes_and_exact_owner_on_legacy_ledger(tmp_path):
         assert after.retired_attempt(reason, 'local', 'old', 'sha')['resultless_release']
     assert not after.retired_attempt('other', 'local', 'old', 'sha')
     assert after.retired_attempt(store.AuditPilot.STALLED, 'local', 'old', 'sha')['event'] == events[-1]
+
+
+def test_pbs_resume_covers_accepted_rows_and_preserves_legacy_keys(tmp_path, monkeypatch, capsys):
+    from trottertracks import rpe_q3_store as store
+
+    path = tmp_path/'old.db'
+    old = JobStore(path)
+    with old._connection(write=True) as db:
+        for job, attempt, completion in [('b', 'two', 'sha'), ('a', 'one', 'sha'),
+                                         ('no-owner', None, 'sha'), ('unfinished', 'three', None)]:
+            db.execute("""INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,
+                          host_id,attempt_id,completion_sha256,enqueued_epoch,updated_epoch)
+                          VALUES (?,'X','{}','fixed','{}','ACCEPTED','local',?,?,1,2)""",
+                       (job, attempt, completion))
+    assert old.reserve('X', 'queued', dict(artificial=True), 10, True)
+    keys, rows = old.accepted_resume_job_keys(), old.resume_rows()
+    assert keys == {('X', 'a'), ('X', 'b')}
+    assert [r['job_id'] for r in rows[1]] == ['a', 'b', 'no-owner', 'unfinished']
+    # Keep a writer open during the first upgrade. The ordinary reads must
+    # still work on the previous schema, then use the index on the next open.
+    connect = store._open_queue_connection
+    with old._connection(write=True), monkeypatch.context() as patch:
+        patch.setattr(store, '_open_queue_connection', lambda path, **kw: connect(path, reuse=False, busy=0))
+        deferred = JobStore(path, pbs_resume=True)
+        assert 'Accepted resume index deferred' in capsys.readouterr().err
+        assert deferred.accepted_resume_job_keys() == keys and deferred.resume_rows() == rows
+    new = JobStore(path, pbs_resume=True, reuse_connections=True)
+    try:
+        statements = []
+        with new._connection() as db:
+            db.set_trace_callback(statements.append)
+        assert new.accepted_resume_job_keys() == keys
+        assert new.resume_rows() == rows
+        with new._connection() as db:
+            db.set_trace_callback(None)
+            queries = [q for q in statements if "WHERE state='ACCEPTED'" in q]
+            assert len(queries) == 2
+            for query in queries:
+                plan = [r[3] for r in db.execute('EXPLAIN QUERY PLAN '+query)]
+                assert any('COVERING INDEX accepted_resume' in line for line in plan), plan
+        assert new.adopt('a')
+        assert new.resume_rows() == old.resume_rows()
+        assert new.resume_rows()[1][0]['adopted_epoch'] is not None
+    finally:
+        new.close_connections()

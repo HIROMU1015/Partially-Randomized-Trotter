@@ -22,6 +22,7 @@ import csv
 from contextlib import contextmanager
 from fractions import Fraction
 import inspect
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -167,7 +168,7 @@ def merged_routes(problem, spec):
     return routes
 
 
-def make_executor(root, run, routes, expected, problem, spec):
+def make_executor(root, run, routes, expected, problem, spec, *, startup_history=None):
     """One normal executor/profile factory, also used by requested-width batches.
 
     The caller owns finish(): preparation continuations keep the same queue,
@@ -229,6 +230,8 @@ def make_executor(root, run, routes, expected, problem, spec):
             if COMMON_CONTROLLER_SOURCE is not None:
                 distributed = dict(distributed, controller_source=COMMON_CONTROLLER_SOURCE)
             extra['distributed'] = distributed
+            if startup_history is not None:
+                extra['startup_history'] = startup_history
         executor=executor_class(root,run,routes,expected,problem,**common,**extra,budgets=budgets,
             science_approved=approved,dp_workers=options.get('dp_workers'),prefix_cache_directory=cache,
             prefix_checkpoint_rounds=options.get('prefix_checkpoint_rounds'),
@@ -314,8 +317,17 @@ def preparation_budgets(spec):
 
 def round_mode(a, problem, extra, *, prepared_context=None, executor_setup=None, result_callback=None):
     """Approved search round: execute requests on existing routes within the round budget; resumable."""
-    spec = O.load_json(a.round);run = a.run_dir.resolve();run.mkdir(parents=True, exist_ok=True);start = time.perf_counter()
+    from trottertracks.rpe_startup_history import StartupHistory, mark
+    profile_start = mark()
+    spec = O.load_json(a.round)
+    profile_end = mark()
+    run = a.run_dir.resolve();run.mkdir(parents=True, exist_ok=True);start = time.perf_counter()
     if spec.get('hchain'):
+        startup = {}
+        if os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1' and not getattr(a, 'plan_only', False):
+            history = StartupHistory(wait_for_executor=True)
+            history.finish('profile', profile_start, end=profile_end)
+            startup['startup_history'] = history
         operations = globals().get('FIXED_RUN_WORKER_TRIAL')
         if operations:
             distributed = spec['executor']['distributed']
@@ -360,7 +372,7 @@ def round_mode(a, problem, extra, *, prepared_context=None, executor_setup=None,
             run_round = module.run_round
         else:
             from run_rpe_hchain_round import run_round
-        return run_round(ROOT, run, problem, spec, extra, make_executor=make_executor,
+        return run_round(ROOT, run, problem, spec, extra, make_executor=make_executor, **startup,
                          plan_only=getattr(a,'plan_only',False),
                          **({'pbs_held_methods': a.pbs_held_method} if getattr(a,'pbs_held_method',None) else {}))
     if getattr(a,'plan_only',False):
