@@ -220,6 +220,68 @@ class PreparationTransportTests(unittest.TestCase):
         return dict(job_id=request['request_id'],method=request['method'],attempt_id='attempt',
                     source_manifest=self.source,request=request,request_sha256=P.digest(request))
 
+    def test_first_poll_acquires_verified_input_during_stalled_inventory(self):
+        import threading
+        from trottertracks import _pipeline_pbs_q3_worker as pipeline
+        raw = b'synthetic plan'
+        sha = hashlib.sha256(raw).hexdigest()
+        task = self.task('compile', 'pass', inputs={'PLAN.json':sha})
+
+        for module in (W, pipeline):
+            profile = self.profile('spool' if module is W else 'pipeline')
+            started, finish = threading.Event(), threading.Event()
+            def scan():
+                started.set()
+                finish.wait(5)
+                raise OSError('synthetic inventory error')
+            requests = []
+            def rpc(endpoint, payload):
+                requests.append(endpoint)
+                if endpoint == '/v1/poll':
+                    self.assertNotIn('cached_artifact_sha256',payload)
+                    self.assertNotIn('artifact_inventory_revision',payload)
+                    return dict(assignments=[task])
+                self.assertEqual(endpoint,'/v1/artifacts/get')
+                self.assertEqual(payload['hashes'],[sha])
+                return dict(blobs={sha:base64.b64encode(raw).decode()})
+
+            with self.subTest(module=module.__name__), patch.object(ArtifactCache,'hashes',side_effect=scan) as hashes:
+                worker = module.Worker(profile,'',transport=rpc)
+                try:
+                    worker._poll_assignments(True)
+                    self.assertTrue(started.wait(2))
+                    self.assertTrue(worker._poll_inventory.thread.is_alive())
+                    self.assertEqual(worker._artifact_inventory_payload(),{})
+                    hashes.assert_called_once()
+                    self.assertEqual(requests,['/v1/poll','/v1/artifacts/get'])
+                    self.assertEqual(list(worker.records.values()),[task])
+                    self.assertEqual(P.worker_cache(profile).read_verified_bytes(sha),raw)
+                    finish.set()
+                    worker._poll_inventory.thread.join(2)
+                    self.assertIn('ARTIFACT_INVENTORY_UNAVAILABLE',
+                                  (worker.work/'WORKER_EVENTS.jsonl').read_text())
+                    self.assertEqual(worker._artifact_inventory_payload(),{})
+                    hashes.assert_called_once()
+                finally:
+                    finish.set()
+                    worker.close()
+
+    def test_http_and_one_shot_mailbox_do_not_scan_inventory(self):
+        from trottertracks import _pipeline_pbs_q3_worker as pipeline
+        for module in (W, pipeline):
+            profile = self.profile('spool' if module is W else 'pipeline')
+            with patch.object(ArtifactCache,'hashes') as hashes:
+                worker = module.Worker(profile,'http://localhost')
+                try:
+                    with patch.object(worker,'transport',return_value=dict(assignments=[])) as rpc:
+                        worker._poll_assignments(True)
+                        self.assertNotIn('cached_artifact_sha256',rpc.call_args.args[1])
+                        self.assertIsNone(worker._poll_inventory)
+                finally:
+                    worker.close()
+                self.assertNotIn('cached_artifact_sha256',module.mailbox(profile,'status'))
+                hashes.assert_not_called()
+
     def test_concurrent_adoption_materializes_shared_large_artifact_once(self):
         from concurrent.futures import ThreadPoolExecutor
         import threading
