@@ -156,7 +156,10 @@ def process_alive(pid, marker):
         return False
     try:
         os.kill(pid, 0)
-        command = Path('/proc/%d/cmdline' % pid).read_bytes().decode(errors='replace')
+        path = Path('/proc')/str(pid)
+        if (path/'stat').read_bytes().rsplit(b')', 1)[-1].strip().startswith(b'D '):
+            return None  # Neither a release proof nor a positive owner match.
+        command = (path/'cmdline').read_bytes().decode(errors='replace')
         return str(marker) in command
     except (OSError, ProcessLookupError):
         return False
@@ -220,7 +223,7 @@ def resource_state(attempt, state):
         detail = read(attempt/'WORKER_STATE.json').get('detail', {})
         return 'EXITED' if detail.get('resource_released') is True else state
     for pid in launch_pids(attempt, include_adapter=True):
-        if pid is None or process_alive(pid, attempt):
+        if pid is None or process_alive(pid, attempt) is not False:
             return state
     if failed_dry_check_released(attempt):
         return 'EXITED'
@@ -278,7 +281,7 @@ def q3_resource_state(attempt, state, assignment, detail=None):
     if state!='UNKNOWN' or Preparation.is_preparation(assignment):
         return resource_state(attempt,state)
     for pid in launch_pids(attempt, include_adapter=True):
-        if pid is None or process_alive(pid, attempt):
+        if pid is None or process_alive(pid, attempt) is not False:
             return 'UNKNOWN'
     if saved_pbs_exit_proof(attempt, assignment, detail):
         return 'EXITED'
@@ -2109,7 +2112,7 @@ class Worker:
                 and (attempt / 'PROCESS_RETURN.json').is_file()
                 and time.monotonic()>=getattr(self,'_unknown_recheck_after',{}).get(attempt,0)):
             for pid in launch_pids(attempt):
-                if process_alive(pid, attempt):
+                if process_alive(pid, attempt) is not False:
                     return state
             # A process could have started before its first marker was saved.
             # Without a live known supervisor or receipt there is no safe retry.
@@ -2936,7 +2939,7 @@ class Worker:
                     if PBSAttempt.unreleased_unknown(attempt,state):return True
                 elif (state['detail'].get('collection_retry_pending')
                       or PBSAttempt.unreleased_unknown(attempt,state)
-                      or any(pid is None or process_alive(pid, attempt)
+                      or any(pid is None or process_alive(pid, attempt) is not False
                              for pid in launch_pids(attempt, include_adapter=True))):
                     return True
                 elif saved_pbs_exit_proof(attempt, assignment, state['detail']):

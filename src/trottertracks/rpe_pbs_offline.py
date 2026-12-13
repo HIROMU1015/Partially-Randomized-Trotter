@@ -2330,7 +2330,7 @@ class OfflineSearch:
                 fields=(child/'stat').read_text().rsplit(')',1)[1].split()
                 if fields[0]=='Z':
                     continue
-                if (child.stat().st_uid!=os.getuid()
+                if (fields[0]=='D' or child.stat().st_uid!=os.getuid()
                         or int(fields[1])!=self.process.pid
                         or b'multiprocessing.resource_tracker import main' not in (child/'cmdline').read_bytes()
                         or children(child)):

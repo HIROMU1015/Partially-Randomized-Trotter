@@ -180,6 +180,7 @@ def live_supervisor(worker, owner):
         return (owner['pbs_job_id'] == os.environ.get('PBS_JOBID')
                 and owner['clock_id'] == stamp()['clock_id']
                 and path.stat().st_uid == os.getuid() and os.getsid(pid) == pid
+                and not (path/'stat').read_bytes().rsplit(b')',1)[-1].strip().startswith(b'D ')
                 and str(worker).encode() in (path/'cmdline').read_bytes())
     except (OSError,ProcessLookupError):
         return False
