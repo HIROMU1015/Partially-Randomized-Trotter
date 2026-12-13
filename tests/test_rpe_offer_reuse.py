@@ -44,6 +44,9 @@ def test_empty_q3_reopens_for_hold_release_facts_deadline_and_priority(monkeypat
     assert probe('local', {'q':proof}) == [] and len(checks) == count+1
     now[0] += 61
     assert probe('local', {'q':proof}) == [] and len(checks) == count+2
+    # Python mapping equality alone would collapse these two distinct
+    # canonical fingerprints even though the worker reported a change.
+    assert probe('local', {'q':dict(proof, version=True)}) == [{'job_id':'q'}]
     assert probe('local', {'q':dict(proof, version=2)}) == [{'job_id':'q'}]
     assert probe('local', {}, inflight={'q':'r'}) == []
     assert probe('local', {}, inflight={'other':'r'}) == [{'job_id':'q'}]

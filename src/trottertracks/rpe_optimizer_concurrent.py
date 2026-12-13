@@ -5237,8 +5237,12 @@ class DistributedExecutor(ConcurrentExecutor):
                 memo = getattr(self, '_empty_q3_probe', None)
                 if (memo and memo[0] == empty_key and time.monotonic() < memo[1]
                         and changed is not None and not changed.intersection(tasks)
-                        and len(known) == len(tasks)
-                        and all(fingerprints.get(job) == memo[2].get(job)
+                        and memo[4] is known and len(known) == len(tasks)
+                        # New reports must pass the canonical hash check.
+                        # Dict equality conflates 1, 1.0 and True. Also
+                        # bind this answer to its own ledger projection if
+                        # two prefetch requests publish concurrently.
+                        and all(fingerprints.get(job) is memo[2].get(job)
                                 and (inflight or {}).get(job) == memo[3].get(job) for job in tasks)):
                     self._probe_rows = revision, known
                     return []
@@ -5280,7 +5284,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 self._empty_q3_probe = (
                     empty_key, time.monotonic()+PREPARATION_EMPTY_SCAN_MIN_SECONDS,
                     {job: fingerprints[job] for job in tasks if job in fingerprints},
-                    {job: inflight[job] for job in tasks if inflight and job in inflight})
+                    {job: inflight[job] for job in tasks if inflight and job in inflight}, compact)
             else:
                 self._empty_q3_probe = None
         return requests
