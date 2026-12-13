@@ -69,6 +69,10 @@ def test_profile_is_opt_in_and_separate():
     option = dict(plan_sha256='p', risk_view='/view', actions=list(KINDS), budget=5)
     with pytest.raises(ValueError):
         configure(selected,settings,dict(option, actions=['MSE']),ROOT,'a'*40)
+    for invalid in (dict(option,parallel_cost=1),dict(option,parallel_cost=True,actions=['TERMINAL'])):
+        with pytest.raises(ValueError):
+            configure(selected,settings,invalid,ROOT,'a'*40)
+    option['parallel_cost'] = True
     configure(selected,settings,option,ROOT,'a'*40)
     profile = select_preparation_profile(selected, dict(preparation=dict(
         stage='determination',provider='HCHAIN_DETERMINATION', source={'commit':'s'})))
@@ -209,7 +213,8 @@ def test_offline_profile_is_opt_in_on_new_round(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('budget', [1,3])
-def test_closure_price_reclassification_and_stop(tmp_path, budget):
+@pytest.mark.parametrize('parallel', [False,True])
+def test_closure_price_reclassification_and_stop(tmp_path, budget, parallel):
     # Mock only the leaf computations. Dispatch, publication, acceptance,
     # direct intervals, and the next selection use the actual adapters.
     data = cases('a','b')
@@ -228,6 +233,8 @@ def test_closure_price_reclassification_and_stop(tmp_path, budget):
         job = normalize_preparation_request(request)
         packet = json.loads(base64.b64decode(cache[job['preparation']['inputs']['PHASE2_PACKET.json']]))
         a = packet['action']
+        if kwargs.get('_screen_ready'):
+            assert kwargs['_screen_ready']()
         calls.append(a['kind'])
         output = dict(request_id=a['id'], allocation=a['allocation'], evaluator=a['evaluator'])
         if a['kind']=='STRICT_CLOSURE':
@@ -246,7 +253,7 @@ def test_closure_price_reclassification_and_stop(tmp_path, budget):
         results[job['request_id']] = dict(status='PREPARATION_COMPLETE',artifacts={'DECISION_RESULT.json':key})
         return job['request_id']
     settings = dict(plan=dict(sha256='p'),provider_source=dict(commit='1'*40,files={}),assets=dict(files={}),
-                    phase1_screening=dict(plan_sha256='p',actions=list(KINDS),budget=budget))
+                    phase1_screening=dict(plan_sha256='p',actions=list(KINDS),budget=budget,parallel_cost=parallel))
     stopped = True
     executor = SimpleNamespace(state=SimpleNamespace(failure=None),_user_stop_requested=lambda:stopped,
         artifact_cache=SimpleNamespace(put=cache.update,read_verified_bytes=lambda k:base64.b64decode(cache[k])),
@@ -257,8 +264,54 @@ def test_closure_price_reclassification_and_stop(tmp_path, budget):
         engine.prices.current['b',axis] = dict(stage='P1',point=100)
     assert not engine.tick(1) and not calls
     stopped = False
-    for _ in range(budget):
-        assert engine.tick(1)
+    if parallel:
+        from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+        live = attach_offer(executor)
+        registrations = {}
+        def start(engine):
+            feed = ParallelTerminal(engine, data.values(), lambda:False, rows=registrations)
+            for r in rows:
+                cid = r['configuration_id']
+                feed.cost.observe({}, dict(r['allocations'][0], configuration_id=cid))
+            return feed
+        feed = start(engine)
+        live.update(wait='LIVE_COMPILE_MEMORY_WAIT', compile_memory_bytes=100 << 30)
+        feed.poll(set(),set())
+        assert not calls
+        live.update(wait='NO_READY_DEMAND', compile_memory_bytes=1)
+        feed.poll(set(),set())
+        assert not calls
+        live.update(compile_memory_bytes=100 << 30)
+        feed.poll(set(),set())
+        assert calls == ['STRICT_CLOSURE']
+        job, = feed.jobs.values()
+        report = executor.hosts['local']['resource_report']
+        allowed = DistributedExecutor._screen_dispatch_allowed
+        assert not allowed(executor, dict(job_id=job), report)
+        live['cost_screen_jobs'] = [job]
+        assert allowed(executor, dict(job_id=job), report)
+        engine.close()
+        engine = AutoScreen(tmp_path,executor,settings,plan,None)
+        feed = start(engine)
+        # Reap while the normal queue is busy. Never issue during that window.
+        executor.state.tasks.queued_q3 = {'regular'}
+        feed.poll(set(),set())
+        assert not feed.running and len(engine.accepted) == 1
+        executor.state.tasks.queued_q3.clear()
+        feed.poll(set(),set())
+        assert calls == ['STRICT_CLOSURE']  # No registered price yet
+        for cid in data:
+            registrations[cid] = dict(price_axes=[dict(m=0,axis=ax,kind='MODEL',unit_price_RZ=100,
+                price_evidence=dict(path='model.json',sha256='a'*64)) for ax in 'XY'])
+        for _ in range(6):
+            feed.poll(set(),set())
+        assert not feed.disabled and not feed.running
+        assert len(calls)==budget and len(engine.accepted)==budget
+        assert not (engine.directory/'HANDOFF.jsonl').exists()
+        engine.initialize(data,registrations,dict(PR_DF=dict(by_configuration=rows)))
+    else:
+        for _ in range(budget):
+            assert engine.tick(1)
     assert not engine.tick(1)
     assert calls == ['STRICT_CLOSURE','PRICE','PRICE'][:budget]
     if budget == 3:
@@ -496,4 +549,25 @@ def test_resume_defers_nonterminal_owners_and_rechecks_offer(tmp_path):
     executor.state.tasks.queued_revision += 1
     assert not allowed(executor,dict(job_id='TERMINAL-job'),report)
     assert len(engine.collect())==3  # All owners remain available to the idle phase.
+    engine.close()
+
+
+def test_only_cost_owners_restore_when_parallel_terminal_disabled(tmp_path):
+    executor = SimpleNamespace(state=SimpleNamespace(failure=None), _user_stop_requested=lambda:False)
+    attach_offer(executor)
+    settings = dict(plan=dict(sha256='p'), phase1_screening=dict(
+        plan_sha256='p', actions=KINDS, parallel_cost=True, budget=4))
+    engine = AutoScreen(tmp_path,executor,settings,dict(owner='fixture'),None)
+    with engine.wave.connection() as db:
+        for rid,kind,prior in [('prior','PRICE',None),('leaf','TERMINAL','["0x1","0x1"]'),
+                               ('early','PRICE',json.dumps(dict(peak=17<<30)))]:
+            action = dict(id=rid,kind=kind,configuration_id='c',allocation='a',physical_id='c')
+            db.execute("INSERT INTO work VALUES(?,?,?,'SUBMITTED',?,?,?)",
+                       (rid,'PR_DF/0','a',rid+'-job',json.dumps(action),prior))
+    feed = ParallelTerminal(engine,cases('c').values(),lambda:False)
+    assert feed.deferred == 2
+    assert executor.parallel_terminal_jobs == {'early-job'}
+    assert executor.parallel_cost_bytes == {'early-job':17<<30}
+    engine.initialize({}, {}, {})
+    assert not engine.cases and 'c' in engine.backend.cases
     engine.close()

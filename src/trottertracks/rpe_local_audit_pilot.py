@@ -681,7 +681,20 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     compile_memory, class_memory, lane_free, unseen_compile = None, {}, None, 0
     pending_compile_bytes = (pending_budget.compile_memory or 0) if pending_budget else 0
     declared = report['feedback'].get('declared_task_class_resources') or {}
+    screen_peaks = report['feedback'].get('screen_cost_peaks') or {}
+    cost_jobs, cost_owners = [], []
     if paced and free is not None:
+        # Determination runs in the generic lane, but its compilation may
+        # grow long after startup. Reserve the peak not yet visible in PSS.
+        if screen_peaks:
+            growth = 0
+            for job in occupied:
+                owner = job.get('job_id')
+                if owner in screen_peaks:
+                    cost_owners.append(owner)
+                    growth += max(0, screen_peaks[owner] - (job.get('current_pss_bytes') or 0))
+            free = max(0, free - growth)
+            binding = dict(binding, memory_bytes=binding['memory_bytes'] - growth)
         compile_memory, class_memory, lane_free, unseen_compile = compile_memory_room(
             binding, resources, occupied, peaks, {row['class'] for row in demand if is_compile(row['class'])},
             declared, free=free, guard=guard, pending=pending_compile_bytes)
@@ -1033,8 +1046,15 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         if needed:
             preferred = prioritize_q3(preferred, needed, selection, free, count, guard)
         ordinary_chosen = False
+        # Never borrow from a regular memory wait or an outstanding offer.
+        cost_room = ((compile_memory or 0) - guard if screen_peaks and not pending_slots
+                     and all(row.get('parallel_terminal') or row['job'] in screen_peaks
+                             for row in demand) else 0)
         stop, skipped = 'DEMAND_EXHAUSTED', Counter()
         for row in preferred:
+            peak = screen_peaks.get(row['job'], 0)
+            if (peak and peak > cost_room) or (cost_jobs and not peak and cost_room < guard):
+                continue
             if row.get('parallel_terminal') and (
                     ordinary_chosen or selection.admissions <= 1 or selection.cpu < row['cpu'] + 1
                     or selection.launches - selection.compile_launches - selection.signal_launches <= 1
@@ -1060,6 +1080,11 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                 continue
             quota[row['class']] += 1
             chosen.append(row['job'])
+            if peak:
+                cost_room -= peak
+                cost_jobs.append(row['job'])
+            elif screen_peaks:
+                cost_room -= guard
             ordinary_chosen |= not row.get('parallel_terminal')
             selection.charge(cpu, phased, kind=row['class'])
         extra_compile_launches = compile_budget-selection.compile_launches
@@ -1100,6 +1125,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                   admitted_task_classes=list(quota), admitted_task_class_slots=dict(quota),
                   stage='PBS_LIVE_HEADROOM', reasons=[reason],
                   pbs_live_headroom=dict(jobs=chosen, free_bytes=free, guard_bytes=guard, occupied=count,
+                                         **({'cost_screen_jobs': cost_jobs} if cost_jobs else {}),
+                                         **({'cost_screen_owners': cost_owners} if cost_owners else {}),
                                          memory_scope=scope, part_free_bytes=lane_free,
                                          compile_memory_bytes=compile_memory,
                                          poll_reserved_compile_bytes=pending_compile_bytes,

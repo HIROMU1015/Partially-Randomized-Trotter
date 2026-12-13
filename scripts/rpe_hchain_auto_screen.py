@@ -162,7 +162,17 @@ class AutoScreen:
                 if any(a['status'] in (PASS, 'INCONCLUSIVE') for a in row['allocations']):
                     chosen[cid] = cases[cid]
                     allocations.append(row)
-        self.backend.update_inputs(self.plan, chosen, allocations)
+        # A parallel PRICE may still be returning for a retired configuration.
+        # Preserve its input for receipt validation only, never for selection.
+        owners = {}
+        if self.option.get('parallel_cost'):
+            with self.wave.connection() as db:
+                for payload, in db.execute("SELECT request FROM work WHERE status='SUBMITTED'"):
+                    action = json.loads(payload)
+                    cid = action['configuration_id']
+                    if action['kind'] == 'PRICE' and cid in self.backend.cases:
+                        owners[cid] = self.backend.cases[cid]
+        self.backend.update_inputs(self.plan, owners | chosen, allocations)
         for row in allocations:
             for a in row['allocations']:
                 if a.get('job') and a['status'] == 'INCONCLUSIVE':
@@ -178,7 +188,7 @@ class AutoScreen:
         return [json.loads(request) for rid, job, request in jobs
                 if (only is None or rid in only) and not self.backend.collect_one(rid, job, request)]
 
-    def issue(self, cohort, action):
+    def issue(self, cohort, action, *, peak=None):
         rid = action['id']
         try:
             job = self.backend.submit(rid, action)
@@ -192,7 +202,7 @@ class AutoScreen:
         with self.wave.connection() as db:
             # Keep the original bound for an owner restored before selector replay.
             # Acceptance replaces this provisional value with the verified proof.
-            prior = None
+            prior = json.dumps(dict(peak=peak)) if peak else None
             if job and action['kind'] == 'TERMINAL':
                 bound = self.backend.upper[action['allocation']]
                 prior = json.dumps([hex(bound.numerator), hex(bound.denominator)])
@@ -359,19 +369,165 @@ class TerminalHeads:
             heapq.heappop(group)
 
 
+def physical_ids(action):
+    return (action['physical_id'],) if action['kind'] == 'PRICE' else action['physical_rounds']
+
+
+class CostChecks:
+    """Incremental, provisional selection. Only the final pass produces exclusions."""
+    def __init__(self, registrations):
+        self.registrations = registrations
+        self.inbox = SimpleQueue()
+        self.groups = defaultdict(dict)
+        self.dirty = OrderedDict()
+        self.waiting = OrderedDict()
+        self.registered = set()
+        self.by_physical = defaultdict(set)
+        self.ceilings = set()
+        self.blocked = set()
+        self.closures = defaultdict(set)
+        self.bounds = {}
+
+    def record(self, rid, action):
+        if action['kind'] == 'STRICT_CLOSURE':
+            for pid in physical_ids(action):
+                self.closures[pid].add(rid)
+        elif action['kind'] == 'TERMINAL':
+            self.bounds[action['allocation']] = rid
+
+    def observe(self, case, row):
+        # Called on the selector thread. Never read receipts or run the planner here.
+        x = row['N_X']
+        if (1 <= len(x) <= 13 and x == row['N_Y'] and all(type(n) is int and n > 0 for n in x)):
+            self.inbox.put((row['configuration_id'], tuple(x), row['job'], row['status'],
+                            row.get('cost'), row.get('MSE_upper'), case.get('signal_closure'),
+                            case.get('closure_screening_rounds')))
+
+    def update(self, cases):
+        while not self.inbox.empty():
+            cid, shots, job, status, cost, upper, closure, screening = self.inbox.get_nowait()
+            case = cases.get(cid)
+            if not case or len(case['rounds']) != len(shots):
+                continue
+            group = case['method'], len(shots)-1
+            entries = self.groups[group]
+            if cid not in entries:
+                entries[cid] = {}
+                for cell in case['rounds']:
+                    self.by_physical[cell['id']].add(group)
+            # Use one cheap PASS and one unresolved head per configuration.
+            # The final selection still sees every accepted allocation.
+            old = entries[cid].get(status)
+            rank = (cost is None, fraction(cost) if cost is not None else 0, sum(shots), shots)
+            if old and (old[0] < rank or old[:2] == (rank, job)):
+                continue
+            a = dict(N_X=list(shots), N_Y=list(shots), job=job, status=status, cost=cost, MSE_upper=upper)
+            entries[cid][status] = (rank, job, a, closure, screening)
+            if status == PASS or group in self.ceilings:
+                if cid not in self.registered:
+                    self.waiting[cid] = group
+                self.dirty[group] = None
+
+    def register(self, engine, cases, eligible):
+        # Bound receipt I/O per poll. Late registrations are observed even
+        # when the Q3 verdict hasn't changed since the last selector replay.
+        batch = []
+        for _ in range(min(32, len(self.waiting))):
+            cid, group = self.waiting.popitem(last=False)
+            self.waiting[cid] = group
+            axes = self.registrations.get(cid, {}).get('price_axes')
+            if axes and eligible(cid):
+                batch.append(cases[cid])
+                # Direct evidence may need one NFS read per path. Avoid
+                # synchronously reading several configurations of receipts.
+                if any(axis['kind'] == 'DIRECT_COMPILED_RZ' for axis in axes):
+                    break
+        if batch:
+            engine.prices.register(engine.provider, engine.plan, batch, self.registrations, all_methods=True)
+            for case in batch:
+                cid = case['id']
+                self.registered.add(cid)
+                self.dirty[self.waiting.pop(cid)] = None
+
+    def changed(self, action, held=False):
+        for pid in physical_ids(action):
+            if held:
+                self.blocked.add(pid)
+            for group in self.by_physical[pid]:
+                self.dirty[group] = None
+
+    def select(self, engine, eligible):
+        group = next(iter(self.dirty))
+        if self.dirty[group] is not None:
+            return group, self.dirty.pop(group)
+        rows, cells, proofs = [], set(), set()
+        for cid, states in self.groups[group].items():
+            if not eligible(cid):
+                continue
+            chosen = states.get(PASS)
+            if not chosen and group in self.ceilings:
+                chosen = states.get('INCONCLUSIVE')
+            if not chosen:
+                continue
+            _, _, a, closure, screening = chosen
+            if self.bounds and a['status'] == 'INCONCLUSIVE':
+                rid = self.bounds.get(allocation_id(dict(a, configuration_id=cid)))
+                if rid:
+                    proofs.add(rid)
+            rows.append(dict(configuration_id=cid, allocations=[a], signal_closure=closure,
+                             closure_screening_rounds=screening))
+            cells.update(c['id'] for c in engine.backend.cases[cid]['rounds'])
+        engine.backend.update_inputs(engine.plan, engine.backend.cases, rows)
+        for pid in cells:
+            proofs.update(self.closures.get(pid, ()))
+        prices = {k: engine.prices.current[k] for pid in cells for k in ((pid,'X'),(pid,'Y'))
+                  if k in engine.prices.current}
+        actions = set(engine.option['actions']) - {'TERMINAL'}
+        jobs, result, _ = plan_checks(engine.backend.cases, rows, prices, (engine.accepted[r] for r in proofs),
+                                     actions=actions, paths=engine.plan['scope']['price_paths'],
+                                     threshold=Fraction(EPSILON)**2)
+        self.dirty.pop(group)
+        if result['incumbents'] and group not in self.ceilings:
+            self.ceilings.add(group)
+            for cid in self.groups[group]:
+                if cid not in self.registered:
+                    self.waiting[cid] = group
+            self.dirty[group] = None
+        return group, jobs
+
+
+def cost_peak(engine, action):
+    from trottertracks.rpe_local_audit_pilot import COLD_COMPILE_MEMORY
+    if action['kind'] == 'STRICT_CLOSURE':
+        return COLD_COMPILE_MEMORY
+    # Never race ordinary registration for an unpriced cell. Reuse the
+    # single-path RZ memory estimate from H4 validation (the paths run serially).
+    axes = [engine.prices.current.get((action['physical_id'], ax)) for ax in 'XY']
+    if any(not p or p.get('point') is None for p in axes):
+        return None
+    return max(COLD_COMPILE_MEMORY, 1_100_000_000 + int(max(fraction(p['point']) for p in axes)*2050))
+
+
 class ParallelTerminal:
-    def __init__(self, engine, cases, stopped, *, executor=None, factory=None):
+    def __init__(self, engine, cases, stopped, *, executor=None, factory=None, rows=None):
         self.engine = None
         self.executor = engine.executor if engine else executor
         self.factory = factory
         self.disabled = False
         self.stopped = stopped
         self.heads = TerminalHeads()
+        self.cost = CostChecks(rows if rows is not None else {})
+        self.cost_running = {}
+        self.peaks = {}
         self.cases = {case['id']: case for case in cases}
         if engine:
             self.restore(engine)
 
     def restore(self, engine):
+        self.cost_enabled = engine.option.get('parallel_cost', False)
+        if self.cost_enabled:
+            for rid, (action, _) in engine.accepted.items():
+                self.cost.record(rid, action)
         engine.backend.update_inputs(engine.plan, self.cases, [])
         self.running = {}
         self.jobs = {}
@@ -380,20 +536,99 @@ class ParallelTerminal:
         with engine.wave.connection() as db:
             for rid, status, payload, prior, job in db.execute(
                     "SELECT id,status,request,result,job FROM work WHERE status IN ('SUBMITTED','TECHNICAL_HOLD')"):
+                action = json.loads(payload)
                 if status == 'TECHNICAL_HOLD':
                     self.held.add(rid)
-                else:
-                    action = json.loads(payload)
-                    if action['kind'] != 'TERMINAL':
+                    if self.cost_enabled and action['kind'] != 'TERMINAL':
+                        self.cost.changed(action, held=True)
+                    continue
+                if action['kind'] != 'TERMINAL':
+                    # Only a pre-issued parallel owner carries a peak estimate.
+                    # Work issued in the final pass waits for that pass on resume.
+                    if not (self.cost_enabled and prior and action['kind'] in engine.option['actions']):
                         self.deferred += 1
                         continue
-                    self.running[rid] = action['configuration_id']
-                    self.jobs[rid] = job
-                    if prior:
-                        num, den = json.loads(prior)
-                        engine.backend.upper[action['allocation']] = Fraction(int(num, 16), int(den, 16))
-        self.executor.parallel_terminal_jobs = frozenset(self.jobs.values())
+                    self.peaks[job] = json.loads(prior)['peak']
+                    self.cost_running[rid] = action
+                elif self.cost_enabled and not engine.option.get('parallel_terminal'):
+                    self.deferred += 1
+                    continue
+                elif prior:
+                    num, den = json.loads(prior)
+                    engine.backend.upper[action['allocation']] = Fraction(int(num, 16), int(den, 16))
+                self.running[rid] = action['configuration_id']
+                self.jobs[rid] = job
+        self.publish()
         self.engine = engine
+
+    def publish(self):
+        self.executor.parallel_cost_bytes = dict(self.peaks)
+        self.executor.parallel_terminal_jobs = frozenset(self.jobs.values())
+
+    def cost_room(self, peak):
+        if not self.room():
+            return False
+        live = self.executor.hosts['local']['resource_report']['pbs_live_headroom']
+        charged = set(live.get('cost_screen_owners', ()))
+        pending = sum(size for job, size in self.peaks.items() if job not in charged)
+        return (live['wait'] == 'NO_READY_DEMAND' and not live.get('poll_reserved_launches')
+                and (live.get('compile_memory_bytes') or 0) >= peak + pending + live['guard_bytes'])
+
+    def issue_cost(self, excluded, retired):
+        def eligible(cid):
+            case = self.cases[cid]
+            return (cid not in excluded and cid not in retired
+                    and cid not in getattr(self.executor, 'execution_holds', {}).get(case['method'], {}))
+
+        engine = self.engine
+        self.cost.register(engine, self.cases, eligible)
+        if not self.cost.dirty:
+            return
+        group, jobs = self.cost.select(engine, eligible)
+        waiting = []
+        busy = {pid for action in self.cost_running.values() for pid in physical_ids(action)}
+        for i, (cohort, action) in enumerate(jobs):
+            if not self.room():
+                waiting.extend(jobs[i:])
+                break
+            rid, cid = action['id'], action['configuration_id']
+            ids = physical_ids(action)
+            if not eligible(cid):
+                self.cost.changed(action)
+                continue
+            if (rid in self.held or rid in engine.accepted or rid in self.running
+                    or self.cost.blocked.intersection(ids) or busy.intersection(ids)):
+                continue
+            peak = cost_peak(engine, action)
+            if peak is None:
+                continue
+            if not self.cost_room(peak):
+                waiting.append((cohort, action))
+                continue
+            engine.backend.admission = lambda: eligible(cid) and self.cost_room(peak)
+            try:
+                owner = engine.issue(cohort, action, peak=peak)
+                if owner:
+                    self.running[rid] = cid
+                    self.jobs[rid] = owner
+                    self.peaks[owner] = peak
+                    self.cost_running[rid] = action
+                    busy.update(ids)
+                    self.publish()
+                elif rid in engine.backend.holds:
+                    self.held.add(rid)
+                    self.cost.changed(action, held=True)
+                else:
+                    self.cost.changed(action)
+                    break
+            except Exception:
+                self.cost.changed(action)
+                raise
+            finally:
+                engine.backend.admission = None
+        if waiting:
+            # A small offer or memory pressure changes capacity, not the comparison.
+            self.cost.dirty.setdefault(group, waiting)
 
     def room(self):
         if self.stopped() or self.executor.state.failure or self.executor._user_stop_requested():
@@ -411,8 +646,8 @@ class ParallelTerminal:
             self._poll(excluded, retired)
         except Exception as error:
             self.disabled = not temporary(error)
-            self.executor.log(event='TERMINAL_SCREEN_RETRY' if not self.disabled else 'TERMINAL_SCREEN_DISABLED',
-                              reason=str(error))
+            prefix = 'PHASE1_SCREEN' if getattr(self, 'cost_enabled', False) else 'TERMINAL_SCREEN'
+            self.executor.log(event=prefix + ('_DISABLED' if self.disabled else '_RETRY'), reason=str(error))
 
     def _poll(self, excluded, retired):
         engine = self.engine
@@ -430,12 +665,21 @@ class ParallelTerminal:
             finished = self.running.keys() - active
             for rid in finished:
                 cid = self.running.pop(rid)
-                del self.jobs[rid]
+                owner = self.jobs.pop(rid)
+                if rid in self.cost_running:
+                    self.peaks.pop(owner)
+                    self.cost.changed(self.cost_running.pop(rid), held=rid not in engine.accepted)
                 if rid not in engine.accepted:
                     self.held.add(rid)
+                elif self.cost_enabled:
+                    self.cost.record(rid, engine.accepted[rid][0])
                 self.heads.ready[cid] = None
             if finished:
-                self.executor.parallel_terminal_jobs = frozenset(self.jobs.values())
+                self.publish()
+        if self.cost_enabled:
+            self.cost.update(self.cases)
+            if self.cost_room(0):
+                self.issue_cost(excluded, retired)
         self.heads.update()
         if not self.heads.ready or not self.room():
             return
@@ -464,7 +708,7 @@ class ParallelTerminal:
                 if owner := engine.issue(cohort, action):
                     self.running[rid] = cid
                     self.jobs[rid] = owner
-                    self.executor.parallel_terminal_jobs = frozenset(self.jobs.values())
+                    self.publish()
                 elif rid in engine.backend.holds:
                     self.held.add(rid)
                 else:
@@ -478,8 +722,8 @@ class ParallelTerminal:
 
 
 @contextmanager
-def parallel_session(run, executor, settings, plan, provider, cases, stopped):
-    parallel = ParallelTerminal(None, cases, stopped, executor=executor,
+def parallel_session(run, executor, settings, plan, provider, cases, stopped, *, rows=None):
+    parallel = ParallelTerminal(None, cases, stopped, executor=executor, rows=rows,
                                 factory=lambda: AutoScreen(run, executor, settings, plan, provider))
     startup_fence = getattr(executor, 'parallel_terminal', False)
     executor.parallel_terminal = True
@@ -490,5 +734,6 @@ def parallel_session(run, executor, settings, plan, provider, cases, stopped):
         # Keep the startup fence until the executor has stopped polling.
         executor.parallel_terminal = startup_fence and executor.parallel_terminal
         executor.parallel_terminal_jobs = frozenset()
+        executor.parallel_cost_bytes = {}
         if parallel.engine is not None:
             parallel.engine.close()

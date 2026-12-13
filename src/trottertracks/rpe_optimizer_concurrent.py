@@ -5866,12 +5866,16 @@ class DistributedExecutor(ConcurrentExecutor):
         return pending if 0<=now-since<2*LIVE_READINESS_RETRY_SECONDS else None
 
     def _screen_dispatch_allowed(self, row, report=None):
-        # All three actions share one stage. Only a recorded TERMINAL owner
-        # may use spare capacity during search, including after a restart.
+        # Only explicitly restored parallel owners can use this shared stage.
+        # A cost job additionally requires a worker that charged its peak.
         if row['job_id'] not in self.parallel_terminal_jobs:
             return False
         if report is None:
             return True
+        if row['job_id'] in getattr(self, 'parallel_cost_bytes', {}):
+            live = report.get('pbs_live_headroom') or {}
+            if row['job_id'] not in live.get('cost_screen_jobs', ()):
+                return False
         feedback = report.get('feedback') or {}
         return (feedback.get('controller_invocation') == self.invocation
                 and feedback.get('screen_revision') == self.state.tasks.queued_revision)
@@ -6149,6 +6153,8 @@ class DistributedExecutor(ConcurrentExecutor):
             storage_reservation_wait_jobs=storage_wait, wait_counts=dict(wait_counts),
             ready_task_classes=sorted(ready_classes), capacity=self.capacity,
             **({'live_headroom_ready': live_ready} if unified else {}),
+            **({'screen_cost_peaks': self.parallel_cost_bytes} if unified and
+               getattr(self, 'parallel_cost_bytes', None) else {}),
             **({'audit_prefetch_jobs': [job for job, _ in preferred_audits],
                 'audit_prefetch_ready': sum(fresh for _, fresh in preferred_audits),
                 'audit_revocable_ready_classes': revocable_ready} if audit_prefetch else {}),
@@ -9827,7 +9833,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # Slow diagnostics may complete after a fresher launch calculation.
         # Only the latter supplies current demand and its task-class metadata.
         fields = ('live_headroom_ready', 'ready_jobs_now', 'ready_task_class_order', 'declared_task_class_resources',
-                  'ready_task_class_seconds_upper', 'screen_revision', 'q3_priority')
+                  'ready_task_class_seconds_upper', 'screen_revision', 'screen_cost_peaks', 'q3_priority')
         return dict(summary, **{key: live[key] for key in fields if key in live})
 
     def _timing_queue(self):

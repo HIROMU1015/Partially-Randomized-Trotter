@@ -28,7 +28,7 @@ def owner(i, phase='ready', kind=Q):
 @pytest.fixture
 def replay(monkeypatch):
     def offer(rows=None, *, samples=(SAMPLE,), active=(), free=21, host='node', cpu=0, pending=None,
-              allowed=96, base=2, accepting=True, limit=96, checks=96, peaks=None, priority=False, trend=None):
+              allowed=96, base=2, accepting=True, limit=96, checks=96, peaks=None, priority=False, trend=None, screen=None):
         part = 175 if allowed == 48 else 350
         binding = dict(job_id='fixture', allocation_dir='/pbs/fixture', memory_bytes=part*G)
         monkeypatch.setenv('PBS_JOBID', binding['job_id'])
@@ -39,7 +39,7 @@ def replay(monkeypatch):
         profile = dict(host_id='local', slot_policy=policy, **{P.UNIFIED: True, P.PBS_POLICY: binding})
         rows = demand(Q, Q, Q, COLD) if rows is None else rows
         report = dict(limits=dict(explicit_max_slots=limit), readiness_headroom_limit=checks,
-                      feedback=dict(live_headroom_ready=rows, resource_host=host, q3_priority=priority),
+                      feedback=dict(live_headroom_ready=rows, resource_host=host, q3_priority=priority, screen_cost_peaks=screen),
                       storage=dict(accepting_new_jobs=accepting), **{P.PHASED_Q3: True})
         resources = dict(allocation_bounds_complete=True, allowed_cpu_count=allowed,
                          machine_mem_total_bytes=350*G, machine_mem_available_bytes=int(free*G),
@@ -238,3 +238,24 @@ def test_faster_ramp_does_not_displace_waiting_q3_checks(replay):
     active = [owner(i, kind=COLD) for i in range(5)]
     assert len(replay(rows, samples=(), free=88, active=active)[1]) == 3
     assert len(replay(rows, samples=(), free=88, active=active, trend=trend, priority=True)[1]) == 5
+
+
+def test_parallel_cost_charges_unseen_growth_and_yields_to_normal_work(replay):
+    cost = dict(job='screen', cpu=1, age=0, parallel_terminal=True,
+                **{'class':'preparation:determination'})
+    peaks = {'screen': 72*G, 'owner': 60*G}
+    live, _ = replay([cost], free=120, screen=peaks)
+    assert live['cost_screen_jobs'] == live['jobs'] == ['screen']
+    # The last parallel owner can still drain after the controller switches
+    # to final selection and no longer marks new work as background.
+    live, _ = replay([dict(cost, parallel_terminal=False)], free=120, screen=peaks)
+    assert live['jobs'] == ['screen']
+    live, _ = replay([cost,dict(cost,job='owner')], free=120, screen=peaks)
+    assert len(live['cost_screen_jobs']) == 1
+    live, _ = replay([cost], free=60, screen=peaks)
+    assert not live['jobs']
+    active = dict(resource_class=cost['class'],state='RUNNING',job_id='owner',current_pss_bytes=G)
+    live, _ = replay([cost], free=120, screen=peaks, active=[active])
+    assert live['cost_screen_owners'] == ['owner'] and not live['jobs']
+    live, _ = replay([cost,*demand(Q)], free=120, screen=peaks)
+    assert live['jobs'] == ['q0']

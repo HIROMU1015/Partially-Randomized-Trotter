@@ -2959,7 +2959,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         distributed['pbs_held_methods'] = list(held_results)
     startup_timing = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
     independent_round = partition is None and 'case_ids' in settings and startup_timing
-    parallel_enabled = (independent_round and settings.get('phase1_screening', {}).get('parallel_terminal')
+    screen_options = settings.get('phase1_screening') or {}
+    parallel_enabled = (independent_round and (screen_options.get('parallel_terminal')
+                                               or screen_options.get('parallel_cost'))
                         and spec.get('science_approved') is True)
     if parallel_enabled:
         # Fence restored determination jobs before the first worker poll.
@@ -3575,7 +3577,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         if parallel_enabled:
             from rpe_hchain_auto_screen import parallel_session
             screening = parallel_session(run, executor, settings, full_plan, provider, cases,
-                                         lambda: controller_rollover_for_run(run))
+                                         lambda: controller_rollover_for_run(run), rows=rows)
         with (screening as parallel, ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool,
               ThreadPoolExecutor(max_workers=1, thread_name_prefix="price-evidence") as price_pool,
               periodic_q3_frontier_diagnostics(executor, input_wait_updates is not None, report_frontiers)):
@@ -3691,8 +3693,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             queue.put(observation)
 
                     options['on_preparation_progress'] = observe_preparation
-                if parallel:
+                if parallel and screen_options.get('parallel_terminal'):
                     options['on_terminal_candidate'] = parallel.heads.observe
+                if parallel and screen_options.get('parallel_cost'):
+                    options['on_cost_candidate'] = parallel.cost.observe
                 future = pool.submit(optimize, root, problem, context=context, executor=executor,
                                      methods=methods, extra_results=extra,
                                      max_new=spec["max_new_q3_per_method"], science_approved=True, **options)

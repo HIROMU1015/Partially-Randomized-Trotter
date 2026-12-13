@@ -1657,6 +1657,8 @@ class Worker:
                        peak_rss_bytes=peak,current_rss_bytes=sample['rss_bytes'],
                        rss_high_water_sum_bytes=max(previous.get('rss_high_water_sum_bytes',0),sample.get('rss_high_water_sum_bytes',0)),
                        **cpu_observation)
+            if (assignment['request'].get('preparation') or {}).get('stage') == 'determination':
+                job['job_id'] = assignment['job_id']
             if use_pss:
                 pss_previous = previous
                 if background_pss:

@@ -42,12 +42,14 @@ def configure(selected, settings, option, root, commit):
     """Only a new independent profile explicitly requesting screening gets a route."""
     if (not root or not settings or settings.get('shadow_determination')
             or not isinstance(option, dict)
-            or set(option) - {'parallel_terminal'} != {'plan_sha256','risk_view','actions','budget'}
+            or set(option) - {'parallel_terminal', 'parallel_cost'} != {'plan_sha256','risk_view','actions','budget'}
             or type(option.get('parallel_terminal', False)) is not bool
+            or type(option.get('parallel_cost', False)) is not bool
             or option['plan_sha256'] != settings['plan']['sha256']
             or not Path(option['risk_view']).is_absolute()
             or not isinstance(option['actions'], list) or not option['actions']
             or option.get('parallel_terminal') and 'TERMINAL' not in option['actions']
+            or option.get('parallel_cost') and not {'PRICE', 'STRICT_CLOSURE'}.intersection(option['actions'])
             or set(option['actions']) - set(KINDS)
             or option['budget'] != 'UNLIMITED' and not (
                 type(option['budget']) is int and option['budget'] > 0)):

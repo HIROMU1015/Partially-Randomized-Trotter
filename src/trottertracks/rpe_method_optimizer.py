@@ -2138,7 +2138,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
              executor=None, saved_is_free=True, science_approved=True, ready_source=None, scaled_finalizers=None,
              close_executor=True, on_feasible=None, price_work_pending=None, on_method_cost_limit=None,
              small_point_admission=None, on_preparation_progress=None, defer_rollover_report=False,
-             on_terminal_candidate=None,
+             on_terminal_candidate=None, on_cost_candidate=None,
              on_preparation_input_wait=None, selector_registration=None, inputs_registering_elsewhere=None,
              on_frontier_diagnostic=None):
     """Run the per-method search.
@@ -2862,6 +2862,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             ready_updates_pending=ready_pending if batch_registration and ready_source is not None else None,
                                             on_preparation_progress=on_preparation_progress,
                                             on_terminal_candidate=on_terminal_candidate,
+                                            on_cost_candidate=on_cost_candidate,
                                             on_preparation_input_wait=on_preparation_input_wait,
                                             kappa_updates=kappa_updates,
                                             kappa_priorities=(lambda: getattr(getattr(ex, 'state', None),

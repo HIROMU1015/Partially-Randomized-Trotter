@@ -663,7 +663,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
         small_point_admission=None, on_small_point_wait=None, input_registrations_pending=None,
         input_registration_scope=None, history_catchup=None, ready_updates_pending=None,
-        on_preparation_progress=None, on_terminal_candidate=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
+        on_preparation_progress=None, on_terminal_candidate=None, on_cost_candidate=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
         prefetch_readiness=None, on_registration_front=None, kappa_updates=None,
         kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None):
@@ -773,10 +773,13 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if c.get('closure_screening_rounds'):
                 verified['closure_screening_rounds'] = c['closure_screening_rounds']
             knowledge[key] = known[key] = verified
-            if (on_terminal_candidate is not None and status == 'INCONCLUSIVE'
-                    and row['job'] and key not in held_keys and not c.get('execution_hold')
-                    and not c.get('technical_recovery_only')):
-                on_terminal_candidate(row)
+            if ((on_terminal_candidate is not None or on_cost_candidate is not None)
+                    and status in (O.PASS, 'INCONCLUSIVE') and row['job'] and key not in held_keys
+                    and not c.get('execution_hold') and not c.get('technical_recovery_only')):
+                if on_terminal_candidate is not None and status == 'INCONCLUSIVE':
+                    on_terminal_candidate(row)
+                if on_cost_candidate is not None:
+                    on_cost_candidate(c, row)
             if adaptive and status == O.PASS and row['cost'] is not None:
                 incumbent_revision += 1
             if (exploratory and on_feasible is not None and status == O.PASS

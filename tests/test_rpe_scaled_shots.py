@@ -1083,6 +1083,13 @@ class ScaleTests(unittest.TestCase):
         assert len(events)==1 and events[0]['job']=='adopted'
         run({('uncertain',events[0]['vector']):dict(events[0], source='PRIOR_ROUND_JOB',calls=0)})
         assert len(events)==2 and events[-1]['status']=='INCONCLUSIVE'
+        price_events = []
+        passed = dict(events[0], source='PRIOR_ROUND_JOB', calls=0, status=O.PASS, MSE_upper=TAU/2)
+        S.run(method, [candidate], {('uncertain',passed['vector']):passed}, backend,
+              dict(scaled_shots=policy, exploratory_cost=True), TAU, None,
+              on_terminal_candidate=lambda r: events.append(r.copy()),
+              on_cost_candidate=lambda c,r: price_events.append((c['configuration_id'], r['status'])))
+        assert price_events == [('uncertain', O.PASS)] and len(events)==2
 
     def test_preparation_progress_does_not_price_saved_distant_allocation(self):
         method = 'PR_DF'
