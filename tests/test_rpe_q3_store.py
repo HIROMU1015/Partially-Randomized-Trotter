@@ -1252,3 +1252,59 @@ def test_local_ledger_short_reads_do_not_queue_behind_the_shared_short_handle(tm
     finally:
         store.ledger_journal = None
         store.close_connections()
+
+
+def test_retry_snapshot_matches_legacy_counts_and_uses_partial_indexes(tmp_path):
+    store = JobStore(tmp_path/'queue.db', reuse_connections=True)
+    stages = ('signal','compile','audit')
+    methods = ['PREPARATION:'+stage for stage in stages] + ['PR_DF']
+    retries = ('PREPARATION_RELEASE_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED','Q3_TECHNICAL_REQUEUED')
+    with store._connection(write=True) as db:
+        for method in methods:
+            for i, state in enumerate(('CANCELLED','QUEUED','RUNNING','ACCEPTED','ACCEPTED')):
+                job = method+str(i)
+                db.execute("""INSERT INTO jobs(job_id,method,request,request_sha256,contract,state,
+                    assigned_epoch,started_epoch,completion_sha256,enqueued_epoch,updated_epoch,detail)
+                    VALUES (?,?,'{}','fixed','{}',?,?,?,?,1,2,?)""",
+                    (job,method,state,1 if i!=1 else None,1 if i==2 else None,'sha' if i>=3 else None,
+                     '{"prior_partition_reuse":true}' if i==4 else '{}'))
+                for event in retries + ('UNRELATED',):
+                    for detail in ({},{'charged':0},{'charged':1},{'charged':2}):
+                        store._event(db,job,event,detail)
+        expected = {}
+        for method in methods:
+            events = retries[:2] if method.startswith('PREPARATION:') else retries[2:]
+            expected[method] = db.execute(f"""SELECT coalesce(sum(json_extract(events.detail,'$.charged')),0)
+                FROM events JOIN jobs USING(job_id) WHERE method=? AND event IN ({','.join('?'*len(events))})""",
+                (method,*events)).fetchone()[0]
+    # The pinned H6 store does not build local_audit_redispatch itself.
+    # Exercise both its fallback scan and the indexed path when present.
+    with store._connection(write=True) as db:
+        db.execute("CREATE INDEX local_audit_redispatch ON events(job_id) WHERE event='LOCAL_AUDIT_PILOT_REQUEUED'")
+    for drop in (None,'DROP INDEX local_audit_redispatch',
+                 "CREATE INDEX local_audit_redispatch ON events(job_id) WHERE event='OTHER'",
+                 'DROP INDEX preparation_release_retry',
+                 'DROP INDEX q3_technical_redispatch','DROP TABLE events'):
+        statements = []
+        with store._connection() as db:
+            if drop:
+                db.execute(drop)
+            db.set_trace_callback(statements.append)
+        snapshot = store.preparation_counts()
+        with store._connection() as db:
+            db.set_trace_callback(None)
+            if drop is None:
+                sql, = [s for s in statements if '$.charged' in s]
+                plan = [r[3] for r in db.execute('EXPLAIN QUERY PLAN '+sql)]
+                assert all(any('USING INDEX '+index in line for line in plan)
+                           for index in ('preparation_release_retry','local_audit_redispatch')), plan
+            for method in methods:
+                assert store._retry_charges(db,method) == (0 if drop=='DROP TABLE events' else expected[method])
+        reservations = store.preparation_reservations()
+        for stage in stages:
+            method = 'PREPARATION:'+stage
+            assert snapshot[stage] == dict(reserved=store.counts(method),
+                assigned=store.counts(method,started_only=True),launched=store.counts(method,observed_only=True))
+            assert reservations[stage] == snapshot[stage]['reserved']
+    store.close_connections()
+

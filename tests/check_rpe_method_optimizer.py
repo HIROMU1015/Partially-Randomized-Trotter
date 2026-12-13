@@ -233,7 +233,7 @@ class Inputs(unittest.TestCase):
             receipt = dict(sha256=sh, rank=3, hamiltonian_hash='H', state_hash='S',
                            arrays=dict(g_matrices=dict(shape=[3, 4, 4]), state_vector=dict(shape=[16]), sector_state_vector=dict(shape=[6])))
             rp = Path(d) / 'r.json';rp.write_text(json.dumps(receipt))
-            problem = dict(problem=dict(hamiltonian_data=dict(snapshot=dict(path=str(snap), sha256=sh),
+            problem = dict(problem=dict(system='ARTIFICIAL', hamiltonian_data=dict(snapshot=dict(path=str(snap), sha256=sh),
                 receipt=dict(path=str(rp), sha256=hashlib.sha256(rp.read_bytes()).hexdigest()), expected=dict(fragment_count=3, n_qubits=4))))
             facts = O.hamiltonian_facts(problem)
             self.assertEqual((facts['fragment_count'], facts['n_qubits'], facts['sector_dimension']), (3, 4, 6))

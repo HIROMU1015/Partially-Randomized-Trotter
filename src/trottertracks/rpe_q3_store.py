@@ -329,6 +329,13 @@ def _queue_change_journal(path):
         return _CHANGE_JOURNALS.setdefault(os.path.realpath(path), _QueueChangeJournal())
 
 
+_PREPARATION_RETRIES = (
+    ('PREPARATION_RELEASE_REQUEUED', 'preparation_release_retry'),
+    (AuditPilot.REQUEUE, 'local_audit_redispatch'),
+)
+_Q3_RETRIES = (('Q3_TECHNICAL_REQUEUED', 'q3_technical_redispatch'),)
+
+
 class JobStore:
     """One local database per controller run; safe across threads/processes.
 
@@ -1720,16 +1727,37 @@ class JobStore:
             return self._retry_charges(db, method)
 
     @staticmethod
+    def _retry_totals(db, retries, method=None):
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE tbl_name='events'")}
+        if 'events' not in names:
+            return {}  # legacy receipts without a retry event ledger
+
+        def totals(source):
+            where = '' if method is None else 'WHERE jobs.method=?'
+            return dict(db.execute(f"""SELECT jobs.method,COALESCE(sum(json_extract(r.detail,'$.charged')),0)
+                FROM ({source}) AS r CROSS JOIN jobs USING(job_id) {where} GROUP BY jobs.method""",
+                () if method is None else (method,)))
+
+        if all(index in names for _, index in retries):
+            # Iterate only the sparse retry events, then look up each owner.
+            # UNION ALL preserves repeated charges, even on the same job.
+            source = ' UNION ALL '.join(
+                f"SELECT job_id,detail FROM events INDEXED BY {index} WHERE event='{event}'"
+                for event, index in retries)
+            try:
+                return totals(source)
+            except sqlite3.OperationalError as exc:
+                # An older partial index can have a different predicate.
+                if not str(exc).startswith(('no query solution', 'no such index:')):
+                    raise
+        # Old or interrupted upgrade: at most one event pass per snapshot.
+        events = ','.join(f"'{event}'" for event, _ in retries)
+        return totals(f"SELECT job_id,detail FROM events WHERE event IN ({events})")
+
+    @staticmethod
     def _retry_charges(db, method):
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None:
-            return 0  # legacy receipts without a retry event ledger
-        if method.startswith('PREPARATION:'):
-            events = ('PREPARATION_RELEASE_REQUEUED', AuditPilot.REQUEUE)
-        else:
-            events = ('Q3_TECHNICAL_REQUEUED',)
-        placeholders = ','.join('?' for _ in events)
-        return db.execute(f"""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-            FROM events JOIN jobs USING(job_id) WHERE method=? AND event IN ({placeholders})""", (method,*events)).fetchone()[0]
+        retries = _PREPARATION_RETRIES if method.startswith('PREPARATION:') else _Q3_RETRIES
+        return JobStore._retry_totals(db, retries, method).get(method, 0)
 
     @staticmethod
     def _audit_pressure_requeued(db, job_id):
@@ -1780,13 +1808,29 @@ class JobStore:
         current = (host_fingerprints or {}).get(job_id)
         return isinstance(current, dict) and isinstance(expected, str) and digest(current) == expected
 
+    def preparation_counts(self):
+        """One snapshot for all three counters and stages at handoff."""
+        result = {stage: dict(reserved=0, assigned=0, launched=0) for stage in ('signal','compile','audit')}
+        with self._connection(snapshot=True) as db:
+            for method, reserved, assigned, launched in db.execute("""
+                    SELECT method, sum(state!='CANCELLED'), count(assigned_epoch),
+                           sum(started_epoch IS NOT NULL OR completion_sha256 IS NOT NULL)
+                    FROM jobs WHERE method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                    AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""):
+                result[method[12:]] = dict(reserved=reserved, assigned=assigned, launched=launched)
+            charges = self._retry_totals(db, _PREPARATION_RETRIES)
+        for stage, counts in result.items():
+            extra = charges.get('PREPARATION:'+stage, 0)
+            for key in counts:
+                counts[key] += extra
+        return result
+
     def preparation_reservations(self):
-        with self._connection() as db:
+        with self._connection(snapshot=True) as db:
             reservations = dict(db.execute("""SELECT substr(method,13),count(*) FROM jobs
                 WHERE method LIKE 'PREPARATION:%' AND state!='CANCELLED' AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""))
-            for stage,charged in db.execute("""SELECT substr(method,13),COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-                    FROM events JOIN jobs USING(job_id) WHERE event IN ('PREPARATION_RELEASE_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED')
-                    GROUP BY method"""):
+            for method,charged in self._retry_totals(db, _PREPARATION_RETRIES).items():
+                stage = method[12:]
                 reservations[stage]=reservations.get(stage,0)+charged
             return reservations
 

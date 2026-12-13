@@ -65,15 +65,22 @@ def terminal_outcome(attempt, assignment, receipt, outcome, *, preparations):
     if not preparation:
         return (outcome['status'] in FINISHED and outcome.get('request_id') == assignment['job_id']
                 and outcome.get('route') == request['route']['kind'])
-    if not preparations or outcome.get('status') != 'PREPARATION_COMPLETE':
+    if (not preparations or request.get('route', {}).get('kind') != 'preparation'
+            or outcome.get('status') != 'PREPARATION_COMPLETE' or 'artifacts' not in outcome
+            or type(receipt.get('returncode')) is not int):
         return False
     from .rpe_completion_acceptance import preparation_result_manifest
-    artifacts = preparation_result_manifest(dict(assignment, host_id=assignment.get('host_id', 'local')),
-                                            receipt, outcome)
-    provider = read(attempt/'PREPARATION_RECEIPT.json')
-    return (provider.get('source') == preparation['source']
-            and provider.get('returncode') == 0 and provider.get('signal') is None
-            and artifacts == read(attempt/'ARTIFACT_MANIFEST.json'))
+    try:
+        artifacts = preparation_result_manifest(dict(assignment, host_id=assignment.get('host_id', 'local')),
+                                                receipt, outcome)
+        provider = read(attempt/'PREPARATION_RECEIPT.json')
+        return (isinstance(provider, dict) and provider.get('source') == preparation['source']
+                and type(provider.get('returncode')) is int and provider['returncode'] == 0
+                and provider.get('signal') is None
+                and artifacts == read(attempt/'ARTIFACT_MANIFEST.json'))
+    except (ValueError, KeyError, TypeError):
+        # Inventory can retire this one unverifiable preparation normally.
+        return False
 
 
 def preparation_files(attempt, job, attempt_id):
@@ -114,9 +121,12 @@ def completed_local(attempt, assignment, *, preparations=False):
         outcome = read(attempt/'OUTCOME.json')
         profile = read(attempt/'WORKER_PROFILE.json')
         return (assignment.get('host_id', 'local') == 'local'
-                and profile['host_id'] == 'local' and profile.get('local_result_manifest') is True
+                and profile['host_id'] == 'local'
+                # Preparation bundles use their own receipt and artifact hashes.
+                and (assignment['request'].get('preparation') or profile.get('local_result_manifest') is True)
                 and state['state'] == 'COMPLETED_PENDING_TRANSFER'
                 and not (attempt/A.INTERRUPTED).exists()
+                and isinstance(receipt, dict) and isinstance(outcome, dict)
                 and receipt.get('returncode') == 0 and receipt.get('signal') is None
                 and terminal_outcome(attempt, assignment, receipt, outcome, preparations=preparations)
                 and supervisor_session_ended(attempt))
@@ -172,7 +182,7 @@ def verify(part, row, *, sessions=None, update=None, successor=None):
             and marker.get('preparation_stage') == expected_stage
             and (not preparation or row['method'] == 'PREPARATION:'+expected_stage)
             and marker['host_id'] == assignment.get('host_id','local') == profile['host_id'] == 'local'
-            and profile.get('local_result_manifest') is True
+            and (preparation or profile.get('local_result_manifest') is True)
             and all(marker.get(k) == owner.get(k) == assignment.get(k) == row[k] for k in A.IDENTITY)
             and assignment['request'] == request and Q.digest(request) == row['request_sha256']
             and read(part/'jobs'/row['method']/job/'REQUEST.json') == request,
@@ -233,9 +243,13 @@ def verify(part, row, *, sessions=None, update=None, successor=None):
     require(state == 'COMPLETED_PENDING_TRANSFER' or
             (state == 'TRANSFERRED' and row['state'] == 'ACCEPTED'),
             'Pending Q3 worker state differs')
-    receipt, outcome = read(path/'PROCESS_RETURN.json'), read(path/'OUTCOME.json')
-    require(receipt.get('returncode') == 0 and receipt.get('signal') is None
-            and outcome['status'] == marker['outcome_status']
+    try:
+        receipt, outcome = read(path/'PROCESS_RETURN.json'), read(path/'OUTCOME.json')
+    except ValueError as exc:
+        raise ValueError('Pending handoff outcome differs') from exc
+    require(isinstance(receipt, dict) and isinstance(outcome, dict)
+            and receipt.get('returncode') == 0 and receipt.get('signal') is None
+            and outcome.get('status') == marker['outcome_status']
             and terminal_outcome(path, assignment, receipt, outcome, preparations=bool(preparation)),
             'Pending handoff outcome differs')
     completion = (Q.digest(preparation_files(path, job, attempt)) if preparation else
