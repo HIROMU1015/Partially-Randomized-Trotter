@@ -116,3 +116,25 @@ def test_controller_status_reader_shows_progress():
     text = reader.summary(status)
     assert 'progress FULL_PF: 75.0% of 4 configurations settled' in text
     assert 'progress PR_DF_KAPPA_FAMILIES: 4/10 families closed (40.0%), κ points 60.0%' in text
+
+
+def test_relative_progress_follows_grid_splits_on_each_side_of_current_winner():
+    # The left interval [9.5,10] needs a split; [10,10.5] already meets 5%.
+    ks = [1, 2, 4, F('9.5'), 10, F('10.5')]
+    adaptive = AdaptiveCases.__new__(AdaptiveCases)
+    adaptive.plan = {'scope': {}}
+    adaptive.aliases = {}
+    adaptive.families = {('2nd', 1, F(1), 2, None): []}
+    adaptive.cases = [dict(method='PR_DF', formula='2nd', prefix=1, width_over_h=1, K=2,
+                           id=str(k), kappa=k) for k in ks]
+    results = {'PR_DF': {'by_configuration': [
+        dict(configuration_id=str(k), best=dict(cost=1 if k == 10 else 2),
+             minimum_status='GRID_MINIMUM_CONFIRMED') for k in ks]}}
+    family, = adaptive.frontier(results, relative_percent=5)
+    assert [p['kappa'] for p in family['next']] == ['97/10']
+    assert adaptive.progress()['kappa_points_remaining_estimate'] == 1
+    adaptive.frontier(results)
+    assert adaptive.progress()['kappa_points_remaining_estimate'] == 6
+    points = [point(k, best=abs(1024-k)+1) for k in (1, 2, 4, 512, 1024, 2048)]
+    assert kappa_remaining_estimate(points, 'OPEN', relative_percent=5) == 4 + 5
+    assert kappa_remaining_estimate(points[:-1], 'OPEN', relative_percent=5) is None

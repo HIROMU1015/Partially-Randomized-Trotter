@@ -232,7 +232,7 @@ def adaptive_kappa_points(points, *, historical=False, relative_percent=None):
 KAPPA_FAMILY_CLOSED = frozenset({'REFINED_TO_TENTHS', 'REFINED_TO_RELATIVE_TOLERANCE', 'NO_FEASIBLE_OBSERVED', 'KAPPA_LIMIT_REACHED'})
 
 
-def kappa_remaining_estimate(points, status):
+def kappa_remaining_estimate(points, status, *, relative_percent=None):
     """Advisory count of κ points a family may still need (progress display only).
 
     The ordinary refinement bisects each exact-tenth interval beside the
@@ -240,6 +240,8 @@ def kappa_remaining_estimate(points, status):
     about ``ceil(log2(n + 1))`` more points. Points without a settled result
     are counted as remaining. Returns ``None`` while the family still extends
     upward or has no comparable point, because then no bound is known.
+    For a relative rule, follow each exact midpoint toward the current best.
+    This is a projection with a fixed winner, not a bound on future branches.
     """
     if status in KAPPA_FAMILY_CLOSED:
         return 0
@@ -260,9 +262,25 @@ def kappa_remaining_estimate(points, status):
         return None
     remaining = 0
     for lo, hi in _kappa_neighbour_intervals(index, ordered):
+        if relative_percent is not None:
+            while (mid := _kappa_midpoint(lo, hi, relative_percent)) is not None:
+                remaining += 1
+                if best == lo:
+                    hi = mid
+                else:
+                    lo = mid
+            continue
         tenths = max(0, math.ceil(10 * hi) - 1 - math.floor(10 * lo))
         remaining += math.ceil(math.log2(tenths + 1))
     return pending + missing + remaining
+
+
+def _kappa_midpoint(lo, hi, relative_percent):
+    """Use the lower endpoint regardless of which side requested the split."""
+    if relative_percent is not None and 100 * (hi - lo) <= relative_percent * lo:
+        return None
+    lower, upper = math.floor(10 * lo) + 1, math.ceil(10 * hi) - 1
+    return None if lower > upper else Fraction((lower + upper) // 2, 10)
 
 
 def _adaptive_kappa_steps(index, ordered, by_kappa, relative_percent=None):
@@ -272,19 +290,13 @@ def _adaptive_kappa_steps(index, ordered, by_kappa, relative_percent=None):
         return [(2 * best, 'ADAPTIVE_EXTEND_UP')]
     choices = []
     for lo, hi in _kappa_neighbour_intervals(index, ordered):
-        # Use the same lower endpoint regardless of which neighbour requested the split.
-        if relative_percent is not None and 100 * (hi - lo) <= relative_percent * lo:
+        middle = _kappa_midpoint(lo, hi, relative_percent)
+        if middle is None:
             continue
-        # All new refined values are exact decimal tenths. Search both sides
-        # of the best, preferring the side with the cheaper evaluated neighbour.
-        lower, upper = math.floor(10 * lo) + 1, math.ceil(10 * hi) - 1
-        if lower > upper:
-            continue
-        middle = (lower + upper) // 2
         neighbour = by_kappa[hi if lo == best else lo]
         cost = neighbour.get('best')
         choices.append((cost is None, Fraction(0) if cost is None else KS._frac(cost),
-                        -(hi-lo), Fraction(middle, 10)))
+                        -(hi-lo), middle))
     return [(item[-1], 'ADAPTIVE_REFINE') for item in sorted(choices)]
 
 

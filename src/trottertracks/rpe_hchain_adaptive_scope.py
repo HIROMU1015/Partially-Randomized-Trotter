@@ -5,6 +5,7 @@ logical κ points are selected by the same rule as the physical-schedule driver.
 """
 from collections import defaultdict
 from copy import deepcopy
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -195,18 +196,22 @@ class AdaptiveCases:
         self.cases.append(case)
         self.ids.add(case['id'])
 
-    def frontier(self, results, *, families=None):
+    def frontier(self, results, *, families=None, relative_percent=None):
         maximum = self.plan["scope"].get("maximum_kappa")
         cases = self.cases if families is None else (c for key in families for c in self.cases_by_family[key])
-        return kappa_frontier(cases, results, self.aliases,
-                              maximum=None if maximum is None else _frac(maximum), observe=self._observe_family)
+        observe = self._observe_family
+        if relative_percent is not None:
+            observe = partial(observe, relative_percent=relative_percent)
+        return kappa_frontier(cases, results, self.aliases, relative_percent=relative_percent,
+                              maximum=None if maximum is None else _frac(maximum), observe=observe)
 
-    def _observe_family(self, key, points, status):
+    def _observe_family(self, key, points, status, *, relative_percent=None):
         # Advisory progress only: the latest frontier decision seen per family.
         if key not in self.families:
             return
         settled = sum(p['status'] not in ('PENDING', 'UNAVAILABLE') for p in points)
-        row = (status, settled, len(points) - settled, kappa_remaining_estimate(points, status))
+        estimate = kappa_remaining_estimate(points, status, relative_percent=relative_percent)
+        row = (status, settled, len(points) - settled, estimate)
         if getattr(self, 'family_progress', None) is None:
             self.family_progress = {}
         if self.family_progress.get(key) != row:
