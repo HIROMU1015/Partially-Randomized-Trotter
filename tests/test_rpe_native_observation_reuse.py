@@ -90,6 +90,23 @@ def test_prefetch_reuses_requirements_but_checks_new_profiles_and_reissues():
     assert scan() == [{'job_id':'j'}]
     ex.preparation_pending['j'] = pending('c')
     assert not scan() and ex._probe_requirement_keys['j'] is not key
+    ex.preparation_pending['j']['failures']['local'] = 'worker offline'
+    assert scan() == [{'job_id':'j'}]
+
+    ex.preparation_pending = {str(i): pending('c') for i in range(75)}
+    for job, record in ex.preparation_pending.items():
+        record['request']['request_id'] = job
+    ex._pending_preparation_assignment = lambda record, host: {'job_id':record['request']['request_id']}
+    assert not scan()
+    with patch.object(C, 'preparation_adapter_mismatch', wraps=C.preparation_adapter_mismatch) as mismatch:
+        assert not scan()
+        assert mismatch.call_count == 0
+    ex.preparation_pending['39']['decision']['eligible_host_ids'] = ['local']
+    ex.preparation_pending['52']['failures'].clear()
+    assert scan() == [{'job_id':'39'}]
+    assert ex.preparation_probe_offsets['local'] == 40
+    assert scan() == [{'job_id':'52'}]
+    assert ex.preparation_probe_offsets['local'] == 53
 
 
 def test_price_durations_match_full_fit_and_invalidate_only_changed_groups():
@@ -117,3 +134,42 @@ def test_price_durations_match_full_fit_and_invalidate_only_changed_groups():
                 seconds = updated.price_seconds(work, cpu, host)
                 assert (math.ceil(seconds) if seconds else None) == reference.get('seconds')
                 assert updated.forecast_workload(work, cpu_count=cpu, host=host) == reference
+
+
+def test_price_extrema_preserve_raw_order_layout_and_resource_fit_across_deltas():
+    base = dict(family='HCHAIN_PRICE_LOAD_V1', shape=['s'], provider='HCHAIN_SCOPED',
+                stage='compile', source='fixed', parallel_axes=False,
+                peak_units=2, total_units=8, path_units=2, axis_jobs=1)
+    def row(i, elapsed, size=8, layout=None, **kw):
+        item = dict(attempt_id=str(i), completed=True, host='local', cpu_count=2,
+                    elapsed_seconds=elapsed, peak_rss_bytes=90, unique_event_bytes=12,
+                    stored_path_units=2, workload=dict(base, total_units=size, df_event_layout=layout))
+        return dict(item, **kw)
+    rows = [row(0, 1.25), row(1, 8.75), row(2, 3.5), row(3, 4.5, 16, cpu_count=4),
+            row(4, 0.75, 1, 'v2'), row(5, 9, 8, 'v2'), row(6, 100, completed=False),
+            row(7, 500, host='remote')]
+    index = R.PreparationForecastIndex(rows)
+    group = R._forecast_group(base)
+    def compare():
+        for layout in (None, 'v2', 'unknown', ['structured']):
+            for cpu in (1, 4):
+                actual, expected = [], []
+                timed = [sample for item in rows if (sample := R._duration_sample(
+                    item, item['workload'], 'local', cpu, layout)) and item['workload']['stage']=='compile']
+                for units in (8, 1, 64, 5, 17, 8):
+                    target = dict(base, total_units=units, df_event_layout=layout)
+                    ref = R._preparation_forecast(target, rows, cpu_count=cpu, host='local')
+                    assert index.forecast_workload(target, cpu_count=cpu, host='local') == ref
+                    expected.append(ref['seconds'] if layout is not None else R._duration_estimate(units, timed))
+                    actual.append(index.price_seconds(target, cpu, 'local'))
+                assert actual == expected
+                assert sorted(range(len(actual)), key=actual.__getitem__) == sorted(range(len(expected)), key=expected.__getitem__)
+    compare()
+    for i, change in [(2, dict(peak_rss_bytes=500)), (6, dict(completed=True)),
+                      (6, dict(elapsed_seconds=2)), (0, dict(workload=dict(base, stage='audit'))),
+                      (7, dict(workload=dict(base, df_event_layout=['structured']), host='local'))]:
+        old = index.duration_caches[group]
+        rows[i] = dict(rows[i], **change)
+        index = index.with_updates([rows[i]])
+        assert (index.duration_caches[group] is old) == (i == 2)
+        compare()

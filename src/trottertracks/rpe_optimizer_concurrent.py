@@ -6889,8 +6889,10 @@ class DistributedExecutor(ConcurrentExecutor):
         native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
                         and self._native_readiness_enabled(host))
         capability_cache = {}
-        # Pending requests are immutable and replaced on reissue. Retain
-        # only their requirement keys, never a host's rejection or PASS.
+        # Revalidate each distinct capability against the current profile.
+        # Keys are interned within a scan. Their identities remain live in
+        # previous_keys, so repeat holds need no manifest tuple hashing.
+        checked_keys = {}
         previous_keys = getattr(self, '_probe_requirement_keys', {})
         requirement_keys = {}
         configured = None
@@ -6910,17 +6912,23 @@ class DistributedExecutor(ConcurrentExecutor):
                     required_commit, tuple(sorted(required.items())),
                     json.dumps(spec.get('output_versions'), sort_keys=True, separators=(',', ':')))
 
-        def still_incompatible(job, record, request_sha):
+        def still_incompatible(job, record, decision, request_sha, failure):
             nonlocal configured
-            if (not native_local or host not in record.get('failures', {})
-                    or not preparation_adapter_mismatch(record, {host})):
+            if not native_local or host in decision.get('eligible_host_ids', ()):
                 return False
-            spec = record['request'].get('preparation') or {}
             old = previous_keys.get(job)
-            if old is not None and old[0] == request_sha and old[1] is spec:
+            spec = (record.get('request') or {}).get('preparation') or {}
+            if (old is not None and old[0] == request_sha and old[1] is spec
+                    and old[3] is failure and isinstance(failure, str)):
                 key = old[2]
-                requirement_keys[job] = old
+                if len(requirement_keys) < 16384:
+                    requirement_keys[job] = old
+                known_result = checked_keys.get(id(key))
+                if known_result is not None:
+                    return known_result
             else:
+                if not preparation_adapter_mismatch(record, {host}):
+                    return False
                 key = requirement_key(spec)
                 if key is None:
                     return False
@@ -6942,27 +6950,40 @@ class DistributedExecutor(ConcurrentExecutor):
                         incompatible = str(error) == 'Selected preparation adapter does not provide the requested common capability'
                 capability_cache[key] = key, incompatible
             shared_key, incompatible = capability_cache[key]
-            if request_sha and job not in requirement_keys:
-                requirement_keys[job] = (request_sha, spec, shared_key)
+            checked_keys[id(shared_key)] = incompatible
+            if request_sha and job not in requirement_keys and len(requirement_keys) < 16384:
+                requirement_keys[job] = (request_sha, spec, shared_key, failure)
             return incompatible
 
         next_batch = len(preferred) or batch
         while keys := list(islice(rotated, next_batch)):
             next_batch = batch
-            group = [(job, priority, record) for job,priority in keys
-                     if (priority or job not in prefetched) and (record := pending.get(job)) is not None]
-            records = {job:record for job,_,record in group}
             before = len(challenges)
-            def skip_before_read(job):
-                record = records[job]
-                request_sha = (record.get('decision') or {}).get('request_sha256')
-                return (still_incompatible(job, record, request_sha)
-                        or (request_sha and (inflight or {}).get(job) == request_sha)
-                        or (host in record.get('failures', {}) and
-                            checked_at - record.get('failure_epochs', {}).get(host, 0) < 60))
-
-            excluded = {job for job in records if skip_before_read(job)}
-            candidates = [job for job in records if job not in excluded]
+            # Only survivors need a state read or a second pass. Keep the
+            # rotation position even when a long rejected prefix is skipped.
+            group, records = [], {}
+            for job, priority in keys:
+                if not priority and job in prefetched:
+                    continue
+                record = pending.get(job)
+                if record is None:
+                    continue
+                if not priority:
+                    examined += 1
+                decision = record.get('decision') or {}
+                request_sha = decision.get('request_sha256')
+                if request_sha and inflight and inflight.get(job) == request_sha:
+                    continue
+                failures = record.get('failures', {})
+                if host in failures:
+                    if still_incompatible(job, record, decision, request_sha, failures[host]):
+                        continue
+                    if checked_at - record.get('failure_epochs', {}).get(host, 0) < 60:
+                        continue
+                records[job] = record
+                group.append((job, priority, record, examined))
+            candidates = list(records)
+            excluded = set()
             # With both the request-bound native PASS and the exact accepted
             # report, the ordinary loop skips absent and QUEUED rows; it also
             # skips all other states except CANCELLED. For a wide retained
@@ -6990,12 +7011,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 states.update((job, (None, 'CANCELLED')) for job in cancelled)
             else:
                 states = self.store.preparation_states(candidates) if candidates else {}
-            for job_id, priority, record in group:
-                if not priority:
-                    examined += 1
-                    if job_id in prefetched:
-                        continue
-                if job_id in excluded:
+            for job_id, priority, record, position in group:
+                if job_id in excluded or (not priority and job_id in prefetched):
                     continue
                 # An identical request under an active worker check should
                 # leave room for the next candidate to be prepared.
@@ -7044,6 +7061,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         if hold is not None:self.preparation_holds[job_id]=hold
                     continue
                 if len(challenges) == target:
+                    examined = position
                     break
             if len(challenges) == target:
                 break
