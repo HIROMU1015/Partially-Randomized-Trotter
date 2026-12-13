@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import threading
@@ -13,11 +12,16 @@ SCAN_TIMEOUT = 2.0
 # Only the membership decision crosses the process boundary. The helper can
 # remain in uninterruptible I/O after SIGKILL; the caller never joins it then.
 _PROBE_NAME = "rpe-tag-probe"
+_PROBE_FD = "rpe-proc-tag-inspection"
 _SCAN = f"""
 import os
 import pathlib
 import sys
-pathlib.Path('/proc/self/comm').write_text('{_PROBE_NAME}')
+try:
+    marker = os.memfd_create('{_PROBE_FD}')
+    pathlib.Path('/proc/self/comm').write_text('{_PROBE_NAME}')
+except (AttributeError, OSError):
+    pass
 since = int(sys.argv.pop(1)[8:]) if sys.argv[1].startswith('--since=') else 0
 targets = {{os.fsencode(value) for value in sys.argv[1:]}}
 uncertain = False
@@ -60,29 +64,21 @@ def _cancel(process):
         threading.Thread(target=process.wait, daemon=True, name='rpe-probe-reap').start()
 
 
-def cancel_adopted_probe(pid):
-    """Only a direct child running this exact helper can be signalled.
+def blocked_probe(pid):
+    """Only our own blocked, marked leaf can be left for the next subreaper.
 
-    Pin the PID before inspecting it. An unreadable or unrelated child
-    remains subject to the ordinary waitpid drain.
+    comm, stat and fd links are kernel metadata. Reading cmdline, maps or
+    environ here could block the drain on the very same page fault.
     """
     try:
         path = Path('/proc')/str(pid)
         if (path/'comm').read_bytes().strip() != _PROBE_NAME.encode():
             return False
-        fd = os.pidfd_open(pid)
-        try:
-            fields = (path/'stat').read_bytes().rsplit(b')', 1)[1].split()
-            if int(fields[1]) != os.getpid():
-                return False
-            args = (path/'cmdline').read_bytes().split(b'\0')
-            if args[1:4] != [b'-B', b'-c', _SCAN.encode()]:
-                return False
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
-            return True
-        finally:
-            os.close(fd)
-    except (OSError, ValueError, IndexError, AttributeError):
+        fields = (path/'stat').read_bytes().rsplit(b')', 1)[1].split()
+        if fields[0] != b'D' or int(fields[1]) != os.getpid():
+            return False
+        return any(os.readlink(fd) == '/memfd:'+_PROBE_FD+' (deleted)' for fd in (path/'fd').iterdir())
+    except (OSError, ValueError, IndexError):
         return False
 
 
