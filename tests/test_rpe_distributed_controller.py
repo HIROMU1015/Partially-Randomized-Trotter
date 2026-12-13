@@ -1223,6 +1223,10 @@ class ControllerFailures(unittest.TestCase):
         assert ex.state.metrics['launched'] == 0
         claim, = [c for c in finish.call_args_list if c.args[0] == 'first_claim']
         assert claim.kwargs['jobs'] == 1 and claim.kwargs['registered'] == 0
+        # Do not remove the temporary ledger while the poll's diagnostic
+        # reader is still opening SQLite WAL files. Production never waits here.
+        with ex.state.cv:
+            assert ex.state.cv.wait_for(lambda: not getattr(ex.state, 'queue_observation_active', False), 5)
 
     def test_native_claim_rolls_back_when_stop_arrives_before_commit(self):
         from trottertracks.rpe_startup_history import StartupHistory
