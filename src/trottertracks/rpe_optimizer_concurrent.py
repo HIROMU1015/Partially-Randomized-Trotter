@@ -414,14 +414,43 @@ class TaskIndex(dict):
         self.queued_supply=Counter()
         self.queued_revision = 0
         self.queued_q3_revision = 0
+        self.queued_by_name = {}
+        self.queued_q3 = {}
+        self.observed = {}
+        self.generation = None
+        self.probe_order = None
 
-    def _count_queued(self,task,delta):
+    def read_generation(self):
+        # Called under cv. Published mappings are never mutated. Only changed
+        # jobs need a new observation object, including on requeue/replacement.
+        if self.generation is None:
+            self.generation = SimpleNamespace(revision=self.queued_revision,
+                queued=self.queued_by_name.copy(), q3=self.queued_q3.copy(),
+                observed=self.observed.copy())
+        return self.generation
+
+    def _count_queued(self,task,delta,key=None,*,updating=False):
         if task.status!='QUEUED':return
+        self.generation = None
+        if key is None:
+            key = task.job
+        job = getattr(getattr(task, 'job', None), 'name', key)
+        if delta > 0:
+            self.queued_by_name[job] = task
+            self.observed[key] = copy(task)
+        elif not updating:
+            self.queued_by_name.pop(job, None)
+            self.observed.pop(key, None)
         demand=bool(getattr(task,'demand',False))
         self.queued_counts['all']+=delta
         if demand:self.queued_counts['demand']+=delta
         if getattr(task,'rule',{}).get('kind')=='preparation':return
         self.queued_q3_revision += 1
+        self.probe_order = None
+        if delta > 0:
+            self.queued_q3[job] = task
+        elif not updating:
+            self.queued_q3.pop(job, None)
         self.queued_counts['q3']+=delta
         hosts=getattr(task,'supply_hosts',None)
         for host in ((None,) if hosts is None else hosts):self.queued_supply[host]+=delta
@@ -435,7 +464,7 @@ class TaskIndex(dict):
             task.demand=demand;return
         if task.status == 'QUEUED':
             self.queued_revision += 1
-        self._count_queued(task,-1)
+        self._count_queued(task,-1,updating=True)
         task.demand=demand
         self._count_queued(task,1)
 
@@ -446,7 +475,7 @@ class TaskIndex(dict):
             task.supply_hosts=hosts;return
         if task.status == 'QUEUED':
             self.queued_revision += 1
-        self._count_queued(task,-1)
+        self._count_queued(task,-1,updating=True)
         task.supply_hosts=hosts
         self._count_queued(task,1)
 
@@ -455,18 +484,22 @@ class TaskIndex(dict):
         if task.status == 'QUEUED' or (old is not None and old.status == 'QUEUED'):
             self.queued_revision += 1
         if old is not None:
-            self._count_queued(old,-1)
+            self._count_queued(old,-1,key)
             self.by_status.get(old.status,{}).pop(key,None)
         super().__setitem__(key,task)
         if task.status in self.by_status:self.by_status[task.status][key]=task
-        self._count_queued(task,1)
+        self._count_queued(task,1,key)
 
     def __delitem__(self,key):
         if self[key].status == 'QUEUED':
             self.queued_revision += 1
-        self._count_queued(self[key],-1)
+        self._count_queued(self[key],-1,key)
         self.by_status.get(self[key].status,{}).pop(key,None)
         super().__delitem__(key)
+
+    def clear(self):
+        for key in tuple(self):
+            del self[key]
 
     def pop(self,key,*default):
         if key not in self:
@@ -613,8 +646,10 @@ class ConcurrentExecutor(O.Executor):
             fcntl.flock(driver,fcntl.LOCK_UN);driver.close()
             raise
         self.state.peak_active=self.state.active
-        self.dispatcher=threading.Thread(target=self._dispatch,name='rpe-job-dispatch',daemon=False)
-        self.dispatcher.start()
+        self.dispatcher = None
+        if not isinstance(self, DistributedExecutor):
+            self.dispatcher = threading.Thread(target=self._dispatch, name='rpe-job-dispatch', daemon=False)
+            self.dispatcher.start()
         self.monitor=threading.Thread(target=self._monitor,name='rpe-owned-process-monitor',daemon=True)
         self.monitor.start()
 
@@ -2496,7 +2531,9 @@ class ConcurrentExecutor(O.Executor):
             if self.method is not None:return
             s.closed=True;s.cv.notify_all()
             s.monitor_stop.set()
-        self.dispatcher.join();self.monitor.join()
+        if self.dispatcher is not None:
+            self.dispatcher.join()
+        self.monitor.join()
         for t in self.waiters:t.join()
         self.prior_history_inventory.close()
         # Operational telemetry writes must finish before DRIVER ownership
@@ -3127,7 +3164,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.state.closed = True
                 self.state.cv.notify_all()
                 self.state.monitor_stop.set()
-            self.dispatcher.join(); self.monitor.join()
+            self.monitor.join()
             self._finish_preparation_publication()
             self._close_live_readiness()
             self.stop_controller_relay()
@@ -3354,12 +3391,6 @@ class DistributedExecutor(ConcurrentExecutor):
                     history.parent.mkdir(parents=True, exist_ok=True)
                     atomic_json(history, marker)
         return self.store.requeue_pbs_buffer(row['job_id'], row['attempt_id'])
-
-    def _dispatch(self):
-        # RPC claims supply host slots; the original dispatcher order is used
-        # in _poll rather than launching controller-local adapters directly.
-        with self.state.cv:
-            while not self.state.closed: self.state.cv.wait(.2)
 
     def _host_admission_policy(self):
         """Optional participation is independent of request-specific readiness.
@@ -3639,8 +3670,9 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def set_hchain_preparation_priority(self, ranks, *, kappa=None):
         """Publish the complete rank table before enabling any new claims."""
+        published = dict(ranks)
         with self.state.cv:
-            self.hchain_preparation_priority = dict(ranks)
+            self.hchain_preparation_priority = published
             if kappa is not None:
                 self.state.hchain_kappa_priorities = kappa
             self.hchain_priority_pending = False
@@ -3970,7 +4002,9 @@ class DistributedExecutor(ConcurrentExecutor):
         if not condition.acquire(timeout=_NATIVE_POLL_QUEUE_WAIT_SECONDS if defer_if_busy else -1):
             return None
         try:
-            tasks = {task.job.name:task for task in tasks_with_status(self.state,'QUEUED')}
+            index = self.state.tasks
+            tasks = (index.read_generation().queued if isinstance(index, TaskIndex) else
+                     {task.job.name:task for task in tasks_with_status(self.state,'QUEUED')})
         finally:
             condition.release()
         if not hasattr(self,'queue_snapshot_lock') or not hasattr(self.store,'queue_rows_delta'):
@@ -4001,23 +4035,36 @@ class DistributedExecutor(ConcurrentExecutor):
             _, cached_rows = getattr(state, 'live_ready_queue_rows', (None, {}))
             if not all(job in cached_rows and cached_rows[job]['state'] == 'QUEUED' for job in offered):
                 return None
-            queued = tasks_with_status(state, 'QUEUED')
-            if (getattr(state, 'width_preparation_progress_priority', False)
-                    or any(task.rule['kind'] != 'preparation'
-                           or task.proposal.get('origin', {}).get('kind') == 'CHAIN_LOOKAHEAD_IF_PREVIOUS_PASSES'
-                           for task in queued)):
-                # Mixed Q3 grids and ordered lookahead need their whole
-                # outstanding frontier, including jobs without current proofs.
+            if (getattr(state, 'live_ready_rank_table', None) is not getattr(self, 'hchain_preparation_priority', None)
+                    or getattr(state, 'live_ready_dispatch_kappa', None) is not getattr(state, 'hchain_kappa_priorities', None)):
                 return None
-            tasks = tuple(task for task in queued if task.job.name in cached_rows)
-            rows = {task.job.name: cached_rows[task.job.name] for task in tasks
-                    if cached_rows[task.job.name]['state'] == 'QUEUED'}
+            if isinstance(state.tasks, TaskIndex):
+                generation = state.tasks.read_generation()
+                if generation.q3:
+                    return None
+                queued = generation.queued.values()
+            else:
+                queued = tasks_with_status(state, 'QUEUED')
+            width_priority = getattr(state, 'width_preparation_progress_priority', False)
+            order = getattr(state, 'live_ready_dispatch_order', None)
         finally:
             state.cv.release()
+        if (width_priority or any(task.rule['kind'] != 'preparation'
+                or task.proposal.get('origin', {}).get('kind') == 'CHAIN_LOOKAHEAD_IF_PREVIOUS_PASSES'
+                for task in queued)):
+            # Mixed Q3 grids and ordered lookahead need their whole
+            # outstanding frontier, including jobs without current proofs.
+            return None
+        tasks = tuple(task for task in queued if task.job.name in cached_rows)
+        rows = {task.job.name: cached_rows[task.job.name] for task in tasks
+                if cached_rows[task.job.name]['state'] == 'QUEUED'}
         if not all(job in rows for job in offered):
             return None
         # Cached rows only limit advisory planning. The real claim still
         # compares current ownership, exact eligibility and fresh proof.
+        if order is not None and len(order) == len(rows) and all(job in rows for job in order):
+            by_name = {task.job.name: task for task in tasks}
+            return [by_name[job] for job in order], rows
         readiness = dict.fromkeys(rows, True)
         return self._ready_queue(rows=rows, readiness=readiness, tasks=tasks), rows
 
@@ -4035,37 +4082,50 @@ class DistributedExecutor(ConcurrentExecutor):
             if order is None or getattr(state, 'live_ready_dispatch_kappa', None) is not kappa:
                 return None
             _, cached = state.live_ready_queue_rows
-            queued = {task.job.name: task for task in tasks_with_status(state, 'QUEUED')}
-            q3 = {job for job, task in queued.items() if task.rule['kind'] != 'preparation'}
-            preferred = set(offered) & queued.keys()
-            ordered = set(order)
-            # A new grid point may change the lowest outstanding k. Use the
-            # ordinary snapshot until the background lane includes it.
-            if not (q3 | preferred) <= ordered:
-                return None
-            for job in q3:
-                eligibility = cached[job]['eligibility']
-                saved_hosts = None if eligibility is None else frozenset(eligibility['eligible_host_ids'])
-                if queued[job].supply_hosts != saved_hosts:
+            if isinstance(state.tasks, TaskIndex):
+                generation = state.tasks.read_generation()
+                queued, q3 = generation.queued, generation.q3.keys()
+                if getattr(state, 'live_ready_rank_table', None) is not getattr(self, 'hchain_preparation_priority', None):
                     return None
+                if getattr(state, 'live_ready_q3_revision', state.tasks.queued_q3_revision) != state.tasks.queued_q3_revision:
+                    return None
+            else:
+                queued = {task.job.name: task for task in tasks_with_status(state, 'QUEUED')}
+                q3 = {job for job, task in queued.items() if task.rule['kind'] != 'preparation'}
+            ordered = getattr(state, 'live_ready_positions', None)
             feedback = getattr(state, 'live_ready_feedback', None) or {}
-            prepared = {row['job'] for row in feedback.get('live_headroom_ready', ())
-                        if row['job'] in proofs and row['class'].startswith('preparation:')
-                        and budget.fit(row['class'], row['cpu'], False) is not None}
-            selected = (q3 | preferred | prepared) & queued.keys() & ordered
-            candidates = selected & proofs
-            if not candidates:
-                return None
-            if any(not queued[job].demand and queued[job].proposal.get('origin', {}).get('kind')
-                   == 'CHAIN_LOOKAHEAD_IF_PREVIOUS_PASSES' for job in candidates | preferred):
-                # Conditional lookahead still depends on skips in the full
-                # ordered queue, including unproven preparation work.
-                return None
-            queue = [queued[job] for job in order if job in selected]
-            rows = {task.job.name: cached[task.job.name] for task in queue}
-            return (queue, rows), getattr(state.tasks, 'queued_q3_revision', None), kappa
+            q3_revision = getattr(state.tasks, 'queued_q3_revision', None)
         finally:
             state.cv.release()
+        # Membership, ranks and feedback are replace-only publications.
+        # Ownership, task identity and Q3 generation are rechecked at claim.
+        preferred = set(offered) & queued.keys()
+        if ordered is None:
+            ordered = {job: i for i, job in enumerate(order)}
+        # A new grid point may change the lowest outstanding k. Use the
+        # ordinary snapshot until the background lane includes it.
+        if not (q3 | preferred) <= ordered.keys():
+            return None
+        for job in q3:
+            eligibility = cached[job]['eligibility']
+            saved_hosts = None if eligibility is None else frozenset(eligibility['eligible_host_ids'])
+            if queued[job].supply_hosts != saved_hosts:
+                return None
+        prepared = {row['job'] for row in feedback.get('live_headroom_ready', ())
+                    if row['job'] in proofs and row['class'].startswith('preparation:')
+                    and budget.fit(row['class'], row['cpu'], False) is not None}
+        selected = (q3 | preferred | prepared) & queued.keys() & ordered.keys()
+        candidates = selected & proofs
+        if not candidates:
+            return None
+        if any(not queued[job].demand and queued[job].proposal.get('origin', {}).get('kind')
+               == 'CHAIN_LOOKAHEAD_IF_PREVIOUS_PASSES' for job in candidates | preferred):
+            # Conditional lookahead still depends on skips in the full
+            # ordered queue, including unproven preparation work.
+            return None
+        queue = [queued[job] for job in sorted(selected, key=ordered.__getitem__)]
+        rows = {task.job.name: cached[task.job.name] for task in queue}
+        return (queue, rows), q3_revision, kappa
 
     def _native_queue_version(self):
         state = self.state
@@ -4170,8 +4230,12 @@ class DistributedExecutor(ConcurrentExecutor):
         from .rpe_pbs_worker import runtime_cpu_footprint
 
         manager = self.pbs_manager
-        snapshot = self.store.rows_for([task.job.name for task in ready] + [row['job_id'] for row in owned])
-        rows = [snapshot[task.job.name] for task in ready]
+        if hasattr(self, '_observation_data'):
+            waiting = self._observation_data[0]
+            snapshot = self.store.rows_for(row['job_id'] for row in owned)
+        else:
+            waiting = snapshot = self.store.rows_for([t.job.name for t in ready] + [r['job_id'] for r in owned])
+        rows = [waiting[task.job.name] for task in ready if task.job.name in waiting]
         owned_rows = [snapshot[row['job_id']] for row in owned]
         supply = {}
         eligible = {}
@@ -4764,10 +4828,9 @@ class DistributedExecutor(ConcurrentExecutor):
             elif free>queued:result=True
             else:
                 with state.cv:
-                    tasks=tuple(copy(task) for task in tasks_with_status(state,'QUEUED')
-                                if task.demand and task.rule['kind']!='preparation')
-                    snapshot.preparation_pending={job:dict(record,failures=dict(record.get('failures',{})))
-                        for job,record in self.preparation_pending.items()}
+                    source = (state.tasks.read_generation().q3.values() if isinstance(state.tasks, TaskIndex)
+                              else tasks_with_status(state, 'QUEUED'))
+                    tasks = tuple(copy(task) for task in source if task.demand and task.rule['kind'] != 'preparation')
                 demand=snapshot._ready_queue(tasks=tasks,include_preparation=False)
                 result=free>len(snapshot._match_ready_jobs(demand,offers,owned=attempts))
         with state.cv:
@@ -5051,11 +5114,33 @@ class DistributedExecutor(ConcurrentExecutor):
         The proof is metadata only. Actual assignment still needs the live
         fingerprint, the worker's resource offer and its atomic queue claim.
         """
-        if tasks is None:
-            with self.state.cv:
-                tasks = tasks_with_status(self.state, 'QUEUED')
-        q3 = tuple(task for task in tasks if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS)
-        queue = self._ready_queue(tasks=q3, include_preparation=False, probe_only=True)
+        index = self.state.tasks
+        queue = key = None
+        if (tasks is None or isinstance(tasks, dict)) and self.state.cv.acquire(blocking=tasks is None):
+            try:
+                if isinstance(index, TaskIndex) and strict_q3_point_order(self) and getattr(self, 'pbs_manager', None) is None:
+                    current = index.read_generation().q3
+                    if tasks is None or tasks is current:
+                        tasks = current
+                        key = (index.queued_q3_revision, self.state.clock,
+                               getattr(self.state, 'hchain_kappa_priorities', None),
+                               getattr(self, 'hchain_preparation_priority', None) is not None)
+                        if index.probe_order is not None and index.probe_order[0] == key:
+                            queue = index.probe_order[1]
+                if tasks is None:
+                    tasks = tasks_with_status(self.state, 'QUEUED')
+            finally:
+                self.state.cv.release()
+        if queue is None:
+            source = tasks.values() if isinstance(tasks, dict) else tasks
+            q3 = tuple(task for task in source if task.rule['kind'] in Q3_EXECUTION_ROUTE_KINDS)
+            queue = self._ready_queue(tasks=q3, include_preparation=False, probe_only=True)
+            if key is not None and self.state.cv.acquire(blocking=False):
+                try:
+                    if index.queued_q3_revision == key[0]:
+                        index.probe_order = key, queue
+                finally:
+                    self.state.cv.release()
         # Do not read thousands of unrelated preparation rows, or the
         # entire Q3 queue, just to refresh the next metadata window.
         requests = []
@@ -5066,9 +5151,21 @@ class DistributedExecutor(ConcurrentExecutor):
                     and not self.store.eligible(row.get('request', {}), row['eligibility'], host, fingerprints,
                                                 row['job_id'], request_sha256=row['request_sha256']))
 
+        # Cache only metadata already visited. A durable write invalidates
+        # its job even if local task membership has not caught up yet.
+        compact = {}
+        if key is not None and queue and hasattr(self.store, 'queue_invalidations'):
+            revision, known = getattr(self, '_probe_rows', (None, {}))
+            revision, changed = self.store.queue_invalidations(revision)
+            if changed is not None:
+                compact = {job: row for job, row in known.items() if job in tasks and job not in changed}
+        else:
+            revision = None
         for offset in range(0, len(queue), 32):
             group = queue[offset:offset+32]
-            compact = self.store.q3_readiness_rows(task.job.name for task in group)
+            missing = [t.job.name for t in group if t.job.name not in compact]
+            if missing:
+                compact.update(self.store.q3_readiness_rows(missing))
             waiting = [task.job.name for task in group if needs_probe(compact.get(task.job.name))]
             while waiting and len(requests) < limit:
                 size = limit - len(requests)
@@ -5087,6 +5184,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     requests.append(challenge)
             if len(requests) >= limit:
                 break
+        if revision is not None:
+            self._probe_rows = revision, compact
         return requests
 
     def _hchain_q3_headroom(self, host, queue, rows, owners, pool, profile, settings):
@@ -5488,13 +5587,34 @@ class DistributedExecutor(ConcurrentExecutor):
             if starts:totals[job]=totals.get(job,0)+sum(now-start for start in starts)
         return totals
 
+    def _observation_rows(self):
+        # One coherent view for queue reasons, standby supply and feedback.
+        # Never use this advisory cache to authorize a reservation.
+        if hasattr(self, '_observation_data'):
+            return self._observation_data
+        tasks = tasks_with_status(self.state, 'QUEUED')
+        names = {task.job.name for task in tasks}
+        if hasattr(self, 'observed_generation') and self._independent_local_host('local'):
+            last, known = getattr(self.state, 'observed_rows', (None, {}))
+            revision, changed, updates = self.store.queue_rows_delta(names, last, known)
+            if not changed and names == known.keys():
+                rows = known
+            else:
+                rows = {job: row for job, row in known.items() if job in names and job not in changed}
+                rows.update(updates)
+            self.state.observed_rows = revision, rows
+        else:
+            rows = self.store.rows_for(names)
+        readiness = {t.job.name: self._task_ready(t, rows[t.job.name], verify=False)
+                     for t in tasks if t.rule['kind'] == 'preparation' and t.job.name in rows}
+        if hasattr(self, 'observed_generation'):
+            self._observation_data = rows, readiness
+        return rows, readiness
+
     def _capacity_feedback_batch(self):
         now=time.monotonic()
         histories=self.store.capacity_history_batch(self.hosts,self.state.allocation_epoch,self._capacity_wait_totals(now))
-        tasks=tasks_with_status(self.state,'QUEUED')
-        rows=self.store.rows_for(task.job.name for task in tasks)
-        ready_preparations={task.job.name:self._task_ready(task,rows[task.job.name],verify=False)
-            for task in tasks if task.rule['kind']=='preparation' and task.job.name in rows}
+        rows, ready_preparations = self._observation_rows()
         # The queue observer calls this on a snapshot whose condition is
         # private while counters, task events and the store are shared, so
         # STOP is only observed here; the controller applies it under its lock.
@@ -8124,6 +8244,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 self.log(event='PREPARATION_HOLD', job=job_id, **hold)
             self.preparation_holds[job_id] = hold
             return
+        if (preparation.get('provider') == 'HCHAIN_SCOPED' and not preparation.get('dependencies')
+                and not preparation.get('dependency_inputs') and hasattr(self, 'independent_hchain_preparations')):
+            self.independent_hchain_preparations.add(job_id)
         self.preparation_holds.pop(job_id, None)
         self.eligibility_holds.pop(job_id, None)
         self.state.metrics['preparation_submitted'] += 1
@@ -8136,11 +8259,30 @@ class DistributedExecutor(ConcurrentExecutor):
         """Wait for a watched job's result or its terminal eligibility decision."""
         if not job_ids:
             return []
+        local_watch = not wait and DistributedExecutor._independent_local_host(self, 'local')
         while not (self.state.closed or self.state.failure or stop_requested()):
-            states = self.store.preparation_states(job_ids,with_retry_candidates=True)
-            for job, (method,state) in tuple(states.items()):
+            if local_watch and hasattr(self.store, 'preparation_state_view'):
+                try:
+                    view = self.store.preparation_state_view(job_ids, getattr(self, '_watch_view', None))
+                except (OSError, sqlite3.OperationalError) as error:
+                    from .rpe_q3_store import QueueConnectionBusy
+                    code = (getattr(error, 'sqlite_errorcode', 0) or 0) & 255
+                    if not isinstance(error, (QueueConnectionBusy, OSError)) and code not in (
+                            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR):
+                        raise
+                    self.log(event='PREPARATION_WATCH_RETRY', reason=str(error))
+                    self._watch_view = None
+                    return []  # No result or HOLD inferred. Retry on the next poll.
+                self._watch_view = view
+                states = view[2]
+            else:
+                states = self.store.preparation_states(job_ids,with_retry_candidates=True)
+            original = states
+            for job, (method,state) in original.items():
                 if state=='TECHNICAL_RETRY_CANDIDATE':
                     row=self.store.row(job)
+                    if states is original:
+                        states = states.copy()
                     states[job]=(method,'TECHNICAL_RETRY_PENDING' if self._preparation_retry_pending(row)
                                  else row['state'] if row else None)
             # In a large independent H-chain graph, a result already in the
@@ -8155,6 +8297,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     return completed
             ready = []
             can_progress = False
+            # Reuse indexed paths for queued leaves, including their local
+            # error flags. Fall back for every non-indexed or terminal job.
+            index = self.state.tasks
+            queued = index.queued_by_name if isinstance(index, TaskIndex) else {}
             for job in job_ids:
                 method, state = states.get(job, (None, None))
                 if state=='TECHNICAL_RETRY_PENDING':
@@ -8162,7 +8308,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     # already-set task event while recovery cools down.
                     can_progress |= getattr(self.state,'approved',True)
                     continue
-                task = self.state.tasks.get(self.run_dir/'jobs'/method/job) if method else None
+                task = queued.get(job) if state == 'QUEUED' else None
+                if task is None and method:
+                    task = index.get(self.run_dir/'jobs'/method/job)
                 if state == 'UNKNOWN' or (state == 'ACCEPTED' and
                         (self.run_dir/'jobs'/method/job/'OUTCOME.json').is_file()) or (task and task.error):
                     ready.append(job)
@@ -8172,7 +8320,17 @@ class DistributedExecutor(ConcurrentExecutor):
                     # thousands of repeated full request/eligibility decodes.
                     if not wait and job in getattr(self, 'independent_hchain_preparations', ()):
                         continue
+                    if local_watch:
+                        # Dynamic H-chain price jobs are outside the initial
+                        # graph. The request itself proves an empty predecessor set.
+                        record = self.preparation_pending.get(job)
+                        prep = (record or {}).get('request', {}).get('preparation', {})
+                        if prep.get('provider') == 'HCHAIN_SCOPED' and not (
+                                prep.get('dependencies') or prep.get('dependency_inputs')):
+                            continue
                     row = self.store.row(job)
+                    if row is None or row['state'] != 'QUEUED':
+                        continue
                     if self._preparation_dependency_hold(row):
                         ready.append(job)
                     elif wait:
@@ -9210,12 +9368,18 @@ class DistributedExecutor(ConcurrentExecutor):
                 snapshot.hosts = {host: self.hosts[host]}
                 snapshot.host_admission_cache = {}
                 snapshot.state = copy(state)
-                snapshot.state.tasks = {task.job: copy(task) for task in tasks_with_status(state, 'QUEUED')
-                                        if task.rule['kind'] != 'preparation' or task.job.name in facts}
-                snapshot.state.tasks.update((task.job, copy(task)) for task in tasks_with_status(state, 'RUNNING'))
+                index = state.tasks
+                generation = index.read_generation() if isinstance(index, TaskIndex) else None
+                q3_revision = getattr(index, 'queued_q3_revision', None)
+                observed = (generation.observed if generation is not None else
+                            {t.job: copy(t) for t in tasks_with_status(state, 'QUEUED')})
+                snapshot.state.tasks = {t.job: copy(t) for t in tasks_with_status(state, 'RUNNING')}
+                snapshot.state.cv = threading.Condition()
                 snapshot.state.owner_clock = dict(state.owner_clock)
                 snapshot.state.host_ready_backlog = {}
                 summary = getattr(state, 'queue_feedback', {}).get(host) or {}
+            snapshot.state.tasks.update((path, t) for path, t in observed.items()
+                                        if t.rule['kind'] != 'preparation' or t.job.name in facts)
             queued = tasks_with_status(snapshot.state, 'QUEUED')
             jobs = {task.job.name for task in queued}
             revision, known = getattr(state, 'live_ready_queue_rows', (None, {}))
@@ -9228,8 +9392,12 @@ class DistributedExecutor(ConcurrentExecutor):
             queue = snapshot._ready_queue(rows=rows, readiness=readiness)
             order = tuple(task.job.name for task in queue
                           if (row := rows.get(task.job.name)) is not None and row['state'] == 'QUEUED')
+            positions = {job: i for i, job in enumerate(order)}
             with state.cv:
                 if not (state.closed or state.failure):
+                    state.live_ready_positions = positions
+                    state.live_ready_rank_table = getattr(snapshot, 'hchain_preparation_priority', None)
+                    state.live_ready_q3_revision = q3_revision
                     state.live_ready_queue_rows = revision, rows
                     state.live_ready_dispatch_order = order
                     state.live_ready_dispatch_kappa = getattr(snapshot.state, 'hchain_kappa_priorities', None)
@@ -9278,12 +9446,17 @@ class DistributedExecutor(ConcurrentExecutor):
             snapshot = copy(self)
             snapshot.hosts = self.hosts.copy()  # Each poll replaces the complete host report.
             snapshot.host_admission_cache = {}
-            snapshot.preparation_pending = {
-                job: dict(record, failures=dict(record.get('failures', {})))
-                for job, record in self.preparation_pending.items()}
+            # Only advisory fields of the pending records are consumed below.
+            # Freeze membership here, format failures on the observer thread.
+            snapshot.preparation_pending = self.preparation_pending.copy()
             snapshot.state = copy(state)
-            snapshot.state.tasks = {task.job: copy(task) for status in ('QUEUED','RUNNING')
-                                    for task in tasks_with_status(state,status)}
+            snapshot.state.cv = threading.Condition()
+            if isinstance(state.tasks, TaskIndex):
+                snapshot.observed_generation = state.tasks.read_generation()
+                snapshot.state.tasks = {t.job: copy(t) for t in tasks_with_status(state, 'RUNNING')}
+            else:
+                snapshot.state.tasks = {task.job: copy(task) for status in ('QUEUED','RUNNING')
+                                        for task in tasks_with_status(state,status)}
             snapshot.state.owner_clock = dict(state.owner_clock)
             snapshot.state.host_ready_backlog = dict(getattr(state, 'host_ready_backlog', {}))
             try:
@@ -9305,6 +9478,8 @@ class DistributedExecutor(ConcurrentExecutor):
             with self.lock:
                 snapshot.state.allocation_wait_totals = dict(state.allocation_wait_totals)
                 snapshot.state.allocation_waits = {job: tuple(starts) for job, starts in state.allocation_waits.items()}
+            if hasattr(snapshot, 'observed_generation'):
+                snapshot.state.tasks.update(snapshot.observed_generation.observed)
             snapshot._report_queue_snapshot()
             report_cpu=time.thread_time()-cpu_started
             feedback = snapshot._capacity_feedback_batch()
@@ -9315,6 +9490,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     totals=getattr(state,'queue_observer_profile',Counter())
                     totals.update(profile);state.queue_observer_profile=totals
                     state.queue_feedback = feedback
+                    if hasattr(snapshot.state, 'observed_rows'):
+                        state.observed_rows = snapshot.state.observed_rows
+                        state.observed_pending = getattr(snapshot.state, 'observed_pending', None)
                     state.last_timing_queue = getattr(snapshot.state, 'last_timing_queue', None)
                     state.last_timing_queue_at = getattr(snapshot.state, 'last_timing_queue_at', 0)
                     state.last_queue_reasons = getattr(snapshot.state, 'last_queue_reasons', None)
@@ -9422,12 +9600,7 @@ class DistributedExecutor(ConcurrentExecutor):
                        if row['state'] == 'QUEUED' and row['method'] in self.pbs_held_methods)
         owned_attempts = self._owned_attempts()
         queued_tasks=tasks_with_status(s,'QUEUED')
-        queued_preparation = [task.job.name for task in queued_tasks
-                              if task.rule['kind'] == 'preparation']
-        preparation_rows = self.store.rows_for(queued_preparation)
-        dependencies_ready = {
-            task.job.name: self._task_ready(task, preparation_rows[task.job.name],verify=False)
-            for task in queued_tasks if task.job.name in preparation_rows}
+        queue_rows, dependencies_ready = self._observation_rows()
         owned=Counter(r['host_id'] for r in owned_attempts)
         transfer = Counter(row['host_id'] for row in owned_attempts if row['state']=='COMPLETED_PENDING_TRANSFER')
         capacity_wait = {}
@@ -9512,7 +9685,12 @@ class DistributedExecutor(ConcurrentExecutor):
             checking = False
             mismatches = Counter()
             probe_hosts = self._preparation_probe_targets() if self.preparation_pending else set()
-            pending_states = self.store.preparation_states(self.preparation_pending)
+            if hasattr(s, 'observed_rows'):
+                s.observed_pending = self.store.preparation_state_view(
+                    self.preparation_pending, getattr(s, 'observed_pending', None))
+                pending_states = s.observed_pending[2]
+            else:
+                pending_states = self.store.preparation_states(self.preparation_pending)
             for job, record in self.preparation_pending.items():
                 if job in pending_states:
                     continue
@@ -9564,7 +9742,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         'PREPARATION_BUDGET_HOLD' if budget_blocked else
                         'NO_READY_DEMAND' if ready else 'CANDIDATE_SHORTAGE')
                 elif free:
-                    compatible = self._match_ready_jobs(ready, {host: free}, owned=owned_attempts)
+                    compatible = self._match_ready_jobs(ready, {host: free}, owned=owned_attempts, rows=queue_rows)
                     if work_conserving:
                         blocked_by_resources = (cpu is not None and cpu['compatible_ready_jobs']
                                                 and not cpu['ready_jobs_fitting_free_resources'])
@@ -10009,7 +10187,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 # selector still verifies queued state and request identity.
                 if self.state.cv.acquire(blocking=False):
                     try:
-                        self.prefetch_tasks = tasks_with_status(self.state, 'QUEUED')
+                        index = self.state.tasks
+                        self.prefetch_tasks = ((index.read_generation().q3 or ()) if isinstance(index, TaskIndex)
+                                               else tasks_with_status(self.state, 'QUEUED'))
                     finally:
                         self.state.cv.release()
                 if q3_limit:
@@ -10167,6 +10347,7 @@ class DistributedExecutor(ConcurrentExecutor):
         using_published_queue = False
         published_q3_revision = None
         published_kappa = None
+        planned_ranks = getattr(self, 'hchain_preparation_priority', None)
         dispatch_queue_version = None
 
         def dispatch_snapshot():
@@ -10786,6 +10967,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 return defer_offer('claim', assignments)
             if expired():
                 return defer_offer('claim', assignments, reason='OFFER_EXPIRED')
+            if planned_ranks is not getattr(self, 'hchain_preparation_priority', None):
+                return defer_offer('claim', assignments, reason='QUEUE_SNAPSHOT_CHANGED')
             if dispatch_queue_version is not None and dispatch_queue_version != self._native_queue_version():
                 return defer_offer('claim', assignments, reason='QUEUE_SNAPSHOT_CHANGED')
             if using_published_queue and published_kappa is not getattr(s, 'hchain_kappa_priorities', None):
@@ -11115,7 +11298,8 @@ class DistributedExecutor(ConcurrentExecutor):
                             rejection = 'QUEUE_SNAPSHOT_CHANGED'
                         elif self.hosts[host]['poll_started'] != poll_started:
                             rejection = 'OFFER_REPLACED'
-                        elif planned_kappa is not getattr(s, 'hchain_kappa_priorities', None):
+                        elif (planned_kappa is not getattr(s, 'hchain_kappa_priorities', None)
+                              or planned_ranks is not getattr(self, 'hchain_preparation_priority', None)):
                             rejection = 'QUEUE_SNAPSHOT_CHANGED'
                         elif (isinstance(s.tasks, TaskIndex) and s.tasks.queued_q3_revision != planned_q3_revision
                               and any(planned[job][0].rule['kind'] != 'preparation' for job in selected_ids)):
