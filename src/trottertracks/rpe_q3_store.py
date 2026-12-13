@@ -456,9 +456,15 @@ class JobStore:
                 try:
                     db.execute(statement)
                 except sqlite3.OperationalError as exc:
-                    if getattr(exc, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    # A page limit may prevent an extra index while the old
+                    # ledger remains usable. Never suppress a required write.
+                    code = getattr(exc, 'sqlite_errorcode', 0) & 255
+                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL):
                         raise
-                    print(f'{label} index deferred: {exc}', file=sys.stderr)
+                    try:
+                        print(f'{label} index deferred: {exc}', file=sys.stderr)
+                    except (OSError, ValueError):
+                        pass  # A closed diagnostic stream must not block resume.
             if 'eligibility' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute("ALTER TABLE jobs ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'null'")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eligibility_ephemeral'").fetchone():
