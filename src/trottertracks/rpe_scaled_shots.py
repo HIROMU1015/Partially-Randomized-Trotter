@@ -674,7 +674,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
         prefetch_readiness=None, on_registration_front=None,
-        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None,
+        on_frontier_diagnostic=None, on_checkpoint=None, selection_io=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -1536,36 +1537,54 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
 
     def report_search_progress():
         nonlocal next_progress
-        if (on_search_progress is None and on_frontier_diagnostic is None) or monotonic() < next_progress:
+        if (on_search_progress is None and on_frontier_diagnostic is None
+                and on_checkpoint is None) or monotonic() < next_progress:
             return
         started = monotonic()
         next_progress = started + SEARCH_PROGRESS_SECONDS
         counts = dict.fromkeys(('settled', 'outside_domain', 'in_progress', 'input_waiting', 'not_started'), 0)
         diagnose = on_frontier_diagnostic is not None
-        progress_blockers, waiting_inputs = Counter(), Counter()
+        progress_blockers, input_counts = Counter(), Counter()
         input_wait_examples.clear()
+        checkpoint_points = []
+        checkpoint_candidates = {}
+        if on_checkpoint is not None:
+            points = set(ready_heads) | set(waiting_inputs) | set(waiting_history)
+            points.update(point for point in (front, waiting_front, pending_registration_point()) if point is not None)
+            checkpoint_points = sorted(points)[:2]
+            checkpoint_candidates = {str(M): {} for _, M in checkpoint_points}
         for group in groups.values():
             blockers = set() if diagnose and group['ready'] else None
             progress = group_progress(group, best_for(group, True), cutoff.dominates, blockers=blockers)
             counts[progress] += 1
+            candidate = group['candidate']
+            if on_checkpoint is not None and candidate['configuration_id']:
+                horizon = checkpoint_candidates.get(str(candidate['M']))
+                if horizon is not None:
+                    horizon[candidate['configuration_id']] = [progress, group['ready']]
             if diagnose and progress == 'in_progress':
                 progress_blockers.update(blockers or ('ADAPTIVE_WAIT',))
             if diagnose and progress == 'input_waiting':
                 condition = input_wait_condition(group)
-                waiting_inputs[condition] += 1
+                input_counts[condition] += 1
                 if len(input_wait_examples) < 5:
                     input_wait_examples.append(input_wait_sample(group, condition))
         counts['not_registered'] = len(pending_initial) + len(pending_ready_tiers)
         if diagnose:
             diagnostic_counts.update(counts)
             diagnostic_waits.update(in_progress_blocker_groups=dict(progress_blockers),
-                                    input_waiting_groups=dict(waiting_inputs))
+                                    input_waiting_groups=dict(input_counts))
         total = sum(counts.values())
         if on_search_progress is not None:
             on_search_progress(dict(configurations=counts, total=total,
                                     settled_fraction=round((counts['settled'] + counts['outside_domain']) / total, 4)
                                     if total else None,
                                     compute_seconds=round(monotonic() - started, 3)))
+        if on_checkpoint is not None and checkpoint_points:
+            # Advisory cursor. Earlier groups can reopen on new evidence or
+            # price changes, so the selector never admits work from this.
+            on_checkpoint(dict(points=[[k if k != float('inf') else None, M] for k, M in checkpoint_points],
+                               scope_counts=counts, candidates_by_horizon=checkpoint_candidates))
 
     def diagnose_frontier(reason, point, *, input_wait=(), unresolved=None):
         nonlocal last_diagnostic, next_diagnostic

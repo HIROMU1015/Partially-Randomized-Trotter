@@ -75,6 +75,7 @@ class SelectorReplayIndex:
         self.payload_readers = {}
         self.payload_sizes = {}
         self.audit_readers = {}
+        self.lookup_readers = {}
         self.pending_path = self.directory/'VERIFY_PENDING.jsonl'
         self.pending_stream = None
         self.verified_path = self.directory/f'VERIFIED.{self.context_key}.jsonl'
@@ -86,6 +87,7 @@ class SelectorReplayIndex:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-replay-audit',
                                        initializer=self._lower_priority)
         self.on_failure = on_failure
+        self.checkpoint = None
         if not self.disabled and self.cache_available:
             self._load_verified()
 
@@ -184,6 +186,22 @@ class SelectorReplayIndex:
     def lookup(self, method, job, identity):
         if self.disabled or not self.cache_available:
             return None
+        checkpoint_reference = None
+        if self.checkpoint is not None and method not in self.entries:
+            checkpoint_reference = self.checkpoint.reference(
+                method, job, identity, replay_context=self.context_key, replay_version=VERSION)
+        if checkpoint_reference is not None:
+            try:
+                with self.lock:
+                    record = self._read_reference_metadata(checkpoint_reference, self.lookup_readers)
+                if record['identity'] == list(identity):
+                    answer = self._read_answer(method, VERSION, record)
+                    with self.lock:
+                        if method not in self.entries:
+                            self.references[method, job] = checkpoint_reference
+                            return answer, checkpoint_reference
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError, zlib.error):
+                pass  # Torn/missing pointers go through the ordinary index lookup.
         records = self._method(method)
         with self.lock:
             record = records.get(job)
@@ -194,6 +212,8 @@ class SelectorReplayIndex:
             entry = self._read_answer(method, reference['version'], record)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError, zlib.error):
             return None
+        if self.checkpoint is not None:
+            self.checkpoint.remember(reference, identity)
         return entry, reference
 
     def remember(self, method, entry):
@@ -241,6 +261,8 @@ class SelectorReplayIndex:
                 records[entry['job']] = metadata
                 self.references[method, entry['job']] = dict(method=method, job=entry['job'], version=VERSION,
                                                               offset=offset, sha256=envelope['sha256'], context=self.context_key)
+                if self.checkpoint is not None:
+                    self.checkpoint.remember(self.references[method, entry['job']], entry['identity'])
             except (OSError, ValueError, TypeError):
                 pass  # Unpublished/orphaned auxiliary bytes are a cold miss.
 
@@ -251,6 +273,8 @@ class SelectorReplayIndex:
                     stream.flush()
                 except OSError:
                     pass
+        if self.checkpoint is not None:
+            self.checkpoint.flush()
 
     def check_external_failure(self):
         if self.error is not None:
@@ -347,16 +371,16 @@ class SelectorReplayIndex:
             except (OSError, ValueError, TypeError):
                 pass  # Only the speedup is lost.
 
-    def _read_reference(self, reference):
+    def _read_reference_metadata(self, reference, readers):
         method, version = reference['method'], reference.get('version', 1)
         context = reference.get('context')
         if version not in (1, 2, VERSION):
             raise ValueError('Unsupported outstanding audit version')
         key = method, version, context
-        stream = self.audit_readers.get(key)
+        stream = readers.get(key)
         if stream is None:
             stream = self._path(method, version, context).open('rb')
-            self.audit_readers[key] = stream
+            readers[key] = stream
         stream.seek(reference['offset'])
         envelope = json.loads(stream.readline())
         metadata = envelope['entry']
@@ -366,7 +390,13 @@ class SelectorReplayIndex:
             raise ValueError('Outstanding audit record changed')
         if 'job' in reference and reference['job'] != metadata['job']:
             raise ValueError('Outstanding audit job changed')
-        return metadata if version == 1 else self._read_answer(method, version, metadata, context)
+        return metadata
+
+    def _read_reference(self, reference):
+        metadata = self._read_reference_metadata(reference, self.audit_readers)
+        version = reference.get('version', 1)
+        return metadata if version == 1 else self._read_answer(reference['method'], version, metadata,
+                                                                reference.get('context'))
 
     def _schedule(self, reference, verification):
         self.scheduled.add(self._audit_key(reference))
@@ -517,6 +547,8 @@ class SelectorReplayIndex:
         # Final reporting uses verify_all first. A handoff only waits for
         # the currently running audit; cancelled obligations remain durable.
         self.pool.shutdown(wait=True, cancel_futures=True)
+        if self.checkpoint is not None:
+            self.checkpoint.close()
         self.check_external_failure()
         self._clear_verified()
         with self.lock:
@@ -532,7 +564,8 @@ class SelectorReplayIndex:
                 except OSError:
                     pass
                 self.verified_stream = None
-            for streams in (self.payload_streams, self.streams, self.payload_readers, self.audit_readers):
+            for streams in (self.payload_streams, self.streams, self.payload_readers,
+                            self.audit_readers, self.lookup_readers):
                 for stream in streams.values():
                     try:
                         stream.close()

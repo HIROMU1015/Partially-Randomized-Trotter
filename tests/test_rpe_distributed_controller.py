@@ -4346,6 +4346,34 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(successor.store.row(jobs[0].name)['adopted_epoch'], before)
         self.assertEqual(successor.store.counts('PR_PAULI'), 1)
 
+    def test_selector_continuation_replays_original_adopted_attempt(self):
+        from trottertracks.rpe_selector_checkpoint import SelectorCheckpoint, ledger_fence
+
+        proposals, jobs = self._seed_selector_replay_index(('accepted',))
+        job, = jobs
+        original, view = self._selector_replay_successor()
+        index = original.state.selector_replay_index
+        before = original.store.row(job.name)
+        replay = original.store.replay_audit_rows([job.name])[job.name]
+        identity = view._replay_identity(replay)
+        _, reference = index.lookup('PR_PAULI', job.name, identity)
+        checkpoint = SelectorCheckpoint(index.directory.parent, context={'replay': index.context},
+                                        ledger_fence=lambda: ledger_fence(original.store))
+        checkpoint.remember(reference, identity)
+        checkpoint._publish(checkpoint.refs, {})
+        expected = list(view.read_scaled_completions(proposals.get))
+        self.close_one(original)
+
+        successor, view = self._selector_replay_successor()
+        index = successor.state.selector_replay_index
+        index.checkpoint = SelectorCheckpoint(index.directory.parent, context={'replay': index.context},
+                                              ledger_fence=lambda: ledger_fence(successor.store))
+        with patch.object(index, '_method', side_effect=AssertionError('checkpoint rescanned the method')):
+            self.assertEqual(list(view.read_scaled_completions(proposals.get)), expected)
+        successor.verify_selector_replay_index()
+        self.assertEqual(successor.store.row(job.name), before)
+        self.assertEqual(successor.store.counts('PR_PAULI'), 1)
+
     def test_disk_selector_first_build_does_not_decode_unregistered_raw_outcomes(self):
         proposals, jobs = self._seed_selector_replay_index(('not-ready-yet', 'ready-now'))
         # A different fixture namespace has no on-disk answers yet, as on the

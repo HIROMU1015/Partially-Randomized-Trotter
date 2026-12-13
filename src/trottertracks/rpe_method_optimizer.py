@@ -2895,6 +2895,18 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                         selection_io = scaled.SelectionIOProfile(len(getattr(ex, 'prior_run_dirs', ())))
                         ex.selection_io_profile = selection_io
 
+                    index = getattr(getattr(executor, 'state', None), 'selector_replay_index', None)
+                    checkpoint = getattr(index, 'checkpoint', None)
+                    on_checkpoint = None
+                    if fixed_small_order and checkpoint is not None:
+                        resumed = checkpoint.frontier(name)
+                        if resumed is not None:
+                            ex.log(event='Q3_SELECTOR_SAVED_PROGRESS', advisory=True,
+                                   points=resumed['points'], scope_counts=resumed['scope_counts'])
+
+                        def on_checkpoint(summary):
+                            checkpoint.record_frontier(name, summary)
+
                     def observe_frontier(detail):
                         on_frontier_diagnostic(name, dict(detail, selection_io=selection_io,
                             prior_history_batches=len(ready_history),
@@ -2940,6 +2952,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             on_search_progress=(lambda summary: ex.note_search_progress(name, summary))
                                             if executor is not None and hasattr(ex, 'note_search_progress') else None,
                                             on_frontier_diagnostic=observe_frontier if on_frontier_diagnostic is not None else None,
+                                            on_checkpoint=on_checkpoint,
                                             selection_io=selection_io,
                                             input_registrations_pending=input_registrations_pending,
                                             input_registration_scope=input_registration_scope,

@@ -2588,6 +2588,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     executor, optimize = make_executor(root, run, routes, expected, problem, spec)
     if enable_index := getattr(executor, 'enable_selector_replay_index', None):
         enable_index(settings['plan']['sha256'])
+        index = getattr(getattr(executor, 'state', None), 'selector_replay_index', None)
+        if startup_timing and index is not None and hasattr(executor, 'store'):
+            from trottertracks.rpe_plan_history_cache import _validator, _validator_sources
+            from trottertracks.rpe_selector_checkpoint import SelectorCheckpoint, ledger_fence
+            try:
+                index.checkpoint = SelectorCheckpoint(
+                    index.directory.parent, context=dict(replay=index.context,
+                                                    history_validator=_validator_sources(_validator(executor))),
+                    ledger_fence=lambda: ledger_fence(executor.store))
+            except (OSError, ValueError, RuntimeError, TypeError):
+                pass  # Continuation data is optional.
     if startup_timing:
         print(json.dumps(dict(event='PBS_STARTUP_HISTORY', stage='executor',
                               seconds=round(time.monotonic()-executor_started, 3))), flush=True)
