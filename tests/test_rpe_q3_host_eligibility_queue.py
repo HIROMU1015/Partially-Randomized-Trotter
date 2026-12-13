@@ -562,6 +562,42 @@ class EligibilityQueue(unittest.TestCase):
         self.assertEqual(assignment['job_id'], job)
         self.assertTrue(assignment[pilot.UNIFIED])
 
+    def test_native_determination_requires_restored_terminal_and_current_offer(self):
+        from trottertracks import rpe_local_audit_pilot as pilot
+        allocation = dict(job_id='job.pbs', allocation_dir='/pbs/a', memory_bytes=350*pilot.GIB)
+        local = dict(host_id='local', prefetch_before_poll=True, slots=3, parallel_hchain_readiness=True,
+                     **{pilot.UNIFIED: True, pilot.PBS_POLICY: allocation})
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'], local_worker=local,
+                           local_result_manifest=True, hchain_parallel_terminal=True)
+        terminal, price = [ex.submit_preparation(dict(method='METHOD', route=dict(kind='preparation'),
+            preparation=dict(stage='determination', provider='HCHAIN_DETERMINATION', artificial=True,
+                             command=['ARTIFICIAL_ONLY'], outputs=[name])), budget=8, approved=True)
+            for name in ('terminal.json', 'price.json')]
+        live = dict(jobs=[price, terminal], free_bytes=200*pilot.GIB, guard_bytes=8*pilot.GIB)
+        report = dict(mode='AUTO', separate_task_resources=True, pbs_live_headroom=live)
+        offer = dict(slots=2, capacity=2, source_sha=self.source, host_id='local', resource_report=report,
+                     native_prefetch_active=True, native_preparation_prefetch_active=True,
+                     native_readiness_checked_at={})
+        with (patch.dict(os.environ, PBS_JOBID='job.pbs', RPE_PBS_Q3_ALLOCATION_DIR='/pbs/a'),
+              patch.object(ex, '_schedule_live_ready_feedback'), patch.object(ex, '_timing_queue'),
+              patch.object(ex, '_declared_task_cpu', return_value=1)):
+            ex.rpc('/v1/poll', dict(offer, slots=0, observe_only=True))
+            for job in (terminal, price):
+                proof = dict(request_sha256=ex.store.row(job)['request_sha256'])
+                ex.rpc('/v1/readiness', dict(host_id='local', source_sha=self.source, observations={
+                    job: dict(checked_at=time.monotonic(), **proof, facts=proof)}))
+            ex._refresh_live_ready_feedback('local')
+            self.assertFalse(ex.state.live_ready_feedback['live_headroom_ready'])
+            ex.parallel_terminal_jobs = frozenset([terminal])
+            ex._refresh_live_ready_feedback('local')
+            feedback = ex._dispatch_capacity_feedback('local')
+            self.assertEqual([r['job'] for r in feedback['live_headroom_ready']], [terminal])
+            report['feedback'] = dict(feedback, screen_revision=feedback['screen_revision']-1)
+            self.assertFalse(ex.rpc('/v1/poll', offer)['assignments'])
+            report['feedback'] = feedback
+            self.assertEqual([a['job_id'] for a in ex.rpc('/v1/poll', offer)['assignments']], [terminal])
+            self.assertEqual(ex.store.row(price)['state'], 'QUEUED')
+
     def test_native_mixed_offer_keeps_the_grid_and_delivers_claims_during_full_queue_wait(self):
         from trottertracks import rpe_local_audit_pilot as pilot, rpe_scaled_shots as shots
 

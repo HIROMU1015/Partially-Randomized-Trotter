@@ -2947,8 +2947,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
     finish_small = distributed.get('finish_small_scaled_points') is True
     if held_results:
         distributed['pbs_held_methods'] = list(held_results)
-    spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     startup_timing = os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
+    independent_round = partition is None and 'case_ids' in settings and startup_timing
+    parallel_enabled = (independent_round and settings.get('phase1_screening', {}).get('parallel_terminal')
+                        and spec.get('science_approved') is True)
+    if parallel_enabled:
+        # Fence restored determination jobs before the first worker poll.
+        distributed['hchain_parallel_terminal'] = True
+    spec = dict(spec, executor=dict(spec["executor"], distributed=distributed))
     if startup_timing:
         start_startup_prefetch(run, startup_history=history_log)
     executor_started = startup_mark()
@@ -2967,7 +2973,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         write(run / "HCHAIN_INHERITED.json", inherited)
     sigint = signal.signal(signal.SIGINT, lambda *_: None) if (run / "CONTROLLER_CONFIG.json").exists() else None
     result_path = run / ("ROUND_RESULT_CENTRAL.json" if partition is not None else "ROUND_RESULT.json")
-    independent_round = partition is None and 'case_ids' in settings and startup_timing
     progress_path = run / 'ROUND_PROGRESS.json'
     from trottertracks.rpe_saved_report import report_policy, read_method_checkpoint
     from rpe_hchain_async_report import AsyncReport, method_state
@@ -3547,8 +3552,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                         plan=plan, worker=worker, pending=pending)
 
         screening = nullcontext()
-        if (independent_round and settings.get('phase1_screening', {}).get('parallel_terminal')
-                and spec.get('science_approved') is True):
+        if parallel_enabled:
             from rpe_hchain_auto_screen import parallel_session
             screening = parallel_session(run, executor, settings, full_plan, provider, cases,
                                          lambda: controller_rollover_for_run(run))

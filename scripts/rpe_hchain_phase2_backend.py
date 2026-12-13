@@ -187,8 +187,8 @@ class Backend:
             changed |= self.collect_one(rid, job, serialized)
         return changed
 
-    def collect_one(self, rid, job, serialized):
-        result=self.executor.preparation_result(job,wait=False,adopt=False)
+    def collect_one(self, rid, job, serialized, **result_options):
+        result=self.executor.preparation_result(job,wait=False,adopt=False,**result_options)
         if result is None:
             return False
         if result['status']!='PREPARATION_COMPLETE':

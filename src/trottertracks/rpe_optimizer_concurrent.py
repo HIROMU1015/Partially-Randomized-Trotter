@@ -2831,6 +2831,8 @@ class DistributedExecutor(ConcurrentExecutor):
             local.setdefault('prefetch_before_poll', True)
         # H-chain Resume restores queue ownership before the runner has ranked its frozen graph.
         self.hchain_priority_pending = distributed.get('hchain_initialize_priority') is True
+        self.parallel_terminal = self.distributed.pop('hchain_parallel_terminal', False)
+        self.parallel_terminal_jobs = frozenset()
         self.ready_queue_waves = distributed.get('ready_queue_waves', 2 if distributed.get('work_conserving_search') else 1)
         if type(self.ready_queue_waves) is not int or self.ready_queue_waves < 1:
             raise ValueError('ready_queue_waves must be a positive integer')
@@ -5826,6 +5828,17 @@ class DistributedExecutor(ConcurrentExecutor):
         since=waits.setdefault(host,now)
         return pending if 0<=now-since<2*LIVE_READINESS_RETRY_SECONDS else None
 
+    def _screen_dispatch_allowed(self, row, report=None):
+        # All three actions share one stage. Only a recorded TERMINAL owner
+        # may use spare capacity during search, including after a restart.
+        if row['job_id'] not in self.parallel_terminal_jobs:
+            return False
+        if report is None:
+            return True
+        feedback = report.get('feedback') or {}
+        return (feedback.get('controller_invocation') == self.invocation
+                and feedback.get('screen_revision') == self.state.tasks.queued_revision)
+
     def _capacity_feedback(self, host, *, history=None, now=None, queue_rows=None, ready_preparations=None,
                            advisory_only=False, ordered_queue=None):
         now=time.monotonic() if now is None else now
@@ -5960,6 +5973,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 continue
             row = rows.get(task.job.name)
             if row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods:
+                continue
+            if (getattr(self, 'parallel_terminal', False) and row['method'] == 'PREPARATION:determination'
+                    and not self._screen_dispatch_allowed(row)):
                 continue
             if task.rule['kind']=='preparation':
                 deps_ready=(ready_preparations.get(task.job.name,False) if ready_preparations is not None
@@ -8682,8 +8698,15 @@ class DistributedExecutor(ConcurrentExecutor):
                             calls=0, preparation_calls=0)
         return None
 
-    def preparation_result(self, job_id, *, wait=False, adopt=True, materialize=True):
+    def preparation_result(self, job_id, *, wait=False, adopt=True, materialize=True, report_unowned=False):
+        # Readiness can become a reservation while reading the store. Defer
+        # classification by one poll if the probe was pending on either side.
+        probing = report_unowned and job_id in self.preparation_pending
         row = self.store.row(job_id)
+        if (report_unowned and not probing and job_id not in self.preparation_pending
+                and job_id not in self.preparation_holds and (row is None or row['state'] == 'CANCELLED')):
+            status = 'PREPARATION_OWNER_MISSING' if row is None else 'PREPARATION_CANCELLED'
+            return dict(status=status, job_id=job_id, calls=0, preparation_calls=0)
         if row is not None and row['state'] == 'CANCELLED':
             row = None
         if wait and row is None and job_id in self.preparation_pending:
@@ -11529,9 +11552,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = claim_rows.get(task.job.name)
                 if task.status != 'QUEUED' or row is None or row['state']!='QUEUED':continue
-                if (screening and row['method'] == 'PREPARATION:determination'
-                        and (row['job_id'] not in live_positions or queued_count(s, 'q3')
-                             or claimed_foreground)):
+                if (getattr(self, 'parallel_terminal', False) and row['method'] == 'PREPARATION:determination'
+                        and (not screening or row['job_id'] not in live_positions or queued_count(s, 'q3')
+                             or claimed_foreground or not self._screen_dispatch_allowed(row, report))):
                     continue
                 if unified and ((live_budget is None and row['job_id'] not in live_positions)
                         or not AuditPilot.retry_fits(

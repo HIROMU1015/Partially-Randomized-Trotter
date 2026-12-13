@@ -64,9 +64,9 @@ class ScreenBackend(Backend):
     def collect_one(self, rid, job, serialized):
         action = json.loads(serialized)
         if action['kind'] != 'TERMINAL':
-            return super().collect_one(rid, job, serialized)
+            return super().collect_one(rid, job, serialized, report_unowned=True)
         try:
-            return super().collect_one(rid, job, serialized)
+            return super().collect_one(rid, job, serialized, report_unowned=True)
         except Exception as error:
             if temporary(error):
                 return False
@@ -172,11 +172,11 @@ class AutoScreen:
                              rows, all_methods=True)
         self.cases, self.rows = chosen, allocations
 
-    def collect(self):
+    def collect(self, only=None):
         with self.wave.connection() as db:
             jobs = db.execute("SELECT id,job,request FROM work WHERE status='SUBMITTED'").fetchall()
         return [json.loads(request) for rid, job, request in jobs
-                if not self.backend.collect_one(rid, job, request)]
+                if (only is None or rid in only) and not self.backend.collect_one(rid, job, request)]
 
     def issue(self, cohort, action):
         rid = action['id']
@@ -223,6 +223,7 @@ class AutoScreen:
             actions=self.option['actions'], paths=self.plan['scope']['price_paths'],
             threshold=Fraction(EPSILON)**2)
         busy = {a['id'] for a in active}
+        terminal_cases = {a['configuration_id'] for a in active if a['kind'] == 'TERMINAL'}
         used = {pid for a in active for pid in a.get('physical_rounds', ())}
         used.update(a['physical_id'] for a in active if a['kind'] == 'PRICE')
         with self.wave.connection() as db:
@@ -245,8 +246,8 @@ class AutoScreen:
             if (rid in busy or rid in held or rid in self.accepted or action.get('physical_id') in used
                     or used.intersection(action.get('physical_rounds', ()))):
                 continue
-            if action['kind'] == 'TERMINAL' and running_prices.intersection(
-                    result['details'][action['allocation']]['cost']['missing']):
+            if action['kind'] == 'TERMINAL' and (action['configuration_id'] in terminal_cases or
+                    running_prices.intersection(result['details'][action['allocation']]['cost']['missing'])):
                 continue
             # Submit outside the SQLite transaction. The backend uses an
             # idempotent fixed request and retains the original attempt owner.
@@ -256,6 +257,8 @@ class AutoScreen:
                     held[rid] = action
                 continue
             submitted += 1
+            if action['kind'] == 'TERMINAL':
+                terminal_cases.add(action['configuration_id'])
             if action['kind'] == 'PRICE':
                 running_prices.add(action['physical_id'])
         running = len(active) + submitted
@@ -371,25 +374,33 @@ class ParallelTerminal:
     def restore(self, engine):
         engine.backend.update_inputs(engine.plan, self.cases, [])
         self.running = {}
+        self.jobs = {}
+        self.deferred = 0
         self.held = set()
         with engine.wave.connection() as db:
-            for rid, status, payload, prior in db.execute(
-                    "SELECT id,status,request,result FROM work WHERE status IN ('SUBMITTED','TECHNICAL_HOLD')"):
+            for rid, status, payload, prior, job in db.execute(
+                    "SELECT id,status,request,result,job FROM work WHERE status IN ('SUBMITTED','TECHNICAL_HOLD')"):
                 if status == 'TECHNICAL_HOLD':
                     self.held.add(rid)
                 else:
                     action = json.loads(payload)
+                    if action['kind'] != 'TERMINAL':
+                        self.deferred += 1
+                        continue
                     self.running[rid] = action['configuration_id']
-                    if prior and action['kind'] == 'TERMINAL':
+                    self.jobs[rid] = job
+                    if prior:
                         num, den = json.loads(prior)
                         engine.backend.upper[action['allocation']] = Fraction(int(num, 16), int(den, 16))
+        self.executor.parallel_terminal_jobs = frozenset(self.jobs.values())
         self.engine = engine
 
     def room(self):
         if self.stopped() or self.executor.state.failure or self.executor._user_stop_requested():
             return False
         budget = self.engine.backend.budget
-        if budget != 'UNLIMITED' and len(self.engine.accepted) + len(self.running) + len(self.held) >= budget:
+        if budget != 'UNLIMITED' and (
+                len(self.engine.accepted) + len(self.running) + self.deferred + len(self.held) >= budget):
             return False
         return spare_launches(self.executor) > len(self.running)
 
@@ -415,12 +426,16 @@ class ParallelTerminal:
                 engine.close()
                 raise
         if self.running:
-            active = {a['id'] for a in engine.collect()}
-            for rid in self.running.keys() - active:
+            active = {a['id'] for a in engine.collect(only=self.running)}
+            finished = self.running.keys() - active
+            for rid in finished:
                 cid = self.running.pop(rid)
+                del self.jobs[rid]
                 if rid not in engine.accepted:
                     self.held.add(rid)
                 self.heads.ready[cid] = None
+            if finished:
+                self.executor.parallel_terminal_jobs = frozenset(self.jobs.values())
         self.heads.update()
         if not self.heads.ready or not self.room():
             return
@@ -446,8 +461,10 @@ class ParallelTerminal:
             engine.backend.admission = self.room
             try:
                 cohort = case['method'] + '/' + str(len(case['rounds']) - 1)
-                if engine.issue(cohort, action):
+                if owner := engine.issue(cohort, action):
                     self.running[rid] = cid
+                    self.jobs[rid] = owner
+                    self.executor.parallel_terminal_jobs = frozenset(self.jobs.values())
                 elif rid in engine.backend.holds:
                     self.held.add(rid)
                 else:
@@ -464,10 +481,14 @@ class ParallelTerminal:
 def parallel_session(run, executor, settings, plan, provider, cases, stopped):
     parallel = ParallelTerminal(None, cases, stopped, executor=executor,
                                 factory=lambda: AutoScreen(run, executor, settings, plan, provider))
+    startup_fence = getattr(executor, 'parallel_terminal', False)
     executor.parallel_terminal = True
     try:
         yield parallel
     finally:
-        executor.parallel_terminal = False
+        # A STOP or rollover can leave this scope before the idle phase.
+        # Keep the startup fence until the executor has stopped polling.
+        executor.parallel_terminal = startup_fence and executor.parallel_terminal
+        executor.parallel_terminal_jobs = frozenset()
         if parallel.engine is not None:
             parallel.engine.close()

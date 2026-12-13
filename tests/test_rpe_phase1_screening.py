@@ -436,3 +436,64 @@ def test_retry_parallel_initialization_and_recheck_at_reservation(tmp_path, monk
         with parallel.engine.wave.connection() as db:
             assert not db.execute('SELECT 1 FROM work').fetchone()
     assert not executor.parallel_terminal
+
+
+@pytest.mark.parametrize('scenario', ['cancelled', 'unreserved', 'new_head'])
+def test_resume_with_outstanding_terminal_and_changed_head(tmp_path, scenario):
+    from functools import partial
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    sent = []
+    executor = SimpleNamespace(state=SimpleNamespace(failure=None), _user_stop_requested=lambda:False,
+        preparation_pending={'owner':{}}, preparation_holds={}, _preparation_probe_hold=lambda _:None,
+        store=SimpleNamespace(row=lambda job:dict(state='CANCELLED') if scenario=='cancelled' else None))
+    executor.preparation_result = partial(DistributedExecutor.preparation_result, executor)
+    settings = dict(plan=dict(sha256='p'), phase1_screening=dict(plan_sha256='p',actions=['TERMINAL'],budget=4))
+    def start(rows):
+        engine = AutoScreen(tmp_path,executor,settings,dict(owner='fixture',scope=dict(price_paths=8)),None)
+        engine.initialize(cases('c'),{},dict(PR_DF=dict(by_configuration=rows)))
+        engine.backend.submit = lambda rid,a:sent.append(rid) or 'owner'
+        return engine
+    engine = start([row('c',2)])
+    assert engine.tick(2) and len(sent)==1
+    engine.close()
+    current = row('c',2)
+    if scenario=='new_head':
+        current['allocations'] += row('c',1)['allocations']
+    engine = start([current])
+    # A pending readiness probe can still qualify the original owner.
+    assert engine.tick(2) and len(sent)==1
+    if scenario!='new_head':
+        executor.preparation_pending.clear()
+        assert executor.preparation_result('owner') is None
+        assert not engine.tick(2)
+        assert engine.status['technical_holds']==1 and engine.status['status']=='INPUT_HOLD'
+        assert not engine.accepted and len(sent)==1
+    engine.close()
+
+
+def test_resume_defers_nonterminal_owners_and_rechecks_offer(tmp_path):
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    polled = []
+    executor = SimpleNamespace(state=SimpleNamespace(failure=None), _user_stop_requested=lambda:False,
+                               preparation_result=lambda job,**kw:polled.append(job))
+    attach_offer(executor)
+    settings = dict(plan=dict(sha256='p'), phase1_screening=dict(plan_sha256='p',actions=KINDS,budget=3))
+    engine = AutoScreen(tmp_path,executor,settings,dict(owner='fixture'),None)
+    with engine.wave.connection() as db:
+        for kind in ('PRICE','STRICT_CLOSURE','TERMINAL'):
+            action = dict(id=kind, kind=kind, configuration_id='c', allocation='a')
+            db.execute("INSERT INTO work(id,cohort,allocation,status,job,request) VALUES(?,?,?,'SUBMITTED',?,?)",
+                       (kind,'PR_DF/0','a',kind+'-job',json.dumps(action)))
+    feed = ParallelTerminal(engine,cases('c').values(),lambda:False)
+    feed.poll(set(),set())
+    assert polled==['TERMINAL-job'] and not feed.disabled
+    assert not feed.room()  # Both deferred owners still consume the shared budget.
+    report = executor.hosts['local']['resource_report']
+    allowed = DistributedExecutor._screen_dispatch_allowed
+    for kind in ('PRICE','STRICT_CLOSURE','TERMINAL'):
+        job = dict(job_id=kind+'-job')
+        assert allowed(executor,job) == allowed(executor,job,report) == (kind=='TERMINAL')
+    executor.state.tasks.queued_revision += 1
+    assert not allowed(executor,dict(job_id='TERMINAL-job'),report)
+    assert len(engine.collect())==3  # All owners remain available to the idle phase.
+    engine.close()
