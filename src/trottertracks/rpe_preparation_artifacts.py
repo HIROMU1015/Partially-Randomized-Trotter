@@ -135,7 +135,7 @@ class ArtifactCache:
         restore_archived_bundle(item, root, sha, self.root)
         return True
 
-    def available(self, hashes):
+    def available(self, hashes, *, verified=None):
         """Cheap advisory presence check; never authorizes content adoption.
 
         The dispatch/transfer/materialization paths still hash exact bytes.
@@ -144,6 +144,12 @@ class ArtifactCache:
         catalogs = {}
         for sha in dict.fromkeys(hashes):
             path = self.path(sha)
+            if verified is not None and sha in verified:
+                # An offer may have checked this immutable input just once.
+                # On change, wait for a fresh check outside the claim lock.
+                if self._identity(path) != verified[sha]:
+                    return False
+                continue
             candidates = (path, *(root/sha[:2]/sha for root in self.prior_roots))
             for candidate in candidates:
                 try:
@@ -156,10 +162,12 @@ class ArtifactCache:
                     return False
         return True
 
-    def missing(self, hashes):
+    def missing(self, hashes, *, verified=None):
         result = []
         catalogs = {}
         for sha in dict.fromkeys(hashes):
+            if verified is not None and sha in verified:
+                continue
             path = self.path(sha)
             # Immutable CAS files may be shared by dozens of queued requests.
             # Rehash at first use or after any inode/content metadata change,
@@ -179,13 +187,17 @@ class ArtifactCache:
                 # the new identity on a second read rather than fail adoption.
                 for attempt in range(4):
                     stable=time.time_ns()-max(identity[-2:])>=1_000_000_000
-                    if stable and self._verified.get(sha)==identity:break
+                    if stable and self._verified.get(sha)==identity:
+                        if verified is not None:verified[sha]=identity
+                        break
                     if file_digest(path)!=sha:
                         self._verified.pop(sha,None)
                         raise ValueError('Corrupt cached artifact: '+sha)
                     current=self._identity(path)
                     if current==identity:
-                        if stable:self._verified[sha]=identity
+                        if stable:
+                            self._verified[sha]=identity
+                            if verified is not None:verified[sha]=identity
                         break
                     self._verified.pop(sha,None)
                     if attempt==3:

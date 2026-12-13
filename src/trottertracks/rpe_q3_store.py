@@ -63,6 +63,7 @@ class QueueStoreProfile:
         self._guard = threading.Lock()
         self._sites = {}
         self._short_claim_times = []
+        self._thread = threading.local()
         self._labels = {}
         self._started = time.monotonic()
 
@@ -99,7 +100,13 @@ class QueueStoreProfile:
             label = self._labels[key] = outer if inner is None else inner+'<-'+outer
         return label
 
+    def thread_totals(self):
+        """Cumulative on this RPC thread only, independent of monitor drains."""
+        return getattr(self._thread, 'totals', (0, 0.))
+
     def record(self, site, seconds, read_bytes, write):
+        count, elapsed = self.thread_totals()
+        self._thread.totals = count + 1, elapsed + seconds
         with self._guard:
             stats = self._sites.get(site)
             if stats is None:
