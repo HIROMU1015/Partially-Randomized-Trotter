@@ -545,8 +545,8 @@ def requeue_stopped_memory_preparation(store, part, row, root, sessions, round_s
     must be one of the selected previous sessions with a normal WORKER_EXIT 0
     end, and the attempt's owner must name that session's job and allocation.
     """
-    from trottertracks.rpe_q3_recovery import released_memory_preparation, released_memory_preparation_evidence
-    from trottertracks import rpe_local_audit_pilot as pressure
+    from trottertracks.rpe_q3_recovery import (read as read_attempt_evidence,
+        released_memory_preparation, released_memory_preparation_evidence)
 
     if not released_memory_preparation(row):
         return False
@@ -558,22 +558,22 @@ def requeue_stopped_memory_preparation(store, part, row, root, sessions, round_s
         return False
     worker, job, transfer = (part/'worker'/jid/attempt, part/'jobs'/row['method']/jid,
                              part/'distributed/transfers'/jid/attempt)
-    owner = optional(worker/attempt_control.OWNER) or {}
+    owner = read_attempt_evidence(worker/attempt_control.OWNER) or {}
     token = owner.get('token')
     if not isinstance(token, str) or token not in sessions.values():
         return False
     allocation = root/'allocations'/token
-    start, end = optional(allocation/'SESSION_START.json') or {}, optional(allocation/'SESSION_END.json') or {}
-    if (end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0
+    start = read_attempt_evidence(allocation/'SESSION_START.json') or {}
+    end = read_attempt_evidence(allocation/'SESSION_END.json') or {}
+    returncode = end.get('returncode')
+    if (end.get('reason') != 'WORKER_EXIT' or type(returncode) is not int or returncode != 0
             or not start.get('job_id') or owner.get('pbs_job_id') != start.get('job_id')
             or owner.get('allocation_dir') != str(allocation)):
         return False
     binding = dict(job_id=start['job_id'], allocation_dir=str(allocation))
     with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        verified = released_memory_preparation_evidence(row, worker, job, transfer,
-                                                        optional(worker/'WORKER_PROFILE.json') or {},
-                                                        binding=binding)
+        verified = released_memory_preparation_evidence(row, worker, job, transfer, profile=None, binding=binding)
         if verified is None:
             return False
         proof, versions = verified

@@ -3455,7 +3455,14 @@ def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_p
             put(start,dict(job_id=physical[generation.name]['job_id']))
         saved=(recovery/'SESSIONS.json').read_bytes()
         (recovery/'SESSIONS.json').unlink()
-        assignment.verify_stopped_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'],generation)
+        resume=assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume']
+        other=root/'allocations'/('f'*32)/'SESSION_START.json'
+        put(other,dict(job_id='999.other'))
+        with pytest.raises(ValueError,match='Another RUN session has no end evidence'):
+            assignment.verify_stopped_attachment(root,spec,plan,resume,generation)
+        assert not (recovery/'SESSIONS.json').exists()
+        put(other.with_name('SESSION_END.json'),dict(reason='WORKER_EXIT',returncode=0))
+        assignment.verify_stopped_attachment(root,spec,plan,resume,generation)
         assert (recovery/'SESSIONS.json').read_bytes()==saved
     if len(hosts)>1:
         assert assignment.read(recovery/'STOP_REQUESTED.json')['sessions']==previous
