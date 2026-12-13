@@ -3942,7 +3942,7 @@ def test_retiring_a_never_attached_session_fences_a_late_keeper(tmp_path):
         assignment.retire_session(root, 'pbs-b', running, update)
 
 
-def prepare_retired_host(tmp_path, monkeypatch):
+def prepare_retired_host(tmp_path, monkeypatch, *, detached=False):
     run, old, _ = prepare(tmp_path, monkeypatch, hosts=HOSTS)
     plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
     _, multi, packets = assignment.selected_packets(old)
@@ -3952,6 +3952,9 @@ def prepare_retired_host(tmp_path, monkeypatch):
     for i, (_, _, _, spec, root) in enumerate(packets):
         host, token = spec['profile']['host_id'], spec['token']
         previous[host] = token
+        if detached and host == HOSTS[1]:
+            token = 'e'*32  # The original worker. Its selected successor never started.
+            spec = dict(spec, token=token)
         directory = root/'allocations'/token
         start = {'job_id':str(i)+'.test','epoch':1}
         pilot_token = str(i)*32
@@ -3973,6 +3976,22 @@ def prepare_retired_host(tmp_path, monkeypatch):
     lost = HOSTS[1]
     # The lost node's worker ended with an exact technical error.
     put(controls[lost].parent/'SESSION_END.json', dict(reason='WORKER_ERROR', returncode=1, epoch=2))
+    if detached:
+        crashed = dict(previous, **{lost:token})
+        row = dict(session=token, pilot=assignment.read(directory/'PILOT.json'),
+                   session_start=start, session_end=assignment.read(directory/'SESSION_END.json'))
+        put(run/'invocations/crash/INTERRUPTED_INVENTORY.json',
+            dict(namespace=root.name, plan_sha256=path.stem, status='HOLD',
+                 sessions={HOSTS[0]:dict(session=previous[HOSTS[0]]), lost:row}))
+        put(root/'recovery'/hashlib.sha256(assignment.encode(crashed)).hexdigest()/'SESSIONS.json',
+            dict(previous=crashed, selected=previous, release_bindings=physical))
+        # Clean earlier sessions on the same physical reservation need no separate qstat.
+        earlier = root/'allocations'/('d'*32)
+        put(earlier/'SPEC.json', dict(spec, token=earlier.name))
+        put(earlier/'SESSION_START.json', start)
+        put(earlier/'PILOT.json', row['pilot'])
+        put(earlier/'SESSION_END.json', dict(reason='WORKER_EXIT',returncode=0))
+        put(generation/'sessions'/(earlier.name+'.json'), dict(directory=str(earlier)))
     update = dict(worker_source='b'*40, worker_root='/new/fixed-release', concurrent_packages=2, retired_hosts=[lost])
     pending = assignment.drain_and_inventory(path, previous, update, wait_seconds=0)
     assert pending == dict(status='RELEASE_DRAIN_PENDING', sessions=previous, pending=[HOSTS[0]])
@@ -4012,10 +4031,14 @@ def test_release_update_retires_a_crashed_host_and_resumes_every_package_on_one_
         assignment.request_release_drain(path, successor, unretired)
 
 
-@pytest.mark.parametrize('case', ['local', 'nfs', 'no-release', 'no-end', 'wrong-job', 'owner', 'no-parent'])
+@pytest.mark.parametrize('case', ['local', 'nfs', 'no-release', 'no-end', 'wrong-job', 'owner', 'no-parent',
+    'lost-local', 'lost-nfs', 'lost-job', 'lost-name', 'lost-running', 'lost-absent', 'lost-reason',
+    'lost-owner', 'lost-unknown', 'lost-no-inventory', 'lost-no-detach', 'lost-started', 'lost-binding',
+    'lost-bad-code', 'lost-no-stop', 'lost-wrong-plan'])
 def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
     import shutil
-    run, root, spec, physical, path, update = prepare_retired_host(tmp_path, monkeypatch)
+    detached = case.startswith('lost-')
+    run, root, spec, physical, path, update = prepare_retired_host(tmp_path, monkeypatch, detached=detached)
     host, lost = HOSTS
     plan = assignment.read(path)
     active = root/'allocations'/spec['token']
@@ -4028,15 +4051,49 @@ def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
     def generation(h):
         return pilot.current_managed_pool(root, h)/'allocations'/physical[h]['token']
     retired = generation(lost)
-    if case != 'no-release':
+    if detached:
+        crashed = root/'allocations'/('e'*32)
+        child = next(p for p in (root/'allocations').iterdir() if (p/'SESSION_END.json').exists()
+                     and assignment.read(p/'SESSION_END.json')['reason']=='DETACHED_BEFORE_START')
+        job = physical[lost]['job_id']
+        def qstat(*jobs):
+            assert jobs == (job,)
+            if case == 'lost-absent':
+                return {}
+            return {('2.other' if case == 'lost-job' else job): dict(
+                job_state='R' if case == 'lost-running' else 'F', Exit_status=271,
+                Job_Name='RPEwrong' if case == 'lost-name' else 'RPE'+retired.name[:12])}
+        monkeypatch.setattr(pilot.gateway, 'qstat', qstat)
+        if case == 'lost-reason':
+            put(crashed/'SESSION_END.json', dict(reason='UNKNOWN', returncode=1))
+        if case == 'lost-no-detach':
+            (child/'SESSION_END.json').unlink()
+        if case == 'lost-started':
+            put(child/'SESSION_START.json', dict(job_id=job))
+        if case == 'lost-no-stop':
+            (child/'CONTROL.json').unlink()
+        archive = run/'invocations/crash/INTERRUPTED_INVENTORY.json'
+        if case == 'lost-no-inventory':
+            archive.unlink()
+        if case == 'lost-wrong-plan':
+            put(archive, dict(assignment.read(archive), plan_sha256='0'*64))
+        if case == 'lost-bad-code':
+            saved = assignment.read(archive)
+            saved['sessions'][lost]['session_end']['returncode'] = True
+            put(archive, saved)
+        if case == 'lost-binding':
+            put(crashed/'SESSION_START.json', dict(job_id='9.other'))
+    if not detached and case != 'no-release':
         put(retired/'RELEASE.json', dict(epoch=3))
-    if case != 'no-end':
+    if not detached and case != 'no-end':
         pilot.gateway.record_scheduler_end(retired, 'wrong' if case == 'wrong-job' else physical[lost]['job_id'],
             dict(job_state='F', Job_Name='RPE'+retired.name[:12]))
-    if case == 'owner':
+    if case in ('owner','lost-owner','lost-unknown'):
         part = root/'independent-search/parts'/plan['packages'][1]['id']
         owner = pilot.managed_owner(retired.parents[1])['session']
-        put(part/'worker/job/attempt/PBS_ATTEMPT_OWNER.json', dict(token=owner))
+        if case != 'lost-unknown':
+            put(part/'worker/job/attempt/PBS_ATTEMPT_OWNER.json', dict(token=owner))
+        part.mkdir(parents=True, exist_ok=True)
         (part/'OWNER.lock').touch()
         (part/'distributed').mkdir()
         with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
@@ -4053,7 +4110,7 @@ def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
     with pytest.raises(ValueError, match='preserve'):
         assignment.prepare_stopped_resume(*args, release_update=update)
     assert (run/'STOP_REQUESTED.json').exists()
-    update = dict(update, retired_hosts=[lost], local_ledger=case != 'nfs')
+    update = dict(update, retired_hosts=[lost], local_ledger=case not in ('nfs','lost-nfs'))
     with pytest.raises(ValueError, match='restore a retired host'):
         assignment.stopped_resume_spec(dict(spec, profile=dict(spec['profile'], host_id=lost)),
                                        'c'*32, pool.name, update, plan=plan)
@@ -4068,8 +4125,13 @@ def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
         put(inbox/'ASSIGNMENT.json', packet)
     def attach():
         return assignment.apply(inbox, generation=target)
-    if case not in ('local', 'nfs'):
-        error = {'owner':'unresolved ownership', 'no-parent':'saved selection'}.get(case, 'release and PBS end')
+    if case not in ('local', 'nfs', 'lost-local', 'lost-nfs'):
+        error = {'lost-no-stop':'detached before start', 'lost-bad-code':'crash inventory',
+                 'lost-wrong-plan':'crash inventory', 'owner':'unresolved ownership', 'no-parent':'saved selection', 'lost-owner':'unresolved ownership',
+                 'lost-unknown':'unresolved ownership', 'lost-no-detach':'detached before start',
+                 'lost-started':'no end evidence', 'lost-reason':'no end evidence',
+                 'lost-no-inventory':'crash inventory', 'lost-binding':'crash inventory'}.get(
+                     case, 'finished PBS job' if detached else 'release and PBS end|successor selection')
         with pytest.raises(ValueError, match=error):
             attach()
         assert (root/'independent-search/STOP_REQUESTED.json').is_file()
@@ -4092,6 +4154,10 @@ def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
                                          scheduler=dict(Job_Name='RPE'+token[:12])))
     assert attach()['pilot'] == target.name
     assert assignment.read(path) == plan
+    if detached:
+        assert not (retired/'RELEASE.json').exists()
+        assert not any((p/'ALLOCATION_END.json').exists() for p in (retired, crashed, child))
+        assert not (child/'SESSION_START.json').exists()
 
 
 def test_shadow_determination_release_preserves_fixed_plan():
