@@ -7,7 +7,7 @@ from heapq import heappop, heappush
 from itertools import chain, count, islice
 import json
 from threading import get_ident
-from time import monotonic
+from time import monotonic, time
 
 RULE = 'RPE_SCALED_SHOTS_V1'
 PROGRESSIVE_K_STRIDE = 2
@@ -665,7 +665,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         input_registration_scope=None, history_catchup=None, ready_updates_pending=None,
         on_preparation_progress=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
-        prefetch_readiness=None, on_registration_front=None,
+        prefetch_readiness=None, on_registration_front=None, kappa_updates=None,
         kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
@@ -1228,11 +1228,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # construction must not prepare prices for distant shot exponents.
             on_preparation_progress(name, dict(configuration_id=c['configuration_id'], price_needed=True))
 
+    # Only the selector reads or changes this map. The controller never
+    # edits READY snapshots, adopted answers, or the Q3 dispatch queue.
+    checked_prices = {}
+
     def publish_settled_grid(group):
         c = group['candidate']
         cid = c['configuration_id']
         if (group.get('preparation_reported') or group['pending_cache'] or not group['ready']
-                or group['prices'] is None or cid in held_configurations
+                or cid in held_configurations or (group['prices'] is None and kappa_updates is None)
                 or c.get('technical_recovery_only') or c.get('closure_screening_rounds')
                 or group.get('adaptive_wait') or group.get('adaptive_stop')):
             return
@@ -1241,6 +1245,35 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         # and technical recovery still go through the ordinary wave summary.
         if not independent_kappa_grid(group['rows']):
             return
+        if group['prices'] is None:
+            if (not exploratory or adaptive or walking or c.get('preparation_hold')
+                    or c.get('execution_hold') or not c.get('signal_source')
+                    or not any(row['status'] == O.PASS and row['smallest_grid_k'] is not None
+                               for row in group['rows'])):
+                return
+            key = cid, c['M']
+            if key not in checked_prices:
+                # A complete restored PASS may bypass record(). Do not price
+                # a distant saved point while its earlier grid is unresolved.
+                if not group.get('price_requested'):
+                    group['price_requested'] = True
+                    on_preparation_progress(name, dict(configuration_id=cid, price_needed=True,
+                                                       settled_pass=True))
+                return
+            signal, prices = checked_prices[key]
+            if (signal != c['signal_source'] or len(prices) != 2 * (c['M'] + 1)
+                    or not all(isinstance(p, (int, Fraction)) and p > 0 for p in prices)):
+                return
+            # Only independently closed grids can get here. No head or
+            # allocation changes; retain the exact vectors for decision replay.
+            group['prices'] = list(prices)
+            group['candidate'] = dict(c, prices=group['prices'], price_status='SOURCE_BOUND_HCHAIN_PRICES')
+            for row in group['rows']:
+                row['cost'] = O.cost(row['vector'], prices)
+                k = cid, row['vector']
+                if k in knowledge:
+                    knowledge[k] = known[k] = dict(knowledge[k], cost=row['cost'])
+            kappa_updates.applied.put((cid, time()))
         best = best_for(group, True)
         verdict = 'NO_GRID_POINT_MEETS_LIMIT'
         if best is not None:
@@ -1637,6 +1670,15 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if price_work_pending is not None and price_work_pending():
             requested_stop = 'WORK_SLICE_YIELDED'
             break
+        if kappa_updates is not None and kappa_updates.deltas:
+            # A history cohort can still be in flight. Its pending_series()
+            # will observe the same checked price once its own grid settles.
+            while kappa_updates.deltas:
+                (cid, horizon), update = kappa_updates.deltas.popitem()
+                checked_prices[cid, horizon] = update
+                group = groups.get((name, cid, horizon))
+                if on_preparation_progress is not None and group is not None and 'pending_cache' in group:
+                    publish_settled_grid(group)
         frontier_changed = series_dirty
         if series_dirty and incremental_small:
             terminal = {}

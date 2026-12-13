@@ -29,6 +29,7 @@ from run_rpe_hchain_preparation import (
 )
 from trottertracks import rpe_hchain_scope as scope
 from trottertracks.rpe_hchain_prices import PriceModelHold, PriceModels, same_relocated_model
+from trottertracks.rpe_preparation_round import KappaPriceUpdates
 from trottertracks import rpe_method_optimizer as optimizer
 from trottertracks.rpe_pbs_ledger import ledger_path
 from trottertracks import rpe_scaled_shots as scaled
@@ -1278,6 +1279,23 @@ def log_q3_frontier_diagnostics(executor, methods, frontiers, source, rows, sign
         executor.for_method(method).log(event='Q3_FRONTIER_DIAGNOSTIC', **detail)
 
 
+def kappa_candidate_priorities(adaptive, completed, settled, excluded, rows, previous, changed):
+    if changed is None:
+        return adaptive.work_priorities(dict(completed, **settled), excluded, configurations=rows)
+    # Refresh just the affected families, including siblings with earlier
+    # evidence. Keep the snapshot in use by concurrent selectors immutable.
+    families = {adaptive.family_by_id[cid] for cid in changed if cid in adaptive.family_by_id}
+    affected = {adaptive.aliases.get(c['id'], c['id'])
+                for key in families for c in adaptive.cases_by_family[key]}
+    outcomes = {cid: settled.get(cid, completed.get(cid)) for cid in affected
+                if cid in settled or cid in completed}
+    ranks = previous.copy()
+    for cid in affected:
+        ranks.pop(cid, None)
+    ranks.update(adaptive.work_priorities(outcomes, excluded, configurations=rows))
+    return ranks
+
+
 def kappa_preparation_priorities(plan, worker, rows, pending, requests, candidates):
     """Map an unfinished κ point to its already-requested signal and price jobs."""
     if not candidates or not pending:
@@ -1590,16 +1608,41 @@ def price_hold_kind(error):
     return 'INVALID_PRICE_INPUT'
 
 
+def log_kappa_delta(log, *, epoch=None, **counts):
+    """The existing event timestamp marks this batch, not an all-family scan."""
+    if log is not None and any(counts.values()):
+        try:
+            log(event="HCHAIN_KAPPA_DELTA", last_epoch=epoch if epoch is not None else time.time(), **counts)
+        except OSError:
+            pass  # Advisory counters must not gate the search.
+
+
+def drain_kappa_prices(source, log):
+    updates = getattr(source, 'kappa_updates', None)
+    if updates is None:
+        return
+    count = 0
+    last = None
+    while not updates.applied.empty():
+        cid, last = updates.applied.get_nowait()
+        updates.unapplied.discard(cid)
+        count += 1
+    log_kappa_delta(log, epoch=last, selector_applied=count)
+
+
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
                   publish_signals=None, signal_published=None, log=None, signal_readiness=None,
-                  ready_marks=None, nonpositive=None, matched_recovery=None):
+                  ready_marks=None, nonpositive=None, matched_recovery=None, kappa_updates=None,
+                  repriced_methods=None):
     methods = spec["methods"]
-    installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
     caps = spec["max_new_q3_per_method"]
     finite = [method for method in methods if caps[method] != "UNLIMITED"]
     changed = set()
     price_cases = plan.get('exploratory_price_cases')
-    if price_cases is not None:
+    if price_cases is None:
+        installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
+    else:
+        previously_ready = {cid for cid in price_cases if rows[cid]['ready']}
         changed = install_signal_ready(provider, plan, run, rows, routes, expected, spec, excluded, final=final,
                                        publish=publish_signals, signal_published=signal_published, log=log,
                                        readiness=signal_readiness, ready_marks=ready_marks)
@@ -1688,6 +1731,12 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     ready_cases = ready['cases']
     if ordered_backfill:
         ready_cases = sorted(ready_cases, key=lambda case: priority[case['id']])
+    if kappa_updates is not None and kappa_updates.preferred:
+        # Signal publication has already completed. Prefer closed PASS grids
+        # within the provider's ready price batch, without a filesystem scan.
+        ready_cases = sorted(ready_cases, key=lambda case: case['id'] not in kappa_updates.preferred)
+    registered = checked = 0
+    last_registered = last_checked = None
     holds = Counter()
     examples = defaultdict(dict)
     changed_holds = {}
@@ -1698,9 +1747,20 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
             axes, entry, route = prepared_case(provider, run, plan, case, models, interpreter=sys.executable,
                                               common_prices=spec.get('hchain', {}).get('common_price_registration') is True,
                                               nonpositive=nonpositive, matched_recovery=matched_recovery)
+            notify = kappa_updates is not None and method == 'PR_DF' and price_cases is not None
+            if notify:
+                registered += 1
+                last_registered = time.time()
             prices = [optimizer.frac(axis["unit_price_RZ"]) for axis in axes]
             if price_cases is not None:
-                signal_route = next(rule for rule in routes[method] if cid in rule['configuration_ids'])
+                signal_route = next((rule for rule in routes[method] if cid in rule['configuration_ids']), None)
+                if signal_route is None:
+                    raise ValueError('Signal route unavailable for price installation')
+                if notify and (not rows[cid].get('signal_source')
+                               or rows[cid]['signal_source'] != expected[cid]['signal_source']
+                               or rows[cid]['M'] != expected[cid]['M']
+                               or len(prices) != 2 * (rows[cid]['M'] + 1) or any(p <= 0 for p in prices)):
+                    raise ValueError('Price axes or signal source differ from the ready configuration')
                 if not same_priced_circuits(run, cid, route, signal_route):
                     raise ValueError('Prepared prices and accepted Q3 use different signals')
                 one = [1] * (rows[cid]['M'] + 1)
@@ -1721,11 +1781,21 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
         if 'terminal_shot_minimum' in entry:
             rows[cid]['terminal_shot_minimum'] = entry['terminal_shot_minimum']
         rows[cid].pop('preparation_hold', None)
+        if notify:
+            checked += 1
+            last_checked = time.time()
+        if price_cases is not None and cid in previously_ready:
+            if notify:
+                kappa_updates.publish(rows[cid])
+            elif repriced_methods is not None:
+                repriced_methods.add(method)
         if price_cases is None:
             rows[cid]['signal_source'] = entry['signal_packet']
             expected[cid] = dict(M=rows[cid]["M"], signal_source=entry["signal_packet"])
             routes[method].append(route)
         changed.add(method)
+    log_kappa_delta(log, epoch=last_registered, registered=registered)
+    log_kappa_delta(log, epoch=last_checked, checked=checked)
     if holds and log is not None:
         # A held candidate keeps waiting for its price; never leave that silent.
         log(event='HCHAIN_PRICE_INSTALL_HOLDS', candidates=sum(holds.values()),
@@ -3135,7 +3205,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         held_kappa = frozenset()
         selector_kappa_holds = set()
 
-        def publish_preparation_priorities():
+        def publish_preparation_priorities(changed=None):
             nonlocal published_ranks, published_kappa
             waiting = {cid for ids in input_waits.values() for cid in ids
                        if cid in rows and cid not in excluded and not rows[cid]['ready']}
@@ -3153,8 +3223,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             updated = rank_waited_signal_inputs(dict(ranks, **dynamic_ranks), waiting, cases, pending, requests)
             kappa = ({}, {})
             if prioritize_kappa:
-                candidates = adaptive.work_priorities(dict(completed_kappa, **settled),
-                    excluded | held_kappa | selector_kappa_holds, configurations=rows)
+                candidates = kappa_candidate_priorities(adaptive, completed_kappa, settled,
+                    excluded | held_kappa | selector_kappa_holds, rows, published_kappa[0], changed)
                 prep = kappa_preparation_priorities(plan, worker, rows, pending | withheld.keys(), requests, candidates)
                 if independent_round and hasattr(executor, 'reissue_held_preparation'):
                     replacements = reissue_demanded_preparations(executor, prep, pending, requests, withheld)
@@ -3181,12 +3251,17 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             kappa_progress.update(revision=revision, next=now + KAPPA_PROGRESS_SECONDS)
             executor.note_search_progress('PR_DF_KAPPA_FAMILIES', adaptive.progress())
 
-        def advance_adaptive(outcomes, *, updated_ids=None):
+        def advance_adaptive(outcomes, *, updated_ids=None, changed_holds=()):
             nonlocal cases, initial_price_plan, plan
             start_wave = len(adaptive.waves)
             added = adaptive.advance(revised_outcomes(outcomes), updated_ids=updated_ids,
                                      **({'returned':phase2_neighbors} if phase2_neighbors else {}))
             publish_kappa_progress()
+            assessed = (len(adaptive.families) if updated_ids is None else
+                        len({adaptive.family_by_id[cid] for cid in updated_ids if cid in adaptive.family_by_id}))
+            aliases = sum(case['id'] in adaptive.aliases for case in added)
+            log_kappa_delta(getattr(executor, 'log', None), families=assessed, aliases=aliases,
+                            physical=len(added) - aliases)
             if not added:
                 return False
             cases = adaptive.physical_cases
@@ -3201,7 +3276,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
                                     seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks,
                                     start_wave=start_wave)
-            publish_preparation_priorities()
+            publish_preparation_priorities(updated_ids | changed_holds if changed_holds else updated_ids)
             return True
 
         live_source = None
@@ -3290,6 +3365,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 options = {}
                 if streaming:
                     live_source = HChainReadySource(executor, rows)
+                    if (live_kappa and live_price and 'PR_DF' in methods and finish_small
+                            and settings.get('common_price_registration') is True
+                            and not problem['search']['scaled_shots'].get('adaptive_bounds')
+                            and not problem['search']['scaled_shots'].get('adaptive_boundaries')
+                            and revision_mode != 'APPLY' and requested_phase != 'APPLY'):
+                        live_source.kappa_updates = KappaPriceUpdates()
                     if finish_small and not pending and not installing:
                         live_source.finish_registration()
                     elif not installing:
@@ -3340,7 +3421,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 # set; never re-screen while the selector is running.
                 updated_routes = {method:list(items) for method,items in routes.items()}
                 updated_expected = dict(expected)
-                unpriced = {cid for cid, row in rows.items() if row['ready'] and row['prices'] is None} if exploratory else ()
                 def publish_early(candidates, candidate_routes, candidate_expected):
                     live_source.publish(candidates, candidate_routes, candidate_expected, excluded, partial=True)
 
@@ -3351,11 +3431,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                              signal_published=signal_published, log=executor.log if startup_timing else None,
                                              signal_readiness=signal_readiness, ready_marks=candidate_ready_marks(executor),
                                              nonpositive=nonpositive_prices,
-                                             matched_recovery=matched_recovery)
+                                             matched_recovery=matched_recovery,
+                                             kappa_updates=getattr(live_source, 'kappa_updates', None),
+                                             repriced_methods=initial_ready)
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise
-                initial_ready.update(rows[cid]['method'] for cid in unpriced if rows[cid]['prices'] is not None)
                 refresh = recover_price_holds()
                 if changed:
                     routes, expected = updated_routes, updated_expected
@@ -3481,8 +3562,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     priority_dirty = remaining_prices
                     if ordering is not None and future is None:
                         refresh = True
+                drain_kappa_prices(live_source, getattr(executor, 'log', None))
                 if future is not None and future.done():
                     observed = future.result()
+                    drain_kappa_prices(live_source, getattr(executor, 'log', None))
                     signal_order_dirty |= bool(input_waits)
                     input_waits.clear()
                     for method, value in observed.items():
@@ -3537,6 +3620,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         # A selector that already exited before observing a
                         # publication is restarted in the ordinary next wave.
                         initial_ready.update(method for method in spec['methods'] if live_source.has_new(method))
+                        updates = getattr(live_source, 'kappa_updates', None)
+                        if updates is not None and updates.unapplied:
+                            initial_ready.add('PR_DF')
                     future = None
                     live_source = None
                 if input_wait_updates is not None:
@@ -3556,7 +3642,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         and not controller_rollover_for_run(run)):
                     new_prices = set()
                     updated_ids = set()
-                    updated_holds = False
+                    updated_holds = set()
                     while not observations.empty():
                         observation = observations.get_nowait()
                         cid = observation['configuration_id']
@@ -3569,8 +3655,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                     selector_kappa_holds.add(cid)
                                 else:
                                     selector_kappa_holds.discard(cid)
-                                updated_holds = True
+                                updated_holds.add(cid)
                         elif observation.get('price_needed'):
+                            if observation.get('settled_pass') and getattr(live_source, 'kappa_updates', None):
+                                live_source.kappa_updates.preferred.add(cid)
                             if rows[cid]['prices'] is None and cid not in live_price_cases:
                                 new_prices.add(cid)
                         elif settled.get(cid) != observation:
@@ -3583,13 +3671,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     if updated_ids and advance_adaptive(
                             adaptive.live_outcomes(completed_kappa, settled, rows, updated_ids,
                                                    excluded | held_kappa | selector_kappa_holds),
-                            updated_ids=updated_ids):
+                            updated_ids=updated_ids, changed_holds=updated_holds):
                         if live_source is not None and pending:
                             live_source.begin_registration()
                         refresh = True
                         executor.log(event='HCHAIN_LIVE_KAPPA_ADVANCED', settled=len(settled))
                     elif (updated_ids or updated_holds) and prioritize_kappa:
-                        publish_preparation_priorities()
+                        publish_preparation_priorities(updated_ids | updated_holds)
                 if future is None and (refresh or initial_ready) and receipt_pruning_enabled:
                     if any(hold.get('replay_exact') is True for hold in getattr(executor, 'prior_q3_holds', ())):
                         executor.replay_prior_q3(wait=False)
@@ -3782,6 +3870,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     began = time.monotonic()
                     executor.log(event='PBS_ROLLOVER_SELECTOR_JOIN_STARTED')
                 observed = future.result()
+                drain_kappa_prices(live_source, getattr(executor, 'log', None))
                 if rollover:
                     executor.log(event='PBS_ROLLOVER_SELECTORS_EXITED', seconds=time.monotonic()-began)
                 # An interrupted method keeps its last complete report even

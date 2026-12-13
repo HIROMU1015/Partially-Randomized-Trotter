@@ -60,6 +60,29 @@ def install_ready_candidates(view, method, candidates, routes, expected):
     return installed, deferred
 
 
+class KappaPriceUpdates:
+    """One streamed wave. Only the controller publishes checked PR_DF prices."""
+
+    def __init__(self):
+        self.incoming = SimpleQueue()
+        self.applied = SimpleQueue()
+        self.preferred = set()  # Controller-owned, no selector access.
+        self.unapplied = set()
+        self.deltas = {}  # Selector-owned, including during history catch-up.
+
+    def publish(self, row):
+        cid = row['configuration_id']
+        self.preferred.discard(cid)
+        self.unapplied.add(cid)
+        self.incoming.put((cid, row['M'], row['signal_source'], tuple(row['prices'])))
+
+    def refresh(self):
+        # A price may arrive while the original READY is still in history I/O.
+        while not self.incoming.empty():
+            cid, horizon, signal, prices = self.incoming.get_nowait()
+            self.deltas[cid, horizon] = signal, prices
+
+
 class ReadySnapshotSource:
     """Publish immutable late READY candidates through the shared selector API."""
     def __init__(self, executor, rows):

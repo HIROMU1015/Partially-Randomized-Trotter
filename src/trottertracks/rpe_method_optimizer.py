@@ -2298,6 +2298,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
         if search.get('rule') in ('METHOD_MINIMUM_PRIORITY_V2', 'RPE_SCALED_SHOTS_V1'):
             from trottertracks import rpe_priority_search as P
             refresh_ready = None
+            # Keep price deltas out of READY history, route binding and versioning.
+            kappa_updates = getattr(ready_source, 'kappa_updates', None) if name == 'PR_DF' else None
             input_registrations_pending = None
             input_registration_scope = None
             history_catchup = None
@@ -2406,7 +2408,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             and (overlap_late_cohorts or not any(lane in ready_history for lane in late_lanes)))
 
                 def ready_pending():
-                    return (any(future.done() for future in tuple(ready_history.values()))
+                    return ((kappa_updates is not None and not kappa_updates.incoming.empty())
+                            or any(future.done() for future in tuple(ready_history.values()))
                             or (late_slot_available() and bool(late_batches))
                             or (can_take_ready() and pending_ready())
                             or (bool(initial_batches) and initial_inflight() < initial_window()))
@@ -2498,6 +2501,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                     nonlocal recheck_initial_index, recheck_late_index
                     if rollover_requested is not None and rollover_requested():
                         return [], {}
+                    if kappa_updates is not None:
+                        kappa_updates.refresh()
                     completed = []
                     completed_late = False
                     for lane in (*late_lanes, *initial_lanes):
@@ -2854,6 +2859,7 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             ready_updates_pending=ready_pending if batch_registration and ready_source is not None else None,
                                             on_preparation_progress=on_preparation_progress,
                                             on_preparation_input_wait=on_preparation_input_wait,
+                                            kappa_updates=kappa_updates,
                                             kappa_priorities=(lambda: getattr(getattr(ex, 'state', None),
                                                 'hchain_kappa_priorities', ({}, {}))[0])
                                             if executor is not None and name == 'PR_DF' else None,
