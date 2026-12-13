@@ -1083,6 +1083,23 @@ def _forecast_group(workload):
     return json.dumps([workload.get(k) for k in _FORECAST_FIELDS], sort_keys=True, separators=(',', ':'))
 
 
+def _duration_sample(observation, sample, host, cpu_count, layout):
+    workers = observation.get('cpu_count')
+    elapsed = observation.get('elapsed_seconds')
+    matching = layout == sample.get('df_event_layout')
+    if (observation.get('completed') is True and host == observation.get('host') and
+            type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed > 0 and
+            type(workers) is int and workers > 0 and (matching or not sample.get('df_event_layout'))):
+        return sample['total_units'], elapsed * max(1, workers/(cpu_count or workers)), matching
+
+
+def _duration_estimate(units, samples):
+    matching = [(size, value) for size, value, same in samples if same]
+    timed = matching if any(.5 <= size/units <= 2 for size, _ in matching) else [
+        (size, value) for size, value, _ in samples]
+    return _near_scale_envelope(units, timed)
+
+
 class PreparationForecastIndex:
     """Immutable observation revision with per-workload forecast caches."""
 
@@ -1095,6 +1112,38 @@ class PreparationForecastIndex:
             if sample.get('attempt_id'):self.attempt_groups[sample['attempt_id']]=group
         self.groups={group:tuple(samples) for group,samples in grouped.items()}
         self.group_caches={group:self._cache(samples) for group,samples in self.groups.items()}
+        self.duration_caches = {group:self._duration_cache(samples) for group,samples in self.groups.items()
+                                if (samples[0].get('workload') or {}).get('family') == 'HCHAIN_PRICE_LOAD_V1'}
+
+    @staticmethod
+    def _duration_cache(samples):
+        # The two H-chain ordering passes consume only seconds. Project
+        # eligible measurements once, with no RSS/PSS or storage fitting.
+        @lru_cache(maxsize=16)
+        def durations(cpu_count, host):
+            result = []
+            for item in samples:
+                workload = item['workload']
+                if not all(type(workload.get(k)) is int and workload[k] > 0
+                           for k in ('peak_units', 'total_units', 'path_units', 'axis_jobs')):
+                    continue
+                sample = _duration_sample(item, workload, host, cpu_count, None)
+                if sample is not None:
+                    result.append(sample)
+            return result
+
+        @lru_cache(maxsize=4096)
+        def seconds(units, cpu_count, host):
+            return _duration_estimate(units, durations(cpu_count, host))
+        return seconds
+
+    def price_seconds(self, target, cpu_count, host):
+        if not target:
+            return None
+        if target.get('family') != 'HCHAIN_PRICE_LOAD_V1' or target.get('df_event_layout') is not None:
+            return self.forecast_workload(target, cpu_count=cpu_count, host=host).get('seconds')
+        cached = self.duration_caches.get(_forecast_group(target))
+        return cached(target['total_units'], cpu_count, host) if cached else None
 
     @staticmethod
     def _cache(samples):
@@ -1107,20 +1156,28 @@ class PreparationForecastIndex:
         """Replace only groups touched by accepted sample deltas."""
         result=object.__new__(PreparationForecastIndex)
         result.groups=self.groups.copy();result.group_caches=self.group_caches.copy()
+        result.duration_caches = self.duration_caches.copy()
         result.attempt_groups=self.attempt_groups.copy()
-        replacements={}
-        for item in changed:
-            attempt=item['attempt_id']
+        # A completion wave can replace many attempts in the same group.
+        # Filter its old members once, not once per arriving attempt.
+        updates = {item['attempt_id']: item for item in changed}
+        replacements = defaultdict(list)
+        for attempt, item in updates.items():
             old=result.attempt_groups.get(attempt)
             new=_forecast_group(item.get('workload') or {})
             if old is not None:
-                records=replacements.setdefault(old,list(result.groups.get(old,())))
-                records[:]=[sample for sample in records if sample.get('attempt_id')!=attempt]
-            replacements.setdefault(new,list(result.groups.get(new,()))).append(item)
+                replacements.setdefault(old, [])
+            replacements[new].append(item)
             result.attempt_groups[attempt]=new
-        for group,records in replacements.items():
+        for group, additions in replacements.items():
+            records = [sample for sample in self.groups.get(group, ()) if sample.get('attempt_id') not in updates]
+            records.extend(additions)
             result.groups[group]=tuple(records)
             result.group_caches[group]=self._cache(result.groups[group])
+            if records and (records[0].get('workload') or {}).get('family') == 'HCHAIN_PRICE_LOAD_V1':
+                result.duration_caches[group] = self._duration_cache(result.groups[group])
+            else:
+                result.duration_caches.pop(group, None)
         return result
 
     def forecast(self, request, *, cpu_count=None, host=None, prefer_pss=False):
@@ -1201,15 +1258,9 @@ def _preparation_forecast(target, observations, *, cpu_count=None, host=None, pr
                     legacy_storage.append(estimate)
             elif not sample.get('df_event_layout'):
                 legacy_storage.append(estimate)
-        elapsed = observation.get('elapsed_seconds')
-        if (observation.get('completed') is True and host == observation.get('host') and
-                type(elapsed) in (int,float) and math.isfinite(elapsed) and elapsed > 0 and
-                type(workers) is int and workers > 0):
-            # Legacy/new layout timings are not interchangeable once the
-            # target has measured its own completed work.
-            if target.get('df_event_layout') == sample.get('df_event_layout') or not sample.get('df_event_layout'):
-                time_samples.append((sample['total_units'], elapsed * max(1, workers/(cpu_count or workers)),
-                                     sample.get('df_event_layout') == target.get('df_event_layout')))
+        duration = _duration_sample(observation, sample, host, cpu_count, target.get('df_event_layout'))
+        if duration is not None:
+            time_samples.append(duration)
     comparable_layout = any(.5 <= size/target['peak_units'] <= 2 for size,_ in layout_memory)
     comparable_pss=any(.5 <= size/target['peak_units'] <= 2 for size,_ in pss_layout)
     physical=_near_scale_envelope(target['peak_units'],pss_layout if comparable_pss else pss_layout+pss_other,margin=1.5)
@@ -1217,9 +1268,7 @@ def _preparation_forecast(target, observations, *, cpu_count=None, host=None, pr
         add('memory_bytes',physical)
     elif estimate := _near_scale_envelope(target['peak_units'], layout_memory if comparable_layout else layout_memory+memory_samples, margin=1.5):
         add('memory_bytes', estimate)
-    matching_times = [(size,value) for size,value,matching in time_samples if matching]
-    timed = matching_times if any(.5 <= size/target['total_units'] <= 2 for size,_ in matching_times) else [(size,value) for size,value,_ in time_samples]
-    if estimate := _near_scale_envelope(target['total_units'],timed):add('seconds', estimate)
+    if estimate := _duration_estimate(target['total_units'], time_samples):add('seconds', estimate)
     if matching_storage or legacy_storage:add('storage_bytes',max(matching_storage or legacy_storage))
     return forecasts
 

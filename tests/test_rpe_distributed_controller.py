@@ -1023,6 +1023,26 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(assignment['job_id'], task.job.name)
         self.assertEqual(ex.store.row(task.job.name)['attempt_id'], assignment['attempt_id'])
 
+    def test_native_poll_reuses_the_controller_digest_for_saved_candidates(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'])
+        ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
+        jobs = [self.enqueue(ex, f'native-digest-{i}').job.name for i in range(3)]
+        observations = {}
+        for job in jobs:
+            sha = ex.store.row(job)['request_sha256']
+            facts = dict(request_sha256=sha, files={'runner': job})
+            ex.store.set_eligibility(job, dict(request_sha256=sha, input_hashes=[], eligible_host_ids=['local'],
+                                               host_fingerprints={'local': Q.digest(facts)}))
+            observations[job] = dict(checked_at=time.monotonic(), request_sha256=sha, facts=facts)
+        ex._record_native_readiness(observations)
+        offer = dict(host_id='local', source_sha=self.source, slots=1, capacity=2,
+                     native_readiness_checked_at={}, native_prefetch_active=True)
+        with patch.object(Q, 'digest', wraps=Q.digest) as hashed:
+            assignment, = ex.rpc('/v1/poll', offer)['assignments']
+        assert assignment['job_id'] in jobs
+        assert not any(call.args[0] == proof['facts'] for call in hashed.call_args_list
+                       for proof in observations.values())
+
     def test_native_claim_does_not_hold_queue_during_sqlite_write(self):
         ex = self.executor(independent_local_search=True, execution_hosts=['local'])
         ex.distributed['local_worker'] = {'prefetch_before_poll': True, 'slots': 2}
