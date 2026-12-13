@@ -2,6 +2,7 @@
 import os
 import time
 from unittest.mock import patch
+import pytest
 import rpe_hchain_pbs_history as H
 from trottertracks.rpe_q3_coordinator import staged_result_digest
 
@@ -319,7 +320,9 @@ def test_ordered_history_receipts_reuse_warm_cache_and_reject_changed_original(t
     assert path.read_bytes()==saved
 
 
-def test_parallel_receipts_borrow_cache_once_and_keep_ancestor_readonly(tmp_path):
+@pytest.mark.parametrize('stale', [False, True])
+def test_parallel_receipts_borrow_cache_once_and_keep_ancestor_readonly(tmp_path, stale, monkeypatch):
+    from pathlib import Path
     import json
     part = tmp_path/'part';ancestor=tmp_path/'ancestor';ancestor.mkdir()
     rows = []
@@ -341,8 +344,21 @@ def test_parallel_receipts_borrow_cache_once_and_keep_ancestor_readonly(tmp_path
     a=H.TransferValidationCache(ancestor/'cache.json')
     expected=list(H._ordered_receipts(rows,part,{},a));a.save();saved=a.path.read_bytes()
     b=H.PredecessorTransferValidationCache(part/'cache.json',[a.path])
+    # Repacking left all keys present in primary but with stale signatures.
+    if stale:
+        b.primary.entries = {k: dict(v, signature='0'*64) for k, v in a.entries.items()}
+    opened = []
+    original = Path.open
+
+    def observe(path, *args, **kwargs):
+        if path == a.path:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', observe)
     with patch.object(H,'verified_staged_result',side_effect=AssertionError('ancestor cache not reused')):
         assert list(H._ordered_receipts(rows,part,{},b))==expected
+    assert opened == [a.path]
     assert (b.hits,b.misses)==(len(rows),0)
     b.save()
     assert len(H.TransferValidationCache(b.primary.path).entries)==len(rows)
@@ -395,3 +411,79 @@ def test_adopted_receipt_memo_does_not_replace_changed_source(tmp_path):
     fresh=H.predecessor_transfer_cache(part,[])
     with pytest.raises(ValueError,match='published request differs'):
         list(H._ordered_receipts(rows,part,{},fresh))
+
+
+def test_fixed_h6_h8_archive_cache_compatibility(tmp_path, monkeypatch):
+    """Frozen outputs of 3e67f4471d and 5aae39bb921 with the stats below."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from trottertracks import rpe_q3_retention as retention
+
+    stage, job = Path('/fixture/stage'), Path('/fixture/job')
+    marker, blob = Path('/fixture/archive.json'), Path('/fixture/archive.hex.zst')
+    names = ['OUTCOME.json', 'PROCESS_RETURN.json']
+    paths = [stage, job, marker, blob, *(stage/n for n in names), *(job/n for n in names), job/'REQUEST.json']
+    changed = {}
+
+    def identity(path):
+        if path not in paths:
+            raise FileNotFoundError(path)
+        return SimpleNamespace(st_dev=46, st_ino=paths.index(path)+1,
+                               st_mode=0o40755 if path in (stage, job) else 0o100644,
+                               st_size=128, st_mtime_ns=100, st_ctime_ns=changed.get(path, 200))
+
+    proof = SimpleNamespace(marker=marker, blob=blob, transfer_check=None)
+    path = tmp_path/'cache.json'
+    entry = dict(completion='f'*64, signature='a31be0f690bce1d0d94d8a41ae86f6ffd907a14f01074b737c27d1d7a97e79c4')
+    monkeypatch.setattr(Path, 'lstat', identity)
+    monkeypatch.setattr(Path, 'resolve', lambda p: p)
+    monkeypatch.setattr(Path, 'rglob', lambda p, pattern: [stage/n for n in names])
+    monkeypatch.setattr(retention, 'retained_proofs', lambda *args: {'RESULT.json': proof})
+    for validator in ('9ac962589211c68062b5fd4da8672b302c546ffca1d346457365a77ce4902c53',
+                      'd6fe57609da0eb4208ec211c39a7b8ba542cdb8d768dba37fe3480e5e8c76ce9'):
+        path.write_text(H.json.dumps(dict(validator=validator, entries={str(stage): entry})))
+        cache = H.PredecessorTransferValidationCache(path)
+        cache.primary.cache_device = 46
+        cache.primary.cache_mtime = 1_000_000_200
+        with patch.object(cache.primary, '_verify', side_effect=AssertionError('legacy hit rehashed')):
+            assert cache.verify(stage, job, entry['completion'])
+        assert (cache.hits, cache.misses) == (1, 0) and cache._previous is None
+    for target in (marker, blob):
+        changed[target] = 201
+        assert cache.primary._signature(stage, job)[0] != entry['signature']
+        changed.clear()
+
+
+def test_stale_primary_borrows_only_stable_exact_check(tmp_path):
+    stage, job = tmp_path/'stage', tmp_path/'job'
+    stage.mkdir()
+    job.mkdir()
+    for name in ('OUTCOME.json', 'PROCESS_RETURN.json'):
+        (stage/name).write_bytes(b'fixture')
+        (job/name).hardlink_to(stage/name)
+    extra = stage/'diagnostic'
+    extra.write_bytes(b'old')
+    completion = staged_result_digest({p.name: p for p in stage.iterdir()})
+    primary, sibling = tmp_path/'primary.json', tmp_path/'sibling.json'
+    key = str(stage)
+    signature, newest, _ = H.TransferValidationCache._signature(stage, job)
+    entry = dict(completion=completion, signature=signature)
+    for path, value in [(primary, dict(entry, signature='0'*64)), (sibling, entry)]:
+        path.write_text(H.json.dumps(dict(validator=H.TRANSFER_CACHE_VALIDATOR, entries={key: value})))
+    # Even a borrowed hit cannot rebind a stale memo when ROUND is too old.
+    cache = H.PredecessorTransferValidationCache(primary, [sibling])
+    donor, = cache.previous
+    donor.cache_mtime = newest + 1_000_000_000
+    assert cache.verify(stage, job, completion) and cache.hits == 1
+    assert key not in cache.primary.entries and cache.primary.dirty
+    assert H._adopted_binding(cache, key, 'request', 'raw') is None
+    donor.cache_mtime -= 1
+    assert cache.verify(stage, job, completion) and cache.misses == 1
+    donor.cache_mtime += 1
+    donor.cache_device += 1
+    assert cache.verify(stage, job, completion) and cache.misses == 2
+    donor.cache_device -= 1
+    assert not cache.verify(stage, job, '0'*64)
+    extra.rename(stage/'renamed')
+    assert not cache.verify(stage, job, completion)
+    assert (cache.hits, cache.misses) == (1, 4)

@@ -12,6 +12,7 @@ import os
 import stat
 from pathlib import Path
 import sys
+from threading import Lock
 
 from rpe_hchain_preparation_reuse import ended_pbs_preparation_part, read_ended_pbs_queue, read_ended_pbs_plan
 from rpe_hchain_q3 import (Q3HistoryInputCache, declared_provider_contract, install_history_route,
@@ -106,8 +107,10 @@ class TransferValidationCache:
             devices.add(info.st_dev)
             return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
                     info.st_mtime_ns, info.st_ctime_ns)
-        # All entries count, including directories and the stage root.
-        # Thus both in-place edits and added/removed names invalidate hits.
+        # V1 ordinary signatures bind stage membership, both roots, published
+        # receipts/diagnostics, and every retained marker and frame (including
+        # HEXZ_FILES). A repack changes that identity even when completion
+        # stays the same. Controller code and cache timestamps are not inputs.
         try:
             retained = retained_proofs(stage, job)
             if accepted_completion is not None and checked_hexz_transfer(stage, job, accepted_completion, retained):
@@ -144,7 +147,13 @@ class TransferValidationCache:
         before = self._signature(stage, job, accepted_completion=completion)
         return self._verify_with_signature(stage, job, completion, before)
 
-    def _verify_with_signature(self, stage, job, completion, before):
+    def _matches(self, key, expected, before):
+        # Compare clocks only within the same filesystem.
+        return (self.entries.get(key) == expected and self.cache_device == before[2]
+                and self.cache_mtime is not None
+                and self.cache_mtime - before[1] >= 1_000_000_000)
+
+    def _verify_with_signature(self, stage, job, completion, before, *, previous=None):
         key = str(stage)
         expected = dict(completion=completion, signature=before[0] if before else None)
         self.archive_entry = None
@@ -154,22 +163,29 @@ class TransferValidationCache:
             self.archive_entry = (key, expected)
             self.hits += 1
             return True
-        # Both timestamps come from the same filesystem. Unlike a
-        # worker's wall clock this is safe when PBS nodes disagree.
-        stable = (before is not None and self.cache_device == before[2]
-                  and self.cache_mtime is not None
-                  and self.cache_mtime - before[1] >= 1_000_000_000)
-        if stable and self.entries.get(key) == expected:
+        if before is not None and self._matches(key, expected, before):
             self.hits += 1
             return True
-        self.misses += 1
+        # A stale primary must neither mask a newer sibling check nor
+        # supply an old ADOPT binding if ROUND prevents local persistence.
         if key in self.entries:
             self.entries.pop(key)
             self.dirty = True
-        valid = self._verify(stage, job, completion)
         stable_before_validation = (before is not None and self.reference_device == before[2]
                                     and self.reference_time is not None
                                     and self.reference_time - before[1] >= 1_000_000_000)
+        if before is not None and previous is not None:
+            for cache in previous():
+                if cache._matches(key, expected, before):
+                    if self._signature(stage, job) != before:
+                        break
+                    if stable_before_validation:
+                        self.entries[key] = expected
+                        self.dirty = True
+                    self.hits += 1
+                    return True
+        self.misses += 1
+        valid = self._verify(stage, job, completion)
         if valid and stable_before_validation and self._signature(stage, job) == before:
             self.entries[key] = expected
             self.dirty = True
@@ -203,22 +219,32 @@ class PredecessorTransferValidationCache:
         self.primary = TransferValidationCache(path)
         self._previous_paths = tuple(dict.fromkeys(map(Path, previous)))
         self._previous = None
+        self._previous_lock = Lock()
+        self._shared = None
 
     @property
     def previous(self):
-        # A warm same-RUN restart already has the exact checks in primary;
-        # do not reopen every ancestor cache unless an entry is missing.
+        if self._shared is not None:
+            return self._shared.previous
+        # All readers share one lazy snapshot. Only a genuine primary miss
+        # opens ancestor files, even when every key is present but stale.
         if self._previous is None:
-            self._previous = []
-            for candidate in self._previous_paths:
-                try:
-                    if candidate != self.primary.path and candidate.is_file():
-                        cache = TransferValidationCache(candidate)
-                        if cache.entries and cache.validator == self.primary.validator:
-                            self._previous.append(cache)
-                except OSError:
-                    continue  # optional prior cache, never a start fence
+            with self._previous_lock:
+                if self._previous is None:
+                    self._previous = self._read_previous()
         return self._previous
+
+    def _read_previous(self):
+        caches = []
+        for candidate in self._previous_paths:
+            try:
+                if candidate != self.primary.path and candidate.is_file():
+                    cache = TransferValidationCache(candidate)
+                    if cache.entries and cache.validator == self.primary.validator:
+                        caches.append(cache)
+            except OSError:
+                continue  # optional prior cache, never a start fence
+        return caches
 
     @property
     def hits(self):
@@ -230,31 +256,9 @@ class PredecessorTransferValidationCache:
 
     def verify(self, stage, job, completion):
         primary = self.primary
-        key = str(stage)
-        if key in primary.entries:
-            return primary.verify(stage, job, completion)
         signature = primary._signature(stage, job, accepted_completion=completion)
-        if signature is not None and signature[1] is not None:
-            expected = dict(completion=completion, signature=signature[0])
-            for cache in self.previous:
-                if (cache.entries.get(key) == expected and
-                        cache.cache_device == signature[2] and cache.cache_mtime is not None
-                        and cache.cache_mtime-signature[1] >= 1_000_000_000):
-                    # An observed identity change during the recheck
-                    # invalidates the hit, not just cache persistence.
-                    if primary._signature(stage,job) != signature:
-                        break
-                    # Only persist entries older than the receiver's own
-                    # fixed ROUND, with the same stability check as a miss.
-                    if (primary.reference_device == signature[2] and
-                            primary.reference_time is not None and
-                            primary.reference_time-signature[1] >= 1_000_000_000):
-                        if primary.entries.get(key) != expected:
-                            primary.entries[key] = expected
-                            primary.dirty = True
-                    primary.hits += 1
-                    return True
-        return primary._verify_with_signature(stage, job, completion, signature)
+        return primary._verify_with_signature(stage, job, completion, signature,
+                                              previous=lambda: self.previous)
 
     def save(self):
         self.primary.save()
@@ -821,10 +825,8 @@ def _private_receipt_cache(cache, key):
     if type(cache) is PredecessorTransferValidationCache:
         wrapped = copy(cache)
         wrapped.primary = private
-        # Read older cache files at most once, on the caller thread. The
-        # borrowed snapshots are read-only during the receipt checks.
-        if key not in private.entries:
-            wrapped._previous = cache.previous
+        # Bind lazy loading to the shared owner, not each one-entry copy.
+        wrapped._shared = cache
         return wrapped
     return private
 
