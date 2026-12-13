@@ -2123,28 +2123,50 @@ def test_native_overlay_new_mailbox_action_does_not_use_old_parser(tmp_path,monk
     assert json.loads(capsys.readouterr().out)=={'ok':True}
 
 
-def test_artifact_inventory_worker_sends_full_after_ack_loss(tmp_path,monkeypatch):
+@pytest.mark.parametrize('pipeline', [False, True])
+def test_artifact_inventory_worker_sends_full_after_ack_loss(tmp_path,monkeypatch,pipeline):
+    from trottertracks import _pipeline_pbs_q3_worker as packaged
+    from trottertracks.rpe_pbs import PbsManager
     from trottertracks.rpe_preparation_artifacts import ArtifactCache
     profile, _ = fixture(tmp_path)
     hashes = ['a'*64]
     monkeypatch.setattr(ArtifactCache,'hashes',lambda self:list(hashes))
-    worker = W.Worker(profile,'',transport=FakeController(None))
+    worker = (packaged if pipeline else W).Worker(profile,'',transport=FakeController(None))
+    manager = object.__new__(PbsManager)
+
+    def exchange():
+        payload = worker._artifact_inventory_payload()
+        received = payload.copy()
+        ack = manager._artifact_inventory('token',received)
+        if ack:
+            assert received['cached_artifact_sha256'] == hashes
+        worker._capacity_feedback({'artifact_inventory_ack':ack} if ack else {})
+        return payload
+
     try:
         inventory = worker._poll_inventory
-        assert worker._artifact_inventory_payload() == {}
+        assert exchange() == {}
         inventory.thread.join(2)
-        full = worker._artifact_inventory_payload()
+        full = exchange()
         assert full['cached_artifact_sha256'] == hashes
-        worker._capacity_feedback({'artifact_inventory_ack':full['artifact_inventory_revision']})
-        assert worker._artifact_inventory_payload() == {'artifact_inventory_revision':W.digest(hashes)}
-        worker._capacity_feedback({})
-        assert worker._artifact_inventory_payload() == full
-        worker._capacity_feedback({'artifact_inventory_ack':full['artifact_inventory_revision']})
+        revision = {'artifact_inventory_revision':W.digest(hashes)}
+        assert exchange() == revision
+
+        # Withholding a hint during a refresh is not an ACK loss.
+        inventory.next_refresh = 0
+        assert exchange() == {}
+        inventory.thread.join(2)
+        assert exchange() == revision
+
+        # A controller restart does lose the ACK, requiring a full resend.
+        manager.artifact_inventory.clear()
+        assert exchange() == revision
+        assert exchange() == full
         hashes.append('b'*64)
         inventory.next_refresh = 0
-        assert worker._artifact_inventory_payload() == {}
+        assert exchange() == {}
         inventory.thread.join(2)
-        assert worker._artifact_inventory_payload()['cached_artifact_sha256'] == hashes
+        assert exchange()['cached_artifact_sha256'] == hashes
     finally:
         worker.close()
 
