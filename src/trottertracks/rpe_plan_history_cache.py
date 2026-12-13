@@ -937,15 +937,24 @@ class HistoryCache:
         modified = {}
         if current is None or current.version != version:
             names = {}
+            # One stat per job directory made each rescan of a large shared
+            # directory (H4 PR_DF: ~92k jobs) cost ~300 s on a cold NFS client,
+            # and every new Q3 job changes the directory version. readdir
+            # already returns the entry type and inode; the job directories
+            # share the parent's device. Symlinks keep the followed stat.
+            device = os.stat(directory).st_dev
             with os.scandir(directory) as entries:
                 for entry in entries:
                     try:
                         if not entry.is_dir():
                             continue
-                        info = entry.stat()
+                        if entry.is_symlink():
+                            info = entry.stat()
+                            identity = info.st_dev, info.st_ino
+                        else:
+                            identity = device, entry.inode()
                     except FileNotFoundError:
                         continue
-                    identity = info.st_dev, info.st_ino
                     old_identity, cid = previous.get(entry.name, (None, None))
                     # REQUEST identity is fixed by the job directory's key.
                     # Existing job bytes are still checked before reuse.
