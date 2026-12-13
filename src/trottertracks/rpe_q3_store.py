@@ -817,11 +817,12 @@ class JobStore:
                 QUEUE_STORE_PROFILE.record_short_claim(time.monotonic() - started)
 
     @staticmethod
-    def _decoded(row):
+    def _decoded(row, *, request=None):
         if row is None:
             return None
         value = dict(row)
-        for key in ('request', 'contract', 'detail', 'eligibility'):
+        value['request'] = json.loads(value['request']) if request is None else request
+        for key in ('contract', 'detail', 'eligibility'):
             value[key] = json.loads(value[key])
         transient=value.pop('eligibility_ephemeral',None)
         if transient is not None:value['eligibility'].update(json.loads(transient))
@@ -862,6 +863,8 @@ class JobStore:
                 removed = [job for job in removed if current(job)]
             if values:database.executemany('INSERT OR REPLACE INTO preparation_readiness VALUES (?, ?)', values)
             if removed:database.executemany('DELETE FROM preparation_readiness WHERE job_id=?', removed)
+        # Host-only updates do not necessarily generate jobs events.
+        self.preparation_readiness_revision = object()
 
     @contextmanager
     def retire_price_readiness(self, job):
@@ -2312,7 +2315,7 @@ class JobStore:
 
     def claim(self, host_id, slots, cached_prefixes=(), allowed_jobs=None, host_fingerprints=None, *,
               assignment_detail=None, assignment_details=None, expected=None, expected_owners=None, timings=None,
-              connection=None, offer_deadline=None, before_commit=None):
+              connection=None, offer_deadline=None, before_commit=None, offer_requests=None):
         if not isinstance(host_id, str) or not host_id:
             raise ValueError('Nonempty host_id required')
         if type(slots) is not int or slots < 0:
@@ -2350,7 +2353,23 @@ class JobStore:
                     break
                 if job_id not in queued:
                     continue
-                row = self._decoded(queued[job_id])
+                # Only share a decoded request when its canonical bytes
+                # exactly match this transaction. All mutable fields and the
+                # worker proof below are read again for the actual claim.
+                request = offer_requests.get(job_id) if offer_requests is not None else None
+                request_sha = None
+                if request is not None:
+                    raw = queued[job_id]['request']
+                    encoded = canonical(request)
+                    if encoded != raw:
+                        # Old ledgers may use different JSON whitespace.
+                        request = json.loads(raw)
+                        if canonical(request) != encoded:
+                            continue
+                    request_sha = hashlib.sha256(encoded.encode()).hexdigest()
+                    if request_sha != queued[job_id]['request_sha256']:
+                        continue
+                row = self._decoded(queued[job_id], request=request)
                 if expected is not None and expected.get(job_id) != (row['request_sha256'],row['eligibility'],row['detail']):
                     continue  # the resource plan belongs to the earlier exact snapshot
                 contract = row.get('contract')
@@ -2359,7 +2378,8 @@ class JobStore:
                         db.execute('SELECT state FROM jobs WHERE job_id=?', (dependency,)).fetchone())
                         for dependency in dependencies):
                     continue
-                if not self.eligible(row['request'], row['eligibility'], host_id, host_fingerprints, job_id):
+                if not self.eligible(row['request'], row['eligibility'], host_id, host_fingerprints, job_id,
+                                     request_sha256=request_sha):
                     continue
                 exact = getattr(self, 'preparation_exact_stages', ())
                 if exact and (spec := row['request'].get('preparation')) and spec.get('stage') in exact:

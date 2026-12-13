@@ -3737,6 +3737,7 @@ class DistributedExecutor(ConcurrentExecutor):
         published = dict(ranks)
         with self.state.cv:
             self.hchain_preparation_priority = published
+            self._priority_revision = getattr(self, '_priority_revision', 0) + 1
             if kappa is not None:
                 self.state.hchain_kappa_priorities = kappa
             self.hchain_priority_pending = False
@@ -5220,9 +5221,27 @@ class DistributedExecutor(ConcurrentExecutor):
         # Cache only metadata already visited. A durable write invalidates
         # its job even if local task membership has not caught up yet.
         compact = {}
+        empty_key = None
         if key is not None and queue and hasattr(self.store, 'queue_invalidations'):
             revision, known = getattr(self, '_probe_rows', (None, {}))
-            revision, changed = self.store.queue_invalidations(revision)
+            try:
+                revision, changed = self.store.queue_invalidations(revision)
+            except (OSError, sqlite3.Error):
+                revision, changed = None, None
+            # Only remember a fully covered negative answer. In particular
+            # a failed assignment or walltime check can change without a
+            # ledger write. Never use this for eligibility or a claim.
+            if revision is not None and limit > 0:
+                empty_key = (host, key, frozenset(self.pbs_held_methods),
+                             getattr(self, '_priority_revision', 0))
+                memo = getattr(self, '_empty_q3_probe', None)
+                if (memo and memo[0] == empty_key and time.monotonic() < memo[1]
+                        and changed is not None and not changed.intersection(tasks)
+                        and len(known) == len(tasks)
+                        and all(fingerprints.get(job) == memo[2].get(job)
+                                and (inflight or {}).get(job) == memo[3].get(job) for job in tasks)):
+                    self._probe_rows = revision, known
+                    return []
             if changed is not None:
                 compact = {job: row for job, row in known.items() if job in tasks and job not in changed}
         else:
@@ -5233,6 +5252,8 @@ class DistributedExecutor(ConcurrentExecutor):
             if missing:
                 compact.update(self.store.q3_readiness_rows(missing))
             waiting = [task.job.name for task in group if needs_probe(compact.get(task.job.name))]
+            if waiting:
+                empty_key = None
             while waiting and len(requests) < limit:
                 size = limit - len(requests)
                 selected, waiting = waiting[:size], waiting[size:]
@@ -5252,6 +5273,16 @@ class DistributedExecutor(ConcurrentExecutor):
                 break
         if revision is not None:
             self._probe_rows = revision, compact
+            if empty_key and len(compact) == len(tasks):
+                # RPC documents are decoded afresh, and the native cache
+                # replaces whole proofs under its lock. Retain only these
+                # immutable values for queued jobs, not a copy of each proof.
+                self._empty_q3_probe = (
+                    empty_key, time.monotonic()+PREPARATION_EMPTY_SCAN_MIN_SECONDS,
+                    {job: fingerprints[job] for job in tasks if job in fingerprints},
+                    {job: inflight[job] for job in tasks if inflight and job in inflight})
+            else:
+                self._empty_q3_probe = None
         return requests
 
     def _hchain_q3_headroom(self, host, queue, rows, owners, pool, profile, settings):
@@ -6961,10 +6992,28 @@ class DistributedExecutor(ConcurrentExecutor):
         empty_scans = getattr(self, '_preparation_empty_scans', None)
         if empty_scans is None:
             empty_scans = self._preparation_empty_scans = {}
-        signature = (size, len(fingerprints or ()), len(inflight or ()), len(refresh_due or ()),
+        # Only the independent local worker can reuse the compact durable
+        # states. Keep absent IDs too: their first reservation writes an
+        # event. Never cache the per-host scheduling decision.
+        native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
+                        and self._native_readiness_enabled(host))
+        revision = invalid = None
+        known = {}
+        if native_local and hasattr(self.store, 'queue_invalidations'):
+            previous, cached = getattr(self, '_pending_probe_rows', (None, {}))
+            try:
+                revision, invalid = self.store.queue_invalidations(previous)
+            except (OSError, sqlite3.Error):
+                invalid = None
+        signature = (size, fingerprints or {}, inflight or {}, refresh_due or {}, revision,
+                     getattr(self.store, 'preparation_readiness_revision', None),
+                     getattr(self, '_priority_revision', 0),
                      getattr(getattr(getattr(self, 'state', None), 'tasks', None), 'queued_revision', None))
         memo = empty_scans.get(host)
-        resting = memo is not None and memo[1] == signature and time.monotonic() < memo[0]
+        resting = (memo is not None and memo[1] == signature and time.monotonic() < memo[0]
+                   and pending.keys() == memo[3])
+        if native_local and revision is None:
+            resting = False  # No durable invalidation signal for this scan.
         if resting and not preferred:
             return []
         if resting:
@@ -6974,6 +7023,9 @@ class DistributedExecutor(ConcurrentExecutor):
         prefetched = set()
         batch = max(32, target)
         checked_at = time.time()
+        if invalid is not None:
+            known = {job: state for job, state in cached.items() if job in pending and job not in invalid}
+        retry_at = float('inf')
         # A recorded fixed compile/audit capability rejection cannot turn
         # into a PASS while the selected manifest still lacks the requested
         # bytes. Check the existing predicate once per equivalent requirement
@@ -6983,8 +7035,6 @@ class DistributedExecutor(ConcurrentExecutor):
         from .rpe_preparation_worker import (
             select_preparation_profile, check_required_adapter)
         from .rpe_q3_coordinator import digest
-        native_local = (host == 'local' and profile.get('prefetch_before_poll') is True
-                        and self._native_readiness_enabled(host))
         capability_cache = {}
         configured = None
 
@@ -7032,12 +7082,17 @@ class DistributedExecutor(ConcurrentExecutor):
             records = {job:record for job,_,record in group}
             before = len(challenges)
             def skip_before_read(job):
+                nonlocal retry_at
                 record = records[job]
                 request_sha = (record.get('decision') or {}).get('request_sha256')
-                return (still_incompatible(record)
-                        or (request_sha and (inflight or {}).get(job) == request_sha)
-                        or (host in record.get('failures', {}) and
-                            checked_at - record.get('failure_epochs', {}).get(host, 0) < 60))
+                if still_incompatible(record) or (request_sha and (inflight or {}).get(job) == request_sha):
+                    return True
+                if host in record.get('failures', {}):
+                    due = record.get('failure_epochs', {}).get(host, 0) + 60
+                    if checked_at < due:
+                        retry_at = min(retry_at, due)
+                        return True
+                return False
 
             excluded = {job for job in records if skip_before_read(job)}
             candidates = [job for job in records if job not in excluded]
@@ -7060,14 +7115,24 @@ class DistributedExecutor(ConcurrentExecutor):
                         and (refresh_due or {}).get(job) != sha)
 
             proven = {job for job in candidates if retained(job)} if native_local else set()
-            if len(proven) >= max(32, target):
-                candidates = [job for job in candidates if job not in proven]
-                states = self.store.preparation_states(candidates) if candidates else {}
-                cancelled = self.store.cancelled_job_ids(proven)
-                excluded.update(proven - cancelled)
-                states.update((job, (None, 'CANCELLED')) for job in cancelled)
-            else:
-                states = self.store.preparation_states(candidates) if candidates else {}
+            # None means the cancellation-only projection was negative.
+            # It is useful only while the exact host proof is still present.
+            excluded.update(job for job in proven if job in known and known[job] is None)
+            missing = [job for job in candidates if job not in excluded and known.get(job) is None]
+            retained_only = set(missing).intersection(proven)
+            if len(retained_only) >= max(32, target):
+                missing = [job for job in missing if job not in retained_only]
+                cancelled = self.store.cancelled_job_ids(retained_only)
+                unchanged = retained_only - cancelled
+                excluded.update(unchanged)
+                known.update(dict.fromkeys(unchanged))
+                # The covering lookup proves only cancellation. Do not
+                # infer the actual state of any other retained request.
+                known.update((job, (None, 'CANCELLED')) for job in cancelled)
+            if missing:
+                current = self.store.preparation_states(missing)
+                known.update((job, current.get(job, (None, None))) for job in missing)
+            states = known
             for job_id, priority, record in group:
                 if not priority:
                     examined += 1
@@ -7135,11 +7200,17 @@ class DistributedExecutor(ConcurrentExecutor):
             with self.state.cv:
                 self._save_preparation_pending(changed)
         self.preparation_probe_offsets[host] = (start + examined) % size
+        if revision is not None:
+            self._pending_probe_rows = revision, known
         if not challenges and not resting and examined >= size:
             previous = memo[2] if memo is not None and memo[1] == signature else 0
             delay = min(PREPARATION_EMPTY_SCAN_MAX_SECONDS,
                         max(PREPARATION_EMPTY_SCAN_MIN_SECONDS, 2*previous))
-            empty_scans[host] = (time.monotonic()+delay, signature, delay)
+            # Offers contain immutable facts, but the caller can reuse or
+            # replace a mapping with a different same-sized set of jobs.
+            snapshot = (size, *(dict(items) for items in signature[1:4]), *signature[4:])
+            empty_scans[host] = (time.monotonic()+min(delay, retry_at-time.time()), snapshot, delay,
+                                 frozenset(pending))
         elif challenges:
             empty_scans.pop(host, None)
         return challenges
@@ -10896,7 +10967,8 @@ class DistributedExecutor(ConcurrentExecutor):
                                  if using_published_queue and row['job_id'] not in offered_ids else None)
             if replacement_stage is not None and replacement_preparations[replacement_stage] >= new_slots:
                 continue
-            if (self._preparation_request(row['request']) is None and self._relocated_host_profile(host,saved)
+            preparation = self._preparation_request(row['request'])
+            if (preparation is None and self._relocated_host_profile(host,saved)
                     and self.distributed.get('live_q3_readiness') is True):
                 self._live_eligibility(row['request'],row['job_id'],saved,blocking=False,
                                        previous=saved,host=host,prefetch=True)
@@ -10906,10 +10978,12 @@ class DistributedExecutor(ConcurrentExecutor):
             # Live evidence is bound to the immutable request at reservation
             # and claim requires this host's current exact fingerprint.
             # A host without a stored PASS still goes through live readiness.
+            saved_host = saved and 'input_hashes' in saved and host in saved['eligible_host_ids']
+            matched = (saved_host and isinstance(facts, dict)
+                       and Q.digest(facts) == saved['host_fingerprints'].get(host))
             if (row['detail'].get('prelaunch_recovery') is True
-                    or self._preparation_request(row['request']) is not None and saved is not None
-                    or (saved and 'input_hashes' in saved and host in saved['eligible_host_ids']
-                        and (facts is None or Q.digest(facts) == saved['host_fingerprints'].get(host)))):
+                    or preparation is not None and saved is not None
+                    or (saved_host and (facts is None or matched))):
                 decision = saved
             else:
                 # Queue admission bound the fixed controller SOURCE. The
@@ -10939,9 +11013,13 @@ class DistributedExecutor(ConcurrentExecutor):
             # A saved PASS without current worker facts only needs a
             # challenge. Recomputing the same controller decision cannot
             # turn it into a claimable worker proof.
-            if (decision is not None and facts is None) or not self.store.eligible(
-                    row['request'], decision, host, fingerprints, row['job_id'],
-                                       request_sha256=row['request_sha256']):
+            # Membership was checked above. Only this offer's exact saved
+            # decision can reuse the digest. Fresh native facts and the
+            # transactional claim below still make independent checks.
+            if (decision is not None and facts is None) or not (
+                    (matched and decision is saved) or self.store.eligible(
+                        row['request'], decision, host, fingerprints, row['job_id'],
+                        request_sha256=row['request_sha256'])):
                 # Metadata challenge only: no attempt ID, reservation
                 # transition, LAUNCH or scientific execution occurs.
                 if row['job_id'] not in self.preparation_pending:
@@ -11105,6 +11183,7 @@ class DistributedExecutor(ConcurrentExecutor):
                 host_fingerprints=claim_fingerprints, assignment_details=details, expected=expected,
                 expected_owners=owner_snapshot, timings=claim_timings, connection=db,
                 offer_deadline=deadline,
+                offer_requests={job: claim_rows[job]['request'] for job in planned},
                 before_commit=(lambda rows: before_commit(rows, claim_fingerprints)) if before_commit else None)
             # Registration can lose a local waiter to rollover even though
             # SQLite has committed the ASSIGN. A rollback returns no rows.
