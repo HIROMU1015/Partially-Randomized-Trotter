@@ -233,8 +233,8 @@ def test_borrowed_transfer_rejects_change_observed_during_recheck(tmp_path,monke
     second=H.PredecessorTransferValidationCache(successor/'cache.json',[first.path])
     signature=second.primary._signature
     reads=[]
-    def changed_stage(stage,job):
-        current=signature(stage,job)
+    def changed_stage(stage,job,**options):
+        current=signature(stage,job,**options)
         if not reads:
             (stage/'OUTCOME.json').write_bytes(b'changed')
         reads.append(current)

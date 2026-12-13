@@ -19,7 +19,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 
 from trottertracks.rpe_pbs_delivery_retention import require_ended
-from trottertracks.rpe_pbs_ledger import ledger_path
+from trottertracks.rpe_pbs_ledger import (
+    LedgerLocationBusy, LedgerUnavailable, ledger_path, resolve_ledger,
+)
 from trottertracks.rpe_q3_coordinator import digest
 from trottertracks.rpe_q3_retention import archive_accepted_proof, retained_proofs, restore_proofs
 from trottertracks.rpe_worker_storage import historical_storage_mutation
@@ -143,6 +145,18 @@ ZSTD_SCOPES = ('transfers', 'archives', 'all')
 LIVE_PROOF_AGE_SECONDS = 1800
 
 
+def _resolve_live_ledger(part):
+    try:
+        queue, location = resolve_ledger(part, write=False)
+    except (LedgerLocationBusy, LedgerUnavailable):
+        raise
+    except (OSError, ValueError) as error:
+        raise LedgerUnavailable(f'Cannot resolve the live proof ledger: {error}') from error
+    if location and location['state'] == 'ENDED':
+        raise LedgerUnavailable('The live proof ledger has ended')
+    return queue, location
+
+
 def live_rows(part, job_ids=None, *, after_job_id=None, limit=None):
     """Accepted, adopted Q3 rows of a running part, or None unless this host runs its controller.
 
@@ -150,14 +164,15 @@ def live_rows(part, job_ids=None, *, after_job_id=None, limit=None):
     controller and only on the controller's host (`local_live_owner`). Only
     adopted rows qualify: a controller restart publishes the transfers of
     accepted rows again unless they are adopted, and adoption read the job's
-    OUTCOME.json already. Preparation jobs are never selected.
+    OUTCOME.json already. A local adoption must also have reached the
+    shared journal. Preparation jobs are never selected.
     """
     from contextlib import closing
     from trottertracks.rpe_pbs_file_pack import local_live_owner
 
     if not local_live_owner(part):
         return None
-    queue = ledger_path(part, write=False)
+    queue, location = _resolve_live_ledger(part)
     if not queue.is_file() or queue.is_symlink():
         return None
     query = """SELECT method,job_id,attempt_id,completion_sha256,request_sha256 FROM jobs
@@ -173,12 +188,36 @@ def live_rows(part, job_ids=None, *, after_job_id=None, limit=None):
     elif after_job_id is not None:
         query += ' AND job_id > ?'
         args.append(after_job_id)
-    query += ' ORDER BY job_id'
-    if limit is not None:
-        query += ' LIMIT ?'
-        args.append(limit)
     with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=10)) as db:
-        return db.execute(query, args).fetchall()
+        if location and location['mode'] == 'LOCAL':
+            # Pin acceptance and the outbox boundary to the same WAL snapshot.
+            # Only pending job mutations matter. Other jobs and journal events
+            # must not prevent a durable trial from being compacted.
+            db.execute('BEGIN')
+            durable, = db.execute(
+                'SELECT durable_sequence FROM ledger_journal_state WHERE id=1').fetchone()
+            query += """ AND job_id NOT IN (
+                SELECT coalesce(json_extract(change,'$[2].job_id'),
+                                json_extract(change,'$[3].job_id'), '')
+                FROM ledger_outbox WHERE sequence>? AND json_extract(change,'$[0]')='jobs'
+            )"""
+            args.append(durable)
+        query += ' ORDER BY job_id'
+        if limit is not None:
+            query += ' LIMIT ?'
+            args.append(limit)
+        rows = db.execute(query, args).fetchall()
+    if _resolve_live_ledger(part) != (queue, location):
+        raise LedgerUnavailable('The live proof ledger location changed during the read')
+    return rows
+
+
+def _deferred_live_ledger(totals, error, progress, cursor):
+    reason = 'LEDGER_LOCATION_BUSY' if isinstance(error, LedgerLocationBusy) else 'LEDGER_UNAVAILABLE'
+    detail = str(error)[:200]
+    progress(dict(event='DEFERRED', error=reason, detail=detail))
+    return dict(totals, status='DEFERRED', reason=reason, detail=detail,
+                next_job_id=cursor)
 
 
 def settled_live_attempt(part, jid, attempt, job, *, now=None, min_age=LIVE_PROOF_AGE_SECONDS):
@@ -256,6 +295,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                 rows = live_rows(part, [jid for jid in wanted if after_job_id is None or jid > after_job_id])
             else:
                 rows = live_rows(part, after_job_id=after_job_id, limit=None if limit is None else limit+1)
+        except (LedgerLocationBusy, LedgerUnavailable) as error:
+            return _deferred_live_ledger(totals, error, progress, after_job_id)
         except sqlite3.OperationalError as error:
             progress(dict(event='DEFERRED', error='LIVE_OWNER_READ_DEFERRED', detail=str(error)[:140]))
             return dict(totals, failures=1, next_job_id=after_job_id)
@@ -358,6 +399,7 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         batch_size = 8 if zstd else 32
     if batch_size < 1:
         raise ValueError('Batch size must be positive')
+    last_job_id = after_job_id
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for offset in range(0, len(rows), batch_size):
             if stop():
@@ -384,9 +426,14 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
                         if live:
                             # The controller keeps OWNER.lock; its queue must still name each attempt.
                             try:
-                                current = set(live_rows(part, [result['row'][1] for result in batch
-                                                               if 'publication' in result]) or ())
+                                owned = live_rows(part, [result['row'][1] for result in batch
+                                                         if 'publication' in result])
+                                if owned is None:
+                                    raise LedgerUnavailable('The live proof controller no longer owns this part')
+                                current = set(owned)
                                 reason = 'LIVE_OWNER_CHANGED'
+                            except (LedgerLocationBusy, LedgerUnavailable) as error:
+                                return _deferred_live_ledger(totals, error, progress, last_job_id)
                             except sqlite3.OperationalError as error:
                                 current = set()
                                 reason = 'LIVE_OWNER_READ_DEFERRED: '+str(error)[:140]
@@ -418,10 +465,10 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
             progress(dict(event='PROGRESS', scanned=offset+len(selection),
                           last_job_id=selection[-1][1], **totals))
             if live:
-                totals['last_job_id'] = selection[-1][1]
+                last_job_id = selection[-1][1]
     if live:
         # A resume cursor for after_job_id while rows remain; None once the last row was examined.
-        totals['next_job_id'] = totals.pop('last_job_id', after_job_id) if more else None
+        totals['next_job_id'] = last_job_id if more else None
     return totals
 
 
