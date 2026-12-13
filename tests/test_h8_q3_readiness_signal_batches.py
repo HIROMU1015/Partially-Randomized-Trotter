@@ -144,7 +144,7 @@ def test_common_preparation_order_applies_to_initial_batches_and_refresh(tmp_pat
 
 def test_pbs_profile_binding_keeps_preparation_provider_through_round_start(tmp_path, monkeypatch):
     monkeypatch.setattr(hchain, "selected_plan", lambda *_: (
-        {"owner": "fixture", "cases": [], "scope": {"system": "H8"}}, []))
+        {"owner": "fixture", "cases": [], "scope": {"system": "H8"}, "binding": {"system": "H8"}}, []))
     monkeypatch.setattr(hchain.scope, "provider_root", lambda _: tmp_path)
     plan_provider = SimpleNamespace(select_cases=lambda plan, cases: plan)
     preparation_worker = SimpleNamespace(h8_preparation_priority=Mock(return_value={}))

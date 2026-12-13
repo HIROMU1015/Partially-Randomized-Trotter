@@ -2833,6 +2833,8 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                             ready_wave_queued=getattr(ex, 'has_queued_q3', None) if executor is not None else None,
                                             external_incumbent=(context.get('method_cost_incumbents') or {}).get(name),
                                             read_completed=read_completed, refresh_completions=refresh_completions,
+                                            pending_registration=(getattr(ex, 'pending_scaled_registration', None)
+                                                                  if read_completed is not None else None),
                                             enable_arrival_adoption=(getattr(ex, 'enable_arrival_adoption', None)
                                                                      if read_completed is not None else None),
                                             on_boundary_result=log_boundary_result if width_boundary_adoption else None,

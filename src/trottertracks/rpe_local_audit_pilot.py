@@ -29,6 +29,7 @@ LIVE_RETRY = 'pbs_live_memory_retry'
 LIVE_LAUNCH = 'pbs_live_memory_launch'
 PHASED_Q3 = 'pbs_phased_q3_launch'
 BALANCED_Q3_ORDER = 'balanced_q3_order'
+Q3_PRIORITY_TARGET = 2
 LIVE_SELECTION_BUDGET = 'selection_budget'
 Q3_READY = 'Q3_READY_FOR_EXECUTE.json'
 Q3_PERMIT = 'Q3_EXECUTE_PERMIT.json'
@@ -597,6 +598,50 @@ def measured_compile_room(free, guard, launch_guard, starting, preflight, genera
     return max(0, (free-guard-unseen)//max(bounds[kind] for kind in classes))
 
 
+def record_q3_duration(summary, seconds):
+    """Bound the same-host sample in the existing class summary."""
+    if type(seconds) in (int, float) and 0 < seconds < math.inf:
+        values = summary.get('q3_durations') or []
+        if not isinstance(values, list) or not all(type(t) in (int, float) and 0 < t < math.inf
+                                                  for t in values[-14:]):
+            values = []
+        values = summary['q3_durations'] = values[-14:] + [seconds]
+        if len(values) >= 5:
+            summary['q3_median_seconds'] = median(values)
+
+
+def rank_seconds(row, fallback, medians):
+    estimate = row.get('q3_seconds') or row.get('seconds') or fallback
+    measured = medians.get(row['class'])
+    if measured and (not estimate or estimate > 4 * measured or measured > 4 * estimate):
+        return measured
+    return estimate
+
+
+def prioritize_q3(rows, needed, selection, free, count, guard):
+    """Take only the shortfall, using the actual residual budget after each yield."""
+    promoted = set()
+    for row in rows:
+        if len(promoted) >= needed or selection.cpu < 1:
+            break
+        if (not row['class'].startswith('q3:') or row.get('parallel_terminal')
+                or not retry_fits(row.get('retry'), free, count, guard)):
+            continue
+        phased = row.get(PHASED_Q3)
+        if not selection.admissions:
+            # The caller can still consider one measured overflow check.
+            if phased and selection.preflights:
+                yield row
+                return
+            continue
+        if selection.fit(row['class'], row['cpu'], phased) is not None:
+            promoted.add(row['job'])
+            yield row
+    for row in rows:
+        if row['job'] not in promoted:
+            yield row
+
+
 def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_poll=None):
     """Replace the reservation offer with a single measured admission decision."""
     occupied = [job for job in jobs if job['state'] in Resources.OCCUPIED]
@@ -627,6 +672,12 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     pending_slots = pending_poll['slots'] if pending_poll else 0
     pending_budget = (LiveSelectionBudget.from_offer(pending_poll['resource_report'].get('pbs_live_headroom'))
                       if pending_slots else None)
+    priority = report['feedback'].get('q3_priority') is True
+    needed = 0
+    if priority:
+        active_q3 = sum((job.get('resource_class') or '').startswith('q3:') for job in occupied)
+        reserved_q3 = min(pending_slots, pending_budget.total_preflights) if pending_budget else 0
+        needed = max(0, Q3_PRIORITY_TARGET - active_q3 - reserved_q3)
     compile_memory, class_memory, lane_free, unseen_compile = None, {}, None, 0
     pending_compile_bytes = (pending_budget.compile_memory or 0) if pending_budget else 0
     declared = report['feedback'].get('declared_task_class_resources') or {}
@@ -729,12 +780,26 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     # measured classes need not wait for their growth to be seen again.
     launch_window = (memory_window if measured_launches else
                      min(memory_window, math.isqrt(memory_window)+observed_wave))
-    if measured_cpu is not None and launch_trend_sampled(points):
+    sampled = measured_cpu is not None and launch_trend_sampled(points)
+    if sampled:
         # A densely observed wave can refill more of the same current
         # headroom. Early starts count only after their growth was measured
         # and included in task_guard above.
         observed_starts = observed_wave + len(early)
         launch_window = max(launch_window, min(memory_window, math.isqrt(memory_window*(1+observed_starts))))
+    # Relax only the observation ramp. Never enlarge the memory window or
+    # reuse an outstanding poll. A recent loss or a live underestimate
+    # immediately removes the increment, without interrupting any owner.
+    original_window = launch_window
+    stable = (sampled and paced and scope == 'VERIFIED_PBS_ALLOCATION' and not pending_slots
+            and memory_window and guard == PBS_MEMORY_FLOOR
+            and points[-1][1] >= points[-2][1]
+            and not any(max(j.get('current_rss_bytes') or 0, j.get('current_pss_bytes') or 0)
+                        > launch_bounds.get(j.get('resource_class'), guard) for j in occupied))
+    if stable and launch_window < memory_window:
+        share = pbs_headroom(allocation, resources) * binding['memory_bytes'] // allocation['memory_bytes']
+        funded = min(compile_memory, share - guard - unseen_compile) // guard - len(preflight)
+        launch_window = max(launch_window, min(launch_window + 2, memory_window, funded))
     budget = max(0, launch_window-len(starting))
     # A signal burst can finish before the ordinary launch observation and
     # never contribute to observed_wave. Let confirmed short signals expand
@@ -880,7 +945,9 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                              for row in demand)
             other_count = sum(not row.get(PHASED_Q3) and row['class'] not in compile_classes
                               for row in demand)
-            general_slots = min(admission_budget, budget+signal_budget, other_count)
+            reserve = min(needed, dry_checks, preflight_budget, admission_budget, remaining_slots,
+                          max(0, int(remaining_cpu)))
+            general_slots = min(admission_budget-reserve, budget+signal_budget, other_count)
             new_preflights = min(preflight_budget, dry_checks, admission_budget-general_slots)
             light_room = min(light_count, measured_compile_room(
                 free, guard, launch_guard, starting, preflight, general_slots+new_preflights,
@@ -892,9 +959,15 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                 compile_budget = light_room
                 admission_budget = general_slots+compile_budget+preflight_budget
                 mixed_compile_expansion = bool(preflight_budget)
+        # A saturated ordinary wave may have arrived in the previous poll.
+        # Its measured +1 check remains possible, with the very same lane,
+        # class, retry, CPU and physical checks as a single combined offer.
+        check_only = (needed and stable and not admission_budget and preflight_budget
+                      and len(starting) + len(preflight) == memory_window
+                      and lane_spare > 0 and physical_spare > 0)
         if not demand:
             reason = 'NO_READY_DEMAND'
-        elif not admission_budget or (
+        elif (not admission_budget and not check_only) or (
                 not budget and not signal_budget and not compile_budget
                 and not (preflight_budget and any(row.get(PHASED_Q3) for row in demand))):
             reason = 'LIVE_STARTUP_OBSERVATION_WAIT'
@@ -909,6 +982,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     offer_bounds = dict(memory_window=memory_window, launch=budget, signal=signal_budget,
                         compile=compile_budget, preflight=preflight_budget, admission=admission_budget,
                         remaining_slots=remaining_slots)
+    if launch_window > original_window:
+        offer_bounds['ramp_extra'] = launch_window - original_window
     next_check = None
     offer_limit = dict(stop=reason)
     if reason == 'LIVE_HEADROOM_READY':
@@ -921,8 +996,13 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                         compile_memory=compile_memory, compile_memory_by_class=class_memory)
         initial_cpu = selection.cpu
         seconds_default = max((row.get('seconds') or 0 for row in demand), default=0)
+        medians = {j['resource_class']: t for j in jobs
+                   if j['state'] == 'TRANSFERRED' and j.get('terminal_success') is True
+                   and type(t := j.get('q3_median_seconds')) in (float, int) and 0 < t < math.inf
+                   and detailed_q3_class(j.get('resource_class'))} if priority else {}
         preferred = sorted(demand, key=lambda row: (
-            (row.get('seconds') or seconds_default)-row['age'],
+            (rank_seconds(row, seconds_default, medians) if priority else row.get('seconds') or seconds_default)
+            - row['age'],
             peaks.get(row['class'], {}).get('peak_rss_bytes', 0)))
         # The controller already compares the next staged allocation of
         # each M. Keep that order within Q3 while sharing slots with other work.
@@ -943,6 +1023,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         background = any(row.get('parallel_terminal') for row in preferred)
         if background:
             preferred.sort(key=lambda row: bool(row.get('parallel_terminal')))
+        if needed:
+            preferred = prioritize_q3(preferred, needed, selection, free, count, guard)
         ordinary_chosen = False
         stop, skipped = 'DEMAND_EXHAUSTED', Counter()
         for row in preferred:
@@ -998,7 +1080,9 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         if extra_compile_launches:
             selection_budget.update(compile_launches=extra_compile_launches, compile_classes=selection.compile_classes)
         if not chosen:
-            if skipped['COMPILE_MEMORY']:
+            if check_only:
+                reason = 'LIVE_STARTUP_OBSERVATION_WAIT'
+            elif skipped['COMPILE_MEMORY']:
                 reason = 'LIVE_COMPILE_MEMORY_WAIT'
             else:
                 reason = ('LIVE_STARTUP_OBSERVATION_WAIT'
@@ -1051,6 +1135,9 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
             report.update(capacity=count + len(chosen), slots=len(chosen),
                           admitted_task_classes=list(quota), admitted_task_class_slots=dict(quota))
             live = report['pbs_live_headroom']
+            if check_only:
+                report['reasons'] = ['LIVE_HEADROOM_READY']
+                live.update(wait=None, **{LIVE_SELECTION_BUDGET: selection_budget})
             live['available_cpu'] = live['cpu_accounting']['available_cpu'] = remaining_cpu - 1
             offer_bounds['extra_q3_bytes'] = cost
     report['limits'].update(memory_slots=None, cpu_slots=None)

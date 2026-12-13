@@ -1200,6 +1200,16 @@ def pending_signal_outputs(pending, requests):
     return producers
 
 
+def q3_launch_priority(frontiers, ranked, minimum):
+    """A runnable selector can borrow launch order only while inputs are stocked."""
+    if type(minimum) is not int or minimum <= 0 or ranked < minimum:
+        return False
+    current = frontiers.copy().values()
+    return (any(row.get('reason') == 'SELECTING_READY_HEAD' and row.get('ready_heads', 0) > 0
+                for row in current)
+            and not any(row.get('reason') == 'INPUT_WAITING' for row in current))
+
+
 @contextmanager
 def periodic_q3_frontier_diagnostics(executor, enabled, report):
     """Keep the advisory clock independent of slow input publication scans."""
@@ -3460,6 +3470,16 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         input_waits = {}
         input_wait_updates = SimpleQueue() if startup_timing and live_unlimited and finish_small and exploratory else None
         frontier_observations = {}
+        future = None
+        if input_wait_updates is not None and isinstance(ordering, SavedPriceOrdering):
+            minimum = settings.get('q3_price_inventory_min', 64)
+
+            def launch_priority():
+                wave = future
+                return (wave is not None and not wave.done() and not input_waits
+                        and q3_launch_priority(frontier_observations, len(ordering.approximation.estimates), minimum))
+
+            executor.state.q3_launch_priority = launch_priority
         diagnostic_producers = {}
         published_ranks = dict(ranks, **dynamic_ranks)
         published_kappa = ({}, {})
@@ -3559,7 +3579,6 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         with (screening as parallel, ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool,
               ThreadPoolExecutor(max_workers=1, thread_name_prefix="price-evidence") as price_pool,
               periodic_q3_frontier_diagnostics(executor, input_wait_updates is not None, report_frontiers)):
-            future = None
             observations = None
             live_price_cases = set()
             idle_marker = run/'HCHAIN_IDLE_WAIT.json'
@@ -3619,6 +3638,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
 
             def start_search_wave(methods, streaming, *, installing=False):
                 nonlocal future, live_source, observations
+                frontier_observations.clear()
                 with executor.state.cv:
                     publish_executor_routes()
                 prices = {cid: row["prices"] for cid, row in rows.items() if row["ready"]}

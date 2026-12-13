@@ -1803,6 +1803,13 @@ class ConcurrentExecutor(O.Executor):
         """
         self.adopt_deferred_on_arrival = bool(enabled)
 
+    def pending_scaled_registration(self):
+        """Only arrivals awaiting a proposal, never already adopted replays."""
+        with self.state.cv:
+            history = self.state.scaled_adopted_history[self.method]
+            unmatched = self.state.unmatched_scaled_completions[self.method]
+            return frozenset(cid for job, cid in unmatched.items() if job not in history)
+
     def refresh_scaled_completions(self, configuration_ids, *, proposals=()):
         """Queue accepted history only when its allocations are registered."""
         restored = {}
@@ -5915,8 +5922,8 @@ class DistributedExecutor(ConcurrentExecutor):
                     runtime_sha256=profile_digest(runtime),
                     prefer_pss=report.get('memory_accounting')=='PSS_WHEN_COMPLETE_ELSE_RSS')
                 memory=max(memory,estimate or 0)
+            predicted = None
             if growth_backfill:
-                predicted=None
                 if row['request'].get('preparation'):
                     predicted=self._preparation_forecast(host,row,include_hchain=True,time_only=True).get('seconds')
                 elif runtime and estimate_q3 is not None:
@@ -5925,6 +5932,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     class_seconds[kind]=max(predicted,class_seconds.get(kind,0))
                 else:
                     unknown_seconds.add(kind)
+                    predicted = None
             if type(memory) is int and memory>0 and type(cpus) is int and cpus>0:
                 old=declared_classes.get(kind,{})
                 declaration=dict(memory_bytes=max(memory,old.get('memory_bytes',0)),
@@ -5935,7 +5943,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     # observation from an actual request-bound reservation.
                     declaration['explicit_memory_bytes']=max(explicit_memory,old.get('explicit_memory_bytes',0))
                 declared_classes[kind]=declaration
-            return cpus
+            return cpus, predicted
 
         if ordered_queue is not None:
             queue = ordered_queue
@@ -6043,7 +6051,7 @@ class DistributedExecutor(ConcurrentExecutor):
                         (upper_class_order if fresh else pending_upper_class_order).append(kind)
                     else:
                         (class_order if fresh else pending_class_order).append(kind)
-                    cpus = declare(row, kind)
+                    cpus, predicted = declare(row, kind)
                     if unified and fresh and type(cpus) is int and cpus > 0:
                         planned = dict(job=row['job_id'], **{'class': kind}, cpu=cpus,
                             age=max(0., now-task.enqueue), retry=(row.get('detail') or {}).get(AuditPilot.LIVE_RETRY))
@@ -6054,6 +6062,10 @@ class DistributedExecutor(ConcurrentExecutor):
                             planned[AuditPilot.BALANCED_Q3_ORDER] = True
                         if self._phased_live_launch(row, report):
                             planned[AuditPilot.PHASED_Q3] = True
+                        if kind.startswith('q3:') and predicted is not None:
+                            # Ranking can use the individual allocation. Keep
+                            # the conservative class maximum for admission.
+                            planned['q3_seconds'] = predicted
                         live_ready.append(planned)
         for item in live_ready:
             item['seconds'] = class_seconds.get(item['class'])
@@ -9757,6 +9769,13 @@ class DistributedExecutor(ConcurrentExecutor):
         summary = getattr(self.state, 'queue_feedback', {}).get(host)
         live = (getattr(self.state, 'live_ready_feedback', None)
                 if host == 'local' and self.hosts.get(host, {}).get('native_readiness') else None)
+        priority = getattr(self.state, 'q3_launch_priority', None)
+        if host == 'local' and priority is not None and (live is not None or summary is not None):
+            # Recheck the small selector snapshot even on a cached queue hit.
+            if live is None:
+                summary = dict(summary, q3_priority=priority())
+            else:
+                live = dict(live, q3_priority=priority())
         if live is None:
             return summary
         if summary is None:
@@ -9764,7 +9783,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # Slow diagnostics may complete after a fresher launch calculation.
         # Only the latter supplies current demand and its task-class metadata.
         fields = ('live_headroom_ready', 'ready_jobs_now', 'ready_task_class_order', 'declared_task_class_resources',
-                  'ready_task_class_seconds_upper', 'screen_revision')
+                  'ready_task_class_seconds_upper', 'screen_revision', 'q3_priority')
         return dict(summary, **{key: live[key] for key in fields if key in live})
 
     def _timing_queue(self):

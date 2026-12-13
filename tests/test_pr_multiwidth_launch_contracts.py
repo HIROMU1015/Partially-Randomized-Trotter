@@ -29,6 +29,8 @@ def encoded(value):
 
 def driver(methods):
     instance=ENTRY.WidthDriver.__new__(ENTRY.WidthDriver)
+    instance.spec = {}
+    instance.a = SimpleNamespace(plan_only=True)
     instance.wide=dict(ladder_ratio='65536',max_kappa='4',explore_ratio='2',window='3/2',per_decision=8)
     families={};points=[]
     # These are arbitrary fixture units, not molecular costs or prices.

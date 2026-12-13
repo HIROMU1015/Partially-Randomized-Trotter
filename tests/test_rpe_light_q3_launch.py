@@ -28,7 +28,7 @@ def owner(i, phase='ready', kind=Q):
 @pytest.fixture
 def replay(monkeypatch):
     def offer(rows=None, *, samples=(SAMPLE,), active=(), free=21, host='node', cpu=0, pending=None,
-              allowed=96, base=2, accepting=True, limit=96, checks=96, peaks=None):
+              allowed=96, base=2, accepting=True, limit=96, checks=96, peaks=None, priority=False, trend=None):
         part = 175 if allowed == 48 else 350
         binding = dict(job_id='fixture', allocation_dir='/pbs/fixture', memory_bytes=part*G)
         monkeypatch.setenv('PBS_JOBID', binding['job_id'])
@@ -39,13 +39,13 @@ def replay(monkeypatch):
         profile = dict(host_id='local', slot_policy=policy, **{P.UNIFIED: True, P.PBS_POLICY: binding})
         rows = demand(Q, Q, Q, COLD) if rows is None else rows
         report = dict(limits=dict(explicit_max_slots=limit), readiness_headroom_limit=checks,
-                      feedback=dict(live_headroom_ready=rows, resource_host=host),
+                      feedback=dict(live_headroom_ready=rows, resource_host=host, q3_priority=priority),
                       storage=dict(accepting_new_jobs=accepting), **{P.PHASED_Q3: True})
         resources = dict(allocation_bounds_complete=True, allowed_cpu_count=allowed,
                          machine_mem_total_bytes=350*G, machine_mem_available_bytes=int(free*G),
                          pbs_part_base_memory_bytes=base*G, observed_live_cpu_cores=cpu,
                          clock=dict(monotonic=2, clock_id='node:boot'))
-        permits = P.unified_offer(profile, report, [*active, *samples], resources, deque([(1, int(free*G))]),
+        permits = P.unified_offer(profile, report, [*active, *samples], resources, deque(trend or [(1, int(free*G))]),
                                   peaks or {}, pending_poll=pending)
         live = report['pbs_live_headroom']
         assert report['capacity'] == len(active) + report['slots']
@@ -144,3 +144,84 @@ def test_one_live_outlier_changes_only_its_own_price(replay):
     assert replay(demand(OTHER, Q, COLD), samples=samples, active=[burst])[0]['jobs'] == ['q0']
     assert replay(demand(Q, OTHER, COLD), samples=samples, active=[burst])[0]['jobs'] == ['q0', 'q1']
     assert not replay(active=[burst], free=7)[0]['jobs']
+
+
+def test_selector_gate_and_two_fitting_q3_without_stealing_preparation_slots(replay):
+    from run_rpe_hchain_round import q3_launch_priority
+    rows = demand(Q, Q, Q, COLD)
+    for row in rows:
+        row.update(seconds=7604)
+    rows[0]['retry'] = dict(free_bytes=100*G, occupied=0)
+    rows.insert(0, dict(job='prep', seconds=5, age=0, cpu=1, **{'class': 'preparation:audit'}))
+    front = dict(PR_DF=dict(reason='SELECTING_READY_HEAD', ready_heads=2))
+    assert q3_launch_priority(front, 64, 64)
+    assert not q3_launch_priority(front, 63, 64)
+    assert not q3_launch_priority(front, 64, 65)
+    assert not q3_launch_priority(dict(front, PF=dict(reason='INPUT_WAITING')), 100, 64)
+    assert not q3_launch_priority(dict(PR_DF=dict(reason='SELECTING_READY_HEAD', ready_heads=0)), 100, 64)
+    assert not q3_launch_priority({}, 100, 64)
+    assert replay(rows, free=32)[0]['jobs'][0] == 'prep'
+    assert replay(rows, free=32, priority=True)[0]['jobs'] == ['q1', 'q2', 'prep']
+    assert replay(rows, free=32, priority=True, limit=1)[0]['jobs'] == ['q1']
+    assert replay(rows, free=32, priority=True, checks=0)[0]['jobs'] == ['prep']
+    assert replay(rows, free=40, priority=True, active=[owner(7, 'checking')])[0]['jobs'][:2] == ['q1','prep']
+    active = [owner(7, 'checking'), owner(8, 'checking')]
+    assert replay(rows, free=48, priority=True, active=active)[0]['jobs'][0] == 'prep'
+    assert replay(rows, free=48, priority=True, accepting=False)[0]['jobs'] == []
+
+
+def test_pacing_preserves_reserved_memory_and_reverts_on_growth(replay):
+    rows = [dict(job=str(i), age=0, seconds=1, cpu=1, **{'class': 'preparation:audit'}) for i in range(20)]
+    trend = [(i, 80*G) for i in range(-4, 2)]
+    live, _ = replay(rows, free=80, trend=trend)
+    assert live['offer_bounds']['ramp_extra'] == 2
+    assert live['launch_window'] == len(live['jobs']) == 5
+    assert live['guard_bytes'] == 8*G and live['offer_bounds']['memory_window'] == 9
+    pending = dict(slots=5, resource_report=dict(pbs_live_headroom=live))
+    outlier = dict(state='RUNNING', resource_class=Q, current_rss_bytes=G)
+    price = dict(state='RUNNING', resource_class='preparation:compile:price', current_rss_bytes=2*G)
+    for change in (dict(free=79), dict(active=[outlier]), dict(pending=pending),
+                   dict(allowed=48, base=148), dict(accepting=False)):
+        result, _ = replay(rows, trend=trend, **dict({'free': 80}, **change))
+        assert len(result['jobs']) <= 3
+    # Large outstanding compile growth consumes the physical increment.
+    result, _ = replay(rows, trend=trend, free=80, active=[price],
+                       peaks={price['resource_class']: dict(peak_pss_bytes=40*G)})
+    assert result['unseen_compile_bytes'] == 60*G
+    assert 'ramp_extra' not in result['offer_bounds']
+
+
+def test_saturated_previous_wave_can_only_add_one_funded_check(replay):
+    active = [owner(0, 'checking')]
+    trend = [(i, 21*G) for i in range(-4, 2)]
+    live, _ = replay(active=active, priority=True, trend=trend)
+    assert live['jobs'] == ['q0'] and live['wait'] is None
+    credit = P.LiveSelectionBudget.from_offer(live)
+    assert credit.admissions == credit.cpu == credit.total_preflights == 1
+    assert credit.fit(COLD, 1, True) is None and credit.fit(Q, 1, False) is None
+    assert credit.fit(Q, 1, True) == 1
+    for change in (dict(free=20), dict(priority=False), dict(checks=1), dict(limit=1),
+                   dict(accepting=False), dict(samples=()), dict(cpu=96),
+                   dict(pending=dict(slots=1, resource_report=dict(pbs_live_headroom=live)))):
+        assert not replay(active=active, trend=trend, **dict({'priority':True}, **change))[0]['jobs']
+
+
+def test_q3_ranking_uses_successful_same_class_times_only_when_stocked(replay):
+    sample = dict(SAMPLE)
+    for elapsed in (None, -1, float('nan'), 58, 60, 62, 64):
+        P.record_q3_duration(sample, elapsed)
+    assert 'q3_median_seconds' not in sample
+    P.record_q3_duration(sample, 7604)
+    assert sample['q3_median_seconds'] == 62
+    rows = [dict(job='prep', seconds=120, age=0, cpu=1, **{'class':'preparation:audit'}),
+            dict(demand(Q)[0], seconds=7604)]
+    owners = [owner(1, 'checking'), owner(2, 'checking')]
+    def first(priority, evidence=sample):
+        return replay(rows, priority=priority, free=48, active=owners, samples=[evidence])[0]['jobs'][0]
+    assert first(True) == 'q0' and first(False) == 'prep'
+    assert first(True, dict(sample, resource_class=OTHER)) == 'prep'
+    assert first(True, dict(sample, terminal_success=False)) == 'prep'
+    assert P.rank_seconds(dict(rows[1], q3_seconds=100), 7604, {Q:62}) == 100
+    for _ in range(20):
+        P.record_q3_duration(sample, 90)
+    assert len(sample['q3_durations']) == 15 and sample['q3_median_seconds'] == 90

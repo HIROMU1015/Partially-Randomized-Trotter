@@ -2842,3 +2842,35 @@ def test_no_ready_heads_diagnostic_names_why_unresolved_groups_wait():
     assert idle['unresolved_why'] == {'prices_unknown': 3, 'candidate_not_ready': 1}
     sample = next(item for item in idle['unresolved'] if item['configuration'] == 'needs-signal')
     assert sample['needs'] == ('SIGNAL',) and sample['open_points']
+
+
+@pytest.mark.parametrize('late', [False, True])
+def test_accepted_q3_input_registered_before_backlog_without_changing_frontier(late):
+    method = 'PR_DF'
+    mode = dict(exploratory_cost=True, finish_small_scaled_points=True, q3_execute_during_input_wait=True,
+                scaled_shots=dict(M=[0,1], grid=dict(min_k=-1,max_k=0,divisor=1),compare_paper=False))
+    candidates = [dict(method=method, M=i//130, configuration_id=str(i), name=str(i), ready=True,
+                       key={}, needs=[], prices=[F(1)]*(2*(1+i//130))) for i in range(131)]
+    deliveries = [candidates] if late else []
+    registered, selected, inbox = [], [], set()
+    waiting = {'130'}
+    def refreshed(ids, *, proposals):
+        registered.extend(sorted(ids))
+        if '130' in ids:
+            waiting.remove('130')
+            inbox.add(next((p['configuration_id'], p['vector']) for p in proposals))
+    def completed(lookup):
+        while inbox:
+            key = inbox.pop()
+            assert lookup(key) is not None
+            yield key, dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=0, source='ARTIFICIAL')
+    def answer(row):
+        selected.append(row['M'])
+        return dict(status=O.PASS, MSE_lower=F(0), MSE_upper=F(0), calls=1, source='ARTIFICIAL')
+    S.run(method, [] if late else candidates, {}, SimpleNamespace(answer=answer), mode, TAU, None,
+          small_point_admission=lambda point, **kw: True, allocation_owners=lambda *_: set(),
+          allocation_owner_batch=lambda needs: {}, submit_standby=lambda *_: None,
+          refresh_ready=lambda: (deliveries.pop() if deliveries else [], {}),
+          pending_registration=waiting.copy, refresh_completions=refreshed, read_completed=completed)
+    assert registered[0] == '130' and len(registered) == len(set(registered)) == 131
+    assert not waiting and not inbox and selected[0] == 0

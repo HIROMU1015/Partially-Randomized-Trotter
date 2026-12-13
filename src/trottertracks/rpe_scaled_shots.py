@@ -3,7 +3,7 @@ from collections import Counter, deque
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from hashlib import sha256
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush, nsmallest
 from itertools import chain, count, islice
 import json
 from threading import get_ident
@@ -657,7 +657,7 @@ class SelectionIOProfile:
 def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spent=0, free=None,
         science_approved=True, refresh_ready=None, submit_standby=None, held=(), flagged_stop=None,
         read_completed=None, after_drain=None, await_ready=None, method_scope=None,
-        refresh_completions=None, answer_now=None, answer_accepted=None, await_dispatch=None,
+        refresh_completions=None, pending_registration=None, answer_now=None, answer_accepted=None, await_dispatch=None,
         on_feasible=None, price_work_pending=None, retire_allocations=None, reconcile=None, external_incumbent=None,
         proposal_estimator=None, on_method_cost_limit=None, leverage_evidence_sink=None,
         rollover_requested=None, reservation_free=None, ready_wave_queued=None, on_boundary_result=None,
@@ -1523,6 +1523,45 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     def pending_registration_point():
         return min((queue[0][0] for queue in (pending_initial, pending_ready_tiers) if queue), default=None)
 
+    unmatched_checked = frozenset()
+
+    def prioritize_registrations():
+        # The ordinary frontier still fences selection. Only move validated
+        # inputs through the usual owner lookup and receipt checks earlier.
+        nonlocal unmatched_checked, pending_initial
+        wanted = pending_registration()
+        if not wanted or wanted == unmatched_checked:
+            unmatched_checked = wanted
+            return None
+        unmatched_checked = wanted
+
+        def eligible(candidate):
+            return (candidate['configuration_id'] in wanted and candidate['ready']
+                    and not candidate.get('history_pending') and not candidate.get('execution_needs'))
+
+        batch = nsmallest(registration_batch, (e for e in pending_ready_tiers if eligible(e[2])))
+        if batch:
+            selected = {seq for _, seq, _ in batch}
+            pending_ready_tiers[:] = [e for e in pending_ready_tiers if e[1] not in selected]
+            heapify(pending_ready_tiers)
+            initial = False
+        else:
+            indices = (i for i, (_, c) in enumerate(pending_initial)
+                       if eligible(c) and c['configuration_id'] not in refreshed_initial)
+            selected = set(islice(indices, registration_batch))
+            if not selected:
+                return None
+            remaining = deque()
+            for i, entry in enumerate(pending_initial):
+                (batch if i in selected else remaining).append(entry)
+            pending_initial = remaining
+            initial = True
+        unmatched_checked = frozenset()
+        if (handoff := register_batch([entry[-1] for entry in batch], initial=initial)) is not None:
+            return handoff
+        if collect_completed():
+            deferred.clear()
+
     def register_next_point(*, after_ready=False):
         nonlocal ready_registered
         # An unchecked placeholder still fences ordinary selection. Verify and
@@ -1662,6 +1701,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                     # The exact rank follows the owner check.
                     # Install newly validated smaller points before spending
                     # another cohort on higher points from the old backlog.
+                    if added:
+                        unmatched_checked = frozenset()
                     for c in added:
                         heappush(pending_ready_tiers, ((policy['grid']['min_k'], c['M']), next(ready_sequence), c))
                     added = []
@@ -1679,6 +1720,12 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if price_work_pending is not None and price_work_pending():
             requested_stop = 'WORK_SLICE_YIELDED'
             break
+        if (staged_ready and pending_registration is not None and (pending_initial or pending_ready_tiers)
+                and (flagged_stop is None or not flagged_stop())):
+            if (handoff := prioritize_registrations()) is not None:
+                return handoff
+            if fatal:
+                break
         if kappa_updates is not None and kappa_updates.deltas:
             # A history cohort can still be in flight. Its pending_series()
             # will observe the same checked price once its own grid settles.

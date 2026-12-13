@@ -1432,6 +1432,8 @@ class Worker:
                 summary[key]=max(summary.get(key,0),job.get(key,0))
             for key in ('peak_pss_bytes','peak_pss_charge_bytes','pss_samples','max_wall_seconds'):
                 if job.get(key,0)>0:summary[key]=max(summary.get(key,0),job[key])
+            if resource_host and AuditPilot.detailed_q3_class(kind):
+                AuditPilot.record_q3_duration(summary, job.get('max_wall_seconds'))
             if (AuditPilot.is_hchain_compile_class(kind) and job.get('peak_rss_bytes', 0) > 0
                     and job.get('max_wall_seconds', 0) > 0):
                 summary['measured_compile_samples'] = summary.get('measured_compile_samples', 0) + 1

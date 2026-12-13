@@ -637,6 +637,28 @@ class ControllerFailures(unittest.TestCase):
         ex.q3_priority_timings = SimpleNamespace(snapshot_estimator=lambda: estimate)
         got=ex._capacity_feedback('local',history=(0,0,0),now=1,queue_rows=rows,ready_preparations={'p':True})
         self.assertEqual(got['ready_task_class_seconds_upper'],{'preparation:p':12.5,'q3:q':21.0})
+        # Same class, different allocations. A long neighbour must not
+        # be used as the estimate for both launch candidates.
+        def per_job(request, runtime):
+            return 62.0 if request is rows['q']['request'] else 7604.0
+        ex.q3_priority_timings = SimpleNamespace(snapshot_estimator=lambda: per_job)
+        for task in tasks:
+            task.enqueue = 0
+        with (patch('trottertracks.rpe_local_audit_pilot.unified_binding', return_value={}),
+              patch.dict(rows['r'], resource_class='q3:q'),
+              patch.dict(ex.hosts['local']['host_fingerprints'], q={}, r={})):
+            live = ex._capacity_feedback('local', history=(0,0,0), now=1, queue_rows=rows,
+                                         ready_preparations={'p':True})
+            self.assertEqual(live['ready_task_class_seconds_upper']['q3:q'], 7604)
+            self.assertEqual({r['job']:r['q3_seconds'] for r in live['live_headroom_ready']
+                              if 'q3_seconds' in r}, {'q':62, 'r':7604})
+            ex.state.queue_feedback = {'local':live}
+            ex.state.q3_launch_priority = lambda: True
+            self.assertTrue(ex._dispatch_capacity_feedback('local')['q3_priority'])
+            ex.state.q3_launch_priority = lambda: False
+            self.assertFalse(ex._dispatch_capacity_feedback('local')['q3_priority'])
+            self.assertNotIn('q3_priority', live)
+        del ex.state.queue_feedback, ex.state.q3_launch_priority
         del ex.distributed['local_worker']['slot_policy']['dynamic_cold_q3_backfill']
         del ex.q3_priority_timings
         for jid in ('q','r'): rows[jid]['eligibility'].pop('execution_profiles')
@@ -4683,6 +4705,7 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(list(view.read_scaled_completions(lambda key: None)), [])
         self.assertEqual(view.state.unmatched_scaled_completions[view.method],
                          {jobs[0]: 'unmatched-index'})
+        self.assertFalse(view.pending_scaled_registration())
         receipt.write_bytes(original)
         view.refresh_scaled_completions({'unmatched-index'})
         answers = list(view.read_scaled_completions(proposals.get))
