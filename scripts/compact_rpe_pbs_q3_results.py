@@ -367,6 +367,8 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
         batch_size = 8 if zstd else 32
     if batch_size < 1:
         raise ValueError('Batch size must be positive')
+    # The cursor stays out of totals: progress() also takes last_job_id.
+    last_job_id = after_job_id
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for offset in range(0, len(rows), batch_size):
             if stop():
@@ -427,10 +429,10 @@ def run(part, storage_lock, *, restore=False, limit=None, workers=4, zstd=False,
             progress(dict(event='PROGRESS', scanned=offset+len(selection),
                           last_job_id=selection[-1][1], **totals))
             if live:
-                totals['last_job_id'] = selection[-1][1]
+                last_job_id = selection[-1][1]
     if live:
         # A resume cursor for after_job_id while rows remain; None once the last row was examined.
-        totals['next_job_id'] = totals.pop('last_job_id', after_job_id) if more else None
+        totals['next_job_id'] = last_job_id if more else None
     return totals
 
 

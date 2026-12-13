@@ -985,3 +985,23 @@ def test_running_part_yields_before_publishing_prepared_batch(running_big_proof)
                      limit=1, stop=lambda: next(stop))
     assert counts['archived'] == 0 and counts['next_job_id'] == cursor
     assert source.is_file() and retained_proofs(stage, job) == {}
+
+
+def test_running_part_reports_progress_over_several_batches(running_big_proof, monkeypatch):
+    # The cursor once lived in totals, so the second batch passed last_job_id twice to progress().
+    import compact_rpe_pbs_q3_results as tool
+    part, storage_lock, stage, job, source, completion = running_big_proof
+    original_rows = tool.live_rows
+    unsettled = ('PR_DF', 'f'*20, 'e'*32, 'd'*64, 'c'*64)
+
+    def rows(target, job_ids=None, **kwargs):
+        found = list(original_rows(target, job_ids, **kwargs))
+        return found + [unsettled] if job_ids is None else found
+    monkeypatch.setattr(tool, 'live_rows', rows)
+    events = []
+    stats = compact(part, storage_lock, zstd=True, hex=True, live=True, batch_size=1, progress=events.append)
+    assert stats['failures'] == 0 and stats['archived'] == 1 and stats['unsettled'] == 1
+    assert stats['next_job_id'] is None and 'last_job_id' not in stats
+    assert [event['last_job_id'] for event in events if event.get('event') == 'PROGRESS'] == [job.name, 'f'*20]
+    resumed = compact(part, storage_lock, zstd=True, hex=True, live=True, batch_size=1, limit=1)
+    assert resumed['next_job_id'] == job.name
