@@ -1079,7 +1079,19 @@ def preparation_forecast(request, observations, *, cpu_count=None, host=None, pr
 _FORECAST_FIELDS = ('family', 'shape', 'provider', 'stage', 'source', 'parallel_axes')
 
 
+@lru_cache(maxsize=256)
+def _price_group(shape, stage, source):
+    return json.dumps(['HCHAIN_PRICE_LOAD_V1', shape, 'HCHAIN_SCOPED', stage, source, False],
+                      separators=(',', ':'))
+
+
 def _forecast_group(workload):
+    shape = workload.get('shape')
+    if (workload.get('family') == 'HCHAIN_PRICE_LOAD_V1' and workload.get('provider') == 'HCHAIN_SCOPED'
+            and workload.get('parallel_axes') is False and isinstance(shape, list)
+            and all(isinstance(item, str) for item in shape)
+            and isinstance(workload.get('stage'), str) and isinstance(workload.get('source'), str)):
+        return _price_group(tuple(shape), workload['stage'], workload['source'])
     return json.dumps([workload.get(k) for k in _FORECAST_FIELDS], sort_keys=True, separators=(',', ':'))
 
 
@@ -1116,34 +1128,77 @@ class PreparationForecastIndex:
                                 if (samples[0].get('workload') or {}).get('family') == 'HCHAIN_PRICE_LOAD_V1'}
 
     @staticmethod
-    def _duration_cache(samples):
-        # The two H-chain ordering passes consume only seconds. Project
-        # eligible measurements once, with no RSS/PSS or storage fitting.
-        @lru_cache(maxsize=16)
-        def durations(cpu_count, host):
-            result = []
-            for item in samples:
-                workload = item['workload']
-                if not all(type(workload.get(k)) is int and workload[k] > 0
-                           for k in ('peak_units', 'total_units', 'path_units', 'axis_jobs')):
-                    continue
-                sample = _duration_sample(item, workload, host, cpu_count, None)
-                if sample is not None:
-                    result.append(sample)
-            return result
+    def _timing(item):
+        work = item.get('workload') or {}
+        if not all(type(work.get(k)) is int and work[k] > 0
+                   for k in ('peak_units', 'total_units', 'path_units', 'axis_jobs')):
+            return None
+        host, layout = item.get('host'), work.get('df_event_layout')
+        if sample := _duration_sample(item, work, host, None, layout):
+            return (host, item['cpu_count'], layout, sample[0]), sample[1]
+
+    @staticmethod
+    def _extend_ranges(ranges, samples):
+        # Within one size/width the slope is monotone in elapsed time.
+        # The envelope needs the minimum for overhead and the maximum for
+        # the slope, including the single-scale and flat-tail cases.
+        for item in samples:
+            if (timing := PreparationForecastIndex._timing(item)) is None:
+                continue
+            key, elapsed = timing
+            low, high = ranges.get(key, (elapsed, elapsed))
+            ranges[key] = min(low, elapsed), max(high, elapsed)
+        return ranges
+
+    @staticmethod
+    def _duration_cache(samples, ranges=None):
+        # Keep construction lazy on Resume. A published range map is never
+        # modified in place, even if two feedback snapshots warm it together.
+        def projected():
+            nonlocal ranges
+            if ranges is None:
+                ranges = PreparationForecastIndex._extend_ranges({}, samples)
+            return ranges
 
         @lru_cache(maxsize=4096)
-        def seconds(units, cpu_count, host):
-            return _duration_estimate(units, durations(cpu_count, host))
+        def seconds(units, cpu_count, host, layout):
+            timed = []
+            for (source, workers, tag, size), (low, high) in projected().items():
+                if source != host or (tag and tag != layout):
+                    continue
+                scale = max(1, workers/(cpu_count or workers))
+                timed.append((size, low * scale, tag == layout))
+                if low != high:
+                    timed.append((size, high * scale, tag == layout))
+            return _duration_estimate(units, timed)
+        seconds.warm_ranges = lambda: ranges
         return seconds
 
     def price_seconds(self, target, cpu_count, host):
         if not target:
             return None
-        if target.get('family') != 'HCHAIN_PRICE_LOAD_V1' or target.get('df_event_layout') is not None:
-            return self.forecast_workload(target, cpu_count=cpu_count, host=host).get('seconds')
-        cached = self.duration_caches.get(_forecast_group(target))
-        return cached(target['total_units'], cpu_count, host) if cached else None
+        layout = target.get('df_event_layout')
+        if target.get('family') == 'HCHAIN_PRICE_LOAD_V1':
+            group = _forecast_group(target)
+            cached = self.duration_caches.get(group)
+            if not cached:
+                return None
+            try:
+                value = cached(target['total_units'], cpu_count, host, layout)
+            except TypeError:
+                # A structured layout or other unhashable metadata still
+                # has the original equality-based reference path.
+                if layout is None:
+                    timed = []
+                    for item in self.groups[group]:
+                        if self._timing(item) is not None:
+                            sample = _duration_sample(item, item['workload'], host, cpu_count, None)
+                            if sample is not None:
+                                timed.append(sample)
+                    return _duration_estimate(target['total_units'], timed)
+            else:
+                return math.ceil(value) if value and layout is not None else value
+        return self.forecast_workload(target, cpu_count=cpu_count, host=host).get('seconds')
 
     @staticmethod
     def _cache(samples):
@@ -1170,12 +1225,32 @@ class PreparationForecastIndex:
             replacements[new].append(item)
             result.attempt_groups[attempt]=new
         for group, additions in replacements.items():
-            records = [sample for sample in self.groups.get(group, ()) if sample.get('attempt_id') not in updates]
+            previous = self.duration_caches.get(group)
+            ranges = previous.warm_ranges() if previous else None
+            records = []
+            for sample in self.groups.get(group, ()):
+                attempt = sample.get('attempt_id')
+                if attempt not in updates:
+                    records.append(sample)
+                elif ranges is not None and (old := self._timing(sample)) is not None:
+                    # A replacement can remove an extremum or move groups.
+                    # Only that group's next timing request needs a rebuild.
+                    if result.attempt_groups[attempt] != group or old != self._timing(updates[attempt]):
+                        ranges = None
             records.extend(additions)
             result.groups[group]=tuple(records)
             result.group_caches[group]=self._cache(result.groups[group])
             if records and (records[0].get('workload') or {}).get('family') == 'HCHAIN_PRICE_LOAD_V1':
-                result.duration_caches[group] = self._duration_cache(result.groups[group])
+                if ranges is not None:
+                    try:
+                        updated = self._extend_ranges(ranges.copy(), additions)
+                    except TypeError:
+                        ranges = None  # Structured metadata uses the reference fit.
+                    else:
+                        if ranges == updated:
+                            continue
+                        ranges = updated
+                result.duration_caches[group] = self._duration_cache(result.groups[group], ranges)
             else:
                 result.duration_caches.pop(group, None)
         return result
