@@ -4298,6 +4298,8 @@ def test_screening_release_preserves_plan_and_preparation():
     result = assignment.updated_worker_spec(before, 'b'*32, update, plan=plan)
     selected = result['profile']['pbs']
     assert selected['offline_phase1_screening'] == screening
+    successor = assignment.updated_worker_spec(result, 'd'*32, dict(worker_root='/new', worker_source='f'*40), plan=plan)
+    assert successor['profile']['pbs']['phase1_screening_release'] == dict(worker_root='/fixed', worker_source='c'*40)
     assert selected['preparation_common_release']['worker_root'] == '/previous'
     assert 'offline_phase1_screening' not in pbs and 'phase1_screening' not in plan['round']['hchain']
     for invalid in (dict(plan_sha256='d'*64), dict(actions=['HIGH_PRECISION']), dict(budget=0)):

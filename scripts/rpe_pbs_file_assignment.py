@@ -1595,6 +1595,9 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
         pbs.setdefault('preparation_signal_release', previous_preparation)
     elif update.get('use_common_preparation_adapter') is True:
         pbs.pop('preparation_signal_release', None)
+    if pbs.get('offline_phase1_screening'):
+        # Retain the exact determination adapter across controller upgrades.
+        pbs.setdefault('phase1_screening_release', {k: pbs[k] for k in ('worker_source', 'worker_root')})
     pbs.update(worker_source=update['worker_source'], worker_root=update['worker_root'])
     if update.get('use_common_preparation_adapter'):
         pbs['use_common_preparation_adapter'] = update['use_common_preparation_adapter']

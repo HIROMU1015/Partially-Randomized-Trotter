@@ -1256,8 +1256,8 @@ def common_signal_adapter(root, source, *, mapper=False):
                     **({'output_versions': versions} if (versions := output_versions(root)) else {})))
 
 
-def preparation_common_release(plan, pbs):
-    release = pbs.get('preparation_common_release', offline_controller_release(plan, pbs))
+def preparation_common_release(plan, pbs, key='preparation_common_release'):
+    release = pbs.get(key, offline_controller_release(plan, pbs))
     if (not isinstance(release, dict) or not isinstance(release.get('worker_root'), str)
             or not Path(release['worker_root']).is_absolute() or not re_full_sha(release.get('worker_source'))):
         raise ValueError('Common preparation requires a fixed absolute release')
@@ -1482,11 +1482,13 @@ def part_documents(plan, part, profile, path):
                 raise ValueError('Relative κ requires an adaptive H-chain controller')
             spec['hchain']['adaptive_kappa_rule'] = deepcopy(nested['adaptive_kappa_rule'])
         if 'offline_phase1_screening' in nested:
-            from .rpe_phase1_screening import configure
+            from .rpe_phase1_screening import configure, enable_local_determination
             if nested.get('offline_shadow_determination'):
                 raise ValueError('Independent screening cannot share a SHADOW determination')
-            configure(selected, spec.get('hchain'), nested['offline_phase1_screening'], common_root,
-                      offline_controller_release(plan, nested)['worker_source'])
+            release = preparation_common_release(plan, nested, 'phase1_screening_release')
+            configure(selected, spec.get('hchain'), nested['offline_phase1_screening'],
+                      Path(release['worker_root']) if common_root else None, release['worker_source'])
+            enable_local_determination(distributed)
         shadow = nested.get('offline_shadow_determination')
         if shadow is not None:
             from .rpe_hchain_live_shadow import validate_shadow_settings

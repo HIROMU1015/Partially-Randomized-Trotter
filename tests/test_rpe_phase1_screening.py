@@ -362,6 +362,7 @@ def test_continuation_adds_only_screen_and_preserves_preparation_profiles(tmp_pa
     plan = independent_fixture(tmp_path/'run')
     unit = offline.pbs_units(plan)[0]
     fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
+    fixed['executor']['distributed']['host_stage_capabilities'] = {'pbs0':['q3','signal','compile','audit']}
     fixed['hchain'] = plan['round']['hchain'] = dict(case_ids=['c'], plan={'sha256':'a'*64},
                                                      provider_source={'commit':'b'*40})
     monkeypatch.setattr(offline,'restrict_round',lambda *_:deepcopy(fixed))
@@ -388,6 +389,19 @@ def test_continuation_adds_only_screen_and_preserves_preparation_profiles(tmp_pa
     profile['pbs']['offline_phase1_screening'] = option
     new = start()
     assert start() == new
+    # An already-screening RUN could have the right worker but a stale stage list.
+    stale = deepcopy(new)
+    stale['executor']['distributed']['host_stage_capabilities']['local'].remove('determination')
+    (part/'ROUND.json').write_text(json.dumps(stale))
+    profile['pbs']['phase1_screening_release'] = dict(worker_root=str(ROOT), worker_source='a'*40)
+    profile['pbs']['worker_source'] = 'd'*40
+    assert start() == new
+    from trottertracks.rpe_optimizer_concurrent import DistributedExecutor
+    dist = new['executor']['distributed']
+    req = dict(preparation=dict(stage='determination', provider='HCHAIN_DETERMINATION'))
+    assert DistributedExecutor._host_supports_stage(SimpleNamespace(distributed=dist), 'local', req)
+    assert dist['host_stage_capabilities']['local'].pop() == 'determination'
+    assert not DistributedExecutor._host_supports_stage(SimpleNamespace(distributed=dist), 'local', req)
     assert new['hchain'].pop('phase1_screening') == option
     def workers(spec):
         d = spec['executor']['distributed']

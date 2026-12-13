@@ -75,6 +75,14 @@ def configure(selected, settings, option, root, commit):
     settings['phase1_screening'] = deepcopy(option)
 
 
+def enable_local_determination(distributed):
+    # The worker route and the scheduler's stage list must agree. An absent
+    # list already allows all stages. Leave provider/request placement intact.
+    caps = (distributed.get('host_stage_capabilities') or {}).get('local')
+    if caps is not None and 'determination' not in caps:
+        distributed['host_stage_capabilities']['local'] = [*caps, 'determination']
+
+
 def migrate_screening(previous, current):
     """Only add the requested route. Never replace an earlier policy or worker."""
     before, after = previous['hchain'], current['hchain']
@@ -83,6 +91,7 @@ def migrate_screening(previous, current):
             or before.get('phase1_screening', option) != option):
         raise ValueError('Incompatible continued screening policy')
     before['phase1_screening'] = deepcopy(option)
+    enable_local_determination(previous['executor']['distributed'])
     def profiles(spec):
         dist = spec['executor']['distributed']
         return dist['local_worker'], dist['preparation_profiles']['local']
