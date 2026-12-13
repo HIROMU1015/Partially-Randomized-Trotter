@@ -1331,3 +1331,31 @@ def test_pbs_resume_covers_accepted_rows_and_preserves_legacy_keys(tmp_path, mon
         assert new.resume_rows()[1][0]['adopted_epoch'] is not None
     finally:
         new.close_connections()
+
+
+def test_pbs_optional_index_full_keeps_reads_but_not_failed_writes(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    import pytest
+    from trottertracks import rpe_q3_store as store
+
+    path = tmp_path/'limited.db'
+    old = JobStore(path)
+    assert old.reserve('X', 'pending', dict(artificial=True), 2, True)
+    expected = old.resume_rows()
+    connect = store._open_queue_connection
+
+    def limited(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        pages = db.execute('PRAGMA page_count').fetchone()[0]
+        db.execute(f'PRAGMA max_page_count={pages}')
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, '_open_queue_connection', limited)
+        deferred = JobStore(path, pbs_resume=True)
+        assert 'Accepted resume index deferred' in capsys.readouterr().err
+        assert deferred.resume_rows() == expected
+        with pytest.raises(sqlite3.OperationalError) as error:
+            deferred.reserve('X', 'cannot-fit', dict(artificial=True, data='x'*100000), 2, True)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_FULL
+    assert JobStore(path, pbs_resume=True).resume_rows() == expected

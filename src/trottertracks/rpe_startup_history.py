@@ -74,9 +74,10 @@ class StartupHistory:
                 self.poll_pending = False
                 return mark()
 
-    def claimed(self, start, host, count):
+    def committed_claim(self, start, count):
+        """Capture the first durable claim here, emit after releasing the queue lock."""
         with self._lock:
             if not self.claim_pending:
                 return
             self.claim_pending = False
-        self.finish('first_claim', start, host_id=host, jobs=count)
+            return start, mark(), count

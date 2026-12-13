@@ -10796,21 +10796,24 @@ class DistributedExecutor(ConcurrentExecutor):
             return registered
 
         startup = getattr(self, 'startup_history', None)
-        claim_start = None
+        claim_span = None
 
         def persist_claim(db, *, before_commit=None):
-            nonlocal claim_start
+            nonlocal claim_span
             claim_fingerprints = fingerprints
             if native_readiness:
                 claim_fingerprints = {job: facts for job, facts in self._native_worker_facts(planned).items()
                                       if job not in errors and expected[job][0] == facts['request_sha256']}
-            if startup and startup.claim_pending:
-                claim_start = startup_mark()
+            claim_start = startup_mark() if startup and startup.claim_pending else None
             result = self.store.claim(host, len(planned), value.get('cached_prefixes', []), list(planned),
                 host_fingerprints=claim_fingerprints, assignment_details=details, expected=expected,
                 expected_owners=owner_snapshot, timings=claim_timings, connection=db,
                 offer_deadline=deadline,
                 before_commit=(lambda rows: before_commit(rows, claim_fingerprints)) if before_commit else None)
+            # Registration can lose a local waiter to rollover even though
+            # SQLite has committed the ASSIGN. A rollback returns no rows.
+            if result and claim_start:
+                claim_span = startup.committed_claim(claim_start, len(result))
             if claim_timings.get('ownership_snapshot_changed'):
                 for task in eligible:
                     if task.status == 'QUEUED':
@@ -11195,8 +11198,9 @@ class DistributedExecutor(ConcurrentExecutor):
             if rejection is not None:
                 return defer_offer('claim', assignments, reason=rejection)
 
-        if claimed and claim_start:
-            startup.claimed(claim_start, host, len(claimed))
+        if claim_span:
+            begin, end, count = claim_span
+            startup.finish('first_claim', begin, end=end, host_id=host, jobs=count, registered=len(claimed))
         if claim_status['busy']:
             for task in eligible:
                 if task.status == 'QUEUED':
