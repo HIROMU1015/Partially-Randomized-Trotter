@@ -173,3 +173,47 @@ def test_local_journal_replay_maintains_summary_without_publishing_it(tmp_path):
         journal.close()
         old.close_connections()
         target.close_connections()
+
+
+@pytest.mark.parametrize('missing', ['TRIGGER summary_change_v1', 'TRIGGER host_update_v1',
+                                     'TABLE host_totals_v1'])
+def test_resume_rebuilds_incomplete_summary(tmp_path, missing):
+    old = store.JobStore(tmp_path/'old')
+    with old._connection(write=True) as db:
+        insert(db, 'lost')
+    finish_copy(old)
+    old.close_connections()
+    with old._connection(write=True) as db:
+        db.execute('DROP ' + missing)
+        if missing.startswith('TRIGGER'):
+            db.execute("UPDATE jobs SET state='UNKNOWN'")
+    resumed = store.JobStore(old.path, reuse_connections=True)
+    assert not resumed._summary_ready
+    old_reader = store.JobStore(old.path)
+    with old_reader._connection(write=True) as db:
+        insert(db, 'during-repair', 'UNKNOWN')
+    compare(old_reader, resumed)
+    finish_copy(resumed)
+    assert resumed._summary_ready
+    compare(old_reader, resumed)
+    resumed.close_connections()
+
+
+def test_summary_respects_small_page_margin_and_propagates_required_full(tmp_path, monkeypatch):
+    s = store.JobStore(tmp_path/'small')
+    connect = store._open_queue_connection
+    def limited(*args, **kw):
+        db = connect(*args, **kw)
+        db.execute('PRAGMA max_page_count=%d' % (db.execute('PRAGMA page_count').fetchone()[0]+100))
+        return db
+    with monkeypatch.context() as patch:
+        patch.setattr(store, '_open_queue_connection', limited)
+        finish_copy(s)
+    assert not s._summary_ready
+    with s._connection() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='summary_add_v1'").fetchone()
+    with pytest.raises(store.sqlite3.OperationalError) as error:
+        with s._connection(write=True) as db:
+            db.execute('PRAGMA max_page_count=%d' % db.execute('PRAGMA page_count').fetchone()[0])
+            insert(db, 'x'*65536)
+    assert error.value.sqlite_errorcode == store.sqlite3.SQLITE_FULL

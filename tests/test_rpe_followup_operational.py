@@ -378,12 +378,13 @@ def test_clock_age_and_shared_historical_epoch_are_not_raw_wall_time(tmp_path,mo
     assert not W.translated_storage_report(record,950.)['accepting_new_jobs']
 
 
-def test_queue_delta_read_finishes_outside_snapshot_lock(tmp_path,monkeypatch):
+def test_queue_delta_read_finishes_outside_snapshot_lock(tmp_path):
     ex=object.__new__(O.DistributedExecutor)
     ex.state=SimpleNamespace(cv=threading.Condition())
     ex.queue_snapshot_lock=threading.Lock();ex.queue_snapshot_revision=None;ex.queue_snapshot_rows={}
-    task=SimpleNamespace(job=tmp_path/'job')
-    monkeypatch.setattr(O,'tasks_with_status',lambda *a:[task])
+    task=SimpleNamespace(job=tmp_path/'job', status='QUEUED')
+    ex.state.tasks = O.TaskIndex()
+    ex.state.tasks[task.job] = task
     first,release=threading.Event(),threading.Event()
     def delta(tasks,rev,known):
         if threading.current_thread().name=='older':

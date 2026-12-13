@@ -74,6 +74,14 @@ def scenario(tmp_path, monkeypatch):
             source.publish(configs, signal_routes, expected, set())
             assert not source.has_new(PR)  # price deltas never re-ingest READY history
 
+        if when == 'held':
+            def unavailable(*args, **kwargs):
+                raise FileNotFoundError('missing price')
+            monkeypatch.setattr(driver, 'prepared_case', unavailable)
+            driver.install_ready(provider, dict(plan, exploratory_price_cases=ids[:1]), tmp_path,
+                                 configs, signal_routes, expected, spec, final=False, kappa_updates=updates)
+            assert configs[ids[0]]['preparation_hold']
+            monkeypatch.setattr(driver, 'prepared_case', prepare)
         if when == 'early':
             install()
         context['candidates'] = deepcopy(list(configs.values()))
@@ -97,7 +105,7 @@ def scenario(tmp_path, monkeypatch):
                 if when == 'stop_after':
                     install()
                 stop.set()
-            if when in ('late', 'streamed') and event.get('price_needed') and all(
+            if when in ('late', 'streamed', 'held') and event.get('price_needed') and all(
                     any(i == c for c, _ in calls) for i in ids) and configs[ids[0]]['prices'] is None:
                 install()
             if when == 'restored' and event.get('settled_pass') and configs[ids[0]]['prices'] is None:
@@ -108,7 +116,7 @@ def scenario(tmp_path, monkeypatch):
                               ready_source=source, close_executor=False, max_new={PR:'UNLIMITED'},
                               on_preparation_progress=observe)[PR]
         driver.drain_kappa_prices(source, lambda **e: logs.append(e))
-        if when in ('before_pass', 'late', 'streamed', 'restored') and 'U' not in status:
+        if when in ('before_pass', 'late', 'streamed', 'restored', 'held') and 'U' not in status:
             assert not updates.unapplied
         if when != 'early':
             assert all(c['prices'] is None for c in context['candidates'])
@@ -219,3 +227,12 @@ def test_delta_priorities_keep_other_families_and_drop_new_holds():
         ranks = driver.kappa_candidate_priorities(state, completed, settled, held, {}, before, {'2'})
         assert ranks == state.work_priorities(dict(completed, **settled), held) == {'5': before['5']}
         assert set(before) == {'2', '5'}
+
+
+def test_resolved_price_hold_reaches_current_wave(scenario):
+    _, _, run = scenario
+    prices = (Fraction(1,3), Fraction(2,3), Fraction(7,5))
+    early = run('PPP', prices, 'early')
+    late = run('PPP', prices, 'held')
+    assert late.calls == early.calls and late.settled == early.settled
+    assert sum(e.get('selector_applied', 0) for e in late.logs) == 3

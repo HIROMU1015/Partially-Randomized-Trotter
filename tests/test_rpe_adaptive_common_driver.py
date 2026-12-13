@@ -428,3 +428,41 @@ def test_relative_selection_is_subset_of_existing_tenths(lo,hi):
     if lo < 2:
         assert new == old
     assert any(lo < k < hi for k, _ in new) == (100*(hi-lo) > 5*lo)
+
+
+def test_retired_midpoint_is_history_only_in_part_replay(tmp_path):
+    from trottertracks import rpe_hchain_decision_replay as replay
+    from trottertracks import rpe_method_optimizer as opt
+    plan, worker = fixture('H8')
+    state = AdaptiveCases(plan, plan['cases'], worker, tmp_path/'adaptive.json', 'fixed')
+    def winner(c):
+        cost = 2 + abs(_frac(c['kappa']) - 4)
+        allocation = dict(N_X=[1], N_Y=[1], status=opt.PASS, smallest_grid_k=1, cost=cost)
+        return dict(configuration_id=c['id'], M=0, allocations=[allocation], best=allocation,
+                    minimum_status='PROVISIONAL_GRID_MINIMUM', unresolved_competitors=0)
+    for _ in range(6):
+        state.advance({'PR_DF':dict(by_configuration=[winner(c) for c in state.cases])})
+    retired, = state.redundant_midpoints(5)
+    rule = dict(version=1, relative_percent=5)
+    state.activate(rule, 'fixture', {retired})
+    rows = [winner(c) for c in state.cases if c['id'] != retired]
+    order, frontier = replay.replay_decisions(state.cases, state.aliases, rows, relative_percent=5,
+                                               extra_ids={retired})
+    prices = {r['configuration_id']:[('cell',axis,str(r['best']['cost']/2)) for axis in 'XY'] for r in rows}
+    snapshot = dict(cases=state.cases, aliases=state.aliases, rows=rows, old_prices=prices, revised_prices=prices,
+                    waves=[[c['id'] for c in wave] for wave in state.waves],
+                    order=[dict(r,cost=str(r['cost'])) for r in order], frontier=frontier,
+                    adaptive_kappa_rule=rule, adaptive_kappa_activation=state.activation)
+    baseline = replay.replay_snapshot(snapshot)
+    rows.append(winner(next(c for c in state.cases if c['id'] == retired)))
+    prices[retired] = [('cell',axis,str(rows[-1]['best']['cost']/2)) for axis in 'XY']
+    assert replay.replay_snapshot(snapshot) == baseline
+    assert replay.replay_decisions(state.cases, state.aliases, rows, relative_percent=5,
+                                   extra_ids={retired}) == (order, frontier)
+    del snapshot['adaptive_kappa_rule'], snapshot['adaptive_kappa_activation']
+    snapshot.update(partition_owner='e9', adaptive_kappa_rules={'e9':rule, 'ee':None},
+                    adaptive_kappa_activations={'e9':state.activation})
+    assert replay.replay_snapshot(snapshot) == baseline
+    snapshot.pop('partition_owner')
+    with pytest.raises(ValueError, match='partition'):
+        replay.replay_kappa_settings(snapshot)

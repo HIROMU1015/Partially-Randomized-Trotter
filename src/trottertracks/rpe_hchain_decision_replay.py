@@ -76,14 +76,36 @@ def replay_grid(row, prices, *, baseline=False):
 
 def replay_kappa_settings(snapshot):
     from .rpe_pbs_paths import adaptive_kappa_percent
+    if 'adaptive_kappa_rules' in snapshot or 'adaptive_kappa_activations' in snapshot:
+        rules = snapshot.get('adaptive_kappa_rules', {})
+        activations = snapshot.get('adaptive_kappa_activations', {})
+        owners = rules.keys() | activations.keys()
+        owner = snapshot.get('partition_owner')
+        if owner is None and len(owners) == 1:
+            owner, = owners
+        if owner not in owners:
+            raise ValueError('Expected a single partition_owner for κ replay')
+        rule = rules.get(owner)
+        if rule is None and owner in activations:
+            raise ValueError('Missing κ rule for activated partition')
+        snapshot = dict(adaptive_kappa_activation=activations.get(owner, {}))
+        if rule is not None:
+            snapshot['adaptive_kappa_rule'] = rule
     activation = snapshot.get('adaptive_kappa_activation', {})
     return dict(relative_percent=adaptive_kappa_percent(snapshot),
                 prior_waves=activation.get('prior_waves', 0),
                 extra_ids=set(activation.get('extra_case_ids', ())))
 
 
+def comparison_rows(rows, extra_ids):
+    # The full logical case list and wave membership remain available for
+    # historical proposals. Retired acceptances are preservation-only.
+    return [r for r in rows if r['configuration_id'] not in extra_ids] if extra_ids else rows
+
+
 def replay_decisions(cases, aliases, rows, *, relative_percent=None, extra_ids=()):
     """Run the same method/horizon shortlist and κ selector used by the controller."""
+    rows = comparison_rows(rows, extra_ids)
     order = exploratory_order((r['best']['cost'],r['M'],r['configuration_id']) for r in rows if r.get('best'))
     frontier = kappa_frontier([c for c in cases if c['id'] not in extra_ids],
                               {'PR_DF': {'by_configuration':rows}}, aliases, relative_percent=relative_percent)
@@ -128,8 +150,8 @@ def wave_choices(cases, waves, aliases, rows, *, relative_percent=None, prior_wa
 def replay_snapshot(snapshot):
     """Verify a saved exploratory snapshot first, then evaluate its revised axis prices."""
     cases, aliases = snapshot['cases'], snapshot['aliases']
-    rows = snapshot['rows']
     rule = replay_kappa_settings(snapshot)
+    rows = comparison_rows(snapshot['rows'], rule['extra_ids'])
 
     def evaluate(prices, *, baseline):
         evaluated = []

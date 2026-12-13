@@ -1246,7 +1246,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if not independent_kappa_grid(group['rows']):
             return
         if group['prices'] is None:
-            if (not exploratory or adaptive or walking or c.get('preparation_hold')
+            # The READY copy can predate a verified price for this same
+            # configuration, horizon and signal. Other holds still block.
+            if (not exploratory or adaptive or walking
+                    or (c.get('preparation_hold') and c['preparation_hold'] != c.get('price_hold'))
                     or c.get('execution_hold') or not c.get('signal_source')
                     or not any(row['status'] == O.PASS and row['smallest_grid_k'] is not None
                                for row in group['rows'])):
@@ -1268,6 +1271,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             # allocation changes; retain the exact vectors for decision replay.
             group['prices'] = list(prices)
             group['candidate'] = dict(c, prices=group['prices'], price_status='SOURCE_BOUND_HCHAIN_PRICES')
+            group['candidate'].pop('price_hold', None)
+            group['candidate'].pop('preparation_hold', None)
             for row in group['rows']:
                 row['cost'] = O.cost(row['vector'], prices)
                 k = cid, row['vector']

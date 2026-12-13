@@ -359,6 +359,30 @@ _TECHNICAL = """method NOT LIKE 'PREPARATION:%'
 _METRIC_ORDER = 'ORDER BY enqueued_epoch,job_id'
 
 
+_SUMMARY_SCHEMA = {
+    'table': ('job_summary_v1', 'host_totals_v1', 'summary_cursor_v1'),
+    'view': ('summary_source_v1',),
+    'index': ('technical_v1', 'unknown_v1'),
+    'trigger': ('summary_add_v1', 'summary_move_v1', 'summary_remove_v1', 'summary_change_v1',
+                'host_insert_v1', 'host_update_v1', 'host_delete_v1'),
+}
+
+
+def _summary_schema(db):
+    objects = {(kind, name.lower()) for kind, name in db.execute(
+        "SELECT type,name FROM sqlite_master WHERE name LIKE '%_v1'")}
+    required = {(kind, name) for kind, names in _SUMMARY_SCHEMA.items() for name in names}
+    if not objects.intersection(required):
+        return 'absent'
+    return 'complete' if required <= objects else 'incomplete'
+
+
+def _drop_summary_triggers(db):
+    # Broken auxiliary tables must not break writes to jobs.
+    for name in _SUMMARY_SCHEMA['trigger']:
+        db.execute(f'DROP TRIGGER IF EXISTS {name}')
+
+
 def _create_job_summary(db):
     # Additive only. In particular, jobs.* and the LOCAL outbox/replay column
     # lists must not acquire derived fields. Old controllers fire these same
@@ -438,11 +462,17 @@ def _summary_batch(db, limit):
     return ready
 
 
-def _check_summary_space(path):
+def _check_summary_space(path, db):
     # Long readers can pin WAL pages. Reserve headroom for ordinary
     # transactions and checkpointing even if the copy has to be deferred.
     space = os.statvfs(path)
-    if space.f_bavail * space.f_frsize < 128 * 1024**2:
+    # A pinned WAL reached ~900 MiB at 200k jobs. Allow an extra
+    # GiB for that initial copy in addition to the ordinary reserve.
+    minimum = 128 * 1024**2
+    if space.f_bavail * space.f_frsize < 1024**3 + minimum:
+        raise OSError('low free space during queue summary backfill')
+    pages = db.execute('PRAGMA max_page_count').fetchone()[0] - db.execute('PRAGMA page_count').fetchone()[0]
+    if pages * db.execute('PRAGMA page_size').fetchone()[0] < minimum:
         raise OSError('low free space during queue summary backfill')
 
 
@@ -587,9 +617,20 @@ class JobStore:
             # race the background thread and accidentally start a full scan.
             if reuse_connections:
                 try:
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='summary_cursor_v1'").fetchone():
+                    schema = _summary_schema(db)
+                    if schema == 'complete':
                         self._summary_ready = bool(db.execute('SELECT 1 FROM summary_cursor_v1 WHERE ready=1').fetchone())
+                    elif schema == 'incomplete':
+                        _summary_diagnostic('incomplete schema')
+                        db.execute('BEGIN IMMEDIATE')
+                        if _summary_schema(db) == 'incomplete':
+                            _drop_summary_triggers(db)
+                            # Older readers check only the cursor. Never let
+                            # them resume from the stale high-water mark.
+                            db.execute('DROP TABLE IF EXISTS summary_cursor_v1')
+                        db.commit()
                 except sqlite3.Error as exc:
+                    db.rollback()
                     _summary_diagnostic(exc)
 
     def start_job_summary(self):
@@ -614,12 +655,20 @@ class JobStore:
                 until_space_check = 0
                 while not self._summary_stop.is_set():
                     if until_space_check <= 0:
-                        _check_summary_space(self.path)
+                        _check_summary_space(self.path, db)
                         until_space_check = 8192
                     try:
                         if not initialized:
                             db.execute('BEGIN IMMEDIATE')
-                            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='summary_cursor_v1'").fetchone():
+                            schema = _summary_schema(db)
+                            if schema == 'incomplete':
+                                # The cursor cannot certify writes made while
+                                # a trigger was absent. Rebuild from jobs.
+                                _drop_summary_triggers(db)
+                                db.execute('DROP VIEW IF EXISTS summary_source_v1')
+                                for name in _SUMMARY_SCHEMA['table']:
+                                    db.execute(f'DROP TABLE IF EXISTS {name}')
+                            if schema != 'complete':
                                 _create_job_summary(db)
                             db.commit()
                             initialized = True

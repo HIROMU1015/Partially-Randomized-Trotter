@@ -6129,3 +6129,38 @@ def test_empty_and_already_published_preparations_do_not_read_profile(tmp_path):
         for fingerprints in ({}, {'job': proof}, {'no-longer-pending': proof}):
             assert not ex._check_pending_preparation_reports('local', fingerprints, {}, native=True)
         assert ex._check_pending_preparation_reports('local', {}, {'job': 'retry'}, native=True)['job'][2] == 'retry'
+
+
+def test_draining_state_rechecks_external_attempt_replacement(tmp_path, monkeypatch):
+    from trottertracks.rpe_q3_store import JobStore
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = dict(independent_local_search=True, execution_hosts=['local'])
+    ex.worker_contact, ex.worker_contact_lock = {}, threading.Lock()
+    ex.state = SimpleNamespace(cv=threading.Condition(), closed=True, failure=None)
+    store = ex.store = JobStore(tmp_path/'test.db')
+    assert store.reserve('PR_DF', 'job', dict(artificial=True), 2, True)
+    row, = store.claim('local', 1)
+    report = dict(host_id='local', job_id='job', attempt_id=row['attempt_id'],
+                  request_sha256=row['request_sha256'], state='UNKNOWN')
+    store.complete_hashed('local', 'job', row['attempt_id'], row['request_sha256'], 'f'*64,
+                          outcome_status='UNKNOWN')
+    read = store.attempt_owner
+    ex.local_pbs_horizon = True
+    ex._controller_rollover_part = tmp_path
+
+    def race(job):
+        before = read(job)
+        if before['state'] == 'ACCEPTED':
+            subprocess.run([sys.executable, '-c', """
+import sys
+from trottertracks.rpe_q3_store import JobStore
+s = JobStore(sys.argv[1])
+with s._connection(write=True) as db:
+    db.execute("UPDATE jobs SET state='QUEUED',attempt_id=NULL,host_id=NULL,completion_sha256=NULL")
+    s._event(db, 'job', 'Q3_TECHNICAL_REQUEUED', {})
+assert s.claim('local', 1)
+""", str(store.path)], check=True)
+        return before
+    monkeypatch.setattr(store, 'attempt_owner', race)
+    assert ex.rpc('/v1/state', report) == dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+    assert read('job')['state'] == 'ASSIGNED' and read('job')['attempt_id'] != row['attempt_id']

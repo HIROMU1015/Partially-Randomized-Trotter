@@ -10238,8 +10238,19 @@ class DistributedExecutor(ConcurrentExecutor):
                 # transaction. Any concurrent change takes that same path.
                 current = (revision is not None and owner is not None
                            and self.store.unchanged_since(value['job_id'], revision))
-                if current and (owner['attempt_id'] != value['attempt_id'] or owner['host_id'] != host
-                                or value.get('request_sha256', owner['request_sha256']) != owner['request_sha256']):
+                def matches(row):
+                    return (row is not None and row['attempt_id'] == value['attempt_id']
+                            and row['host_id'] == host
+                            and value.get('request_sha256', row['request_sha256']) == row['request_sha256'])
+
+                # Only a live independent controller can exclude outside
+                # writers. Recheck advisory replies during drain or handoff.
+                if current and (not matches(owner) or owner['state'] == 'ACCEPTED'):
+                    part = getattr(self, '_controller_rollover_part', None)
+                    if (not getattr(self, 'local_pbs_horizon', None) or part is None or s.closed or s.failure
+                            or (part/'STOP_REQUESTED.json').exists() or self._controller_rollover_requested()):
+                        owner = self.store.attempt_owner(value['job_id'])
+                if current and not matches(owner):
                     row = None
                 elif current and owner['state'] == 'ACCEPTED' and 'request_sha256' in value:
                     row = owner

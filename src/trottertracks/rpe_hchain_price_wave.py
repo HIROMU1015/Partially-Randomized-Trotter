@@ -295,9 +295,14 @@ def replay_price_evidence(snapshot, prices, directory):
         selected = ledger.current('SHADOW')
     finally:
         ledger.close()
+    from .rpe_hchain_decision_replay import comparison_rows, replay_kappa_settings, wave_choices
+    rule = replay_kappa_settings(snapshot)
+    rows = comparison_rows(snapshot['rows'], rule['extra_ids'])
+    for cid in rule['extra_ids']:
+        cases.pop(cid, None)
     intervals = {k:(row['lo'],row['hi']) for k,row in selected.items()}
     feasible = {}
-    for row in snapshot['rows']:
+    for row in rows:
         cid=row['configuration_id']
         case=cases[cid]
         for a in row['allocations']:
@@ -308,10 +313,9 @@ def replay_price_evidence(snapshot, prices, directory):
             entry=dict(M=case['M'],method=case['method'],lower=str(lo),upper=None if hi is None else str(hi),
                        N_X=a['N_X'],N_Y=a['N_Y'])
             feasible.setdefault(cid,[]).append(entry)
-    priority=decide_price_groups(cases,snapshot['rows'],selected)
-    from .rpe_hchain_decision_replay import replay_kappa_settings, wave_choices
-    projected = decision_rows(snapshot['rows'],cases,selected)
+    priority=decide_price_groups(cases,rows,selected)
+    projected = decision_rows(rows,cases,selected)
     history = wave_choices(snapshot['cases'], snapshot['waves'], snapshot['aliases'], projected,
-                           **replay_kappa_settings(snapshot))
+                           **rule)
     return dict(feasible=feasible,price_groups=priority, kappa_history=history,
                 stages=dict(Counter(r['stage'] for r in selected.values())),policy=policy.sha256)

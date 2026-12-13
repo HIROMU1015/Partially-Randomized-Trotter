@@ -4,13 +4,14 @@ import gzip
 import json
 from pathlib import Path
 
-from trottertracks.rpe_hchain_decision_replay import decision_changes, replay_snapshot
+from trottertracks.rpe_hchain_decision_replay import decision_changes, replay_kappa_settings, replay_snapshot
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('snapshot', type=Path, help='Normalized saved snapshot, JSON or JSON.gz')
     parser.add_argument('output', type=Path, help='New output file; parent directory must exist')
+    parser.add_argument('--partition-owner', help='Owner of this single-part grid in a combined report')
     parser.add_argument('--price-inputs', type=Path, help='Additional SHADOW price evidence, JSON or JSON.gz')
     parser.add_argument('--ledger-dir', type=Path, help='Directory for the offline price ledger')
     parser.add_argument('--phase2-shadow', action='store_true', help='Project the versioned determination shortlist')
@@ -22,8 +23,14 @@ def main():
     opener = gzip.open if args.snapshot.suffix == '.gz' else open
     with opener(args.snapshot, 'rt', encoding='utf-8') as stream:
         snapshot = json.load(stream)
+        if args.partition_owner:
+            if snapshot.get('partition_owner', args.partition_owner) != args.partition_owner:
+                parser.error('Snapshot partition_owner differs')
+            snapshot['partition_owner'] = args.partition_owner
         old, revised = replay_snapshot(snapshot)
-    changes = decision_changes(old, revised, snapshot["cases"], snapshot["aliases"])
+    retired = replay_kappa_settings(snapshot)['extra_ids']
+    logical = [c for c in snapshot['cases'] if c['id'] not in retired]
+    changes = decision_changes(old, revised, logical, snapshot["aliases"])
     report = dict(old=old, revised=revised, changes=changes)
     if args.price_inputs:
         from trottertracks.rpe_hchain_price_wave import replay_price_evidence
@@ -52,10 +59,10 @@ def main():
             record_wave(args.ledger_dir,wave.policy_id,groups)
             cells = prices['cells']
             cases = {cid:dict(case,rounds=[cells[p] for p in case['rounds']])
-                     for cid,case in prices['physical_cases'].items()}
+                     for cid,case in prices['physical_cases'].items() if cid not in retired}
             estimates = {p['physical_id']:p for p in prices.get('price_scope',[])}
             from trottertracks.rpe_hchain_determination import grid_geometry
-            geometry = grid_geometry(snapshot['cases'],snapshot['rows'],snapshot['aliases'])
+            geometry = grid_geometry(logical,snapshot['rows'],snapshot['aliases'])
             decisions = wave.plan(groups,cases,current,estimates=estimates,geometry=geometry,
                                   threshold=Fraction('0.00159360010199040')**2)
             report['determination']['phase2'] = dict(groups=groups, frontier=frontier, decisions=decisions,

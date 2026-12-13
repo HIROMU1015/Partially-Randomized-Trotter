@@ -1487,13 +1487,18 @@ class ScopedSignalReadiness:
         self.signals = set()
         self.excluded = set()
         self.retry = set()
+        self.unseen = set()
+        self.reconcile_at = 0.
         self.inventory = None
 
     def notify(self, cell):
         # Wake the inverse mapping even on a same-tick re-publication.
         # The directory reconciliation still establishes actual presence.
-        if self.cases is not None and cell not in self.signals:
-            self.retry.update(self.by_signal.get(cell, ()))
+        if cell not in self.signals:
+            self.unseen.add(cell)
+
+    def scan_due(self, now):
+        return bool(self.unseen) or now >= self.reconcile_at
 
     @staticmethod
     def inventory_key(directory, published):
@@ -1514,6 +1519,8 @@ class ScopedSignalReadiness:
             for signal in signals - self.signals:
                 configurations.update(self.by_signal.get(signal, ()))
             affected = sorted(self.by_id[cid] for cid in configurations if cid in self.by_id)
+        self.unseen.difference_update(signals)
+        self.reconcile_at = time.monotonic() + 300.
         self.signals = signals
         self.excluded = set(excluded)
         self.retry.clear()
@@ -1549,7 +1556,7 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     if readiness is not None and signal_published is not None:
         key = readiness.inventory_key(directory, signal_published)
         if (not final and key is not None and readiness.inventory == key
-                and readiness.cases is plan['cases'] and not readiness.retry
+                and readiness.cases is plan['cases'] and not readiness.retry and not readiness.scan_due(began)
                 and readiness.excluded == set(excluded)):
             return changed
         readiness.inventory = None
@@ -1755,9 +1762,10 @@ class PriceIntake:
         self.generation = self.stamp()
         self.retry = self.arrivals = False
         self.dependencies = None
+        self.read_started = False
 
     def bind(self, plan):
-        # A later, unrelated price must not repeatedly restart a long fit.
+        # Before reading, unrelated arrivals can join the starting snapshot.
         # Anchor and holdout evidence is immutable. Direct alternatives and
         # matched recoveries can also depend on any selected physical cell.
         self.dependencies = {cell['id'] for case in plan['cases'] for cell in case['rounds']}
@@ -1782,8 +1790,12 @@ class PriceIntake:
             if cells:
                 self.arrivals = True
                 after = self.stamp()
-                if (self.generation == before and None not in after and self.dependencies is not None
-                        and None not in cells and self.dependencies.isdisjoint(cells) and after[2] == before[2]):
+                # Notifications describe this collector only. Once any evidence
+                # has been read, a directory change can mask another writer,
+                # even if all notified cells are unrelated to this fit.
+                if (not self.read_started and self.generation == before and None not in after
+                        and self.dependencies is not None and None not in cells
+                        and self.dependencies.isdisjoint(cells) and after[2] == before[2]):
                     self.generation = after
                 else:
                     self.retry = True
@@ -1800,6 +1812,7 @@ class PriceIntake:
         # A slow file read must not block adoption. Do not pass rows,
         # routes or the executor to the reader. Always join before reuse.
         self.check(publish=True)
+        self.read_started = True
         work = self.pool.submit(function, *args, **kwargs)
         try:
             while not work.done():
@@ -1892,7 +1905,11 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                                                                        require_all=[method] if method in finite else [])
                     recovered.extend(observed['cases'])
                 except (OSError,subprocess.CalledProcessError) as error:
-                    for case in batch:rows[case['id']]['preparation_hold']=str(error)
+                    for case in batch:
+                        row = rows[case['id']]
+                        row['preparation_hold'] = str(error)
+                        if price_cases is not None:
+                            row['price_hold'] = str(error)
         if recovered and not final and not finite and priority and not ordered_backfill:
             tier=min(priority[case['id']] for case in recovered)
             recovered=[case for case in recovered if priority[case['id']]==tier]
@@ -2000,6 +2017,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                 one = [1] * (rows[cid]['M'] + 1)
                 request_inputs(dict(route=route, method=method, configuration_id=cid, expected=expected[cid]
                     | {'configuration_id': cid}, N_X=one, N_Y=one, cost=optimizer.enc(sum(prices))))
+            if intake is not None:
+                intake.check(publish=True)
         except PriceInputsChanged:
             break  # Flush the already published prefix, including κ notifications.
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
@@ -2011,12 +2030,15 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                 if rows[cid].get('preparation_hold') != reason:
                     changed_holds[cid] = reason
             rows[cid]["preparation_hold"] = reason
+            if price_cases is not None:
+                rows[cid]['price_hold'] = reason
             continue
         rows[cid].update(ready=True, needs=[], prices=prices, price_axes=axes,
                          price_status="SOURCE_BOUND_HCHAIN_PRICES")
         if 'terminal_shot_minimum' in entry:
             rows[cid]['terminal_shot_minimum'] = entry['terminal_shot_minimum']
         rows[cid].pop('preparation_hold', None)
+        rows[cid].pop('price_hold', None)
         if notify:
             checked += 1
             last_checked = time.time()
@@ -3822,7 +3844,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     # A second producer need not send this driver a notification.
                     # Only probe directory metadata while the selector is busy.
                     current_inputs = published_inputs(run)
-                    if current_inputs != watched_inputs:
+                    if (current_inputs != watched_inputs
+                            or signal_readiness is not None and signal_readiness.scan_due(now)):
                         refresh = True
                         watched_inputs = current_inputs
                     next_input_check = now + 30.

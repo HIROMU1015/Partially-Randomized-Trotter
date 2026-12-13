@@ -235,3 +235,76 @@ def test_external_signal_wakes_watch_after_shared_filesystem_tick(tmp_path, monk
     assert known != driver.published_inputs(tmp_path)
     assert install() == {method} and rows['one']['ready']
     assert not install()
+
+
+def test_unreported_dependency_during_unrelated_collection(tmp_path, monkeypatch):
+    method = 'PR_DF'
+    case = dict(id='one', method=method, rounds=[dict(id='a')])
+    plan = dict(exploratory_price_cases=['one'], designs=[], cases=[case])
+    expected = {'one':dict(M=0, signal_source='fixed')}
+    rows = {'one':dict(expected['one'], ready=True, configuration_id='one', prices=None)}
+    spec = dict(methods=[method], max_new_q3_per_method={method:'UNLIMITED'})
+    routes = {method:[dict(configuration_ids=['one'])]}
+    directory = tmp_path/'prices'
+    directory.mkdir()
+    reading, collected = Event(), Event()
+    def fit(*args, **kw):
+        price = 2 if (directory/'a-0.json').exists() else 1
+        reading.set()
+        assert collected.wait(3)
+        return {'model':dict(estimate=None, price=price)}, {}
+    def collect():
+        if reading.is_set() and not collected.is_set():
+            (directory/'b-0.json').touch()
+            (directory/'a-0.json').touch()  # Second writer, no notification.
+            collected.set()
+            return {'b'}
+    def prepare(p, run, sub, candidate, models, **kw):
+        return [dict(unit_price_RZ=models['model']['price'])]*2, {}, {}
+    provider = SimpleNamespace(select_cases=lambda p, cases:dict(p, cases=cases),
+                               ready_batch=lambda p, *args, **kw:p, price_models=fit)
+    monkeypatch.setattr(driver, 'prepared_case', prepare)
+    monkeypatch.setattr(driver, 'same_priced_circuits', lambda *a:True)
+    monkeypatch.setattr(driver, 'request_inputs', lambda *a:None)
+    updates = driver.KappaPriceUpdates()
+    with ThreadPoolExecutor(1) as pool:
+        for first in (True, False):
+            intake = driver.PriceIntake(tmp_path, pool, collect, lambda:False, interval=.01)
+            driver.install_ready(provider, plan, tmp_path, rows, routes, expected, spec, final=False,
+                                 intake=intake, kappa_updates=updates)
+            if first:
+                assert rows['one']['prices'] is None and updates.incoming.empty() and intake.retry
+    assert rows['one']['prices'] == [2,2]
+    assert updates.incoming.get_nowait()[0] == 'one' and updates.incoming.empty()
+
+
+def test_stale_listing_retries_notification_and_reconciles_external_signal(tmp_path, monkeypatch):
+    method = 'PR_DF'
+    directory = tmp_path/'signals'
+    directory.mkdir()
+    cases = [dict(id=i, method=method, rounds=[dict(id=i)]) for i in 'ab']
+    rows = {i:dict(ready=False, M=0) for i in 'ab'}
+    spec = dict(methods=[method], max_new_q3_per_method={method:'UNLIMITED'})
+    readiness = driver.ScopedSignalReadiness(None)
+    published = {}
+    now = [1000.]
+    monkeypatch.setattr(driver.time, 'monotonic', lambda:now[0])
+    monkeypatch.setattr(driver, 'publication_stamp', lambda path: (1, False))
+    monkeypatch.setattr(driver, 'prepared_signals', lambda p, r, plan, c, **kw:
+                        (dict(configuration_id=c['id'], signal_packet='fixture'), {}))
+    def install():
+        return driver.install_signal_ready(None, dict(cases=cases), tmp_path, rows, {method:[]}, {}, spec,
+                                           (), final=False, readiness=readiness, signal_published=published)
+    assert not install()
+    published['a'] = now[0]
+    readiness.notify('a')
+    (directory/'a.json').touch()
+    with monkeypatch.context() as patch:
+        from contextlib import nullcontext
+        patch.setattr(driver.os, 'scandir', lambda _:nullcontext([]))
+        assert not install() and not rows['a']['ready']
+    assert install() == {method} and rows['a']['ready']
+    (directory/'b.json').touch()
+    assert not install()
+    now[0] += 301
+    assert install() == {method} and rows['b']['ready']
