@@ -1766,6 +1766,12 @@ class JobStore:
             return False
         return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
 
+    def commit_release_audit_retry(self, plan, budget, directory):
+        from .rpe_pbs_release_interruption import release_audit
+        if not release_audit(plan[0]) or plan[1].get('reason') != 'PBS_RELEASE_AUDIT_INTERRUPTED':
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
     def commit_release_signal_retry(self, plan, budget, directory):
         from .rpe_pbs_release_interruption import release_signal
         if not release_signal(plan[0]) or plan[1].get('reason') != 'PBS_RELEASE_SIGNAL_INTERRUPTED':

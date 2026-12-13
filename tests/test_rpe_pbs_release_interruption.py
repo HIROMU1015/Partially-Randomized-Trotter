@@ -255,15 +255,17 @@ def test_repeated_interruption_counts_already_stopped_unretired_attempt(tmp_path
     assert not (remaining/'PBS_ATTEMPT_STOP_REQUEST.json').exists()
 
 @pytest.mark.parametrize('fault',[None,'no_opt_in','no_budget','existing_output','later_output','permanent','missing_marker'])
-def test_compile_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypatch,fault):
-    f=fixture(tmp_path,monkeypatch,budget=1 if fault=='no_budget' else 'UNLIMITED',compile=True)
+@pytest.mark.parametrize('stage',['compile','audit'])
+def test_price_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypatch,fault,stage):
+    f=fixture(tmp_path,monkeypatch,budget=1 if fault=='no_budget' else 'UNLIMITED',preparation=(stage,'HCHAIN_SCOPED'))
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
     original=store.row('job')
     if fault=='existing_output':
         (worker/'compile-output.json').write_text('already has result')
     if fault=='permanent':
         put(worker/'PBS_ATTEMPT_STOP_REQUEST.json',owner)
-    requested=release.request_interruptions(path,sessions,update,include_compile=fault!='no_opt_in')
+    requested=release.request_interruptions(path,sessions,update,include_compile=stage=='compile' and fault!='no_opt_in',
+                                            include_audit=stage=='audit' and fault!='no_opt_in')
     if fault in ('no_opt_in','no_budget','existing_output','permanent'):
         assert not requested and store.row('job')['state']=='RUNNING'
         return
@@ -281,8 +283,8 @@ def test_compile_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypa
     row=store.row('job')
     assert row['state']=='QUEUED' and row['attempt_id'] is None
     assert row['request']==original['request'] and row['contract']==original['contract']
-    assert store.technical_retry_charges('PREPARATION:compile')==1
-    assert store.preparation_reservations()=={'compile':2}
+    assert store.technical_retry_charges('PREPARATION:'+stage)==1
+    assert store.preparation_reservations()=={stage:2}
     assert store.events()[-1]['event']=='PREPARATION_RELEASE_REQUEUED'
     assert (worker/'PROCESS_RETURN.json').exists()
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
@@ -388,9 +390,10 @@ def test_explicit_release_of_detached_incomplete_signal_preserves_leaves(tmp_pat
 
 
 @pytest.mark.parametrize('fault',[None,'later_outcome','not_released','missing_exit'])
-def test_compile_released_after_its_keeper_ended_is_recorded_and_requeued(tmp_path,monkeypatch,fault):
+@pytest.mark.parametrize('stage',['compile','audit'])
+def test_price_released_after_its_keeper_ended_is_recorded_and_requeued(tmp_path,monkeypatch,fault,stage):
     """H6 2026-12-12: the keeper ended right after the compile stop; the row stayed RUNNING."""
-    f=fixture(tmp_path,monkeypatch,compile=True)
+    f=fixture(tmp_path,monkeypatch,preparation=(stage,'HCHAIN_SCOPED'))
     path,sessions,update,root,allocation,part,store,worker,job,owner=f
     original=store.row('job')
     monkeypatch.delenv('PBS_JOBID',raising=False)
@@ -399,7 +402,7 @@ def test_compile_released_after_its_keeper_ended_is_recorded_and_requeued(tmp_pa
     put(allocation/'ALLOCATION.json',dict(job_id=owner['pbs_job_id']))
     put(allocation/'SESSION_START.json',dict(job_id=owner['pbs_job_id'],epoch=10))
     put(worker/'WORKER_PROFILE.json',dict(pbs=dict(allocation_dir=str(allocation))))
-    requested=release.request_interruptions(path,sessions,update,include_compile=True)
+    requested=release.request_interruptions(path,sessions,update,include_compile=stage=='compile',include_audit=stage=='audit')
     assert len(requested)==1
     monkeypatch.setattr(local_release,'live_supervisor',lambda *_:False)
     put(worker/'PBS_ATTEMPT_INTERRUPTED.json',dict(owner,action='SIGNAL_ADAPTER_GROUP'))
@@ -415,7 +418,7 @@ def test_compile_released_after_its_keeper_ended_is_recorded_and_requeued(tmp_pa
     inventory=dict(status='HOLD',namespace=root.name,plan_sha256=path.stem,
         sessions={h:dict(session=t,session_start=release.read(allocation/'SESSION_START.json'),
                          session_end=release.optional(allocation/'SESSION_END.json')) for h,t in sessions.items()},
-        packages={part.name:dict(unresolved=[dict(requested[0],method='PREPARATION:compile',state='RUNNING')])})
+        packages={part.name:dict(unresolved=[dict(requested[0],method='PREPARATION:'+stage,state='RUNNING')])})
     if fault=='missing_exit':
         with pytest.raises(ValueError,match='still has a live session'):
             release.reconcile_interruptions(path,sessions,update,inventory)
@@ -428,7 +431,7 @@ def test_compile_released_after_its_keeper_ended_is_recorded_and_requeued(tmp_pa
     row=store.row('job')
     assert row['state']=='QUEUED' and row['attempt_id'] is None
     assert row['request']==original['request'] and row['contract']==original['contract']
-    assert store.technical_retry_charges('PREPARATION:compile')==1
+    assert store.technical_retry_charges('PREPARATION:'+stage)==1
     assert release.read(worker/'WORKER_STATE.json')['state']=='UNKNOWN'
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
 

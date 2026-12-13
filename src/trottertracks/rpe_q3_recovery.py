@@ -857,7 +857,7 @@ def missing_preparation_workdir(worker, identity, request, log):
 
 
 def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None,
-                            same_run_interrupted_only=False, retry_release_signal=False, preserve_signal_leaves=False):
+                            same_run_interrupted_only=False, retry_release_signal=False, preserve_signal_leaves=False, retry_release_audit=False):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
@@ -993,6 +993,7 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                     if same_run_interrupted_only:
                         continue
                     if (not (method == 'PREPARATION:compile'
+                             or method == 'PREPARATION:audit' and retry_release_audit and held_attempt == worker
                              or method == 'PREPARATION:signal' and retry_release_signal and held_attempt == worker)
                             or (jid, attempt) not in retry_stopped_preparation
                             or detail.get('reason') != PREPARATION_OPERATOR_STOP
