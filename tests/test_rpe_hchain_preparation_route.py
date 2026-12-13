@@ -481,7 +481,7 @@ def test_provider_import_retry_keeps_the_fixed_preparation_and_waits_for_a_repla
     job = request['request_id']
     method = 'PREPARATION:compile'
     queue = JobStore(tmp_path/'queue.sqlite3')
-    monkeypatch.setattr(queue, 'eligible', lambda *_, request_sha256: True)
+    monkeypatch.setattr(queue, 'eligible', lambda *_, request_sha256=None: True)
     host = 'local' if local_transport else 'original-host'
     recorded_profile = profile(host, old_commit)
     assert queue.reserve(method, job, request, 3, True,
