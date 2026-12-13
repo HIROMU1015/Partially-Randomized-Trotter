@@ -110,7 +110,9 @@ if optional and optional[0] in apply_modes:
         raise ValueError('Attached apply requires the staged fixed release')
     # Reuse this verified compute attachment. Ordinary apply still performs
     # the complete reservation/ownership fence.
-    if optional[0]=='--apply-stopped-inbox':
+    # Older resident keepers reject the new screening option before launch.
+    # Attach through the verified staged keeper, with the same inbox fences.
+    if optional[0]=='--apply-stopped-inbox' or ('phase1_screening' in update and update.get('local_ledger') is True):
         packet=Path(destination)
         if packet.name!=token or packet.parent.name!='assignments':
             raise ValueError('Stopped resume requires the selected keeper inbox')

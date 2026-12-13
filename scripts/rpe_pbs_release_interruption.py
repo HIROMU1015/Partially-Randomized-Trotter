@@ -539,9 +539,9 @@ def record_detached_signal_exit(store, part, row, root, sessions, update):
 
 
 def requeue_stopped_memory_preparation(store, part, row, root, sessions, round_spec):
-    """Requeue a preparation the memory pilot ended during a user-stopped session.
+    """Requeue a preparation the memory pilot ended during a stopped session.
 
-    A user STOP withholds the old controller's live requeue, so the attempt
+    A user STOP or release drain can withhold the old controller's live requeue, so the attempt
     stays UNKNOWN. Apply the controller's own evidence check and queue
     transaction here, bound to the ended session that owned the attempt: it
     must be one of the selected previous sessions with a normal WORKER_EXIT 0
@@ -636,7 +636,8 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                 if row is None or any(row[k]!=entry[k] for k in ('method','state',*attempt_control.IDENTITY)):
                     continue
                 try:
-                    if user_resume and requeue_stopped_memory_preparation(store,part,row,root,sessions,round_spec):
+                    if ((user_resume or (update or {}).get('handoff_completed_preparations') is True)
+                            and requeue_stopped_memory_preparation(store,part,row,root,sessions,round_spec)):
                         restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                         continue
                     if ended_sessions and reconcile_scheduler_q3(store,part,row,root,sessions,ended_sessions):

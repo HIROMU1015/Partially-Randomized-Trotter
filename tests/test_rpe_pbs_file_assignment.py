@@ -3200,7 +3200,8 @@ def test_combined_apply_probe_checks_reservation_before_apply(tmp_path):
     assert data['start'] is None  # attachment is not a scientific start
 
 
-def test_stopped_probe_passes_selected_generation_to_staged_keeper(tmp_path):
+@pytest.mark.parametrize('screen', [False, True])
+def test_stopped_probe_passes_selected_generation_to_staged_keeper(tmp_path, screen):
     import os,socket,sys
     import rpe_pbs_rollout as rollout
     root=tmp_path/'run'
@@ -3219,12 +3220,14 @@ def test_stopped_probe_passes_selected_generation_to_staged_keeper(tmp_path):
         "    (packet/'APPLIED.json').write_text(json.dumps({'token':packet.name}))\n")
     update=tmp_path/'update.json'
     put(update,dict(worker_source='c'*40,worker_root=str(runtime)))
+    if screen:
+        put(update,dict(assignment.read(update), local_ledger=True, phase1_screening={'actions':['PRICE']}))
     node=socket.gethostname()
     nodefile=tmp_path/'nodes'
     nodefile.write_text(node+'\n')
     env=dict(os.environ,PBS_JOBID='123.test',PBS_NODEFILE=str(nodefile))
     command=[sys.executable,'-B','-c',rollout.PROBE,str(root),token,str(update),
-             update.read_text(),'123.test',node,str(packet),'--apply-stopped-inbox',str(entry)]
+             update.read_text(),'123.test',node,str(packet),'--apply' if screen else '--apply-stopped-inbox',str(entry)]
     result=subprocess.run(command,env=env,text=True,capture_output=True,check=True)
     assert json.loads(result.stdout)['applied']=={'token':token}
     assert 'keeper verified' in result.stderr

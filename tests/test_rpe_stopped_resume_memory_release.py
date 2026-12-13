@@ -150,3 +150,18 @@ def test_memory_evidence_requires_matching_allocation(tmp_path, monkeypatch, sto
 
     assert verify(owner_binding) is not None
     assert verify(other_binding) is None
+
+
+@pytest.mark.parametrize('handoff,completed', [(True, False), (False, False), (True, True)])
+def test_release_recovers_memory_exit_after_drain(tmp_path, monkeypatch, handoff, completed):
+    path, sessions, inventory, store, job_id, attempt, worker, job = stopped_run(tmp_path, monkeypatch)
+    update = dict(worker_source='b'*40, worker_root='/release', handoff_completed_q3=True)
+    if handoff:
+        update['handoff_completed_preparations'] = True
+    put(path.parents[1]/'allocations'/TOKEN/'CONTROL.json', dict(stop=True, transport_release_update=update))
+    if completed:
+        put(job/'OUTCOME.json', dict(status='PREPARATION_COMPLETE'))
+    restored = release.reconcile_interruptions(path, sessions, update, inventory)
+    assert bool(restored) == (handoff and not completed)
+    assert store.row(job_id)['state'] == ('QUEUED' if restored else 'UNKNOWN')
+    assert (worker/'PROCESS_RETURN.json').is_file()
