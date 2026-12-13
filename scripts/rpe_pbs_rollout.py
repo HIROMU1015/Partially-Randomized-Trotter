@@ -121,6 +121,13 @@ if optional and optional[0] in apply_modes:
         from rpe_pbs_file_assignment import apply
         with redirect_stdout(sys.stderr):
             apply(packet,generation=packet.parent.parent)
+    elif ((Path(destination)/'ASSIGNMENT.json').is_file()
+          and json.loads((Path(destination)/'ASSIGNMENT.json').read_bytes())
+          .get('spec',{}).get('profile',{}).get('pbs',{}).get('local_ledger') is True):
+        # Only the resident keeper inbox can activate a local ledger. Its
+        # attachment is observed below; an attached apply here would only
+        # fail and park the packet behind a HOLD the keeper skips.
+        pass
     else:
         subprocess.run([sys.executable,'-B',str(entry),'--apply',destination],
                        check=True,stdout=subprocess.DEVNULL)

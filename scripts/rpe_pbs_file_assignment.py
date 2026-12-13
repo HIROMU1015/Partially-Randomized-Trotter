@@ -439,6 +439,9 @@ def stopped_resume_has_stop(root,spec,resume):
     return False
 
 
+LOCAL_LEDGER_KEEPER_ONLY = 'Local ledger activation requires the resident keeper inbox'
+
+
 def apply(directory, *, generation=None):
     """No qsub or login-node Python; reuse normal keeper attachment and locks."""
     on_compute_node()
@@ -451,7 +454,7 @@ def apply(directory, *, generation=None):
     validate(root, spec, plan)
     local_ledger = spec['profile']['pbs'].get('local_ledger') is True
     if local_ledger and generation is None:
-        raise ValueError('Local ledger activation requires the resident keeper inbox')
+        raise ValueError(LOCAL_LEDGER_KEEPER_ONLY)
     if generation is not None:
         if directory.name != spec['token']:
             raise ValueError('Inbox directory differs from session token')
@@ -589,7 +592,9 @@ def apply_command(directory):
     try:
         return apply(directory)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
-        if not temporary_assignment_error(error):
+        if not temporary_assignment_error(error) and str(error) != LOCAL_LEDGER_KEEPER_ONLY:
+            # A local-ledger packet is applied by the resident keeper inbox;
+            # a HOLD from another caller would make that keeper skip it.
             exact_file(Path(directory)/'HOLD.json', encode({'reason': str(error)}))
         raise
 
