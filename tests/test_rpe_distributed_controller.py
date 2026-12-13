@@ -4737,6 +4737,36 @@ class ControllerFailures(unittest.TestCase):
             self.assertEqual(snapshots, [{job.name for job in jobs}]*2)
         self.close_one(ex)
 
+    def test_disk_selector_replay_batch_stops_decoding_at_handoff(self):
+        proposals, jobs = self._seed_selector_replay_index(('handoff-a', 'handoff-b', 'handoff-c'))
+        ex, view = self._selector_replay_successor()
+        index = ex.state.selector_replay_index
+        gate = threading.Event()
+        index.pool.submit(gate.wait, 5)
+        decoded = []
+        read = index._read_reference
+        def decode(ref):
+            decoded.append(ref['job'])
+            index._closing.set()
+            return read(ref)
+        with patch.object(index, '_read_reference', decode):
+            try:
+                self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), len(jobs))
+            finally:
+                gate.set()
+            for future in index.pending:
+                future.result(timeout=5)
+        self.assertEqual(len(decoded), 1)
+        self.assertTrue(index.pending_path.exists())
+        self.assertTrue(index._interrupted)
+        self.close_one(ex)
+        successor, _ = self._selector_replay_successor()
+        successor.verify_selector_replay_index()
+        restored = successor.state.selector_replay_index
+        self.assertEqual(len(restored.verified), len(jobs))
+        self.assertFalse(restored.pending_path.exists())
+        self.close_one(successor)
+
     def test_disk_selector_replay_batch_changed_identity_is_only_a_miss(self):
         self._replay_audit_batch_with_changed_answer(replaced=True)
 

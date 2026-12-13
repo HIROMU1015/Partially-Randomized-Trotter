@@ -431,12 +431,10 @@ class SelectorReplayIndex:
                 if self._audit_tail is batch:
                     self._audit_tail = None
             checked = {}
-            if len(batch) > 1:
+            if len(batch) > 1 and not self._closing.is_set() and all('job' in ref for ref in batch):
                 try:
-                    entries = [(ref['method'], self._read_reference(ref)) for ref in batch]
-                    results = self.verify_batch(entries, self._closing)
-                    checked = {i: (entries[i][1], result) for i, result in enumerate(results)
-                               if result is not None}
+                    results = self.verify_batch(batch, self._read_reference, self._closing)
+                    checked = {i: result for i, result in enumerate(results) if result is not None}
                 except Exception:
                     # An unreadable locator or busy batch is not a mismatch.
                     # The per-entry retry path below remains authoritative.

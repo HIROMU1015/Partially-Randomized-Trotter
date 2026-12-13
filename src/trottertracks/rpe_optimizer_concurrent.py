@@ -1816,27 +1816,32 @@ class ConcurrentExecutor(O.Executor):
                     pass  # Full validation or retry rather than a skip.
         return stamps
 
-    def _audit_index_batch(self, entries, closing):
+    def _audit_index_batch(self, references, read_reference, closing):
         """Bracket the existing full checks with two short ledger snapshots."""
         from .rpe_selector_replay_index import STALE_IDENTITY
 
-        jobs = [entry['job'] for _, entry in entries]
+        jobs = [ref['job'] for ref in references]
         # Only this private view (and its method copies) sees the first
         # snapshot. No transaction spans file reads or exact validation.
         view = copy(self)
         view._audit_rows = self.store.replay_audit_rows(jobs)
         provisional = []
-        for method, entry in entries:
+        for ref in references:
             if closing.is_set():
                 break
             try:
-                provisional.append(view._resume_index_audit(method, entry))
+                entry = read_reference(ref)
+                result = view._resume_index_audit(ref['method'], entry)
+                # Only a potential mismatch needs the full answer for its
+                # report. Do not retain a whole batch of large fractions.
+                provisional.append((entry if result is False else ref, result))
+                del entry
             except Exception:
                 provisional.append(None)  # retry just this item on the ordinary path
         after = self.store.replay_audit_rows(jobs)
         for i, job in enumerate(jobs[:len(provisional)]):
             if after.get(job) != view._audit_rows.get(job):
-                provisional[i] = STALE_IDENTITY
+                provisional[i] = references[i], STALE_IDENTITY
         return provisional
 
     def _current_index_identity(self, job, replay):
