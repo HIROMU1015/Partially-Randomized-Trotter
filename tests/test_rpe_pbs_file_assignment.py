@@ -3447,6 +3447,16 @@ def test_stopped_resume_same_run_direct_keeper_and_one_ownership_inventory(tmp_p
     assert len(checked)==(1 if retained else 2)
     assert not (root/'independent-search/STOP_REQUESTED.json').exists()
     recovery=root/'recovery'/hashlib.sha256(assignment.encode(previous)).hexdigest()
+    if len(hosts)==1:
+        # The keeper may start the selected session before the rollout probe
+        # applies the same packet: that session is not another RUN owner.
+        start=root/'allocations'/spec['token']/'SESSION_START.json'
+        if not start.exists():
+            put(start,dict(job_id=physical[generation.name]['job_id']))
+        saved=(recovery/'SESSIONS.json').read_bytes()
+        (recovery/'SESSIONS.json').unlink()
+        assignment.verify_stopped_attachment(root,spec,plan,assignment.read(packet/'ASSIGNMENT.json')['interrupted_resume'],generation)
+        assert (recovery/'SESSIONS.json').read_bytes()==saved
     if len(hosts)>1:
         assert assignment.read(recovery/'STOP_REQUESTED.json')['sessions']==previous
     else:
