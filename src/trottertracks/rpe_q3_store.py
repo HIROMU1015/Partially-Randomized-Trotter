@@ -24,6 +24,31 @@ from .rpe_q3_coordinator import rpc_acquire, rpc_remaining
 from . import rpe_local_audit_pilot as AuditPilot
 
 
+# Each branch implies one existing partial index. Keep a single read
+# snapshot and the original sequence order even for duplicate proofs.
+_RETIRED_ATTEMPT_SQL = """
+    WITH candidates AS (
+        SELECT sequence,event,detail FROM events WHERE job_id=?1 AND event='Q3_TECHNICAL_REQUEUED'
+        UNION ALL
+        SELECT sequence,event,detail FROM events WHERE job_id=?1 AND event='REDISPATCH_AFTER_DRY_CHECK'
+        UNION ALL
+        SELECT sequence,event,detail FROM events WHERE job_id=?1 AND event='PBS_READY_BUFFER_REQUEUED'
+        UNION ALL
+        SELECT sequence,event,detail FROM events WHERE job_id=?1 AND event='LOCAL_AUDIT_PILOT_REQUEUED'
+        UNION ALL
+        SELECT sequence,event,detail FROM events WHERE job_id=?1 AND event='PREPARATION_RELEASE_REQUEUED'
+            AND json_extract(detail,'$.reason') IN ('PBS_LIVE_MEMORY_PRESSURE',
+                'PBS_RESULTLESS_RELEASE','PBS_UNVERIFIABLE_PREPARATION',?2)
+    )
+    SELECT event,json_extract(detail,'$.reason') FROM candidates
+    WHERE coalesce(json_extract(detail,'$.original.host_id'),json_extract(detail,'$.host_id'))=?3
+      AND coalesce(json_extract(detail,'$.original.attempt_id'),json_extract(detail,'$.attempt_id'))=?4
+      AND coalesce(json_extract(detail,'$.original.request_sha256'),json_extract(detail,'$.request_sha256'),
+                   json_extract(detail,'$.detail.pbs_admission_exit.request_sha256'))=?5
+    ORDER BY sequence LIMIT 1
+"""
+
+
 class QueueStoreProfile:
     """Per-caller time and file bytes read by queue transactions.
 
@@ -415,6 +440,15 @@ class JobStore:
                     job_id TEXT NOT NULL
                 ) WITHOUT ROWID;
             ''')
+            # Optional accelerator. A contended old ledger still has the
+            # same query semantics and can build it on the next open.
+            try:
+                db.execute("CREATE INDEX IF NOT EXISTS local_audit_redispatch "
+                           "ON events(job_id) WHERE event='LOCAL_AUDIT_PILOT_REQUEUED'")
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                print(f'Local audit redispatch index deferred: {exc}', file=sys.stderr)
             if 'eligibility' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute("ALTER TABLE jobs ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'null'")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eligibility_ephemeral'").fetchone():
@@ -715,17 +749,7 @@ class JobStore:
     def retired_attempt(self, job, host, attempt, request_sha):
         """Only an explicit redispatch transaction retires an old owner."""
         with self._connection() as db:
-            row = db.execute("""SELECT event,json_extract(detail,'$.reason') FROM events WHERE job_id=?
-                AND (event IN ('Q3_TECHNICAL_REQUEUED','REDISPATCH_AFTER_DRY_CHECK',
-                               'PBS_READY_BUFFER_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED')
-                     OR (event='PREPARATION_RELEASE_REQUEUED'
-                         AND json_extract(detail,'$.reason') IN ('PBS_LIVE_MEMORY_PRESSURE',
-                             'PBS_RESULTLESS_RELEASE','PBS_UNVERIFIABLE_PREPARATION',?)))
-                AND coalesce(json_extract(detail,'$.original.host_id'),json_extract(detail,'$.host_id'))=?
-                AND coalesce(json_extract(detail,'$.original.attempt_id'),json_extract(detail,'$.attempt_id'))=?
-                AND coalesce(json_extract(detail,'$.original.request_sha256'),json_extract(detail,'$.request_sha256'),
-                             json_extract(detail,'$.detail.pbs_admission_exit.request_sha256'))=? LIMIT 1""",
-                (job, AuditPilot.STALLED, host, attempt, request_sha)).fetchone()
+            row = db.execute(_RETIRED_ATTEMPT_SQL, (job, AuditPilot.STALLED, host, attempt, request_sha)).fetchone()
         if row:
             proof = dict(job_id=job, host_id=host, attempt_id=attempt, request_sha256=request_sha, event=row[0])
             if row[1] in ('PBS_RESULTLESS_RELEASE', 'PBS_UNVERIFIABLE_PREPARATION'):

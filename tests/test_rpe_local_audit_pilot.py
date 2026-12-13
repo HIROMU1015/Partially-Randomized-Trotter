@@ -261,7 +261,14 @@ def test_exact_pressure_exit_requeues_once_through_controller(tmp_path, monkeypa
     second, = store.claim('local',1)
     assert second['request_sha256']==first['request_sha256'] and second['attempt_id']!=attempt
     assert second['detail']=={Pilot.NORMAL_RETRY:True}
+    lookup = store.retired_attempt
+    def unlocked_lookup(*args):
+        assert not state.cv._is_owned()
+        store.update('local', job.name, second['attempt_id'], 'RUNNING')
+        return lookup(*args)
+    monkeypatch.setattr(store, 'retired_attempt', unlocked_lookup)
     assert DistributedExecutor.rpc(ex,'/v1/state',message)==recovered
+    assert store.row(job.name)['state'] == 'RUNNING'
     assert len(restored)==1
 
 

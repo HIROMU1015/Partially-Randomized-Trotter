@@ -9847,19 +9847,14 @@ class DistributedExecutor(ConcurrentExecutor):
             with self._rpc_queue_lock(path, host):
                 row = self.store.report_worker_state(host, value)
                 if row is None:
-                    # Shared spools can contain an earlier attempt of the
-                    # same job. Acknowledge the notification without adopting it.
-                    reply = dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
-                    if host == 'local' and (value.get('detail') or {}).get(AuditPilot.ENDED):
-                        proof = self.store.retired_attempt(value['job_id'], host, value['attempt_id'], value.get('request_sha256'))
-                        if proof:
-                            self._sync_ledger(timeout=0)
-                            reply['retired_attempt'] = proof
-                    return reply
-                if row['state'] == 'ACCEPTED' and 'request_sha256' in value:
+                    # A stale report cannot change the queue. Look up its
+                    # immutable retirement event after releasing the condition.
+                    if host != 'local' or not (value.get('detail') or {}).get(AuditPilot.ENDED):
+                        return dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+                elif row['state'] == 'ACCEPTED' and 'request_sha256' in value:
                     self._sync_ledger(timeout=0)  # The allocation condition is held.
                     return dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256=row['completion_sha256'])
-                if released_memory_preparation(row) and self._independent_local_host(host):
+                elif released_memory_preparation(row) and self._independent_local_host(host):
                     pressure_row = row
                 elif row['state'] == 'UNKNOWN':
                     job = self.run_dir/'jobs'/row['method']/row['job_id']
@@ -9888,6 +9883,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     if task and task.status == 'RUNNING':
                         task.error = 'WORKER_UNKNOWN:'+str(value.get('detail'))
                         self._finished(task, None, row['assigned_epoch'])
+            if row is None:
+                # A later owner has a different attempt ID. Never infer retirement
+                # from the current owner, or mutate it on the strength of a proof.
+                reply = dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+                proof = self.store.retired_attempt(value['job_id'], host, value['attempt_id'], value.get('request_sha256'))
+                if proof:
+                    self._sync_ledger(timeout=0)
+                    reply['retired_attempt'] = proof
+                return reply
             if pressure_row is not None:
                 recovered = self._recover_live_preparation_pressure(pressure_row)
                 if recovered is not None:

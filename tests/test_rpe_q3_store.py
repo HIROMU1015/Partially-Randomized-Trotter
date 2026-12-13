@@ -1250,3 +1250,39 @@ def test_local_ledger_short_reads_do_not_queue_behind_the_shared_short_handle(tm
     finally:
         store.ledger_journal = None
         store.close_connections()
+
+
+def test_retirement_indexes_and_exact_owner_on_legacy_ledger(tmp_path):
+    from trottertracks import rpe_q3_store as store
+    events = ('Q3_TECHNICAL_REQUEUED', 'REDISPATCH_AFTER_DRY_CHECK', 'PBS_READY_BUFFER_REQUEUED',
+              'LOCAL_AUDIT_PILOT_REQUEUED', 'PREPARATION_RELEASE_REQUEUED')
+    path = tmp_path/'queue.db'
+    before = JobStore(path)
+    with before._connection(write=True) as db:
+        db.execute('DROP INDEX local_audit_redispatch')
+        for event in events:
+            for nested in (True, False):
+                job = event + str(nested)
+                owner = dict(host_id='local', attempt_id='old', request_sha256='sha')
+                detail = dict(original=owner) if nested else dict(owner)
+                before._event(db, job, event, dict(detail, reason='PBS_LIVE_MEMORY_PRESSURE'))
+        for reason in ('PBS_RESULTLESS_RELEASE', 'PBS_UNVERIFIABLE_PREPARATION', 'other', store.AuditPilot.STALLED):
+            before._event(db, reason, events[-1], dict(host_id='local', attempt_id='old', reason=reason,
+                          detail=dict(pbs_admission_exit=dict(request_sha256='sha'))))
+        before._event(db, events[-1]+'True', events[0], owner)
+    after = JobStore(path)
+    with after._connection() as db:
+        plan = [r[3] for r in db.execute('EXPLAIN QUERY PLAN '+store._RETIRED_ATTEMPT_SQL, ('x',)*5)]
+        assert sum('SEARCH events' in line and 'job_id=?' in line for line in plan) == 5, plan
+        assert not any('SCAN events' in line for line in plan)
+    for event in events:
+        for nested in (True, False):
+            job = event + str(nested)
+            assert after.retired_attempt(job, 'local', 'old', 'sha') == dict(owner, job_id=job, event=event)
+            assert not after.retired_attempt(job, 'local', 'new', 'sha')
+            assert not after.retired_attempt(job, 'local', 'old', 'changed')
+            assert not after.retired_attempt(job, 'peer', 'old', 'sha')
+    for reason in ('PBS_RESULTLESS_RELEASE', 'PBS_UNVERIFIABLE_PREPARATION'):
+        assert after.retired_attempt(reason, 'local', 'old', 'sha')['resultless_release']
+    assert not after.retired_attempt('other', 'local', 'old', 'sha')
+    assert after.retired_attempt(store.AuditPilot.STALLED, 'local', 'old', 'sha')['event'] == events[-1]
