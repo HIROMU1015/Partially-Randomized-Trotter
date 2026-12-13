@@ -1,6 +1,8 @@
 """Bound /proc tag inspection without blocking a worker or its shutdown."""
 
 import os
+from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -10,23 +12,34 @@ import time
 SCAN_TIMEOUT = 2.0
 # Only the membership decision crosses the process boundary. The helper can
 # remain in uninterruptible I/O after SIGKILL; the caller never joins it then.
-_SCAN = """
+_PROBE_NAME = "rpe-tag-probe"
+_SCAN = f"""
 import os
 import pathlib
 import sys
-targets = {os.fsencode(value) for value in sys.argv[1:]}
+pathlib.Path('/proc/self/comm').write_text('{_PROBE_NAME}')
+since = int(sys.argv.pop(1)[8:]) if sys.argv[1].startswith('--since=') else 0
+targets = {{os.fsencode(value) for value in sys.argv[1:]}}
+uncertain = False
 uid = os.getuid()
 try:
     for path in pathlib.Path('/proc').glob('[0-9]*'):
         try:
             if int(path.name) != os.getpid() and path.stat().st_uid == uid:
+                fields = (path/'stat').read_bytes().rsplit(b')', 1)[1].split()
+                if fields[0] == b'D':
+                    # A tagged descendant cannot predate its own supervisor.
+                    # Old receipts without a boot-local lower bound stay ambiguous.
+                    if not since or int(fields[19]) >= since:
+                        uncertain = True
+                    continue
                 if targets.intersection((path/'environ').read_bytes().split(bytes(1))):
                     sys.exit(0)
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
-except OSError:
+except (OSError, ValueError, IndexError):
     sys.exit(2)
-sys.exit(1)
+sys.exit(2 if uncertain else 1)
 """
 
 _lock = threading.Lock()
@@ -41,9 +54,43 @@ def _cancel(process):
         process.kill()
     except ProcessLookupError:
         pass
+    # Reap even when the caller never polls this tag again. Keep the
+    # single-flight slot occupied until the kernel confirms process exit.
+    if process.poll() is None and isinstance(getattr(process, 'pid', None), int):
+        threading.Thread(target=process.wait, daemon=True, name='rpe-probe-reap').start()
 
 
-def remains(target, *, wait=True):
+def cancel_adopted_probe(pid):
+    """Only a direct child running this exact helper can be signalled.
+
+    Pin the PID before inspecting it. An unreadable or unrelated child
+    remains subject to the ordinary waitpid drain.
+    """
+    try:
+        path = Path('/proc')/str(pid)
+        if (path/'comm').read_bytes().strip() != _PROBE_NAME.encode():
+            return False
+        fd = os.pidfd_open(pid)
+        try:
+            fields = (path/'stat').read_bytes().rsplit(b')', 1)[1].split()
+            if int(fields[1]) != os.getpid():
+                return False
+            args = (path/'cmdline').read_bytes().split(b'\0')
+            if args[1:4] != [b'-B', b'-c', _SCAN.encode()]:
+                return False
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return False
+
+
+def _arguments(since):
+    return [sys.executable, '-B', '-c', _SCAN] + (['--since='+str(since)] if since else [])
+
+
+def remains(target, *, wait=True, since=0):
     """Return false only after a completed scan found no matching process.
 
     Capacity polling uses an asynchronous observation. An end-of-attempt
@@ -52,6 +99,7 @@ def remains(target, *, wait=True):
     probe. Ambiguity always retains the original attempt owner.
     """
     global _scan
+    key = (target, since)
     with _lock:
         now = time.monotonic()
         if _scan is not None:
@@ -61,7 +109,7 @@ def remains(target, *, wait=True):
                 if not expired and now >= deadline:
                     _cancel(process)
                     _scan = value, process, deadline, True
-                if deadline <= now or wait or value == target:
+                if deadline <= now or wait or value == key:
                     return True
             else:
                 # Only a complete asynchronous scan can release an observed
@@ -73,18 +121,18 @@ def remains(target, *, wait=True):
             for value in tuple(_observed):
                 if _observed[value][1] <= now:
                     del _observed[value]
-            if target in _observed:
-                return _observed[target][0]
+            if key in _observed:
+                return _observed[key][0]
             if _scan is not None:
                 return True
         try:
-            process = subprocess.Popen([sys.executable, '-B', '-c', _SCAN, target],
+            process = subprocess.Popen(_arguments(since) + [target],
                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
         except OSError:
             return True
         deadline = time.monotonic() + SCAN_TIMEOUT
-        _scan = target, process, deadline, False
+        _scan = key, process, deadline, False
     if not wait:
         return True
     try:
@@ -93,11 +141,11 @@ def remains(target, *, wait=True):
         with _lock:
             if _scan is not None and _scan[1] is process and not _scan[3]:
                 _cancel(process)
-                _scan = target, process, deadline, True
+                _scan = key, process, deadline, True
         return True
 
 
-def any_remains(targets):
+def any_remains(targets, *, since=0):
     """One bounded scan for several tags, used only to decide a worker exit.
 
     The asynchronous observation in remains() decides one tag per call and
@@ -115,7 +163,7 @@ def any_remains(targets):
                 return True
             _exit_probe = None
         try:
-            process = subprocess.Popen([sys.executable, '-B', '-c', _SCAN, *targets],
+            process = subprocess.Popen(_arguments(since) + targets,
                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
         except OSError:
