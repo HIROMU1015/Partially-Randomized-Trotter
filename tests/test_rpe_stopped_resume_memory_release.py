@@ -8,6 +8,7 @@ import rpe_pbs_release_interruption as release
 from rpe_pbs_file_assignment import encode
 from trottertracks import rpe_local_audit_pilot as pressure
 from trottertracks.rpe_preparation_queue import normalize_preparation_request
+from trottertracks.rpe_q3_recovery import released_memory_preparation_evidence
 from trottertracks.rpe_q3_store import JobStore
 
 HOST, TOKEN, JOB_ID = 'pbs', 'a'*32, '1.fixture'
@@ -88,10 +89,13 @@ def test_user_resume_requeues_a_memory_released_preparation(tmp_path, monkeypatc
     assert not release.reconcile_stopped_attempts(path, sessions, inventory)
 
 
-@pytest.mark.parametrize('fault', ['worker_error_end', 'other_session', 'fixed_budget', 'saved_outcome',
+@pytest.mark.parametrize('fault', ['worker_error_end', 'boolean_exit_code', 'other_session', 'other_job',
+                                   'other_allocation', 'malformed_owner', 'fixed_budget', 'saved_outcome',
                                    'not_drained'])
 def test_user_resume_keeps_unproved_memory_attempts(tmp_path, monkeypatch, fault):
     end = dict(reason='WORKER_ERROR', returncode=1) if fault == 'worker_error_end' else None
+    if fault == 'boolean_exit_code':
+        end = dict(reason='WORKER_EXIT', returncode=False)
     budget = 3 if fault == 'fixed_budget' else 'UNLIMITED'
     path, sessions, inventory, store, job_id, attempt, worker, job = stopped_run(
         tmp_path, monkeypatch, end=end, budget=budget)
@@ -101,9 +105,16 @@ def test_user_resume_keeps_unproved_memory_attempts(tmp_path, monkeypatch, fault
             release.reconcile_stopped_attempts(path, sessions, inventory)
         assert store.row(job_id)['state'] == 'UNKNOWN'
         return
-    if fault == 'other_session':
+    if fault in ('other_session', 'other_job', 'other_allocation'):
         owner = json.loads((worker/release.attempt_control.OWNER).read_bytes())
-        put(worker/release.attempt_control.OWNER, dict(owner, token='b'*32))
+        field, value = {
+            'other_session': ('token', 'b'*32),
+            'other_job': ('pbs_job_id', '2.fixture'),
+            'other_allocation': ('allocation_dir', str(tmp_path/'other'/TOKEN)),
+        }[fault]
+        put(worker/release.attempt_control.OWNER, dict(owner, **{field: value}))
+    if fault == 'malformed_owner':
+        put(worker/release.attempt_control.OWNER, ['invalid'])
     if fault == 'saved_outcome':
         put(job/'OUTCOME.json', dict(status='PREPARATION_COMPLETE'))
     if fault == 'not_drained':
@@ -115,3 +126,27 @@ def test_user_resume_keeps_unproved_memory_attempts(tmp_path, monkeypatch, fault
     assert not release.reconcile_stopped_attempts(path, sessions, inventory)
     row = store.row(job_id)
     assert row['state'] == 'UNKNOWN' and row['attempt_id'] == attempt
+
+
+@pytest.mark.parametrize('stopped_resume', [False, True], ids=['live', 'stopped-resume'])
+@pytest.mark.parametrize('field', ['job_id', 'allocation_dir'])
+def test_memory_evidence_requires_matching_allocation(tmp_path, monkeypatch, stopped_resume, field):
+    _, _, _, store, job_id, attempt, worker, job = stopped_run(tmp_path, monkeypatch)
+    transfer = worker.parents[2]/'distributed/transfers'/job_id/attempt
+    row = store.row(job_id)
+    profile = release.read(worker/'WORKER_PROFILE.json')
+    owner_binding = profile[pressure.PBS_POLICY]
+    other_value = {'job_id': '2.fixture', 'allocation_dir': str(tmp_path/'other'/TOKEN)}[field]
+    other_binding = dict(owner_binding, **{field: other_value})
+
+    def verify(current):
+        # A successor runs in a different PBS environment from its predecessor.
+        live = other_binding if stopped_resume else current
+        monkeypatch.setenv('PBS_JOBID', live['job_id'])
+        monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', live['allocation_dir'])
+        live_profile = dict(profile, **{pressure.PBS_POLICY: live})
+        kwargs = {'binding': current} if stopped_resume else {}
+        return released_memory_preparation_evidence(row, worker, job, transfer, live_profile, **kwargs)
+
+    assert verify(owner_binding) is not None
+    assert verify(other_binding) is None

@@ -167,10 +167,10 @@ def released_memory_preparation_evidence(row, worker, job, transfer, profile, *,
     assignment, saved_profile, status, receipt, owner, supervisor = (
         read(worker/name) or {} for name in ('ASSIGNMENT.json','WORKER_PROFILE.json','WORKER_STATE.json',
                                              'PROCESS_RETURN.json',pressure.PBS.OWNER,'SUPERVISOR_STARTED.json'))
-    binding = saved_profile.get(pressure.PBS_POLICY) or pressure.unified_binding(saved_profile)
+    saved_binding = saved_profile.get(pressure.PBS_POLICY) or pressure.unified_binding(saved_profile)
     current = binding if binding is not None else pressure.unified_binding(profile)
-    if (not binding or not current or saved_profile.get('host_id') != 'local'
-            or any(owner.get(k) != binding.get(b) or owner.get(k) != current.get(b)
+    if (not saved_binding or not current or saved_profile.get('host_id') != 'local'
+            or any(owner.get(k) != saved_binding.get(b) or owner.get(k) != current.get(b)
                    for k,b in (('pbs_job_id','job_id'),('allocation_dir','allocation_dir')))
             or owner.get('token') != Path(owner['allocation_dir']).name
             or owner.get('supervisor_pid') != supervisor.get('pid')
