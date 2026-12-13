@@ -820,8 +820,12 @@ def serve(executor, bind, port, **limits):
                 result = (dict(error='RPC_RETRY', reason=str(exc)) if busy else
                           dict(error=type(exc).__name__+': '+str(exc)))
             try:
-                self.connection.settimeout(min(.25, deadline.remaining(peer=False)) if code != 503 else .25)
                 payload = json.dumps(result, default=str).encode()
+                # A poll can exceed the socket buffers. Allow the peer to
+                # catch up within the original budget, including encoding.
+                remaining = .25 if code == 503 else deadline.remaining(peer=False)
+                self.connection.settimeout(remaining if code == 200 and self.path == '/v1/poll'
+                                           else min(.25, remaining))
                 self.send_response(code)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(payload)))

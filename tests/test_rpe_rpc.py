@@ -1,9 +1,11 @@
 """Bounded loopback RPC using only normal requests and synthetic controller work."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.client import BadStatusLine, HTTPConnection
 from io import BytesIO
 import json
 from pathlib import Path
+import socket
 import threading
 import time
 from types import SimpleNamespace
@@ -50,6 +52,31 @@ def wait_for(predicate):
             return True
         time.sleep(.01)
     return False
+
+
+def test_large_poll_survives_slow_reader_within_advertised_deadline():
+    data = {'feedback': 'x'*5_600_000}
+    with service(SimpleNamespace(rpc=lambda path, value: data)) as (server, _):
+        conn = HTTPConnection(*server.server_address, timeout=6)
+        try:
+            conn.connect()
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128*1024)
+            conn.request('POST', '/v1/poll', b'{}', {rpc.RPC_TIMEOUT_HEADER: '5000'})
+            with conn.getresponse() as response:
+                time.sleep(.45)
+                assert json.load(response) == data
+        finally:
+            conn.close()
+
+
+def test_protocol_error_backoff_is_poll_only():
+    backoff = RPCRetryBackoff()
+    with pytest.raises(OSError), backoff.request('/v1/poll'):
+        raise BadStatusLine('bad')
+    assert backoff.waiting('/v1/poll')
+    with pytest.raises(BadStatusLine), backoff.request('/v1/complete'):
+        raise BadStatusLine('bad')
+    assert not backoff.waiting('/v1/complete')
 
 
 def test_completion_admission_leaves_a_separate_status_lane():
