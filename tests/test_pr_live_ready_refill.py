@@ -40,7 +40,8 @@ class LiveReadyRefillTests(unittest.TestCase):
 
                 executor = SimpleNamespace(state=state, run_dir=Path(tmp), log=lambda **kw:None,
                     optimizer_history_directory=Path(tmp), prior_run_dirs=[Path(tmp)], expected={}, routes={},
-                    supports_nonblocking_prefetch=True, prior_history_inventory=SimpleNamespace(initial_history_io={}),
+                    supports_nonblocking_prefetch=True, route=lambda _:None,
+                    prior_history_inventory=SimpleNamespace(initial_history_io={}, candidate_history_sizes=lambda *args:{}),
                     execution_holds={}, launched=lambda _:0, has_job=lambda _:False,
                     prefetch_standby=lambda *args, **kwargs:None, prior_records=prior_records)
                 executor.for_method = lambda _: copy(executor)
@@ -294,7 +295,9 @@ os.execv(sys.executable, [sys.executable, '-B', *sys.argv[3:]])
                         first = next((record for record in records if record.get('configuration_id') in rule['configuration_ids']), None)
                         if first is not None:
                             original = overlap.F.KS._frac(first['request']['design']['delta_pf']) == Fraction(.1)
-                            rule['artificial']['sleep_seconds'] = 6 if method == 'PR_PAULI' and original else .5
+                            # Leave two observer periods (2 s each) for the
+                            # idle peer after preparation and disconnected transfer.
+                            rule['artificial']['sleep_seconds'] = 10 if method == 'PR_PAULI' and original else .5
                 return routes
 
         class Driver(base):
