@@ -2027,16 +2027,33 @@ def verify_interrupted_attachment(root, spec, plan, resume, *, before_publish=No
         exact_file(record, encode(resume))
 
 
+def _retired_worker_errors(run, retired):
+    for path in sorted((Path(run)/'invocations').glob('*/INTERRUPTED_INVENTORY.json')):
+        inventory = read(path)
+        for host, row in (inventory.get('sessions') or {}).items():
+            end = row.get('session_end') or {}
+            if (host in retired and end.get('reason') == 'WORKER_ERROR' and release_drain_end(end)
+                    and re.fullmatch(r'[0-9a-f]{32}', row.get('session') or '')):
+                yield inventory, host, row
+
+
 def crashed_retired_sessions(run, retired):
     """Retired hosts' sessions that this RUN's earlier inventories recorded as crashed."""
-    tokens = set()
-    for path in sorted((Path(run)/'invocations').glob('*/INTERRUPTED_INVENTORY.json')):
-        for host, row in (read(path).get('sessions') or {}).items():
-            end = row.get('session_end') or {}
-            if (host in retired and end.get('reason') == 'WORKER_ERROR' and type(end.get('returncode')) is int
-                    and end['returncode'] != 0 and re.fullmatch(r'[0-9a-f]{32}', row.get('session') or '')):
-                tokens.add(row['session'])
-    return tokens
+    return {row['session'] for _, _, row in _retired_worker_errors(run, retired)}
+
+
+def stopped_retired_crashes(run, retired, namespace, plan_sha):
+    """Carry only the earlier crash identities. A past HOLD is never today's inventory."""
+    crashes = {}
+    for inventory, host, row in _retired_worker_errors(run, retired):
+        if inventory.get('namespace') != namespace or inventory.get('plan_sha256') != plan_sha:
+            continue
+        crashes[row['session']] = dict(
+            previous={h: r['session'] for h, r in inventory['sessions'].items()},
+            physical=(row.get('pilot') or {}).get('token'),
+            job_id=(row.get('session_start') or {}).get('job_id'),
+            returncode=row['session_end']['returncode'])
+    return crashes
 
 
 def check_interrupted_inventory(inventory, plan, root, previous, *, release_update=False, retired=(), predecessors=()):
@@ -2343,6 +2360,9 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
                         or retired_hosts(prior_resume.get('release_update'), plan) != retired
                         or recovery.setdefault('retirement_parent', parent) != parent):
                     raise ValueError('Stopped resume retirement differs from selected packets')
+            crashes = stopped_retired_crashes(run, retired, root.name, hashlib.sha256(encode(plan)).hexdigest())
+            if crashes:
+                recovery['retired_crashes'] = crashes
         exact_file(old/'STOPPED_RESUME.json',encode(dict(recovery,output=str(output),entry=remote_script)))
         # Store the original bytes including older marker formats.
         exact_file(old/'STOP_REQUESTED.json',stop_path.read_bytes())
@@ -2374,24 +2394,75 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
         return marker
 
 
-def verify_retired_generation(root, directory, fixed, profile):
-    """Require positive release and PBS end evidence for the saved physical binding."""
+def verify_retired_sessions(root, fixed, retired, directories, crashes):
+    """Check each physical job once, including older workers on a lost reservation."""
     import rpe_pbs_pilot as pilot
-    binding = read(directory/'PILOT.json')
-    pool = pilot.session_pool(root, binding)
-    physical = pilot.safe_id(binding['token'])
-    generation = pool/'allocations'/physical
-    job = read(directory/'SESSION_START.json').get('job_id')
-    receipt = pilot.read(generation/'sessions'/(directory.name+'.json'), {})
-    release = pilot.read(generation/'RELEASE.json', {})
-    if (not re.fullmatch(r'[0-9a-f]{32}', physical)
-            or profile['pbs']['offline_plan'] != fixed or binding.get('managed_host') != profile['host_id']
-            or not pilot.named_reservation_pool(pool) or receipt.get('directory') != str(directory)
-            or type(release.get('epoch')) not in (int, float) or not release['epoch'] > 0
-            or not any(pilot.gateway.matches_scheduler_end(
-                pilot.read(path/'ALLOCATION_END.json', {}), path.name, physical, job)
-                for path in (generation, directory))):
+    proved, missing, detached = set(), set(), set()
+    for directory in directories:
+        old = read(directory/'SPEC.json')
+        profile = old['profile']
+        host = profile['host_id']
+        if host not in retired:
+            continue
+        proved.add(host)
+        binding = read(directory/'PILOT.json')
+        pool = pilot.session_pool(root, binding)
+        physical = pilot.safe_id(binding['token'])
+        generation = pool/'allocations'/physical
+        job = read(directory/'SESSION_START.json').get('job_id')
+        receipt = pilot.read(generation/'sessions'/(directory.name+'.json'), {})
+        if (old['token'] != directory.name or not re.fullmatch(r'[0-9a-f]{32}', physical)
+                or profile['pbs']['offline_plan'] != fixed or binding.get('managed_host') != host
+                or not pilot.named_reservation_pool(pool) or receipt.get('directory') != str(directory)):
+            raise ValueError('Retired session identity differs')
+        release = pilot.read(generation/'RELEASE.json')
+        proofs = [(path, pilot.read(path/'ALLOCATION_END.json')) for path in (generation, directory)]
+        if release is not None:
+            if type(release.get('epoch')) not in (int, float) or not release['epoch'] > 0:
+                raise ValueError('Invalid retired reservation release')
+            if any(pilot.gateway.matches_scheduler_end(proof, path.name, physical, job) for path, proof in proofs):
+                continue
+
+        # A lost named reservation may have neither receipt. Never replace
+        # conflicting evidence, or infer an exit from an absent scheduler row.
+        end = pilot.read(directory/'SESSION_END.json', {})
+        if (not release_drain_end(end) or not re.fullmatch(r'[0-9]+(?:[.][A-Za-z0-9_.-]+)?', job or '')
+                or any(proof is not None and not pilot.gateway.matches_scheduler_end(
+                    proof, path.name, physical, job) for path, proof in proofs)):
+            raise ValueError('Retired host lacks matching release and PBS end evidence')
+        key = (host, pool, physical, job)
+        missing.add(key)
+        if end['reason'] == 'WORKER_EXIT':
+            continue  # Earlier clean sessions share the final worker's physical fence.
+        crash = crashes.get(directory.name, {})
+        previous = crash.get('previous', {})
+        if (previous.get(host) != directory.name or crash.get('physical') != physical
+                or crash.get('job_id') != job or type(crash.get('returncode')) is not int
+                or crash['returncode'] != end['returncode']):
+            raise ValueError('Retired host lacks matching release and PBS end or crash inventory')
+        # This is the durable selection written by verify_interrupted_attachment.
+        selection = pilot.read(root/'recovery'/hashlib.sha256(encode(previous)).hexdigest()/'SESSIONS.json', {})
+        successor = selection.get('selected', {}).get(host)
+        if (selection.get('previous') != previous or not re.fullmatch(r'[0-9a-f]{32}', successor or '')
+                or selection.get('release_bindings', {}).get(host) != dict(slot=pool.name, token=physical, job_id=job)):
+            raise ValueError('Retired crash has no matching successor selection')
+        child = root/'allocations'/successor
+        if (pilot.read(child/'SESSION_END.json', {}).get('reason') != 'DETACHED_BEFORE_START'
+                or pilot.read(child/'CONTROL.json', {}).get('stop') is not True
+                or any((child/name).exists() for name in ('SESSION_START.json', 'PILOT.json'))):
+            raise ValueError('Retired successor was not detached before start')
+        detached.add(key)
+    if proved != set(retired):
+        raise ValueError('Missing started session for retired host')
+    if missing != detached:
         raise ValueError('Retired host lacks matching release and PBS end evidence')
+    if missing:
+        # qstat is read-only. Do not use physical() or write scheduler receipts.
+        jobs = pilot.gateway.qstat(*sorted({job for _, _, _, job in missing}))
+        for _, _, physical, job in missing:
+            row = jobs.get(job, {})
+            if row.get('job_state') != 'F' or row.get('Job_Name') != 'RPE'+physical[:12]:
+                raise ValueError('Retired reservation has no matching finished PBS job: '+job)
 
 
 def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
@@ -2495,7 +2566,7 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
             # Attribute every started session, even when the last selection
             # for a retired host detached before start. Never infer an end
             # from an idle node, a worker exit alone or missing PBS history.
-            proved = set()
+            started_sessions = []
             for directory in (root/'allocations').iterdir():
                 # The selected successor may already have started: the keeper
                 # attaches it while the rollout probe applies the same packet.
@@ -2503,13 +2574,7 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
                         or not (directory/'SESSION_START.json').exists()):
                     continue
                 if retired:
-                    old = read(directory/'SPEC.json')
-                    profile = old['profile']
-                    if profile['host_id'] in retired:
-                        if old['token'] != directory.name:
-                            raise ValueError('Retired session identity differs')
-                        verify_retired_generation(root, directory, spec['profile']['pbs']['offline_plan'], profile)
-                        proved.add(profile['host_id'])
+                    started_sessions.append(directory)
                 ended=directory/'SESSION_END.json'
                 if ended.exists():
                     value=read(ended)
@@ -2536,9 +2601,9 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
                     if matches_scheduler_end(value,directory.name,binding.get('token'),started.get('job_id')):
                         continue
                 raise ValueError('Another RUN session has no end evidence')
-            if proved != retired:
-                raise ValueError('Missing started session for retired host')
             if retired:
+                verify_retired_sessions(root, spec['profile']['pbs']['offline_plan'], retired,
+                                        started_sessions, resume.get('retired_crashes', {}))
                 for row in inventory['packages'].values():
                     owners = row.get('unresolved_owner_sessions', [])
                     if len(owners) != len(row['unresolved']) or not set(owners) <= set(previous.values()):
