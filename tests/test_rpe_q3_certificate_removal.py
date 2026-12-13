@@ -186,10 +186,12 @@ def test_maintenance_default_and_revoked_ledger_witness(tmp_path, monkeypatch):
         stage, job, completion, request, _ = case
         return dict(part=part.name, job_id=job.name, attempt_id=stage.name,
                     completion_sha256=completion, request_sha256=digest(request),
-                    quote={'model': 'RZ', 'value': {'numerator': amount, 'denominator': 1}})
+                    quote={'model': 'RZ', 'source': 'REQUEST.cost',
+                           'value': {'numerator': amount, 'denominator': 1}})
 
     # Both exact fixtures share fixed science.
-    for case in (trial, winner):
+    for case, amount in ((trial, 5), (winner, 4)):
+        case[3]['cost'] = {'numerator': amount, 'denominator': 1}
         case[3]['route']['binding'] = {'system': 'synthetic'}
         write(case[1]/'REQUEST.json', case[3])
     entry = dict(trial=reference(trial, 5), witness=reference(winner, 4), scope='molecule',
@@ -212,6 +214,38 @@ def test_maintenance_default_and_revoked_ledger_witness(tmp_path, monkeypatch):
     assert not marker.exists()
     with sqlite3.connect(db) as connection:
         connection.execute('UPDATE jobs SET state=? WHERE job_id=?', ('ACCEPTED', winner[1].name))
+    entry['trial']['quote']['value']['numerator'] = 6
+    summary = maintenance.run(parts, storage_lock, [entry], enabled=True, progress=events.append)
+    assert summary['skipped'] == 1 and 'fixed request price' in events[-1]['skipped']
+    assert not marker.exists()
+    entry['trial']['quote']['value']['numerator'] = 5
     summary = maintenance.run(parts, storage_lock, [entry], enabled=True, progress=events.append)
     assert summary['removed'] == 1
     assert verified_accepted_result(*trial[:3])
+
+
+def test_registered_price_cost_uses_the_saved_axes(tmp_path):
+    from retire_rpe_pbs_q3_certificates import _check_quote
+    from trottertracks.rpe_q3_certificate_removal import _sha
+
+    cid = 'c'*64
+    config_sha = 'd'*64
+    signal_sha = 'f'*64
+    case = tmp_path/'cases'/cid
+    case.mkdir(parents=True)
+    registration = case/'REGISTERED_PRICES.json'
+    axes = [dict(m=0, axis=axis, kind='DIRECT_COMPILED_RZ', status='ADMITTED',
+                 price_evidence={'receipt':'fixed'}, unit_price_RZ={'numerator': cost, 'denominator': 1})
+            for axis,cost in (('X',2),('Y',3))]
+    write(registration, {'compiler':'fixed', 'signal_packet_sha256':signal_sha, 'methods':{
+        'Full PF':{'configuration_id':cid, 'configuration_sha256':config_sha, 'axes':axes}}})
+    request = dict(configuration_id=cid, method='FULL_PF', N_X=[4], N_Y=[2],
+                   route={'binding':{'compiler':'fixed'},'configurations':{cid:{
+                       'configuration':{'sha256':config_sha},'signal_packet':{'sha256':signal_sha}}}})
+    cost = {'numerator':14,'denominator':1}
+    quote = dict(source={'registered_sha256':_sha(registration)}, model='RZ',
+                 lower=cost, upper=cost, value=cost)
+    _check_quote(tmp_path, request, quote, 'conservative')
+    request['N_Y'] = [3]
+    with pytest.raises(InvalidRemoval, match='saved compiled price'):
+        _check_quote(tmp_path, request, quote, 'point')

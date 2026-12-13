@@ -3,6 +3,8 @@
 
 import argparse
 from contextlib import ExitStack
+from fractions import Fraction
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -16,10 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 
 from compact_rpe_pbs_q3_results import hold, hold_maintenance
 from rpe_hchain_preparation_reuse import read_ended_pbs_queue
+from rpe_hchain_q3 import METHOD_LABELS, check_registered_prices
 from rpe_pbs_file_assignment import on_compute_node
 from trottertracks.rpe_pbs_delivery_retention import require_ended
 from trottertracks.rpe_q3_certificate_removal import (
-    InvalidRemoval, MEETS, _read, _sha, remove_certificate, restore_regenerated,
+    InvalidRemoval, MEETS, _quoted_cost, _read, _sha, remove_certificate, restore_regenerated,
     strictly_costlier, successful_outcome,
 )
 from trottertracks.rpe_q3_coordinator import verified_staged_result
@@ -54,6 +57,53 @@ def _paths(part, row, reference):
 def _part_plan(part):
     plan = _read(part/'ROUND.json')['hchain']['plan']
     return {'path': plan['path'], 'sha256': _id(plan['sha256'], 64)}
+
+
+def _fraction(value):
+    return Fraction(value['numerator'], value['denominator'])
+
+
+@lru_cache(maxsize=256)
+def _registered_price(path, expected_sha, size, mtime_ns, ctime_ns):
+    # The stat fields bind the cache to the immutable registration.
+    if _sha(path) != expected_sha:
+        raise InvalidRemoval('Registered price changed')
+    result = _read(path)
+    info = path.stat()
+    if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (size, mtime_ns, ctime_ns):
+        raise InvalidRemoval('Registered price changed during the read')
+    return result
+
+
+def _check_quote(part, request, quote, policy):
+    """Tie reviewed costs to the exact saved allocation and compiled prices."""
+    source = quote['source']
+    if source == 'REQUEST.cost':
+        if policy != 'point' or _quoted_cost(quote, 'value') != _fraction(request['cost']):
+            raise InvalidRemoval('Quote differs from the fixed request price')
+        return
+    cid, method = _id(request['configuration_id'], 64), request['method']
+    route = request['route']
+    path = part/'cases'/cid/'REGISTERED_PRICES.json'
+    info = path.stat()
+    registration = _registered_price(path, _id(source['registered_sha256'], 64),
+                                     info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    bundle = route['configurations'][cid]
+    shots = {'X': request['N_X'], 'Y': request['N_Y']}
+    price = check_registered_prices(registration, bundle['signal_packet']['sha256'],
+                                    route['binding']['compiler'], METHOD_LABELS[method], len(shots['X'])-1)
+    if (price['configuration_id'] != cid or price['configuration_sha256'] != bundle['configuration']['sha256']
+            or len(shots['X']) != len(shots['Y'])):
+        raise InvalidRemoval('Price registration differs from the fixed request allocation')
+    axes = price['axes']
+    cost = sum(shots[axis['axis']][axis['m']]*_fraction(axis['unit_price_RZ']) for axis in axes)
+    if cost != _quoted_cost(quote, 'value'):
+        raise InvalidRemoval('Quote differs from the saved compiled price')
+    if policy == 'conservative':
+        if (method not in ('FULL_PF','TRUNCATED_PF')
+                or any(axis['kind'] != 'DIRECT_COMPILED_RZ' for axis in axes)
+                or any(_quoted_cost(quote, bound) != cost for bound in ('lower','upper'))):
+            raise InvalidRemoval('No saved guaranteed cost interval for this allocation')
 
 
 def run(parts, storage_lock, records, *, enabled=False, protected=(), progress=None):
@@ -114,6 +164,10 @@ def run(parts, storage_lock, records, *, enabled=False, protected=(), progress=N
                         raise InvalidRemoval('MEETS witness failed its accepted transfer check')
                     known_witnesses.add(witness_key)
                 trial_request = _read(job/'REQUEST.json')
+                if digest(trial_request) != owner[3]:
+                    raise InvalidRemoval('Trial request has changed')
+                _check_quote(part, trial_request, trial['quote'], policy)
+                _check_quote(witness_part, witness_request, witness['quote'], policy)
                 if (trial_request['route']['binding'] != witness_request['route']['binding'] or
                         trial_request['route']['view_commit'] != witness_request['route']['view_commit']):
                     raise InvalidRemoval('MEETS witness has different fixed science')
