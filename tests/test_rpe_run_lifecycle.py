@@ -1,3 +1,4 @@
+from contextlib import closing
 import fcntl
 import gzip
 import json
@@ -732,6 +733,8 @@ def test_seal_lists_an_unreadable_file_without_its_digest_and_an_empty_one_witho
 def test_storage_measurement_reuses_a_current_seal_until_a_write_or_its_verification_lapses(ended_molecule,
                                                                                          monkeypatch):
     case = ended_molecule
+    shm = case.part/'distributed/QUEUE.sqlite3-shm'
+    shm.write_bytes(b'shm')
     assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
     record = sealed_record(case.run)
     own = (case.run/'RUN_SEAL/SEAL.json').stat().st_blocks*512
@@ -744,7 +747,11 @@ def test_storage_measurement_reuses_a_current_seal_until_a_write_or_its_verifica
     assert S.sealed_run_bytes(case.run, key) is None
     (case.run/'RUN_SEAL/VERIFIED.json').unlink()
 
-    # The measurement walks only the live trees; the sealed RUN is never due.
+    # S7: an shm-only change leaves the sealed RUN excluded from the measurement walk.
+    shm.write_bytes(b'updated shm')
+    assert M.verify_seal(case.run, record, stop=lambda: False)['status'] == 'VERIFIED'
+    own += (case.run/'RUN_SEAL/VERIFIED.json').stat().st_blocks*512
+    assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) == record['bytes']+own
     sample = case.root/'usage.json'
     policy = dict(limit_bytes=100*GIB, roots=[str(case.molecule)], sample_path=str(sample),
                   cleanup_on_completion=True)
@@ -780,6 +787,114 @@ def test_storage_measurement_reuses_a_current_seal_until_a_write_or_its_verifica
     assert resealed['counts']['files'] == record['counts']['files']+1
     assert resealed['reused_files'] == record['counts']['files'] and resealed['hashed_bytes'] == len('operator note')
     assert S.sealed_run_bytes(case.run, measurement_key(case.molecule, case.run)) is not None
+
+
+def test_seal_ignores_shm_touched_by_a_read_only_wal_connection(ended_molecule):
+    case = ended_molecule
+    queue = case.part/'distributed/QUEUE.sqlite3'
+    shm = queue.with_name(queue.name+'-shm')
+    wal = queue.with_name(queue.name+'-wal')
+    with closing(sqlite3.connect(queue)) as writer:
+        assert writer.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+        writer.execute('PRAGMA user_version=1')
+        assert writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() == (0, 0, 0)
+        saved_shm = shm.read_bytes()
+    # Recreate the sidecars an ended WAL database can leave behind.
+    shm.write_bytes(saved_shm)
+    wal.touch()
+    os.utime(shm, ns=(1_000_000_000, 1_000_000_000))
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    record = sealed_record(case.run)
+    paths = {row['p'] for row in manifest_rows(case.run)}
+    assert shm.relative_to(case.run).as_posix() not in paths
+    assert {path.relative_to(case.run).as_posix() for path in (queue, wal)} <= paths
+    before = shm.stat().st_mtime_ns
+    with closing(sqlite3.connect(queue.as_uri()+'?mode=ro', uri=True)) as reader:
+        assert reader.execute('SELECT count(*) FROM jobs').fetchone() == (6,)
+    assert shm.stat().st_mtime_ns != before
+    assert M.verify_seal(case.run, record, stop=lambda: False)['status'] == 'VERIFIED'
+
+
+@pytest.mark.parametrize('name', ['QUEUE.sqlite3-wal', 'QUEUE.sqlite3-journal', 'QUEUE.sqlite3', 'saved-data',
+                                  'unpaired-shm', 'directory-base-shm', 'symlink-base-shm'])
+def test_seal_still_checks_data_and_shm_without_a_regular_base(ended_molecule, name):
+    case = ended_molecule
+    directory = case.part/'distributed'
+    (directory/'directory-base').mkdir()
+    (directory/'symlink-base').symlink_to('QUEUE.sqlite3')
+    target = directory/name
+    target.touch()
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    with target.open('ab') as stream:
+        stream.write(b'changed')
+    result = M.verify_seal(case.run, sealed_record(case.run), stop=lambda: False)
+    assert result['status'] == 'SEAL_BROKEN'
+    assert result['differences'] == [dict(path=target.relative_to(case.run).as_posix(), change='changed')]
+
+
+@pytest.mark.parametrize('remove', [False, True], ids=['changed', 'removed'])
+def test_verify_legacy_seal_with_shm_keeps_the_original_manifest(ended_molecule, monkeypatch, remove):
+    case = ended_molecule
+    shm = case.part/'distributed/QUEUE.sqlite3-shm'
+    shm.write_bytes(b'old shm')
+    with monkeypatch.context() as legacy:
+        legacy.setattr(seal_module, '_has_regular_shm_base', lambda path: False)
+        assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    assert shm.relative_to(case.run).as_posix() in {row['p'] for row in manifest_rows(case.run)}
+    record = sealed_record(case.run)
+    if remove:
+        shm.unlink()
+    else:
+        shm.write_bytes(b'updated shm')
+    assert M.verify_seal(case.run, record, stop=lambda: False)['status'] == 'VERIFIED'
+    assert seal_module.manifest_matches(case.run, record)
+    assert sealed_record(case.run) == record
+    assert not (case.run/'RUN_SEAL'/seal_module.BROKEN).exists()
+
+
+def test_seal_can_finish_listing_when_shm_changes(ended_molecule, monkeypatch):
+    case = ended_molecule
+    shm = case.part/'distributed/QUEUE.sqlite3-shm'
+    shm.write_bytes(b'old shm')
+    write_partial = seal_module.write_partial
+
+    def change_shm_before_install(*args, **kwargs):
+        complete = write_partial(*args, **kwargs)
+        shm.write_bytes(b'changed during the listing')
+        return complete
+
+    monkeypatch.setattr(seal_module, 'write_partial', change_shm_before_install)
+    result = M.lifecycle_pass(case.molecule, case.lock)
+    assert result['status'] == 'COMPLETE' and result['sealed']
+    assert sealed_record(case.run)['list_restarts'] == 0
+
+
+def test_seal_resumes_a_legacy_partial_list_with_shm(ended_molecule, monkeypatch):
+    case = ended_molecule
+    shm = case.part/'distributed/QUEUE.sqlite3-shm'
+    shm.write_bytes(b'old shm')
+    partial = case.run/'RUN_SEAL'/seal_module.PARTIAL
+    lifecycle_record = case.run/L.LIFECYCLE_RECORD
+
+    def stop_after_shm():
+        return partial.exists() and any(row['p'].endswith('-shm') for row in seal_module.read_manifest(partial))
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(seal_module, 'LIST_VERSION', seal_module.LEGACY_LIST_VERSION)
+        legacy.setattr(seal_module, 'write_partial', lambda *a, write=seal_module.write_partial, **k:
+                       write(*a, **dict(k, batch=1)))
+        legacy.setattr(M, 'FLUSH_SECONDS', 0)
+        stopped = M.lifecycle_pass(case.molecule, case.lock, stop=stop_after_shm)
+    assert stopped['reason'] == 'PASS_BUDGET'
+    progress = json.loads(lifecycle_record.read_bytes())
+    del progress['seal']['list_version']  # Legacy progress had no explicit list version.
+    lifecycle_record.write_text(json.dumps(progress))
+    shm.write_bytes(b'changed after the cursor')
+    assert M.lifecycle_pass(case.molecule, case.lock)['sealed']
+    assert sealed_record(case.run)['list_restarts'] == 0
+    paths = [row['p'] for row in manifest_rows(case.run)]
+    assert len(paths) == len(set(paths))
+    assert shm.relative_to(case.run).as_posix() in paths
 
 
 def test_daily_verification_records_the_time_or_breaks_the_seal_on_an_unmanaged_change(ended_molecule):

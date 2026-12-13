@@ -16,6 +16,12 @@ allocated bytes by the walk the storage measurement uses. Everything lives in
 * `VERIFIED.json`: the time of the latest file-list verification.
 * `BROKEN.json`: what a verification found changed; the RUN is sealed again.
 
+The listing and comparison ignore SQLite shared-memory sidecars by name: a
+regular file ending in `-shm` with a regular sibling at the name without that
+suffix. SQLite may update this transient index even on a read-only open.
+The database, `-wal`, and `-journal` remain covered by the seal. Comparison
+also skips matching rows in earlier manifests without changing their digest.
+
 The storage measurement (rpe_worker_storage.sealed_run_bytes) reuses the
 sealed subtotal instead of measuring the RUN again while the end evidence and
 mutation marker are the recorded ones and the list was verified recently.
@@ -38,6 +44,10 @@ PARTIAL = 'PARTIAL.jsonl'
 BROKEN = 'BROKEN.json'
 VERIFY_SECONDS = 86400
 CHUNK = 8 << 20
+SQLITE_SHM_SUFFIX = '-shm'
+# The partial-list cursor counts entries in this version's walk order.
+LEGACY_LIST_VERSION = 1
+LIST_VERSION = 2
 # Entries below the RUN that change on their own while it stays sealed: the
 # lifecycle's progress record and the historical mutation marker. The seal's
 # own directory is written after the list.
@@ -56,11 +66,22 @@ def excluded_top(run):
     return _EXCLUDED_TOP | {_historical_storage_marker(run).name}
 
 
-def walk(run):
-    """(relative path, lstat) of every entry below `run`, sorted names, depth first.
+def _has_regular_shm_base(path):
+    """For a `-shm` pathname, test for a regular sibling at the name without the suffix."""
+    base = path.parent / path.name[:-len(SQLITE_SHM_SUFFIX)]
+    try:
+        return stat.S_ISREG(base.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def walk(run, *, include_sqlite_shm=False):
+    """(relative path, lstat) of sealed entries, sorted names, depth first.
 
     The order equals sorting by the tuple of path components, which lets two
-    lists of the same RUN be compared in one pass.
+    lists of the same RUN be compared in one pass. A regular `-shm` file with
+    a regular sibling at the name without the suffix is skipped, except when
+    continuing an earlier partial list whose cursor counted these entries.
     """
     run = Path(run)
     skipped = excluded_top(run)
@@ -75,6 +96,9 @@ def walk(run):
             try:
                 info = path.lstat()
             except FileNotFoundError:
+                continue
+            if (not include_sqlite_shm and name.endswith(SQLITE_SHM_SUFFIX)
+                    and stat.S_ISREG(info.st_mode) and _has_regular_shm_base(path)):
                 continue
             relative = prefix+name
             yield relative, info
@@ -251,7 +275,10 @@ def compare(run, manifest, *, stop=lambda: False, limit=20):
     differences = []
     counts = dict(files=0, directories=0, links=0, other=0, file_bytes=0)
     names = dict(f='files', d='directories', l='links', o='other')
-    saved = read_manifest(manifest)
+    run = Path(run)
+    saved = (row for row in read_manifest(manifest)
+             if not (row['p'].endswith(SQLITE_SHM_SUFFIX) and row['t'] == 'f'
+                     and _has_regular_shm_base(run/row['p'])))
     row = next(saved, None)
     for index, (relative, info) in enumerate(walk(run)):
         if index % 4096 == 0 and stop():

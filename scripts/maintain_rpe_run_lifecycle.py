@@ -17,9 +17,9 @@ end evidence:
   controller dry-check receipts and advisory publication markers of settled
   (ACCEPTED) jobs.
 
-Then the RUN is sealed (stage 3, trottertracks/rpe_run_seal.py): a list of
-every entry with the SHA-256 of each file, and the RUN's allocated bytes
-before the steps and after them, by the storage measurement's walk. The live
+Then the RUN is sealed (stage 3, trottertracks/rpe_run_seal.py): a manifest
+with SHA-256 digests of the listed files, and the RUN's allocated bytes before
+the steps and after them, by the storage measurement's walk. The live
 storage measurement reuses the sealed subtotal instead of measuring the RUN
 again. A pass with nothing else to do re-verifies one sealed RUN's list (by
 metadata) once a day; a change marks the seal broken and the RUN is sealed
@@ -377,7 +377,8 @@ def seal_run(context):
     def fresh(**history):
         """A new listing; digests of unchanged files come from the previous manifest."""
         state = progress.get('seal') or {}
-        progress['seal'] = dict(phase='list', entries=0, offset=0, started_epoch=time.time(),
+        progress['seal'] = dict(phase='list', entries=0, offset=0, list_version=seal.LIST_VERSION,
+                                started_epoch=time.time(),
                                 restarts=state.get('restarts', 0), breaks=state.get('breaks', []), **history)
         return progress['seal']
 
@@ -407,7 +408,11 @@ def seal_run(context):
 
     try:
         if state['phase'] == 'list':
-            if not seal.write_partial(run, seal.walk(run), state, stop=context.stop, flush=flush,
+            # The old entry count still indexes the unfiltered walk. Finish that
+            # listing in the same order and ignore its sidecars during the check.
+            legacy = state.get('list_version', seal.LEGACY_LIST_VERSION) == seal.LEGACY_LIST_VERSION
+            entries = seal.walk(run, include_sqlite_shm=legacy)
+            if not seal.write_partial(run, entries, state, stop=context.stop, flush=flush,
                                       mutation=mutation):
                 raise Stopped('PASS_BUDGET')
             state['phase'] = 'install'
