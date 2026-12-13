@@ -2123,6 +2123,12 @@ def execution_search_policy(search, executor):
         if (os.environ.get('RPE_PBS_INDEPENDENT_PREPARATION') == '1'
                 and getattr(executor, 'distributed', {}).get('work_conserving_search') is True):
             search['q3_execute_during_input_wait'] = True
+        # The fixed ROUND of an older RUN can lack search_overrides.controller_parallel
+        # while its distributed policy enables it (H4 01ceb257): history reads then
+        # ran one lane per method. The flag only changes how existing eligible work
+        # is read and fed, not which results are accepted.
+        if getattr(executor, 'distributed', {}).get('controller_parallel') is True:
+            search['controller_parallel'] = True
         if getattr(executor, 'adaptive_kappa_required', False):
             search['adaptive_kappa'] = True
     return search
