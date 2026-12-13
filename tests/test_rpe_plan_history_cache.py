@@ -558,6 +558,8 @@ class ConcurrentExecutor:
     def test_warm_pbs_exports_share_one_owner_read_and_detect_changed_owner(self):
         from trottertracks import rpe_pbs_offline as offline
 
+        self.prior = self.root/'independent-search'
+        self.executor.prior_run_dirs = [self.prior]
         jobs = [self.evidence(n) for n in range(1, 17)]
         for job in jobs:
             (job/'LAUNCH.json').unlink()
@@ -607,6 +609,52 @@ class ConcurrentExecutor:
         self.assertEqual(known['cfg', (1, 1)]['status'], O.FAIL)
         self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
         self.assertEqual(observe.call_count, 1)
+
+        # A replacement between the first observation and publication must
+        # not expose a stale answer, or invalidate the other fifteen jobs.
+        original = inventory.observe_jobs
+        def replace_after_observation(batch):
+            result = original(batch)
+            if not changed:
+                self.write_outcome(jobs[0], 1, O.PASS)
+                changed.append(jobs[0])
+            return result
+
+        changed = []
+        with patch.object(inventory, 'observe_jobs', side_effect=replace_after_observation):
+            known, refused, _ = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(len(known), 15)
+        self.assertEqual(refused, [dict(job=str(jobs[0]), reason='HISTORY_CHANGED_DURING_VALIDATION')])
+        known, refused, stats = self.cache.prior_records(self.executor, self.candidates, details=False)
+        self.assertEqual(known, expected)
+        self.assertEqual((stats['cache_hits'], stats['validated_jobs']), (15, 1))
+
+    def test_export_signature_handles_extra_markers_and_failed_listing(self):
+        self.prior = self.root/'independent-search'
+        job = self.evidence(1)
+        (job/'LAUNCH.json').unlink()
+        old_stat = Path.stat
+        calls = []
+        def observe(path):
+            calls.append(path.name)
+            return old_stat(path)
+        with patch.object(Path, 'stat', observe):
+            fast = history._signature(job)
+        self.assertCountEqual(calls, ['REQUEST.json', 'OUTCOME.json', 'PROCESS_RETURN.json'])
+        with patch.object(history.os, 'scandir', side_effect=OSError('stale')):
+            self.assertEqual(history._signature(job), fast)
+        def fail_once(path):
+            if not calls:
+                calls.append(path)
+                raise OSError('stale')
+            return old_stat(path)
+        calls.clear()
+        with patch.object(Path, 'stat', fail_once):
+            self.assertEqual(history._signature(job), fast)
+        (job/'LAUNCH.json').touch()
+        self.assertIsNotNone(dict(history._signature(job))['LAUNCH.json'])
+        (job/'OUTCOME.json').unlink()
+        self.assertIsNone(dict(history._signature(job))['OUTCOME.json'])
 
     def test_cold_pbs_owner_records_reach_both_receipt_checks(self):
         from trottertracks import rpe_pbs_offline as offline

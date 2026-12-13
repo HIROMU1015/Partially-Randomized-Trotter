@@ -149,13 +149,48 @@ def _resolve_in_parent(job, parents):
     return resolved/job.name
 
 
+_EXPORT_FILES = frozenset(('REQUEST.json', 'OUTCOME.json', 'PROCESS_RETURN.json'))
+
+
+def _plain_export(job):
+    """Only the three published files, with no launch or collection markers."""
+    if job.parent.parent.name != 'jobs' or job.parent.parent.parent.name != 'independent-search':
+        return False
+    try:
+        with os.scandir(job) as entries:
+            names = set()
+            for entry in entries:
+                if entry.name not in _EXPORT_FILES or entry.is_symlink():
+                    return False
+                names.add(entry.name)
+            return names == _EXPORT_FILES
+    except OSError:
+        return False  # Fall back to the individual marker probes for this job.
+
+
 def _signature(job):
+    # List membership afresh on BOTH observations. The directory timestamp
+    # cannot identify a replacement, so still stat each published file.
+    if _plain_export(job):
+        try:
+            return _marker_signature(job, plain=True)
+        except OSError:
+            pass  # Retry just this job with the ordinary marker set.
+    return _marker_signature(job, plain=False)
+
+
+def _marker_signature(job, *, plain):
     signature = []
     for name in MARKERS:
+        if plain and name not in _EXPORT_FILES:
+            signature.append([name, None])
+            continue
         try:
             s = (job / name).stat()
             value = [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
         except FileNotFoundError:
+            if plain:
+                raise  # A listed file disappeared in the meantime.
             value = None
         signature.append([name, value])
     return signature
@@ -989,22 +1024,31 @@ class HistoryInventory:
                 profile.counters['prior_directory_visits'] += 1
             with self.lock:
                 index = self.directories.get(directory)
-            if index is not None and job_name not in index.names:
+            # An old independent RUN can have no jobs directory at all.
+            # Only registration supplies a version map and verifies it again
+            # before using the batch. Direct claims keep their live probes.
+            if ((index is not None and job_name not in index.names)
+                    or (index is None and directory_versions is not None)):
                 if directory_versions is not None and directory in directory_versions:
                     version = directory_versions[directory]
                 else:
-                    if profile is None:
-                        version = _directory_version(directory)
-                    else:
+                    if profile is not None:
                         profile.counters['prior_directory_stats'] += 1
                         started = time.monotonic()
-                        try:
-                            version = _directory_version(directory)
-                        finally:
+                    try:
+                        version = _directory_version(directory)
+                        usable = version is not None or directory.parent.parent.is_dir()
+                    except OSError:
+                        usable = False
+                    finally:
+                        if profile is not None:
                             profile.counters['prior_directory_stat_seconds'] += time.monotonic() - started
+                    if not usable:
+                        yield directory/job_name
+                        continue
                     if directory_versions is not None:
                         directory_versions[directory] = version
-                if index.version == version:
+                if (index is None and version is None) or (index is not None and index.version == version):
                     continue
             yield directory/job_name
 

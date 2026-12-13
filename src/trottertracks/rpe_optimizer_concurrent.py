@@ -9252,6 +9252,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 field = 'prior_directory_verifications' if prior else 'current_directory_verifications'
                 profile.counters[field] += 1
             try:
+                if expected is None and not directory.parent.parent.is_dir():
+                    return False
                 return _directory_version(directory) == expected
             except OSError:
                 return False

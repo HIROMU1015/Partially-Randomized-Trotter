@@ -88,7 +88,7 @@ def test_selection_allocation_owners_preserve_queue_files_and_prior_attempts(tmp
     assert prior_checks == [vectors[1], vectors[3], vectors[4]]
 
 
-@pytest.mark.parametrize('changed', ['neither', 'current', 'prior'])
+@pytest.mark.parametrize('changed', ['neither', 'current', 'prior', 'absent', 'appears'])
 def test_registration_batches_reuse_directory_checks_and_recheck_mutation(tmp_path, changed):
     from trottertracks.rpe_plan_history_cache import HistoryCache, HistoryInventory, _directory_version
     from trottertracks.rpe_scaled_shots import SelectionIOProfile
@@ -108,8 +108,11 @@ def test_registration_batches_reuse_directory_checks_and_recheck_mutation(tmp_pa
     current.mkdir(parents=True)
     (jobs[0]).mkdir()
     (jobs[0]/'OUTCOME.json').touch()
-    (historical/'seed').mkdir(parents=True)
-    (historical/'seed'/'REQUEST.json').write_text('{"configuration_id":"seed"}')
+    if changed in ('absent', 'appears'):
+        historical.parent.parent.mkdir()
+    else:
+        (historical/'seed').mkdir(parents=True)
+        (historical/'seed'/'REQUEST.json').write_text('{"configuration_id":"seed"}')
     with HistoryCache(tmp_path/'history.sqlite3') as cache:
         inventory.index(historical, cache)
     view.state.selection_marker_directories = {view.method: (current, _directory_version(current), {jobs[0].name})}
@@ -121,22 +124,41 @@ def test_registration_batches_reuse_directory_checks_and_recheck_mutation(tmp_pa
         nonlocal changed_once
         locations = list(inventory.prior_paths([historical], job_name, profile=profile,
                                                directory_versions=directory_versions))
-        if changed != 'neither' and not changed_once and directory_versions is not None:
+        if changed in ('absent', 'appears') and directory_versions is not None:
+            assert not locations
+        if changed not in ('neither', 'absent') and not changed_once and directory_versions is not None:
             changed_once = True
             destination = jobs[1] if changed == 'current' else historical/jobs[1].name
-            destination.mkdir()
+            destination.mkdir(parents=True)
             (destination/'OUTCOME.json').touch()
         return next((path for path in locations if (path/'OUTCOME.json').is_file()), None)
 
     view.prior_job = prior
-    wanted = {vectors[0]} if changed == 'neither' else {vectors[0], vectors[1]}
+    wanted = {vectors[0]} if changed in ('neither', 'absent') else {vectors[0], vectors[1]}
     assert view.selection_allocation_owner_batch([(cid, vectors, route)], for_registration=True) == {cid: wanted}
-    if changed == 'neither':
+    if changed in ('neither', 'absent'):
         assert profile.counters['prior_directory_stats'] == 1
         assert profile.counters['prior_directory_verifications'] == 1
         assert profile.counters['current_marker_checks'] == 1
     else:
         assert profile.counters['current_marker_checks'] >= 3
+
+
+def test_absent_prior_shortcut_only_for_registration_with_reachable_root(tmp_path):
+    from trottertracks.rpe_plan_history_cache import HistoryInventory
+    inventory = HistoryInventory()
+    root = tmp_path/'prior'
+    directory = root/'jobs'/'PR_DF'
+    def paths(versions):
+        return list(inventory.prior_paths([directory], 'job', directory_versions=versions))
+    assert paths({}) == [directory/'job']
+    root.mkdir()
+    assert paths(None) == [directory/'job']
+    with patch('trottertracks.rpe_plan_history_cache._directory_version', side_effect=OSError('stale')):
+        assert paths({}) == [directory/'job']
+    assert paths({}) == []
+    directory.mkdir(parents=True)
+    assert paths({}) == [directory/'job']
 
 
 def baseline():
