@@ -2812,7 +2812,8 @@ class DistributedExecutor(ConcurrentExecutor):
         kwargs['max_concurrent'] = 1 if requested_capacity == 'auto' else requested_capacity
         queue = run/'distributed'/'QUEUE.sqlite3'
         opening = startup_mark()
-        self.store = JobStore(queue, reuse_connections=self.local_pbs_horizon, retry_location=True)
+        self.store = JobStore(queue, reuse_connections=self.local_pbs_horizon, retry_location=True,
+                              pbs_resume=bool(self.local_pbs_horizon))
         if startup_history:
             startup_history.finish('open_store', opening)
         self.q3_memory_learner = None

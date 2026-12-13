@@ -355,7 +355,7 @@ class JobStore:
     this queue: candidate priority belongs to the existing optimizer.
     """
 
-    def __init__(self, path, *, reuse_connections=False, retry_location=False):
+    def __init__(self, path, *, reuse_connections=False, retry_location=False, pbs_resume=False):
         original = Path(path)
         self.distributed_directory = original.parent
         self.path, location = original, None
@@ -442,13 +442,23 @@ class JobStore:
             ''')
             # Optional accelerator. A contended old ledger still has the
             # same query semantics and can build it on the next open.
-            try:
-                db.execute("CREATE INDEX IF NOT EXISTS local_audit_redispatch "
-                           "ON events(job_id) WHERE event='LOCAL_AUDIT_PILOT_REQUEUED'")
-            except sqlite3.OperationalError as exc:
-                if getattr(exc, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                    raise
-                print(f'Local audit redispatch index deferred: {exc}', file=sys.stderr)
+            optional_indexes = {
+                'Local audit redispatch': "CREATE INDEX IF NOT EXISTS local_audit_redispatch "
+                                          "ON events(job_id) WHERE event='LOCAL_AUDIT_PILOT_REQUEUED'",
+            }
+            if pbs_resume:
+                # Build on the controller's actual ledger, not a shared copy
+                # during handoff. Both reads skip the large JSON overflow pages.
+                optional_indexes['Accepted resume'] = """CREATE INDEX IF NOT EXISTS accepted_resume ON jobs(
+                    state,enqueued_epoch,job_id,method,attempt_id,host_id,completion_sha256,adopted_epoch
+                ) WHERE state='ACCEPTED'"""
+            for label, statement in optional_indexes.items():
+                try:
+                    db.execute(statement)
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    print(f'{label} index deferred: {exc}', file=sys.stderr)
             if 'eligibility' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute("ALTER TABLE jobs ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'null'")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eligibility_ephemeral'").fetchone():
