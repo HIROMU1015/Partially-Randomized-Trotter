@@ -2448,6 +2448,37 @@ class ControllerFailures(unittest.TestCase):
         next_assignment = self.poll(executor)['assignments']
         self.assertEqual(next_assignment[0]['job_id'], second_task.job.name)
 
+    def test_price_owner_survives_missing_poll_reply_and_uses_pre_reservation_retry_headroom(self):
+        from trottertracks import rpe_local_audit_pilot as pilot
+
+        ex = self.executor(capacity=4, independent_local_search=True, execution_hosts=['local'])
+        first = self.enqueue(ex, 'heavy-first').job.name
+        second = self.enqueue(ex, 'heavy-second').job.name
+        light = self.enqueue(ex, 'light').job.name
+        gib = pilot.GIB
+        with ex.store._connection(write=True) as db:
+            db.execute('UPDATE jobs SET detail=? WHERE job_id=?', (json.dumps({
+                pilot.LIVE_RETRY: dict(free_bytes=150*gib, occupied=0)}), first))
+
+        def offer(price, jobs, *, receipts=()):
+            report = dict(pbs_live_headroom=dict(jobs=jobs, exact_jobs=True, price_offer_job=price,
+                free_bytes=50*gib, guard_bytes=8*gib, price_offer_bytes=198*gib,
+                price_offer_free_bytes=248*gib))
+            return ex.rpc('/v1/poll', dict(host_id='local', slots=len(jobs), capacity=4, source_sha=self.source,
+                                          resource_report=report, durable_assignments=receipts))['assignments']
+
+        with patch.object(pilot, 'unified_binding', return_value={'job_id': 'synthetic'}):
+            assigned, = offer(first, [first])
+            self.assertEqual(assigned['job_id'], first)
+            self.assertEqual(ex.store.row(first)['detail'][pilot.PRICE_MEMORY_BOUND], 198*gib)
+            self.assertEqual(offer(second, [second, light]), [assigned])
+            self.assertEqual(ex.store.row(light)['state'], 'QUEUED')
+            receipt = [[assigned[k] for k in ('job_id', 'attempt_id', 'request_sha256')]]
+            ex.store.update('local', first, assigned['attempt_id'], 'RUNNING', {'pid': 42})
+            ordinary, = offer(second, [second, light], receipts=receipt)
+            self.assertEqual(ordinary['job_id'], light)
+            self.assertEqual(ex.store.row(second)['state'], 'QUEUED')
+
     def test_independent_claim_busy_defers_without_losing_queue_or_owner(self):
         import sqlite3
         ex=self.executor(capacity=2)

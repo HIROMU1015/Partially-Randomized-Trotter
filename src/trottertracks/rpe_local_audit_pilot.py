@@ -1057,6 +1057,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                                  price_bounds[price_candidate['class']] if price_candidate else 0)),
                                          **({'exact_jobs': True, 'price_offer_bytes': price_offer,
                                              'price_offer_job': price_candidate['job'] if price_offer else None,
+                                             'price_offer_free_bytes': light_free if price_offer else None,
                                              'price_offer_compile_bytes': price_offer if price_offer and
                                              is_compile(price_candidate['class']) else 0} if partitioned else {}),
                                          wait=None if chosen else reason,

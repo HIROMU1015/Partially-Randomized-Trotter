@@ -10069,12 +10069,16 @@ class DistributedExecutor(ConcurrentExecutor):
         return (self.run_dir/'STOP_REQUESTED.json').exists() or (
             getattr(self, '_local_controller_rollover', False) and self._controller_rollover_requested())
 
+    @staticmethod
+    def _durable_assignment_receipts(receipts):
+        return {tuple(receipt) for receipt in receipts
+                if isinstance(receipt, list) and len(receipt) == 3
+                and all(isinstance(field, str) for field in receipt)}
+
     def _replay_assignments(self, host, report, receipts, limit, owner_snapshot):
         if not limit:
             return []
-        durable = {tuple(receipt) for receipt in receipts
-                   if isinstance(receipt, list) and len(receipt) == 3
-                   and all(isinstance(field, str) for field in receipt)}
+        durable = self._durable_assignment_receipts(receipts)
 
         def missing(row):
             return (row['job_id'], row['attempt_id'], row['request_sha256']) not in durable and (
@@ -10854,6 +10858,22 @@ class DistributedExecutor(ConcurrentExecutor):
             # predicted writes conservatively until a terminal receipt arrives.
             reserved_storage = reserved_memory = new_memory = 0
             resource_owners = self._resource_owners(host, owned_now, value.get('resource_report'))
+            price_job = None
+            price_busy = False
+            if unified:
+                price_job = live_offer.get('price_offer_job') if live_offer.get('exact_jobs') is True else None
+                price_owners = [owner_rows[row['job_id']] for row in resource_owners
+                                if owner_rows[row['job_id']]['detail'].get(AuditPilot.PRICE_MEMORY_BOUND)
+                                and not (row['state'] == 'UNKNOWN'
+                                         and owner_rows[row['job_id']]['detail'].get('resource_released') is True)]
+                price_busy = bool(price_owners)
+                if price_busy:
+                    durable = self._durable_assignment_receipts(value.get('durable_assignments', ()))
+                    if any(row['state'] == 'ASSIGNED' and (row['job_id'], row['attempt_id'], row['request_sha256'])
+                           not in durable for row in price_owners):
+                        # Replay the missing owner before adding work to an
+                        # offer that could not charge its memory reservation.
+                        remaining = 0
             owned_grid = (row['request'] for row in owner_rows.values()
                           if row['state'] in ('ASSIGNED', 'STARTING', 'RUNNING'))
             upper_grid, deferred_grid = ((set(), set()) if stale or stopping
@@ -10946,11 +10966,15 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = claim_rows.get(task.job.name)
                 if task.status != 'QUEUED' or row is None or row['state']!='QUEUED':continue
-                if unified and ((live_budget is None and row['job_id'] not in live_positions)
-                        or not AuditPilot.retry_fits(
-                        (row.get('detail') or {}).get(AuditPilot.LIVE_RETRY), live_offer['free_bytes'], len(owned_now),
-                        live_offer['guard_bytes'])):
-                    continue
+                price_selected = row['job_id'] == price_job
+                if unified:
+                    free_at_launch = (live_offer.get('price_offer_free_bytes', live_offer['free_bytes'])
+                                      if price_selected else live_offer['free_bytes'])
+                    if ((live_budget is None and row['job_id'] not in live_positions)
+                            or (price_selected and price_busy)
+                            or not AuditPilot.retry_fits((row.get('detail') or {}).get(AuditPilot.LIVE_RETRY),
+                                                         free_at_launch, len(owned_now), live_offer['guard_bytes'])):
+                        continue
                 if pilot is not None and not AuditPilot.revocable_audit(row):
                     continue
                 if task.rule['kind']=='preparation' and not self._task_ready(task,row,verify=False):
@@ -11041,12 +11065,11 @@ class DistributedExecutor(ConcurrentExecutor):
                 elif not remaining:
                     break
                 detail = {'pbs_launch_resources': launch_fit} if launch_fit else {}
-                if (unified and live_offer.get('exact_jobs') is True
-                        and live_offer.get('price_offer_job') == row['job_id']):
+                if price_selected:
                     detail[AuditPilot.PRICE_MEMORY_BOUND] = live_offer['price_offer_bytes']
                 if unified and self._may_interrupt_for_live_memory(row):
                     detail.update({AuditPilot.UNIFIED: True, AuditPilot.ASSIGNED: True,
-                                   AuditPilot.LIVE_LAUNCH: dict(free_bytes=live_offer['free_bytes'],
+                                   AuditPilot.LIVE_LAUNCH: dict(free_bytes=free_at_launch,
                                                                occupied=len(owned_now))})
                 elif pilot is not None:
                     detail[AuditPilot.ASSIGNED] = True

@@ -159,7 +159,7 @@ _OWNED_ROWS_SQL = (
     "('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"
 )
 _OWNER_RESERVATION_FIELDS = ('pbs_launch_resources', 'pbs_allocation_token',
-                             'storage_reservation_bytes', 'preparation_workload', 'pbs_price_memory_bound_bytes')
+                             'storage_reservation_bytes', 'preparation_workload', AuditPilot.PRICE_MEMORY_BOUND)
 
 
 class QueueConnectionBusy(sqlite3.OperationalError):
@@ -2144,7 +2144,7 @@ class JobStore:
         # possible. A worker's status detail is not a new assignment.
         detail = dict(detail or {})
         for pilot_field in (AuditPilot.ASSIGNED, AuditPilot.NORMAL_RETRY, AuditPilot.UNIFIED,
-                            AuditPilot.LIVE_LAUNCH, AuditPilot.LIVE_RETRY):
+                            AuditPilot.LIVE_LAUNCH, AuditPilot.LIVE_RETRY, AuditPilot.PRICE_MEMORY_BOUND):
             detail.pop(pilot_field,None)
         if previous.get(AuditPilot.ASSIGNED) is not True:
             detail.pop(AuditPilot.ENDED,None)
@@ -2156,7 +2156,7 @@ class JobStore:
             detail['preparation_workload'] = previous['preparation_workload']
         for field in ('pbs_launch_resources', 'pbs_allocation_token', 'storage_reservation_bytes',
                       AuditPilot.ASSIGNED, AuditPilot.NORMAL_RETRY, AuditPilot.UNIFIED,
-                      AuditPilot.LIVE_LAUNCH, AuditPilot.LIVE_RETRY):
+                      AuditPilot.LIVE_LAUNCH, AuditPilot.LIVE_RETRY, AuditPilot.PRICE_MEMORY_BOUND):
             if field in previous:
                 detail[field] = previous[field]
         value = canonical(detail)

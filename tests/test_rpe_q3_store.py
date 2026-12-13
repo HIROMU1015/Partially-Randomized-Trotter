@@ -262,19 +262,21 @@ class StoreTests(unittest.TestCase):
 
     def test_workload_envelope_survives_same_attempt_replay(self):
         self.reserve()
-        envelope = dict(preparation_workload={'peak_units': 42}, pbs_launch_resources={'memory_bytes': 5})
+        envelope = dict(preparation_workload={'peak_units': 42}, pbs_launch_resources={'memory_bytes': 5},
+                        pbs_price_memory_bound_bytes=130)
         first = self.store.claim('server1', 1, assignment_detail=envelope)[0]
         self.store.update('server1', 'j1', first['attempt_id'], 'ASSIGNED', {'worker': 'durable'})
         current = JobStore(self.path).row('j1')
         self.assertEqual(current['attempt_id'], first['attempt_id'])
-        self.assertEqual(current['detail']['preparation_workload'], envelope['preparation_workload'])
+        self.assertEqual(current['detail'], dict(envelope, worker='durable'))
         self.assertEqual(current['detail']['pbs_launch_resources'], envelope['pbs_launch_resources'])
-        self.store.update('server1','j1',first['attempt_id'],'RUNNING',{'pid':123,'preparation_workload':{'peak_units':99}})
+        self.store.update('server1','j1',first['attempt_id'],'RUNNING',{'pid': 123, 'preparation_workload': {'peak_units': 99}, 'pbs_price_memory_bound_bytes': 1})
         current=self.store.row('j1')['detail']
         self.assertEqual(current['pbs_launch_resources'],envelope['pbs_launch_resources'])
         self.assertEqual(current['preparation_workload'],envelope['preparation_workload'])
+        self.assertEqual(current['pbs_price_memory_bound_bytes'], 130)
         self.store.update('server1','j1',first['attempt_id'],'COMPLETED_PENDING_TRANSFER',{})
-        self.assertEqual(self.store.row('j1')['detail']['preparation_workload'],envelope['preparation_workload'])
+        self.assertEqual(self.store.row('j1')['detail'], envelope)
         self.assertEqual(self.store.claim('server1', 1), [])
 
     def test_assignment_never_expires_after_disconnect(self):

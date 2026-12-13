@@ -292,6 +292,8 @@ def test_compile_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypa
 def test_named_audit_release_requeues_only_the_exact_resultless_attempt(tmp_path, monkeypatch, fault):
     f = fixture(tmp_path, monkeypatch, preparation=('audit', 'HCHAIN_SCOPED'))
     path, sessions, update, root, allocation, part, store, worker, job, owner = f
+    update.update(handoff_completed_preparations=True, handoff_completed_q3=True, local_ledger=False)
+    put(allocation/'CONTROL.json', dict(stop=True, transport_release_update=update))
     original = store.row('job')
     chosen = (('job', 'b'*32 if fault == 'wrong_attempt' else owner['attempt_id']),)
     if fault == 'existing_output':
