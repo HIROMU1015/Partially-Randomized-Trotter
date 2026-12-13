@@ -1240,7 +1240,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
         records[host] = dict(session=token, session_start=start, session_end=end, pilot=binding,
                              control=pilot.read(directory/'CONTROL.json', {}))
     if len(sessions) > 1 and set(specs) == set(sessions):
-        validate_fleet(plan, specs)
+        validate_fleet(plan, specs, retired)
     pilots = [r['pilot']['token'] for r in records.values() if r['pilot'] is not None]
     if len(set(pilots)) != len(pilots):
         raise ValueError('Final inventory does not identify distinct reservations')
@@ -1365,7 +1365,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                                     {k: proof[k] for k in ('token','job_id','attempt_id','request_sha256','completion_sha256')})
                                 record['unresolved'].remove(pending)
                             db.row_factory = None
-                        if record['unresolved'] and not ownership_only:
+                        if record['unresolved'] and (not ownership_only or retired):
                             # Attribute each open attempt to its exact session;
                             # only a crashed session's own attempts may wait for
                             # its same-reservation successor (release_update).
@@ -2249,6 +2249,8 @@ def prepare_interrupted_resume(prior, output, inventory, reservations, remote_pa
 
 def stopped_resume_spec(before, token, slot, update, *, plan=None):
     """Resume on a selected reservation, preserving the fixed plan."""
+    if before['profile'].get('host_id') in retired_hosts(update, plan):
+        raise ValueError('Stopped resume cannot restore a retired host')
     before = interrupted_worker_spec(before)
     if (before.get('reason') or {}).get('replay_pilot'):
         raise ValueError('Fixed reservation fence does not permit stopped RUN resume')
@@ -2330,6 +2332,17 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
         selected={h:uuid.uuid5(uuid.UUID(invocation),h).hex for h in previous}
         recovery=dict(previous=previous,selected=selected,reservations=reservations,inboxes=parents,
                       release_update=release_update,stop=stop,stopped_run=True)
+        retired = retired_hosts(release_update, plan)
+        if set(previous) != set(plan_hosts(plan)) - retired:
+            raise ValueError('Stopped resume must preserve the selected active hosts')
+        if retired:
+            for _, path, _, _, _ in packets:
+                prior_resume = read(path/'ASSIGNMENT.json').get('interrupted_resume') or {}
+                parent = prior_resume.get('previous')
+                if (not parent or prior_resume.get('selected') != previous
+                        or retired_hosts(prior_resume.get('release_update'), plan) != retired
+                        or recovery.setdefault('retirement_parent', parent) != parent):
+                    raise ValueError('Stopped resume retirement differs from selected packets')
         exact_file(old/'STOPPED_RESUME.json',encode(dict(recovery,output=str(output),entry=remote_script)))
         # Store the original bytes including older marker formats.
         exact_file(old/'STOP_REQUESTED.json',stop_path.read_bytes())
@@ -2361,6 +2374,26 @@ def prepare_stopped_resume(prior, output, reservations, remote_packet, remote_sc
         return marker
 
 
+def verify_retired_generation(root, directory, fixed, profile):
+    """Require positive release and PBS end evidence for the saved physical binding."""
+    import rpe_pbs_pilot as pilot
+    binding = read(directory/'PILOT.json')
+    pool = pilot.session_pool(root, binding)
+    physical = pilot.safe_id(binding['token'])
+    generation = pool/'allocations'/physical
+    job = read(directory/'SESSION_START.json').get('job_id')
+    receipt = pilot.read(generation/'sessions'/(directory.name+'.json'), {})
+    release = pilot.read(generation/'RELEASE.json', {})
+    if (not re.fullmatch(r'[0-9a-f]{32}', physical)
+            or profile['pbs']['offline_plan'] != fixed or binding.get('managed_host') != profile['host_id']
+            or not pilot.named_reservation_pool(pool) or receipt.get('directory') != str(directory)
+            or type(release.get('epoch')) not in (int, float) or not release['epoch'] > 0
+            or not any(pilot.gateway.matches_scheduler_end(
+                pilot.read(path/'ALLOCATION_END.json', {}), path.name, physical, job)
+                for path in (generation, directory))):
+        raise ValueError('Retired host lacks matching release and PBS end evidence')
+
+
 def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
     """One compute-side ownership reconciliation for the whole resumed fleet."""
     import fcntl
@@ -2369,13 +2402,24 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
     hosts=set(plan_hosts(plan))
     host=spec['profile']['host_id'];update=resume['release_update']
     validate_release_update(update)
-    if (set(previous)!=hosts or set(selected)!=hosts or set(resume['reservations'])!=hosts
+    retired = retired_hosts(update, plan)
+    hosts -= retired
+    if (host not in hosts or set(resume['inboxes']) != hosts
+            or set(previous)!=hosts or set(selected)!=hosts or set(resume['reservations'])!=hosts
             or len(set(previous.values()))!=len(hosts) or len(set(selected.values()))!=len(hosts)
             or set(previous.values())&set(selected.values()) or selected[host]!=spec['token']
             or any(not re.fullmatch(r'[0-9a-f]{32}',t) for t in (*previous.values(),*selected.values()))
             or resume['stop'].get('reason')!='USER_REQUESTED_STOP'
             or resume['stop'].get('sessions',previous)!=previous):
         raise ValueError('Stopped resume session set differs')
+    if retired or 'retirement_parent' in resume:
+        parent = resume.get('retirement_parent')
+        path = root/'recovery'/hashlib.sha256(encode(parent)).hexdigest()/'SESSIONS.json'
+        prior = read(path) if parent and path.is_file() else {}
+        prior = prior.get('resume', prior)
+        if (not retired or prior.get('previous') != parent or prior.get('selected') != previous
+                or retired_hosts(prior.get('release_update'), plan) != retired):
+            raise ValueError('Stopped resume retirement differs from saved selection')
     parents=stopped_inboxes(root,resume['reservations'],[h+'='+p for h,p in resume['inboxes'].items()])
     if Path(parents[host]).parent.resolve()!=Path(generation).resolve():
         raise ValueError('Stopped resume targets another physical generation')
@@ -2435,7 +2479,8 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
             sys.path[:0]=[str(Path(update['worker_root'])/'src'),str(Path(update['worker_root'])/'scripts')]
             from rpe_pbs_release_interruption import reconcile_stopped_attempts, reconciliation_needed
             plan_path=Path(spec['profile']['pbs']['offline_plan']['path'])
-            inventory=ended_inventory(plan_path,previous,ownership_only=True)
+            options = dict(retired=retired) if retired else {}
+            inventory=ended_inventory(plan_path,previous,ownership_only=True,**options)
             for h,row in inventory['sessions'].items():
                 control=row.get('control',{})
                 end=row.get('session_end') or {}
@@ -2447,12 +2492,24 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
                         or not (allocation_ended or (end.get('reason')=='WORKER_EXIT' and end.get('returncode')==0))):
                     raise ValueError('Stopped resume requires user-stopped sessions with exact end evidence')
             # No older or unrelated session may still own this RUN.
+            # Attribute every started session, even when the last selection
+            # for a retired host detached before start. Never infer an end
+            # from an idle node, a worker exit alone or missing PBS history.
+            proved = set()
             for directory in (root/'allocations').iterdir():
                 # The selected successor may already have started: the keeper
                 # attaches it while the rollout probe applies the same packet.
                 if (directory.name in previous.values() or directory.name in selected.values()
                         or not (directory/'SESSION_START.json').exists()):
                     continue
+                if retired:
+                    old = read(directory/'SPEC.json')
+                    profile = old['profile']
+                    if profile['host_id'] in retired:
+                        if old['token'] != directory.name:
+                            raise ValueError('Retired session identity differs')
+                        verify_retired_generation(root, directory, spec['profile']['pbs']['offline_plan'], profile)
+                        proved.add(profile['host_id'])
                 ended=directory/'SESSION_END.json'
                 if ended.exists():
                     value=read(ended)
@@ -2479,6 +2536,13 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
                     if matches_scheduler_end(value,directory.name,binding.get('token'),started.get('job_id')):
                         continue
                 raise ValueError('Another RUN session has no end evidence')
+            if proved != retired:
+                raise ValueError('Missing started session for retired host')
+            if retired:
+                for row in inventory['packages'].values():
+                    owners = row.get('unresolved_owner_sessions', [])
+                    if len(owners) != len(row['unresolved']) or not set(owners) <= set(previous.values()):
+                        raise ValueError('Stopped resume has retired or unknown unresolved ownership')
             if reconciliation_needed(inventory):
                 from trottertracks.rpe_pbs_ledger_lifecycle import close_local_ledger
                 for package, row in inventory['packages'].items():
@@ -2490,8 +2554,8 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
                         with (part/'OWNER.lock').open('r+b') as lock:
                             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             close_local_ledger(part, nfs=True)
-                reconcile_stopped_attempts(plan_path,previous,inventory)
-                inventory=ended_inventory(plan_path,previous,ownership_only=True)
+                reconcile_stopped_attempts(plan_path,previous,inventory,**options)
+                inventory=ended_inventory(plan_path,previous,ownership_only=True,**options)
             if inventory['status']!='PASS':
                 raise ValueError('Stopped resume has unresolved attempt ownership')
         with (shared/'STOP.lock').open('a+b') as stop_lock:

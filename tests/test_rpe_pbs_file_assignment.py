@@ -3942,7 +3942,7 @@ def test_retiring_a_never_attached_session_fences_a_late_keeper(tmp_path):
         assignment.retire_session(root, 'pbs-b', running, update)
 
 
-def test_release_update_retires_a_crashed_host_and_resumes_every_package_on_one_node(tmp_path, monkeypatch):
+def prepare_retired_host(tmp_path, monkeypatch):
     run, old, _ = prepare(tmp_path, monkeypatch, hosts=HOSTS)
     plan = assignment.read(run/'PBS_PARTITION_PLAN.json')
     _, multi, packets = assignment.selected_packets(old)
@@ -4001,10 +4001,97 @@ def test_release_update_retires_a_crashed_host_and_resumes_every_package_on_one_
     monkeypatch.setattr(pilot,'physical',live_physical)
     monkeypatch.setattr(pilot.gateway,'submit_async',lambda *args:pytest.fail('new physical reservation'))
     assert assignment.apply(packet)['pilot'] == physical[HOSTS[0]]['token']
+    return run, root, spec, physical, path, unretired
+
+
+def test_release_update_retires_a_crashed_host_and_resumes_every_package_on_one_node(tmp_path, monkeypatch):
+    _, _, spec, _, path, unretired = prepare_retired_host(tmp_path, monkeypatch)
     # Later releases keep the host retired; omitting it is a different fleet.
     successor = {HOSTS[0]: spec['token']}
     with pytest.raises(ValueError, match='every selected host'):
         assignment.request_release_drain(path, successor, unretired)
+
+
+@pytest.mark.parametrize('case', ['local', 'nfs', 'no-release', 'no-end', 'wrong-job', 'owner', 'no-parent'])
+def test_stopped_resume_after_retirement(tmp_path, monkeypatch, case):
+    import shutil
+    run, root, spec, physical, path, update = prepare_retired_host(tmp_path, monkeypatch)
+    host, lost = HOSTS
+    plan = assignment.read(path)
+    active = root/'allocations'/spec['token']
+    put(active/'SESSION_START.json', dict(job_id=physical[host]['job_id'], epoch=3))
+    put(active/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0, epoch=4))
+    put(active/'CONTROL.json', dict(stop=True))
+    stop = dict(reason='USER_REQUESTED_STOP', sessions={host: active.name})
+    put(run/'STOP_REQUESTED.json', stop)
+    put(root/'independent-search/STOP_REQUESTED.json', stop)
+    def generation(h):
+        return pilot.current_managed_pool(root, h)/'allocations'/physical[h]['token']
+    retired = generation(lost)
+    if case != 'no-release':
+        put(retired/'RELEASE.json', dict(epoch=3))
+    if case != 'no-end':
+        pilot.gateway.record_scheduler_end(retired, 'wrong' if case == 'wrong-job' else physical[lost]['job_id'],
+            dict(job_state='F', Job_Name='RPE'+retired.name[:12]))
+    if case == 'owner':
+        part = root/'independent-search/parts'/plan['packages'][1]['id']
+        owner = pilot.managed_owner(retired.parents[1])['session']
+        put(part/'worker/job/attempt/PBS_ATTEMPT_OWNER.json', dict(token=owner))
+        (part/'OWNER.lock').touch()
+        (part/'distributed').mkdir()
+        with sqlite3.connect(part/'distributed/QUEUE.sqlite3') as db:
+            db.execute('CREATE TABLE jobs(job_id,method,state,attempt_id,request_sha256)')
+            db.execute("INSERT INTO jobs VALUES('job','PR_DF','RUNNING','attempt','sha')")
+    pool = pilot.reserved_node_pool(root, 'replacement')
+    target = pool/'allocations'/('9'*32)
+    put(pool/'CURRENT.json', dict(token=target.name))
+    put(target/'SPEC.json', dict(resources=spec['resources'], run_managed=True))
+    put(target/'KEEPER_CAPABILITIES.json', dict(job_id='9.test', local_ledger_protocol=1))
+    monkeypatch.setenv('PBS_JOBID', '9.test')
+    out = tmp_path/'resume'
+    args = (tmp_path/'new', out, {host: pool.name}, [host+'='+str(target/'assignments')], '/entry')
+    with pytest.raises(ValueError, match='preserve'):
+        assignment.prepare_stopped_resume(*args, release_update=update)
+    assert (run/'STOP_REQUESTED.json').exists()
+    update = dict(update, retired_hosts=[lost], local_ledger=case != 'nfs')
+    with pytest.raises(ValueError, match='restore a retired host'):
+        assignment.stopped_resume_spec(dict(spec, profile=dict(spec['profile'], host_id=lost)),
+                                       'c'*32, pool.name, update, plan=plan)
+    marker = assignment.prepare_stopped_resume(*args, release_update=update)
+    assert set(marker['sessions']) == {host}
+    inbox = target/'assignments'/marker['sessions'][host]
+    shutil.copytree(out/host, inbox)
+    packet = assignment.read(inbox/'ASSIGNMENT.json')
+    assert packet['spec']['profile']['pbs']['local_ledger'] == update['local_ledger']
+    if case == 'no-parent':
+        packet['interrupted_resume']['retirement_parent'] = {host: 'f'*32}
+        put(inbox/'ASSIGNMENT.json', packet)
+    def attach():
+        return assignment.apply(inbox, generation=target)
+    if case not in ('local', 'nfs'):
+        error = {'owner':'unresolved ownership', 'no-parent':'saved selection'}.get(case, 'release and PBS end')
+        with pytest.raises(ValueError, match=error):
+            attach()
+        assert (root/'independent-search/STOP_REQUESTED.json').is_file()
+        assert not (pool/'OWNER.json').exists()
+        return
+    with pytest.raises(ValueError, match='not been released'):
+        attach()
+    put(generation(host)/'RELEASE.json', dict(epoch=5))
+    live = pilot.physical
+    def physical_status(pool, token, **kw):
+        if token == target.name:
+            return dict(status='R', job_id='9.test', scheduler=dict(Job_Name='RPE'+token[:12],
+                        Resource_List=spec['resources'], resources_used=dict(walltime='00:01:00')))
+        return live(pool, token, **kw)
+    monkeypatch.setattr(pilot, 'physical', physical_status)
+    with pytest.raises(BlockingIOError, match='still releasing'):
+        attach()
+    monkeypatch.setattr(pilot, 'physical', lambda pool, token, **kw: physical_status(pool, token, **kw)
+        if token == target.name else dict(status='F', job_id=physical[host]['job_id'],
+                                         scheduler=dict(Job_Name='RPE'+token[:12])))
+    assert attach()['pilot'] == target.name
+    assert assignment.read(path) == plan
 
 
 def test_shadow_determination_release_preserves_fixed_plan():

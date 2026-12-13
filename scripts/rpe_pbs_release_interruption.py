@@ -267,12 +267,14 @@ def reconcile_interruptions(plan_path, sessions, update, inventory):
     return reconcile_owned_interruptions(root,plan,sessions,update,inventory)
 
 
-def reconcile_stopped_attempts(plan_path,sessions,inventory):
+def reconcile_stopped_attempts(plan_path,sessions,inventory,*,retired=()):
     """Called only by the explicitly selected stopped-RUN keeper attachment."""
     on_compute_node()
     plan_path=Path(plan_path).resolve();plan=read(plan_path);root=plan_path.parent.parent
+    hosts = set(plan_hosts(plan))
     if (plan_path!=root/'offline-plans'/(hashlib.sha256(encode(plan)).hexdigest()+'.json')
-            or set(sessions)!=set(plan_hosts(plan)) or len(set(sessions.values()))!=len(sessions)):
+            or not set(retired) < hosts or set(sessions) != hosts - set(retired)
+            or len(set(sessions.values()))!=len(sessions)):
         raise ValueError('Stopped resume plan/session identity differs')
     for host,token in sessions.items():
         if not re.fullmatch(r'[0-9a-f]{32}',token):
