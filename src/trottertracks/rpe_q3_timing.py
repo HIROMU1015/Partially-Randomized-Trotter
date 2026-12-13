@@ -8,6 +8,7 @@ from collections import Counter, defaultdict, deque
 from contextlib import closing, contextmanager
 from fractions import Fraction
 from functools import lru_cache
+from http.client import HTTPException
 import json
 import math
 import os
@@ -51,12 +52,19 @@ class RPCRetryBackoff:
             entry = self.cooldowns.get(endpoint)
             return entry is not None and self.clock() < entry[0]
 
+    def _failed(self, endpoint, previous, minimum=0):
+        with self.lock:
+            # Parallel responses from the same wave count as one failure.
+            if self.cooldowns.get(endpoint) is previous:
+                delay = min(30, max(minimum, 1 if previous is None else 2*previous[1]))
+                self.cooldowns[endpoint] = (self.clock()+delay, delay)
+
     @contextmanager
     def request(self, endpoint):
         with self.lock:
             previous = self.cooldowns.get(endpoint)
             if previous is not None and self.clock() < previous[0]:
-                raise RPCBackoffActive(f'Controller RPC {endpoint} is backing off after HTTP 503')
+                raise RPCBackoffActive(f'Controller RPC {endpoint} is backing off')
         try:
             yield
         except HTTPError as error:
@@ -67,12 +75,14 @@ class RPCRetryBackoff:
                     minimum = int(retry_after)
                 except (TypeError, ValueError):
                     minimum = 0
-                with self.lock:
-                    # Parallel responses from the same wave count as one failure.
-                    if self.cooldowns.get(endpoint) is previous:
-                        delay = min(30, max(minimum, 1 if previous is None else 2*previous[1]))
-                        self.cooldowns[endpoint] = (self.clock()+delay, delay)
+                self._failed(endpoint, previous, minimum)
             raise
+        except HTTPException as error:
+            if endpoint != '/v1/poll':
+                raise
+            # The controller replays any unacknowledged claim on repoll.
+            self._failed(endpoint, previous)
+            raise OSError(f'Poll response failed: {error}') from error
         else:
             if previous is not None:
                 with self.lock:

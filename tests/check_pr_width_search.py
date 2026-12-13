@@ -95,7 +95,7 @@ class ArtificialCompletion:
                     metadata_only=True)
 
     def install(self, context, problem, records):
-        routes=deepcopy(problem['execution_routes'])
+        routes={method:list(deepcopy(entries)) for method,entries in problem['execution_routes'].items()}
         for r in records:
             if r['status']!='READY_FOR_SEARCH':continue
             req=r['request'];method=req['method'];d=req['design'];cid=r['configuration_id']

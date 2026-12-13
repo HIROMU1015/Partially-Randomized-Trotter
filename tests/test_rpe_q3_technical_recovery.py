@@ -531,8 +531,12 @@ def test_tag_scan_program_matches_any_of_several_tags(tmp_path):
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
                              env=dict(os.environ, RPE_TEST_SCAN_TAG=tag.split('=', 1)[1]))
     try:
-        found = subprocess.run([sys.executable, '-B', '-c', tags._SCAN, 'RPE_TEST_SCAN_TAG=absent', tag])
-        missing = subprocess.run([sys.executable, '-B', '-c', tags._SCAN, 'RPE_TEST_SCAN_TAG=absent'])
+        # Keep the real tagged process, but exclude unrelated D-state tasks
+        # which legitimately make a machine-wide negative scan ambiguous.
+        (tmp_path/str(child.pid)).symlink_to(f'/proc/{child.pid}')
+        program = tags._SCAN.replace("Path('/proc')", f"Path({str(tmp_path)!r})")
+        found = subprocess.run([sys.executable, '-B', '-c', program, 'RPE_TEST_SCAN_TAG=absent', tag])
+        missing = subprocess.run([sys.executable, '-B', '-c', program, 'RPE_TEST_SCAN_TAG=absent'])
     finally:
         child.kill()
         child.wait()

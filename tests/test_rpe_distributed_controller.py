@@ -2633,11 +2633,39 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(executor.store.row(first.job.name)['attempt_id'],owned['attempt_id'])
 
     def test_lost_poll_response_replays_same_attempt_without_overfilling(self):
+        from http.client import IncompleteRead
+        from io import BytesIO
+        from trottertracks.rpe_q3_timing import RPCRetryBackoff
+        from trottertracks.rpe_q3_worker import Worker
+
         executor = self.executor(capacity=2)
         first_task = self.enqueue(executor, 'first')
         second_task = self.enqueue(executor, 'second')
-        lost = self.poll(executor)['assignments']
-        replayed = self.poll(executor)['assignments']
+        worker = object.__new__(Worker)
+        worker.controller, worker.host_id, worker.profile = 'http://localhost', 'server1', {}
+        worker._http_slots = threading.BoundedSemaphore(1)
+        now = [0.]
+        worker._rpc_backoff = RPCRetryBackoff(clock=lambda: now[0])
+        replies = []
+
+        class Truncated(BytesIO):
+            def read(self):
+                raise IncompleteRead(super().read(32), len(self.getvalue())-32)
+
+        def send(request, timeout):
+            reply = executor.rpc('/v1/poll', json.loads(request.data))
+            replies.append(reply['assignments'])
+            return (Truncated if len(replies) == 1 else BytesIO)(json.dumps(reply, default=str).encode())
+
+        payload = dict(host_id='server1', slots=1, cached_prefixes=[], source_sha=self.source)
+        with patch('urllib.request.urlopen', side_effect=send):
+            with self.assertRaises(OSError) as failure:
+                worker._http('/v1/poll', payload)
+            self.assertIsInstance(failure.exception.__cause__, IncompleteRead)
+            self.assertTrue(worker._rpc_backoff.waiting('/v1/poll'))
+            now[0] += 1
+            replayed = worker._http('/v1/poll', payload)['assignments']
+        lost = replies[0]
         self.assertEqual(replayed, lost)
         self.assertEqual(len(replayed), 1)
         self.assertEqual(executor.store.row(second_task.job.name)['state'], 'QUEUED')
