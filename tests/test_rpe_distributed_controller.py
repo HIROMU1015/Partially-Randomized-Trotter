@@ -4698,6 +4698,51 @@ class ControllerFailures(unittest.TestCase):
         self.assertEqual(answers[('index-removed', self.proposal('index-removed')['vector'])]['source'],
                          'ACCEPTED_CENTRAL_SUMMARY')
 
+    def _replay_audit_batch_with_changed_answer(self, *, replaced):
+        proposals, jobs = self._seed_selector_replay_index(('changed', 'same', 'other'))
+        path = jobs[0]/'OUTCOME.json'
+        outcome = json.loads(path.read_text())
+        outcome['MSE_upper'] = dict(numerator=9, denominator=1)
+        path.write_text(json.dumps(outcome))
+        ex, view = self._selector_replay_successor()
+        index = ex.state.selector_replay_index
+        snapshots = []
+        original = ex.store.replay_audit_rows
+
+        def snapshot(ids):
+            rows = original(ids)
+            snapshots.append(set(rows))
+            if replaced and len(snapshots) == 2:
+                rows[jobs[0].name]['attempt_id'] = 'new-owner'
+            return rows
+
+        # Collect the three references before the single audit lane runs.
+        gate = threading.Event()
+        index.pool.submit(gate.wait, 5)
+        with patch.object(ex.store, 'replay_audit_rows', snapshot):
+            try:
+                self.assertEqual(len(list(view.read_scaled_completions(proposals.get))), 3)
+            finally:
+                gate.set()
+            if replaced:
+                ex.verify_selector_replay_index()
+                self.assertFalse(index.disabled)
+                self.assertNotIn((view.method, jobs[0].name), index.references)
+                self.assertEqual(len(index.verified), 2)
+                self.assertFalse((self.run/'STOP_REQUESTED.json').exists())
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'review required'):
+                    ex.verify_selector_replay_index()
+                self.assertTrue((self.run/'STOP_REQUESTED.json').exists())
+            self.assertEqual(snapshots, [{job.name for job in jobs}]*2)
+        self.close_one(ex)
+
+    def test_disk_selector_replay_batch_changed_identity_is_only_a_miss(self):
+        self._replay_audit_batch_with_changed_answer(replaced=True)
+
+    def test_disk_selector_replay_batch_same_identity_still_stops(self):
+        self._replay_audit_batch_with_changed_answer(replaced=False)
+
     def test_disk_selector_replay_mismatch_stops_and_disables_run(self):
         proposals, jobs = self._seed_selector_replay_index(('index-mismatch',))
         path = jobs[0]/'OUTCOME.json'

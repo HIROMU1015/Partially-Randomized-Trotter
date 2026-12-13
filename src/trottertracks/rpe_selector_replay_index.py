@@ -22,6 +22,7 @@ VERSION = 2
 # Bump when ingest, evaluation or replay interpretation changes.
 ANSWER_VERSION = 1
 STALE_IDENTITY = object()
+AUDIT_BATCH_SIZE = 128
 AUDIT_RETRY_DELAYS = (0.1, 0.5)
 BOUNDS = ('MSE_lower', 'MSE_upper')
 
@@ -49,7 +50,7 @@ def decode_answer(answer):
 
 
 class SelectorReplayIndex:
-    def __init__(self, part, plan_sha256, validator, on_failure):
+    def __init__(self, part, plan_sha256, validator, on_failure, *, verify_batch=None):
         part = Path(part).resolve()
         independent = part.parent.name == 'parts' and part.parent.parent.name == 'independent-search'
         run = part.parents[2] if independent else part
@@ -82,6 +83,10 @@ class SelectorReplayIndex:
         self.verified_stream = None
         self.unverified = 0
         self.pending = []
+        self.verify_batch = verify_batch
+        self._audit_tail = None
+        self._closing = threading.Event()
+        self._interrupted = False
         self.scheduled = set()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rpe-replay-audit',
                                        initializer=self._lower_priority)
@@ -371,12 +376,16 @@ class SelectorReplayIndex:
     def _schedule(self, reference, verification):
         self.scheduled.add(self._audit_key(reference))
 
-        def audit():
+        def audit(reference, checked=None):
             entry = None
             for delay in (*AUDIT_RETRY_DELAYS, None):
                 try:
-                    entry = self._read_reference(reference)
-                    result = verification(reference['method'], entry)
+                    if checked is None:
+                        entry = self._read_reference(reference)
+                        result = verification(reference['method'], entry)
+                    else:
+                        entry, result = checked
+                        checked = None
                     if result is STALE_IDENTITY:
                         # Invalidate only this entry. A new ledger identity
                         # takes the ordinary replay route.
@@ -407,8 +416,38 @@ class SelectorReplayIndex:
                                       reference=reference, reason=str(exc), attempts=len(AUDIT_RETRY_DELAYS)+1))
                     return
 
-        # Queue only compact immutable references, not decoded fractions.
-        self.pending.append(self.pool.submit(audit))
+        # Coalesce only already waiting references. No timer, no delay
+        # for sparse arrivals and no decoded payloads in the backlog.
+        if self.verify_batch is None:
+            self.pending.append(self.pool.submit(audit, reference))
+            return
+        if self._audit_tail is not None and len(self._audit_tail) < AUDIT_BATCH_SIZE:
+            self._audit_tail.append(reference)
+            return
+        batch = self._audit_tail = [reference]
+
+        def drain():
+            with self.lock:
+                if self._audit_tail is batch:
+                    self._audit_tail = None
+            checked = {}
+            if len(batch) > 1:
+                try:
+                    entries = [(ref['method'], self._read_reference(ref)) for ref in batch]
+                    results = self.verify_batch(entries, self._closing)
+                    checked = {i: (entries[i][1], result) for i, result in enumerate(results)
+                               if result is not None}
+                except Exception:
+                    # An unreadable locator or busy batch is not a mismatch.
+                    # The per-entry retry path below remains authoritative.
+                    checked = {}
+            for i, ref in enumerate(batch):
+                if self._closing.is_set() and i not in checked:
+                    self._interrupted = True
+                    continue
+                audit(ref, checked.get(i))
+
+        self.pending.append(self.pool.submit(drain))
 
     def verify_later(self, reference, verification, *, stamp=None):
         method, job = reference['method'], reference['job']
@@ -486,7 +525,7 @@ class SelectorReplayIndex:
 
     def _clear_verified(self):
         with self.lock:
-            if self.error is not None or self.disabled or any(not future.done() or future.cancelled() for future in self.pending):
+            if self._interrupted or self.error is not None or self.disabled or any(not future.done() or future.cancelled() for future in self.pending):
                 return
             try:
                 if self.pending_stream is not None:
@@ -516,6 +555,7 @@ class SelectorReplayIndex:
     def close(self):
         # Final reporting uses verify_all first. A handoff only waits for
         # the currently running audit; cancelled obligations remain durable.
+        self._closing.set()
         self.pool.shutdown(wait=True, cancel_futures=True)
         self.check_external_failure()
         self._clear_verified()

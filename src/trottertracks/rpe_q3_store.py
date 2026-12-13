@@ -1023,7 +1023,9 @@ class JobStore:
                 placeholders = ','.join('?' for _ in group)
                 rows = db.execute(
                     "SELECT job_id,method,request_sha256,completion_sha256,attempt_id,"
+                    # A wide IN can otherwise scan every ACCEPTED job per batch.
                     "json_extract(detail,'$.outcome_status') AS outcome_status FROM jobs "
+                    "INDEXED BY sqlite_autoindex_jobs_1 "
                     "WHERE state='ACCEPTED' AND adopted_epoch IS NOT NULL "
                     f"AND job_id IN ({placeholders})", group)
                 result.update((row['job_id'], dict(row)) for row in rows)
