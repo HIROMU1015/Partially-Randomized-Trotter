@@ -2548,7 +2548,9 @@ class Worker:
         # locally, but only report a changed state or detail.
         previous=self.reported.get(attempt) or {}
         transfer_pending = (transfer and state['state'] == 'COMPLETED_PENDING_TRANSFER'
-                            and getattr(self, '_release_transfer_deadline', None) is None)
+                            and getattr(self, '_release_transfer_deadline', None) is None
+                            and not (getattr(self, '_handoff_preparations_only', False)
+                                     and Preparation.is_preparation(assignment)))
         direct_completion = (transfer_pending and previous.get('state') == 'RUNNING'
                              and state['detail'].get('outcome_status') in COMPLETE_Q3_OUTCOMES
                              and self.profile.get('local_result_manifest') is True
@@ -2921,6 +2923,9 @@ class Worker:
                 continue
             state = read(attempt/'WORKER_STATE.json')
             if state['state'] not in ('TRANSFERRED','SUPERSEDED','UNKNOWN'):
+                if (handoff and getattr(self, '_handoff_preparations_only', False)
+                        and not Preparation.is_preparation(self.records[attempt])):
+                    return True
                 if (handoff and state['state'] == 'COMPLETED_PENDING_TRANSFER'
                         and (completed_local(attempt, self.records[attempt], preparations=preparations)
                              or preparations and Preparation.is_preparation(self.records[attempt])
@@ -3144,12 +3149,17 @@ class Worker:
                     drain = ((pbs_part/'STOP_REQUESTED.json').is_file()
                              or (pbs_part.parent.parent/'STOP_REQUESTED.json').is_file())
                 release = None
-                if (drain and pbs_part is not None and self.host_id == 'local'
-                        and self.profile.get('local_result_manifest') is True):
+                if drain and pbs_part is not None and self.host_id == 'local':
                     from .rpe_pbs_pending_q3 import scope
                     release = scope(pbs_part)
-                    if (release is not None and release.get('preparations')
-                            and getattr(self, '_release_transfer_deadline', None) is None):
+                    if self.profile.get('local_result_manifest') is not True:
+                        # Legacy Q3 still needs ordinary RPC delivery. Do not
+                        # apply the shared RPC deadline to those transfers.
+                        self._handoff_preparations_only = bool(release and release.get('preparations'))
+                        if not self._handoff_preparations_only:
+                            release = None
+                    elif (release is not None and release.get('preparations')
+                          and getattr(self, '_release_transfer_deadline', None) is None):
                         self._release_transfer_deadline = time.monotonic()+60
                 if drain and (stop := getattr(self, '_native_readiness_stop', None)) is not None:
                     stop.set()
@@ -3167,13 +3177,11 @@ class Worker:
                     polled = True
                 if (drain or once or self.stop.is_set()) and not self.pending():
                     break
-                if (drain and pbs_part is not None and self.host_id == 'local'
-                        and self.profile.get('local_result_manifest') is True):
+                if release is not None and not self.pending(handoff=release):
                     # close() joins already-started RPCs, cancels queued
                     # futures and records the remaining receipts.
-                    if release is not None and not self.pending(handoff=release):
-                        self._prepared_q3_handoff = release
-                        break
+                    self._prepared_q3_handoff = release
+                    break
                 if self.stop.is_set():
                     time.sleep(self.poll_seconds)
                 elif wakeup is not None and getattr(self, '_native_poll_request', None) is not None:

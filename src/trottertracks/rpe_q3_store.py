@@ -347,6 +347,15 @@ def _queue_change_journal(path):
         return _CHANGE_JOURNALS.setdefault(os.path.realpath(path), _QueueChangeJournal())
 
 
+# A literal equality lets SQLite use each existing partial index. Combining
+# the event names with IN scanned the entire PBS event history on SQLite 3.26.
+_PREPARATION_RETRIES = (
+    ('PREPARATION_RELEASE_REQUEUED', 'preparation_release_retry'),
+    (AuditPilot.REQUEUE, 'local_audit_redispatch'),
+)
+_Q3_RETRIES = (('Q3_TECHNICAL_REQUEUED', 'q3_technical_redispatch'),)
+
+
 class JobStore:
     """One local database per controller run; safe across threads/processes.
 
@@ -425,8 +434,6 @@ class JobStore:
                     sha256 TEXT PRIMARY KEY,
                     compressed BLOB NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS q3_technical_redispatch ON events(job_id) WHERE event='Q3_TECHNICAL_REQUEUED';
-                CREATE INDEX IF NOT EXISTS preparation_release_retry ON events(job_id) WHERE event='PREPARATION_RELEASE_REQUEUED';
                 CREATE INDEX IF NOT EXISTS preparation_compat_reissue ON events(job_id) WHERE event='PREPARATION_COMPAT_REISSUED';
                 CREATE INDEX IF NOT EXISTS pbs_buffer_redispatch ON events(job_id) WHERE event='PBS_READY_BUFFER_REQUEUED';
                 CREATE INDEX IF NOT EXISTS prelaunch_redispatch
@@ -442,10 +449,13 @@ class JobStore:
             ''')
             # Optional accelerator. A contended old ledger still has the
             # same query semantics and can build it on the next open.
-            optional_indexes = {
-                'Local audit redispatch': "CREATE INDEX IF NOT EXISTS local_audit_redispatch "
-                                          "ON events(job_id) WHERE event='LOCAL_AUDIT_PILOT_REQUEUED'",
-            }
+            optional_indexes = {}
+            # Only the owner controller upgrades an existing PBS ledger.
+            # In particular, settlement and inventory may open it too.
+            if pbs_resume or (original.parent.name != 'distributed' and not os.environ.get('PBS_JOBID')):
+                for event, index in _PREPARATION_RETRIES + _Q3_RETRIES:
+                    optional_indexes[index] = (f"CREATE INDEX IF NOT EXISTS {index} "
+                                               f"ON events(job_id) WHERE event='{event}'")
             if pbs_resume:
                 # Build on the controller's actual ledger, not a shared copy
                 # during handoff. Both reads skip the large JSON overflow pages.
@@ -459,7 +469,8 @@ class JobStore:
                     # A page limit may prevent an extra index while the old
                     # ledger remains usable. Never suppress a required write.
                     code = getattr(exc, 'sqlite_errorcode', 0) & 255
-                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL):
+                    if label == 'Accepted resume' and code not in (
+                            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL):
                         raise
                     try:
                         print(f'{label} index deferred: {exc}', file=sys.stderr)
@@ -1790,16 +1801,37 @@ class JobStore:
             return self._retry_charges(db, method)
 
     @staticmethod
+    def _retry_totals(db, retries, method=None):
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE tbl_name='events'")}
+        if 'events' not in names:
+            return {}  # legacy receipts without a retry event ledger
+
+        def totals(source):
+            where = '' if method is None else 'WHERE jobs.method=?'
+            return dict(db.execute(f"""SELECT jobs.method,COALESCE(sum(json_extract(r.detail,'$.charged')),0)
+                FROM ({source}) AS r CROSS JOIN jobs USING(job_id) {where} GROUP BY jobs.method""",
+                () if method is None else (method,)))
+
+        if all(index in names for _, index in retries):
+            # Iterate only the sparse retry events, then look up each owner.
+            # UNION ALL preserves repeated charges, even on the same job.
+            source = ' UNION ALL '.join(
+                f"SELECT job_id,detail FROM events INDEXED BY {index} WHERE event='{event}'"
+                for event, index in retries)
+            try:
+                return totals(source)
+            except sqlite3.OperationalError as exc:
+                # An older partial index can have a different predicate.
+                if not str(exc).startswith(('no query solution', 'no such index:')):
+                    raise
+        # Old or interrupted upgrade: at most one event pass per snapshot.
+        events = ','.join(f"'{event}'" for event, _ in retries)
+        return totals(f"SELECT job_id,detail FROM events WHERE event IN ({events})")
+
+    @staticmethod
     def _retry_charges(db, method):
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None:
-            return 0  # legacy receipts without a retry event ledger
-        if method.startswith('PREPARATION:'):
-            events = ('PREPARATION_RELEASE_REQUEUED', AuditPilot.REQUEUE)
-        else:
-            events = ('Q3_TECHNICAL_REQUEUED',)
-        placeholders = ','.join('?' for _ in events)
-        return db.execute(f"""SELECT COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-            FROM events JOIN jobs USING(job_id) WHERE method=? AND event IN ({placeholders})""", (method,*events)).fetchone()[0]
+        retries = _PREPARATION_RETRIES if method.startswith('PREPARATION:') else _Q3_RETRIES
+        return JobStore._retry_totals(db, retries, method).get(method, 0)
 
     @staticmethod
     def _audit_pressure_requeued(db, job_id):
@@ -1850,13 +1882,29 @@ class JobStore:
         current = (host_fingerprints or {}).get(job_id)
         return isinstance(current, dict) and isinstance(expected, str) and digest(current) == expected
 
+    def preparation_counts(self):
+        """One snapshot for all three counters and stages at handoff."""
+        result = {stage: dict(reserved=0, assigned=0, launched=0) for stage in ('signal','compile','audit')}
+        with self._connection(snapshot=True) as db:
+            for method, reserved, assigned, launched in db.execute("""
+                    SELECT method, sum(state!='CANCELLED'), count(assigned_epoch),
+                           sum(started_epoch IS NOT NULL OR completion_sha256 IS NOT NULL)
+                    FROM jobs WHERE method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
+                    AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""):
+                result[method[12:]] = dict(reserved=reserved, assigned=assigned, launched=launched)
+            charges = self._retry_totals(db, _PREPARATION_RETRIES)
+        for stage, counts in result.items():
+            extra = charges.get('PREPARATION:'+stage, 0)
+            for key in counts:
+                counts[key] += extra
+        return result
+
     def preparation_reservations(self):
-        with self._connection() as db:
+        with self._connection(snapshot=True) as db:
             reservations = dict(db.execute("""SELECT substr(method,13),count(*) FROM jobs
                 WHERE method LIKE 'PREPARATION:%' AND state!='CANCELLED' AND json_extract(detail,'$.prior_partition_reuse') IS NOT 1 GROUP BY method"""))
-            for stage,charged in db.execute("""SELECT substr(method,13),COALESCE(sum(json_extract(events.detail,'$.charged')),0)
-                    FROM events JOIN jobs USING(job_id) WHERE event IN ('PREPARATION_RELEASE_REQUEUED','LOCAL_AUDIT_PILOT_REQUEUED')
-                    GROUP BY method"""):
+            for method,charged in self._retry_totals(db, _PREPARATION_RETRIES).items():
+                stage = method[12:]
                 reservations[stage]=reservations.get(stage,0)+charged
             return reservations
 

@@ -3063,7 +3063,8 @@ def test_independent_peer_resource_reader_is_same_run_terminal_and_read_only(tmp
     assert worker._peer_resource_samples()=={}
 
 
-def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_path, monkeypatch):
+@pytest.mark.parametrize('legacy_preparation', [False, True])
+def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_path, monkeypatch, legacy_preparation):
     from trottertracks import rpe_pbs_pending_q3 as H
     from types import SimpleNamespace
     import threading
@@ -3072,23 +3073,35 @@ def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_
     spool=part/'worker'
     scope=dict(allocation='/fixed/allocation',token='old',pbs_job_id='job',clock_id='clock',
                source='a'*40,successor='b'*40)
+    if legacy_preparation:
+        scope['preparations'] = True
+    monkeypatch.setattr(W,'supervisor_session_ended',lambda _:True)
     records={}
     for jid in ('inflight','remaining'):
         path=spool/jid/'attempt'
         path.mkdir(parents=True)
         request=dict(request_id=jid,route={'kind':'artificial'})
+        if legacy_preparation:
+            request.update(route=dict(kind='preparation'),preparation=dict(stage='audit',source={'commit':'mock'}))
         assignment=dict(job_id=jid,attempt_id='attempt',request_sha256=W.digest(request),request=request)
         W.atomic(path/'ASSIGNMENT.json',assignment)
-        W.atomic(path/'WORKER_PROFILE.json',dict(host_id='local',local_result_manifest=True))
+        W.atomic(path/'WORKER_PROFILE.json',dict(host_id='local'))
         W.atomic(path/'PBS_ATTEMPT_OWNER.json',dict(
             {k:assignment[k] for k in ('job_id','attempt_id','request_sha256')},
             allocation_dir=scope['allocation'],token=scope['token'],
             pbs_job_id=scope['pbs_job_id'],clock_id=scope['clock_id']))
         W.atomic(path/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER',detail={}))
         W.atomic(path/'PROCESS_RETURN.json',dict(returncode=0,signal=None))
-        W.atomic(path/'OUTCOME.json',dict(status='INCONCLUSIVE',request_id=jid,route='artificial'))
+        if legacy_preparation:
+            W.atomic(path/'OUTCOME.json',dict(status='PREPARATION_COMPLETE',request_id=jid,stage='audit',
+                     source_manifest={'commit':'mock'},request_sha256=W.digest(request),artifacts={}))
+            W.atomic(path/'PREPARATION_RECEIPT.json',dict(returncode=0,source={'commit':'mock'}))
+            W.atomic(path/'ARTIFACT_MANIFEST.json',{})
+        else:
+            W.atomic(path/'OUTCOME.json',dict(status='INCONCLUSIVE',request_id=jid,route='artificial'))
+            assert not H.completed_local(path,assignment,preparations=True)
+            W.atomic(path/'WORKER_PROFILE.json',dict(host_id='local',local_result_manifest=True))
         records[path]=assignment
-    monkeypatch.setattr(W,'supervisor_session_ended',lambda _:True)
     monkeypatch.setattr(H,'scope',lambda _:scope)
     monkeypatch.setattr(W.PBSAttempt,'independent_worker_part',lambda _:part)
     monkeypatch.setattr(W.PBSAttempt,'controller_rollover_part',lambda:None)
@@ -3098,6 +3111,7 @@ def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_
     calls=[]
     class FixtureWorker(W.Worker):
         def tick(self, acquire=True):
+            assert not calls
             calls.append(('tick',acquire))
         def _reap_supervisors(self):
             pass
@@ -3107,6 +3121,8 @@ def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_
     worker.work=spool
     worker.host_id='local'
     worker.profile=dict(host_id='local',local_result_manifest=True)
+    if legacy_preparation:
+        del worker.profile['local_result_manifest']
     worker.stop=threading.Event()
     worker.poll_seconds=0.001
     worker.lock=SimpleNamespace(close=lambda:calls.append(('lock_closed',)))
@@ -3117,7 +3133,7 @@ def test_release_worker_joins_inflight_receipt_and_hands_off_only_remaining(tmp_
             # The already-started receipt reaches its normal atomic ACK.
             W.save_state(spool/'inflight/attempt','TRANSFERRED')
     worker._native_collection=Inflight()
-    assert worker.pending() and not worker.pending(handoff=True)
+    assert worker.pending() and not worker.pending(handoff=scope)
     worker.run(drain=True)
     assert calls==[('tick',False),('joined',),('lock_closed',)]
     assert not (spool/'inflight/attempt'/H.MARKER).exists()

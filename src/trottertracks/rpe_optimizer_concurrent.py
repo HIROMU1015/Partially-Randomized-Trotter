@@ -12474,9 +12474,7 @@ class DistributedExecutor(ConcurrentExecutor):
                           for host, info in self.hosts.items()},
                       persistent_reserved={m:self.store.counts(m) for m in self.routes},
                       host_eligibility_holds=deepcopy(self.eligibility_holds),
-                      preparation={stage:dict(reserved=self.store.counts('PREPARATION:'+stage),
-                          assigned=self.store.counts('PREPARATION:'+stage,started_only=True),
-                          launched=self.store.counts('PREPARATION:'+stage,observed_only=True))for stage in ('signal','compile','audit')},
+                      preparation=self.store.preparation_counts(),
                       preparation_readiness_pending={job:dict(stage=value['request']['preparation']['stage'],eligible_host_ids=value['decision']['eligible_host_ids'],failures=value.get('failures',{}))for job,value in self.preparation_pending.items() if self.store.row(job) is None},
                       actual_OS_host_count='recorded by integration harness; host IDs alone do not establish separate machines')
         return result

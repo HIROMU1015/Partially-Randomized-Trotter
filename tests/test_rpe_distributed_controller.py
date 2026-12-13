@@ -2272,13 +2272,18 @@ class ControllerFailures(unittest.TestCase):
     def test_pending_audit_received_after_retarget_preserves_original_attempt(self):
         self._check_pending_preparation('audit')
 
-    def _check_pending_preparation(self, stage):
+    def test_pending_audit_without_q3_manifest_checks_receipts_and_adopts_once(self):
+        self._check_pending_preparation('audit', legacy=True)
+
+    def _check_pending_preparation(self, stage, *, legacy=False):
+        import hashlib
+        from trottertracks.rpe_completion_acceptance import MissingPreparationArtifacts
         from trottertracks import rpe_pbs_pending_q3 as H, rpe_q3_worker as W
         from trottertracks.rpe_preparation_queue import normalize_preparation_request
 
         root = Path(self.tmp.name)/'run'
         self.run = part = root/'independent-search/parts'/('p'*20)
-        ex = self.executor(local_result_manifest=True)
+        ex = self.executor(local_result_manifest=not legacy)
         prep = normalize_preparation_request(dict(route={'kind':'preparation'},method='ARTIFICIAL',
             preparation=dict(stage=stage, provider='ARTIFICIAL', artificial=True, source=ex.source_manifest)))
         job = ex.submit_preparation(prep, budget=1, approved=True)
@@ -2297,15 +2302,21 @@ class ControllerFailures(unittest.TestCase):
         release = dict(allocation=str(old),token=old.name,pbs_job_id='test',clock_id='test-clock',
                        source='d'*40,successor=original['worker_source'],preparations=True)
         source = work['request']['preparation']['source']
+        blob = b'artificial audit receipt'
+        sha = hashlib.sha256(blob).hexdigest()
+        artifacts = {'fixture.json':sha} if legacy else {}
         outcome = dict(request_id=job,request_sha256=row['request_sha256'],stage=stage,
-                       source_manifest=source,status='PREPARATION_COMPLETE',artifacts={},
+                       source_manifest=source,status='PREPARATION_COMPLETE',artifacts=artifacts,
                        execution_profile_sha256=work.get('host_execution_profile_sha256'))
         Q.atomic_json(leaf/'ASSIGNMENT.json',work)
-        Q.atomic_json(leaf/'WORKER_PROFILE.json',dict(host_id='local',local_result_manifest=True))
+        profile = dict(host_id='local')
+        if not legacy:
+            profile['local_result_manifest'] = True
+        Q.atomic_json(leaf/'WORKER_PROFILE.json',profile)
         Q.atomic_json(leaf/'WORKER_STATE.json',dict(state='COMPLETED_PENDING_TRANSFER'))
         Q.atomic_json(leaf/'PROCESS_RETURN.json',dict(returncode=0,signal=None))
         Q.atomic_json(leaf/'PREPARATION_RECEIPT.json',dict(returncode=0,signal=None,source=source))
-        Q.atomic_json(leaf/'ARTIFACT_MANIFEST.json',{})
+        Q.atomic_json(leaf/'ARTIFACT_MANIFEST.json',artifacts)
         Q.atomic_json(leaf/'OUTCOME.json',outcome)
         Q.atomic_json(leaf/'PBS_ATTEMPT_OWNER.json',dict(
             {k:work[k] for k in H.A.IDENTITY}, allocation_dir=str(old),token=old.name,clock_id='test-clock',
@@ -2319,7 +2330,34 @@ class ControllerFailures(unittest.TestCase):
         with patch.object(W,'supervisor_session_ended',return_value=True):
             self.assertFalse(H.completed_local(leaf,work))
             self.assertTrue(H.terminal_outcome(leaf,work,dict(returncode=0,signal=None),outcome,preparations=True))
+            if legacy:
+                for name, bad in (
+                        ('PROCESS_RETURN.json',dict(returncode=1)),
+                        ('PROCESS_RETURN.json',dict(returncode=0,signal=9)),
+                        ('PREPARATION_RECEIPT.json',None),
+                        ('PREPARATION_RECEIPT.json',dict(source={},returncode=0)),
+                        ('OUTCOME.json',dict(outcome,status='PREPARATION_FAILED')),
+                        ('OUTCOME.json',dict(outcome,request_sha256='wrong')),
+                        ('OUTCOME.json',dict(outcome,source_manifest={})),
+                        ('OUTCOME.json',dict(outcome,artifacts={'fixture.json':'bad'})),
+                        ('ARTIFACT_MANIFEST.json',{'fixture.json':'0'*64}),
+                        ('ARTIFACT_MANIFEST.json',None),
+                        ('PBS_ATTEMPT_OWNER.json',dict(H.read(leaf/H.A.OWNER),attempt_id='other'))):
+                    original_file = H.read(leaf/name)
+                    if bad is None:
+                        (leaf/name).unlink()
+                    else:
+                        Q.atomic_json(leaf/name,bad)
+                    with self.assertRaises(ValueError):
+                        H.publish(leaf,work,release)
+                    self.assertFalse((leaf/H.MARKER).exists())
+                    Q.atomic_json(leaf/name,original_file)
             record=H.publish(leaf,work,release)
+        if legacy:
+            Q.atomic_json(leaf/'OUTCOME.json',dict(outcome,source_manifest={}))
+            with self.assertRaisesRegex(ValueError,'Pending handoff outcome differs'):
+                H.verify(part,row,successor=self.source)
+            Q.atomic_json(leaf/'OUTCOME.json',outcome)
         proof = {k:record[k] for k in ('token','job_id','attempt_id','request_sha256','completion_sha256')}
         Q.atomic_json(root/'recovery/fixture/SESSIONS.json',dict(previous={'host':old.name},selected={'host':new.name},
                       release_update=update,pending_q3_deliveries={part.name:[proof]}))
@@ -2332,6 +2370,11 @@ class ControllerFailures(unittest.TestCase):
             invalid = dict(payload,files=dict(payload['files'], **{'OUTCOME.json':base64.b64encode(b'{}').decode()}))
             with self.assertRaisesRegex(ValueError,'completion hash'):
                 ex.rpc('/v1/complete',invalid)
+            if legacy:
+                with self.assertRaises(MissingPreparationArtifacts):
+                    ex.rpc('/v1/complete',payload)
+                self.assertNotEqual(ex.store.row(job)['state'],'ACCEPTED')
+                ex.artifact_cache.put({sha:base64.b64encode(blob).decode()})
             self.assertTrue(ex.rpc('/v1/complete',payload)['ok'])
             self.assertEqual(ex.rpc('/v1/complete',payload),dict(ok=True,duplicate=True))
         self.assertTrue(ex.store.adopt(job))
