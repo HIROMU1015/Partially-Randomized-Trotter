@@ -3275,7 +3275,10 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     for job in reissues.retired:
                         withheld.pop(job, None)
                     reissues.retired.clear()
+                first_pass = not getattr(executor, '_startup_preparation_pass_logged', False)
+                pass_started, pass_ready, pass_pending = time.monotonic(), 0, len(pending)
                 for job in executor.ready_preparations(pending, wait=False, stop_requested=executor._user_stop_requested):
+                    pass_ready += 1
                     try:
                         receipt = publish_preparation(executor, job, run)
                         if receipt is not None and receipt['status'] == 'PREPARATION_FAILED':
@@ -3315,6 +3318,11 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         executor.log(event='HCHAIN_PRICE_PRUNED', job=job)
                     elif receipt["status"] != "PREPARATION_COMPLETE":
                         withheld[job] = receipt
+                if first_pass:
+                    # Startup cost of the first result pass (a new node reads cold NFS).
+                    executor._startup_preparation_pass_logged = True
+                    executor.log(event='HCHAIN_STARTUP_PREPARATION_PASS', seconds=time.monotonic()-pass_started,
+                                 pending=pass_pending, ready=pass_ready, remaining=len(pending))
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
                     remaining_prices = ordering.refresh() if ordering is not None else False
                     ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker,

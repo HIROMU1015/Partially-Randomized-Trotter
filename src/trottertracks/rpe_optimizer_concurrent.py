@@ -66,6 +66,9 @@ CONTROLLER_STATUS = 'CONTROLLER_STATUS.json'
 CONTROLLER_STATUS_SCHEMA = 'rpe-controller-status-v1'
 CONTROLLER_STATUS_SECONDS = float(os.environ.get('RPE_CONTROLLER_STATUS_SECONDS', '15'))
 PRELAUNCH_RECOVERY_SECONDS = 5.
+# Concurrent read-only checks of unchanged accepted publications at startup
+# (cold NFS on a new node). Not part of the saved-evidence validator.
+STARTUP_PUBLICATION_WORKERS = 16
 PRELAUNCH_RECOVERY_MAX_SECONDS = 60.
 
 
@@ -3008,9 +3011,18 @@ class DistributedExecutor(ConcurrentExecutor):
             trusted = 0
             deferred_publication = []
             from .rpe_pbs_ledger_journal import JournalPending
+            publishable = []
             for row in accepted_rows:
                 if row.get('adopted_epoch') is not None and not row['method'].startswith('PREPARATION:'):
                     trusted += 1
+                    continue
+                publishable.append(row)
+            # Unchanged publications need only reads; on a cold NFS client the
+            # serial walk was ~85 rows/s (H4 on a new node: 15 min). Check them
+            # concurrently first; anything else keeps the serial repair path.
+            settled = self._settled_startup_publications(publishable)
+            for row in publishable:
+                if (row['job_id'], row['attempt_id']) in settled:
                     continue
                 try:
                     self._publish_transfer(row, startup=True, sync_timeout=0)
@@ -3025,7 +3037,7 @@ class DistributedExecutor(ConcurrentExecutor):
                     self.q3_priority_timings.refresh(background=True)
             if self.local_pbs_horizon:
                 self.log(event='PBS_RESUME_ACCEPTED_RESTORED', accepted=len(accepted_rows), adopted_trusted=trusted,
-                         seconds=time.monotonic()-publication_started)
+                         settled_concurrently=len(settled), seconds=time.monotonic()-publication_started)
             if self.q3_memory_learner is not None and self.q3_memory_learner.policy:
                 from .rpe_q3_memory import observation
                 samples = []
@@ -11517,6 +11529,90 @@ class DistributedExecutor(ConcurrentExecutor):
                     # A mismatched immutable result remains a specific transfer hold.
                     self.log(event='PBS_LEDGER_TRANSFER_RECOVERY_HELD', job=row['job_id'], reason=str(error))
                     break
+
+    def _settled_startup_publications(self, rows):
+        """Keys of startup publications that need no file changes, checked concurrently."""
+        if len(rows) < 2*STARTUP_PUBLICATION_WORKERS:
+            return set()  # small queues keep the serial path
+        checks = getattr(self, 'publication_checks', None)
+        if checks is None:
+            from .rpe_publication_checks import PublicationChecks
+            checks = self.publication_checks = PublicationChecks(
+                self.run_dir, index=getattr(self, 'distributed', {}).get('publication_check_index') is True)
+
+        def settled(row):
+            try:
+                job = self.run_dir/'jobs'/row['method']/row['job_id']
+                stage = self.run_dir/'distributed'/'transfers'/row['job_id']/row['attempt_id']
+                # The same preconditions as the startup branch of _publish_transfer.
+                if (stage.exists() and (job/'OUTCOME.json').is_file() and (job/'PROCESS_RETURN.json').is_file()
+                        and self._startup_publication_settled(row, job, stage, checks)):
+                    return row['job_id'], row['attempt_id']
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            return None
+
+        with ThreadPoolExecutor(max_workers=STARTUP_PUBLICATION_WORKERS,
+                                thread_name_prefix='rpe-startup-publication') as pool:
+            return {key for key in pool.map(settled, rows) if key is not None}
+
+    def _startup_publication_settled(self, row, job, stage, checks):
+        """Whether a startup publication needs no file changes (read-only apart from receipts).
+
+        True when the saved receipt still matches every directory stamp, or a
+        fresh link walk finds the transfer already published (its receipt is
+        then saved). Callers may run it concurrently: it never publishes files.
+        """
+        from .rpe_q3_coordinator import (publication_directory_stamp as signature,
+                                         publication_directory_unchanged as unchanged)
+
+        # An accepted transfer's directory entries are immutable. Reuse
+        # a previously verified link walk only while *all* source and
+        # destination directory identities (including empty source dirs)
+        # remain unchanged. A replaced/deleted child updates its parent.
+        identity = row.get('completion_sha256')
+        try:
+            saved = checks.read(row['job_id'], row['attempt_id'])
+            if identity and saved.get('completion_sha256') == identity:
+                paths = [(stage, saved['stage']), (job, saved['job'])]
+                now_ns=time.time_ns()
+                if all('.' in stamps and all(not Path(name).is_absolute() and '..' not in Path(name).parts
+                                              and now_ns-max(stamp[-2:])>=1_000_000_000
+                                              and unchanged(root/name, stamp) for name,stamp in stamps.items())
+                       for root,stamps in paths):
+                    return True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # The receipt is advisory; retain the normal repair path.
+        # Start a fresh check. Save the directory snapshot only if the
+        # complete traversal was link-identical and no directory changed.
+        def linked():
+            stage_dirs, job_dirs = {'.':signature(stage)}, {'.':signature(job)}
+            for source in stage.rglob('*'):
+                name = source.relative_to(stage)
+                if source.is_dir() and not source.is_symlink():
+                    stage_dirs[name.as_posix()] = signature(source)
+                    continue
+                if source==stage/'REQUEST.json' or not (source.is_file() or source.is_symlink()):continue
+                target=job/name
+                if (source.is_symlink() or target.is_symlink() or not target.is_file()
+                        or not target.resolve().is_relative_to(job.resolve()) or not source.samefile(target)):
+                    return False
+                for parent in name.parents:
+                    key = parent.as_posix()
+                    if key not in job_dirs:
+                        job_dirs[key] = signature(job/parent)
+            if identity and all(signature(root/name)==stamp for root,stamps in ((stage,stage_dirs),(job,job_dirs))
+                                for name,stamp in stamps.items()):
+                try:
+                    checks.save(row['job_id'], row['attempt_id'],
+                                dict(completion_sha256=identity,stage=stage_dirs,job=job_dirs))
+                except OSError:
+                    pass  # A missing acceleration record is not a hold.
+            return True
+        try:
+            return linked()
+        except (OSError,ValueError):
+            return False
 
     def _publish_transfer(self, row, *, startup=False, sync_timeout=None):
         from .rpe_q3_coordinator import (publish_staged_files, publication_directory_stamp as signature,
