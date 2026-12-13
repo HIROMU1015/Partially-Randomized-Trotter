@@ -938,8 +938,19 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                if row.get(PHASED_Q3) and retry_fits(row.get('retry'), free, count, guard))
             preferred.remove(first_check)
             preferred.insert(0, first_check)
+        # A terminal bound may only spend spare ordinary launch capacity.
+        # Signal, preflight and compile credits are never screening slots.
+        background = any(row.get('parallel_terminal') for row in preferred)
+        if background:
+            preferred.sort(key=lambda row: bool(row.get('parallel_terminal')))
+        ordinary_chosen = False
         stop, skipped = 'DEMAND_EXHAUSTED', Counter()
         for row in preferred:
+            if row.get('parallel_terminal') and (
+                    ordinary_chosen or selection.admissions <= 1 or selection.cpu < row['cpu'] + 1
+                    or selection.launches - selection.compile_launches - selection.signal_launches <= 1
+                    or (type(maximum) is int and remaining_slots - len(chosen) <= 1)):
+                continue
             if len(chosen) >= remaining_slots:
                 stop = 'EXECUTOR_SLOT_LIMIT'
                 break
@@ -960,6 +971,7 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                 continue
             quota[row['class']] += 1
             chosen.append(row['job'])
+            ordinary_chosen |= not row.get('parallel_terminal')
             selection.charge(cpu, phased, kind=row['class'])
         extra_compile_launches = compile_budget-selection.compile_launches
         extra_signal_launches = signal_budget-selection.signal_launches

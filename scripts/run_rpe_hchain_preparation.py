@@ -1192,6 +1192,25 @@ def load_fixed_h4_price_dependencies(provider, stage):
     return circuits
 
 
+def fixed_price_provider(provider, stage):
+    """Use the saved H4 phase in both preparation and determination."""
+    circuits = load_fixed_h4_price_dependencies(provider, stage)
+    prices = transport_package_module('rpe_hchain_price_lowering')
+    if hashlib.sha256(Path(provider.__file__).read_bytes()).hexdigest() == prices.ARCHIVED_H4_PRICE_PROVIDER_SHA256:
+        original_price = provider.price
+
+        def price(cell, index, cohort):
+            if cell['method'] != 'PR':
+                return original_price(cell, index, cohort)
+            state = provider.STATE
+            provider.prepare_price_prefixes(state, (cell['prefix'],))
+            return prices.price_fixed_pr(state, cell, index, cohort, native_price=provider.native_price,
+                                         lowering=provider.controlled_zz(circuits))
+
+        return price
+    return getattr(provider, 'price', None)
+
+
 def run_fixed_price_entry():
     """Run the pinned entry with the supported archived-provider compatibility fixes."""
     import importlib
@@ -1211,19 +1230,7 @@ def run_fixed_price_entry():
         provider = importlib.import_module('h4_scope_worker')
         if Path(provider.__file__).resolve().parent != provider_path:
             raise ValueError('H4 preparation worker is outside the fixed provider view')
-        circuits = load_fixed_h4_price_dependencies(provider, stage)
-        prices = transport_package_module('rpe_hchain_price_lowering')
-        if hashlib.sha256(Path(provider.__file__).read_bytes()).hexdigest() == prices.ARCHIVED_H4_PRICE_PROVIDER_SHA256:
-            original_price = provider.price
-
-            def price(cell, index, cohort):
-                if cell['method'] != 'PR':
-                    return original_price(cell, index, cohort)
-                state = provider.STATE
-                provider.prepare_price_prefixes(state, (cell['prefix'],))
-                return prices.price_fixed_pr(state, cell, index, cohort, native_price=provider.native_price,
-                                             lowering=provider.controlled_zz(circuits))
-
+        if (price := fixed_price_provider(provider, stage)) is not None:
             provider.price = price
     except ImportError:
         write_startup_failure(output, plan_bytes, stage, 'provider_import', numerical_startup=False)

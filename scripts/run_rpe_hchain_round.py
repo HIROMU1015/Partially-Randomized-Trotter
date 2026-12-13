@@ -3525,6 +3525,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             cases = adaptive.physical_cases
             for case in added:
                 if case['id'] not in adaptive.aliases:
+                    if parallel:
+                        parallel.cases[case['id']] = case
                     rows[case['id']] = candidate(full_plan, case)
             initial_price_plan = dict(initial_price_plan, cases=cases)
             if initial_price_plan.get('exploration_priority'):
@@ -3544,7 +3546,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                         rows, signal_readiness, diagnostic_producers, withheld,
                                         plan=plan, worker=worker, pending=pending)
 
-        with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool,
+        screening = nullcontext()
+        if (independent_round and settings.get('phase1_screening', {}).get('parallel_terminal')
+                and spec.get('science_approved') is True):
+            from rpe_hchain_auto_screen import parallel_session
+            screening = parallel_session(run, executor, settings, full_plan, provider, cases,
+                                         lambda: controller_rollover_for_run(run))
+        with (screening as parallel, ThreadPoolExecutor(max_workers=1, thread_name_prefix="hchain-search") as pool,
               ThreadPoolExecutor(max_workers=1, thread_name_prefix="price-evidence") as price_pool,
               periodic_q3_frontier_diagnostics(executor, input_wait_updates is not None, report_frontiers)):
             future = None
@@ -3659,6 +3667,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             queue.put(observation)
 
                     options['on_preparation_progress'] = observe_preparation
+                if parallel:
+                    options['on_terminal_candidate'] = parallel.heads.observe
                 future = pool.submit(optimize, root, problem, context=context, executor=executor,
                                      methods=methods, extra_results=extra,
                                      max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
@@ -4176,13 +4186,21 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                             # or ordinary preparation is still issuing work.
                             from rpe_hchain_auto_screen import AutoScreen
                             idle_marker.unlink(missing_ok=True)
-                            automatic = AutoScreen(run, executor, settings, full_plan, provider)
+                            executor.parallel_terminal = False
+                            automatic = (parallel and parallel.engine) or AutoScreen(
+                                run, executor, settings, full_plan, provider)
                             try:
                                 physical = {c['id']: c for c in cases if c['id'] not in excluded
                                             and (adaptive is None or c['id'] not in adaptive.retired_ids)}
                                 automatic.initialize(physical, rows, results)
                                 while not controller_rollover_for_run(run):
-                                    busy = automatic.tick(len(os.sched_getaffinity(0)))
+                                    try:
+                                        busy = automatic.tick(len(os.sched_getaffinity(0)))
+                                    except (OSError, sqlite3.OperationalError) as error:
+                                        from rpe_hchain_auto_screen import temporary
+                                        if not temporary(error):
+                                            raise
+                                        busy = True
                                     if executor.state.failure:
                                         raise RuntimeError(executor.state.failure)
                                     if not busy:
@@ -4192,8 +4210,12 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                 determination_status['phase1_screening'] = automatic.status
                                 note_determination()
                             finally:
-                                automatic.close()
+                                if not parallel or parallel.engine is None:
+                                    automatic.close()
                         break
+                if (parallel and not optimizer.shared_stop(results)
+                        and not any(r.get('stop_reason') in HCHAIN_LIMIT_STOPS for r in results.values())):
+                    parallel.poll(excluded, adaptive.retired_ids if adaptive is not None else ())
                 if 'case_ids' in settings and hasattr(executor.store,'idle_revision'):
                     # Only the independent package driver knows that no
                     # selector is active. The scheduler rechecks the queue

@@ -859,7 +859,19 @@ def test_archived_price_entry_uses_common_roundoff_policy(tmp_path, monkeypatch,
         return dict(original=cell['method'])
 
     provider.price = strict_price
+    import run_rpe_hchain_phase2_worker as determination
+    prep.preparation_hash = None
+    monkeypatch.setattr(determination, 'request_inputs', lambda req: (
+        None, [], [1], None, None, None, dict(configuration_id='c')))
+    monkeypatch.setattr(determination, 'run', lambda *args, **kw: kw['on_validated'](provider.STATE))
+    packet = dict(action=dict(kind='PRICE',stage='P4',id='mock',physical_id='p',allocation='a',
+                               evaluator=determination.VERSION,configuration_id='c',N_X=[1],N_Y=[1]),
+                  request=dict(route={}), case=dict(rounds=[dict(id='p',prefix=7,method='PR')]),
+                  plan=dict(provider_contract=dict(worker_module='h4_scope_worker'),
+                            owner='test',price_cohort='archive'),indices=[2])
+    expected, = determination.execute(packet, provider_file.parent, tmp_path, tmp_path, tmp_path)['receipts']
     hchain.run_fixed_price_entry()
+    assert expected == dict(json.loads(output.read_text()),owner='test')
     assert json.loads(output.read_text()) == dict(scalar=(.375).hex(), index=2, cohort='archive',
                                                  price_input_source='pinned')
     tail.lambda_r += 1e-15

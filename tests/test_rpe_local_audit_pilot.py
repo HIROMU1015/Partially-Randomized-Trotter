@@ -302,6 +302,24 @@ def test_single_live_offer_admits_q3_compile_and_retry_audit_without_reserving_p
         return report
     report = offer(120)
     assert report['pbs_live_headroom']['jobs'] == ['short', 'retry', 'heavy']
+    terminal = dict(job='screen', cpu=1, age=300, seconds=1, parallel_terminal=True,
+                    **{'class':'preparation:determination'})
+    mixed = offer(120, demand=[terminal, *candidates])
+    assert mixed['pbs_live_headroom']['jobs'] == ['short', 'retry', 'heavy']
+    assert offer(120, demand=[terminal])['pbs_live_headroom']['jobs'] == ['screen']
+    assert not offer(120, used=19, demand=[terminal])['pbs_live_headroom']['jobs']
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    from rpe_hchain_auto_screen import spare_launches
+    idle = offer(120, demand=[])
+    idle['feedback'].update(screen_revision=7, controller_invocation='mock')
+    ex = SimpleNamespace(invocation='mock', _offer_fresh=lambda _:True,
+        state=SimpleNamespace(tasks=SimpleNamespace(queued_revision=7, queued_q3={})),
+        hosts=dict(local=dict(resource_report=idle, capacity=idle['capacity'],accepting_new_jobs=True)))
+    assert idle['capacity'] == idle['occupied']
+    assert spare_launches(ex) > 0
+    idle['limits']['explicit_max_slots'] = idle['occupied']+1
+    assert spare_launches(ex) == 0
     assert report['slots'] == 3
     assert report['limits']['memory_slots'] is None
     assert offer(100)['pbs_live_headroom']['jobs'] == ['short', 'heavy']

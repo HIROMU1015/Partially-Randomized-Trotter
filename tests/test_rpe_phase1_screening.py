@@ -12,7 +12,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from rpe_hchain_auto_screen import AutoScreen
+from rpe_hchain_auto_screen import AutoScreen, ParallelTerminal, spare_launches
 from trottertracks.rpe_phase1_screening import configure, plan_checks, KINDS, PASS
 from trottertracks.rpe_preparation_queue import normalize_preparation_request
 
@@ -77,7 +77,8 @@ def test_profile_is_opt_in_and_separate():
     assert settings['phase1_screening']==option
 
 
-def test_auto_terminal_queue_resume_and_handoff(tmp_path):
+@pytest.mark.parametrize('parallel', [False, True])
+def test_auto_terminal_queue_resume_and_handoff(tmp_path, parallel):
     from test_rpe_hchain_q3_route import prepared, hchain
     from test_rpe_large_shot_bounds import FIXTURE
     if not (FIXTURE / '.git').exists():
@@ -104,6 +105,8 @@ def test_auto_terminal_queue_resume_and_handoff(tmp_path):
     cache, sent, ready, adopted = {}, [], {}, []
     def submit(req, **kw):
         assert kw['budget'] == 4
+        if parallel:
+            assert kw['_screen_ready']()
         job = normalize_preparation_request(req)
         sent.append(job)
         return job['request_id']
@@ -117,11 +120,23 @@ def test_auto_terminal_queue_resume_and_handoff(tmp_path):
         engine = AutoScreen(tmp_path,executor,settings,plan,None)
         engine.initialize({'c':case},{},dict(PR_DF=dict(by_configuration=[rows])))
         return engine
-    engine = start()
-    assert engine.tick(3) and len(sent)==1
+    def launch():
+        engine = start()
+        if parallel:
+            attach_offer(executor)
+            feeder = ParallelTerminal(engine, [case], lambda:False)
+            for a in reversed(rows['allocations']):
+                feeder.heads.observe(dict(a,configuration_id='c'))
+            feeder.poll(set(),set())
+            assert not (engine.directory/'HANDOFF.jsonl').exists()
+        else:
+            assert engine.tick(3)
+            feeder = None
+        assert len(sent)==1
+        return engine, feeder
+    engine, feeder = launch()
     engine.close()
-    engine = start()
-    assert engine.tick(3) and len(sent)==1
+    engine, feeder = launch()
     for n in (1,2):
         job = sent[-1]
         prep = job['preparation']
@@ -136,10 +151,29 @@ def test_auto_terminal_queue_resume_and_handoff(tmp_path):
         sha = hashlib.sha256(raw).hexdigest()
         cache[sha] = base64.b64encode(raw)
         ready[job['request_id']] = dict(status='PREPARATION_COMPLETE',artifacts={'DECISION_RESULT.json':sha})
-        busy = engine.tick(3)
+        if parallel:
+            executor.state.tasks.queued_q3['ordinary'] = True
+            if n == 1:
+                def fail_once(job):
+                    import errno
+                    executor.adopt_preparation = adopted.append
+                    raise OSError(errno.EIO, 'mock NFS input/output error')
+                executor.adopt_preparation = fail_once
+                feeder.poll(set(),set())
+                assert feeder.running and not feeder.disabled and not adopted
+            feeder.poll(set(),set())
+            assert len(sent)==n and len(adopted)==n
+            executor.state.tasks.queued_q3.clear()
+            feeder.poll(set(),set())
+            assert not (engine.directory/'HANDOFF.jsonl').exists()
+            busy = bool(feeder.running)
+        else:
+            busy = engine.tick(3)
         if n == 1:
             assert busy and len(sent)==2
     assert not busy and len(sent)==len(adopted)==2
+    if parallel:
+        assert not engine.tick(3) and len(sent) == 2
     assert engine.status['status']=='PHASE_ONE_EXHAUSTED'
     assert len((engine.directory/'HANDOFF.jsonl').read_text().splitlines())==2
     engine.close()
@@ -234,3 +268,171 @@ def test_closure_price_reclassification_and_stop(tmp_path, budget):
     engine.close()
     assert not (tmp_path/'prices').exists()
     assert not (tmp_path/'PRICE_REVISIONS.sqlite3').exists()
+
+
+def attach_offer(executor):
+    executor.invocation = 'active'
+    executor._offer_fresh = lambda _: True
+    executor.state.tasks = SimpleNamespace(queued_revision=15, queued_q3={})
+    live = dict(wait='NO_READY_DEMAND', jobs=[], free_bytes=200, guard_bytes=100,
+                observed_cpu_cores=1, available_cpu=7, occupied=1, offer_bounds=dict(launch=4, admission=5))
+    report = dict(feedback=dict(controller_invocation='active', screen_revision=15), pbs_live_headroom=live)
+    executor.hosts = dict(local=dict(capacity=8, accepting_new_jobs=True, resource_report=report))
+    executor.log = lambda **kw: None
+    return live
+
+
+def test_launch_requires_current_capacity_and_empty_normal_queue():
+    executor = SimpleNamespace(state=SimpleNamespace())
+    live = attach_offer(executor)
+    assert spare_launches(executor) == 3
+    live['wait'] = 'LIVE_COMPILE_MEMORY_WAIT'
+    assert spare_launches(executor) == 3
+    for name, value in (('wait','CPU_CAPACITY_WAIT'),('available_cpu',1),('free_bytes',100),
+                        ('jobs',['normal']),('offer_bounds',dict(launch=1,admission=5))):
+        old = live[name]
+        live[name] = value
+        assert not spare_launches(executor)
+        live[name] = old
+    executor.state.tasks.queued_revision += 1
+    assert not spare_launches(executor)
+    executor.state.tasks.queued_revision -= 1
+    executor._offer_fresh = lambda _:False
+    assert not spare_launches(executor)
+
+
+def test_continuation_adds_only_screen_and_preserves_preparation_profiles(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from test_rpe_pbs_offline import independent_fixture
+    from trottertracks import rpe_pbs_offline as offline
+    from trottertracks.rpe_preparation_worker import select_preparation_profile
+    plan = independent_fixture(tmp_path/'run')
+    unit = offline.pbs_units(plan)[0]
+    fixed = offline.restrict_round(plan, offline.unit_members(plan, unit))
+    fixed['hchain'] = plan['round']['hchain'] = dict(case_ids=['c'], plan={'sha256':'a'*64},
+                                                     provider_source={'commit':'b'*40})
+    monkeypatch.setattr(offline,'restrict_round',lambda *_:deepcopy(fixed))
+    part = tmp_path/'independent-search/parts'/unit['id']
+    part.mkdir(parents=True)
+    stages = ['compile','audit','signal']
+    profile = dict(host_id='pbs0', slots=4, dp_workers=2, root='/fixed', slot_policy={},
+                   preparation_profiles=[dict(stage=s,provider='HCHAIN_SCOPED',profile=dict(host_id='pbs0'))
+                                         for s in stages],
+                   pbs=dict(worker_root=str(ROOT), worker_source='a'*40))
+    offline.select_common_controller(profile)
+    search = object.__new__(offline.OfflineSearch)
+    search.plan, search.profile, search.independent, search.claim = plan, profile, True, None
+    search.environment = {}
+    search._entry = lambda: tmp_path/'entry.py'
+    search._recover_fixed_input_failure = lambda *_: None
+    search._controller_command = lambda _: ['artificial']
+    search.popen = lambda *args, **kwargs: SimpleNamespace()
+    def start():
+        assert search._start_part(part, unit, 4)
+        return json.loads((part/'ROUND.json').read_text())
+    old = start()
+    option = dict(plan_sha256='a'*64, budget=5, actions=['TERMINAL'],risk_view='/risk', parallel_terminal=True)
+    profile['pbs']['offline_phase1_screening'] = option
+    new = start()
+    assert start() == new
+    assert new['hchain'].pop('phase1_screening') == option
+    def workers(spec):
+        d = spec['executor']['distributed']
+        return d['local_worker'], d['preparation_profiles']['local']
+    for a,b in zip(workers(old),workers(new)):
+        for stage in stages:
+            req = dict(preparation=dict(stage=stage,provider='HCHAIN_SCOPED',source={'commit':'b'*40}))
+            assert select_preparation_profile(a,req) == select_preparation_profile(b,req)
+        assert b['preparation_profiles'].pop()['stage'] == 'determination'
+    assert new == old
+    option['budget'] += 1
+    with pytest.raises(ValueError,match='continued screening policy'):
+        start()
+
+
+def test_parallel_stop_rollover_budget_and_isolated_failure(tmp_path):
+    import sqlite3
+    data = cases('bad','ok','later')
+    state = SimpleNamespace(failure=None, stop=False, rollover=False)
+    sent, answers = [], {}
+    def submit(request, **kw):
+        assert kw['_screen_ready']()
+        if not sent:
+            sent.append('busy')
+            raise sqlite3.OperationalError('database is locked')
+        sent.append('issued')
+        return 'job'
+    executor = SimpleNamespace(state=state, _user_stop_requested=lambda:state.stop,
+        artifact_cache=SimpleNamespace(put=lambda _:None),
+        preparation_result=lambda *a,**kw:answers.get('job'), submit_preparation=submit)
+    attach_offer(executor)
+    settings = dict(plan=dict(sha256='p'),provider_source=dict(commit='1'*40,files={}),assets=dict(files={}),
+                    phase1_screening=dict(plan_sha256='p',actions=['TERMINAL'],budget=2,parallel_terminal=True))
+    engine = AutoScreen(tmp_path,executor,settings,dict(owner='fixture'),None)
+    feed = ParallelTerminal(engine,data.values(),lambda:state.rollover)
+    for cid in data:
+        a = dict(row(cid,1)['allocations'][0], configuration_id=cid)
+        feed.heads.observe(a)
+        d = tmp_path/a['job']
+        d.mkdir()
+        req = dict(request_id=cid,method='PR_DF',route={},configuration_id=cid,N_X=[1],N_Y=[1])
+        prior = dict(request_id='mismatch' if cid=='bad' else cid, status='INCONCLUSIVE',MSE_lower=0,MSE_upper=2000)
+        (d/'REQUEST.json').write_text(json.dumps(req))
+        (d/'OUTCOME.json').write_text(json.dumps(prior))
+    for key in ('stop','rollover'):
+        setattr(state,key,True)
+        feed.poll(set(),set())
+        assert not sent
+        setattr(state,key,False)
+    feed.poll(set(),set())
+    assert sent == ['busy'] and len(feed.held)==1 and not feed.disabled
+    feed.poll(set(),set())
+    assert len(feed.running)==1 and sent==['busy','issued']
+    answers['job'] = dict(status='PREPARATION_COMPLETE',artifacts={})
+    state.rollover=True
+    feed.poll(set(),set())
+    assert feed.running
+    state.rollover=False
+    feed.poll(set(),set())
+    assert len(feed.held)==2 and not feed.running and not feed.disabled
+    assert sent==['busy','issued'] and not (engine.directory/'HANDOFF.jsonl').exists()
+    engine.close()
+
+
+def test_retry_parallel_initialization_and_recheck_at_reservation(tmp_path, monkeypatch):
+    import errno
+    import rpe_hchain_auto_screen as screen
+    executor = SimpleNamespace(state=SimpleNamespace(failure=None), _user_stop_requested=lambda:False,
+                               artifact_cache=SimpleNamespace(put=lambda _:None))
+    attach_offer(executor)
+    sent = []
+    def submit(request, **options):
+        # Normal work appeared after the packet was assembled.
+        executor.state.tasks.queued_q3['q3'] = True
+        if not options['_screen_ready']():
+            return None
+        sent.append(request)
+        return 'job'
+    executor.submit_preparation = submit
+    settings = dict(plan=dict(sha256='p'),provider_source=dict(commit='1'*40,files={}),assets=dict(files={}),
+                    phase1_screening=dict(plan_sha256='p',actions=['TERMINAL'],budget=2,parallel_terminal=True))
+    path = tmp_path/'c1'
+    path.mkdir()
+    req = dict(request_id='c',method='PR_DF',route={},configuration_id='c',N_X=[1],N_Y=[1])
+    prior = dict(request_id='c',status='INCONCLUSIVE',MSE_lower=0,MSE_upper=2000)
+    (path/'REQUEST.json').write_text(json.dumps(req))
+    (path/'OUTCOME.json').write_text(json.dumps(prior))
+    def fail_once(*args):
+        monkeypatch.setattr(screen,'AutoScreen',AutoScreen)
+        raise OSError(errno.EIO,'mock NFS error')
+    monkeypatch.setattr(screen,'AutoScreen',fail_once)
+    with screen.parallel_session(tmp_path,executor,settings,dict(owner='fixture'),None,
+                                 cases('c').values(),lambda:False) as parallel:
+        parallel.heads.observe(dict(row('c',1)['allocations'][0],configuration_id='c'))
+        parallel.poll(set(),set())
+        assert not parallel.disabled and parallel.engine is None
+        parallel.poll(set(),set())
+        assert parallel.engine and not parallel.running and not sent and 'c' in parallel.heads.ready
+        with parallel.engine.wave.connection() as db:
+            assert not db.execute('SELECT 1 FROM work').fetchone()
+    assert not executor.parallel_terminal

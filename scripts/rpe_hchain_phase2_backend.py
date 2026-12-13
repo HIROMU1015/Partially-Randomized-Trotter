@@ -22,6 +22,9 @@ class Backend:
     worker = 'scripts/run_rpe_hchain_phase2_worker.py'
     budget = 'UNLIMITED'
 
+    def validate_original(self, action, req, prior):
+        pass
+
     def required_files(self, kind):
         return self.adapter_files
 
@@ -66,6 +69,7 @@ class Backend:
         cid=action['configuration_id']
         if prior['request_id']!=req['request_id'] or allocation_id(req)!=action['allocation']:
             raise ValueError('Different historical Q3 allocation')
+        self.validate_original(action, req, prior)
         route=req['route']
         if route.get('input_storage')=='HCHAIN_Q3_CAS_V1':
             for item in route['configurations'][cid].values():
@@ -110,6 +114,9 @@ class Backend:
                          '@INPUTS@/PHASE2_PACKET.json','@SOURCE@/'+directory,'@PATH:hchain_assets@',
                          '@VIEW:risk@','@WORK@']))
         self.holds.pop(rid,None)
+        return self.reserve(request)
+
+    def reserve(self, request):
         return self.executor.submit_preparation(request,budget=self.budget,approved=True,contract=request['original_contract'])
 
     def path(self, cell, i):
@@ -177,28 +184,33 @@ class Backend:
         with self.wave.connection() as db:
             jobs=db.execute("SELECT id,job,request FROM work WHERE status='SUBMITTED'").fetchall()
         for rid,job,serialized in jobs:
-            result=self.executor.preparation_result(job,wait=False,adopt=False)
-            if result is None:
-                continue
-            if result['status']!='PREPARATION_COMPLETE':
-                self.holds[rid]=result['status']
-                with self.wave.connection() as db:
-                    db.execute("UPDATE work SET status='TECHNICAL_HOLD' WHERE id=?",(rid,))
-                changed=True
-                continue
-            checksum=result['artifacts']['DECISION_RESULT.json']
-            receipt=json.loads(self.executor.artifact_cache.read_verified_bytes(checksum))
-            a=json.loads(serialized)
-            if receipt.get('request_id')!=rid or a['allocation']!=receipt.get('allocation'):
-                raise ValueError('Wrong phase-two worker result')
-            if a['kind']=='PRICE':
-                if a['configuration_id'] not in self.cases:
-                    continue
-                self.prices(a,receipt)
-            self.wave.accept(rid,receipt)
-            self.executor.adopt_preparation(job)
-            changed=True
+            changed |= self.collect_one(rid, job, serialized)
         return changed
+
+    def collect_one(self, rid, job, serialized):
+        result=self.executor.preparation_result(job,wait=False,adopt=False)
+        if result is None:
+            return False
+        if result['status']!='PREPARATION_COMPLETE':
+            self.holds[rid]=result['status']
+            with self.wave.connection() as db:
+                db.execute("UPDATE work SET status='TECHNICAL_HOLD' WHERE id=?",(rid,))
+            return True
+        checksum=result['artifacts']['DECISION_RESULT.json']
+        receipt=json.loads(self.executor.artifact_cache.read_verified_bytes(checksum))
+        a=json.loads(serialized)
+        if receipt.get('request_id')!=rid or a['allocation']!=receipt.get('allocation'):
+            raise ValueError('Wrong phase-two worker result')
+        if a['kind']=='PRICE':
+            if a['configuration_id'] not in self.cases:
+                return False
+            self.prices(a,receipt)
+        self.accept(rid,job,a,receipt)
+        return True
+
+    def accept(self, rid, job, action, receipt):
+        self.wave.accept(rid,receipt)
+        self.executor.adopt_preparation(job)
 
     def cancel(self, job, *, reason):
         executor=self.executor

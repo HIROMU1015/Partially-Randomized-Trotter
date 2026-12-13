@@ -3050,6 +3050,9 @@ class OfflineSearch:
                         if fixed_h68_storage_bridge(storage_adapter):
                             for key in ('hchain_cas_inputs', 'hchain_compressed_proof'):
                                 settings[key] = current[key]
+                    if spec.get('hchain') and 'offline_phase1_screening' in pbs:
+                        from .rpe_phase1_screening import migrate_screening
+                        migrate_screening(migrated, data)
                     if migrated == data:
                         archive = path/'technical-stop-history'/('ROUND.before-transport-'+digest(previous)[:12]+'.json')
                         archive.parent.mkdir(exist_ok=True)

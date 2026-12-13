@@ -1068,6 +1068,22 @@ class ScaleTests(unittest.TestCase):
               on_preparation_progress=lambda _, row: events.append(row))
         assert events == [dict(configuration_id='uncertain', kappa_hold=True)]
 
+    def test_terminal_candidates_are_published_on_acceptance_and_replay(self):
+        method = 'PR_DF'
+        candidate = dict(self.candidate('uncertain', [5, 5]), method=method)
+        policy = dict(M=[0], grid=dict(min_k=0, max_k=0, divisor=1), compare_paper=False)
+        backend = O.FixtureBackend(lambda *_: (TAU/2, 2*TAU), TAU)
+        answer = backend.answer
+        backend.answer = lambda *a, **kw: dict(answer(*a, **kw), job='adopted')
+        events = []
+        def run(known):
+            S.run(method, [candidate], known, backend, dict(scaled_shots=policy, exploratory_cost=True),
+                  TAU, None, on_terminal_candidate=lambda r: events.append(r.copy()))
+        run({})
+        assert len(events)==1 and events[0]['job']=='adopted'
+        run({('uncertain',events[0]['vector']):dict(events[0], source='PRIOR_ROUND_JOB',calls=0)})
+        assert len(events)==2 and events[-1]['status']=='INCONCLUSIVE'
+
     def test_preparation_progress_does_not_price_saved_distant_allocation(self):
         method = 'PR_DF'
         candidate = dict(self.candidate('c', None), method=method)

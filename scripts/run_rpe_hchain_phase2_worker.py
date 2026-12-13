@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
 
 from rpe_hchain_q3 import request_inputs
-from run_rpe_hchain_preparation import run, load_fixed_h4_price_dependencies, price_axis_slot
+from run_rpe_hchain_preparation import run, fixed_price_provider, price_axis_slot
 from run_rpe_phase2_mse import evaluate as evaluate_mse
 from trottertracks.rpe_phase2_closure import evaluate as strict_closure
 from trottertracks.rpe_phase2_risk import VERSION
@@ -44,7 +44,7 @@ def execute(packet, provider_path, assets, view, output):
     if not selected:
         raise ValueError('Missing determination rounds')
     if kind=='PRICE':
-        load_fixed_h4_price_dependencies(provider,'compile')
+        price = fixed_price_provider(provider, 'compile')
     def confirmed(state):
         if kind=='STRICT_CLOSURE':
             result={}
@@ -65,7 +65,7 @@ def execute(packet, provider_path, assets, view, output):
         for i in packet['indices']:
             context=price_context(plan,provider,state,c) if plan.get('pr_df_price_lowering') else nullcontext()
             with price_axis_slot(provider,1), context as lowering:
-                receipt=dict(provider.price(c,i,cohort),owner=plan['owner'])
+                receipt=dict(price(c,i,cohort),owner=plan['owner'])
             if lowering is not None:
                 receipt['pr_df_price_lowering']=lowering
             if receipt.get('preparation_hash')!=state.preparations[c['prefix']].preparation_hash:

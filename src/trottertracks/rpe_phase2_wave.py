@@ -19,7 +19,7 @@ class DecisionWave:
     def connection(self):
         name = ('PHASE2_DECISIONS.'+self.policy_id+'.sqlite3'
                 if self.policy['mode']=='SHADOW' else 'PHASE2_DECISIONS.sqlite3')
-        return sqlite3.connect(self.directory/name,timeout=30)
+        return sqlite3.connect(self.directory/name, timeout=getattr(self, 'busy_timeout', 30))
 
     def accept(self, request_id, receipt):
         """Record the worker's checked result; science inputs belong to the fixed request."""

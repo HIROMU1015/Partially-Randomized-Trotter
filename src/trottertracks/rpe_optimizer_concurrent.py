@@ -6031,6 +6031,9 @@ class DistributedExecutor(ConcurrentExecutor):
                     if unified and fresh and type(cpus) is int and cpus > 0:
                         planned = dict(job=row['job_id'], **{'class': kind}, cpu=cpus,
                             age=max(0., now-task.enqueue), retry=(row.get('detail') or {}).get(AuditPilot.LIVE_RETRY))
+                        if (getattr(self, 'parallel_terminal', False)
+                                and row['method'] == 'PREPARATION:determination'):
+                            planned['parallel_terminal'] = True
                         if getattr(self, 'q3_time_priority', False) and q3_horizon_lane(task.proposal) is not None:
                             planned[AuditPilot.BALANCED_Q3_ORDER] = True
                         if self._phased_live_launch(row, report):
@@ -8369,7 +8372,8 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def submit_preparation(self, request, *, budget='UNLIMITED', approved=False, contract=None,
                            eligibility=None, dependencies=(), expected_job_id=None, _reservation_batch=None,
-                           _initial_readiness=None, _partition_reuse_checked=False, _readiness_current=None):
+                           _initial_readiness=None, _partition_reuse_checked=False, _readiness_current=None,
+                           _screen_ready=None):
         """Reserve one exact preparation, independent of candidate aliases/Q3 budget.
 
         Signal and compile callers may submit together; dependency-bearing work
@@ -8403,6 +8407,8 @@ class DistributedExecutor(ConcurrentExecutor):
         # is released: each record may read a launch marker and appends to
         # the shared-filesystem progress log.
         with self._defer_progress(), self.state.cv:
+            if _screen_ready is not None and not _screen_ready():
+                return None
             if _readiness_current is not None and not _readiness_current():
                 return job_id
             if self._user_stop_requested():
@@ -9706,6 +9712,8 @@ class DistributedExecutor(ConcurrentExecutor):
                             ('usable_results', 'adopted_results', 'decision_wait_seconds'))
             feedback = snapshot._capacity_feedback(host, history=history, queue_rows=rows,
                                                    ready_preparations=readiness, advisory_only=True, ordered_queue=queue)
+            if generation is not None and getattr(snapshot, 'parallel_terminal', False):
+                feedback['screen_revision'] = generation.revision
             # An index first built on the shallow snapshot must reach the
             # owner for the next measurement delta and feedback wave.
             cached = getattr(snapshot, '_preparation_forecast_index', None)
@@ -9733,7 +9741,7 @@ class DistributedExecutor(ConcurrentExecutor):
         # Slow diagnostics may complete after a fresher launch calculation.
         # Only the latter supplies current demand and its task-class metadata.
         fields = ('live_headroom_ready', 'ready_jobs_now', 'ready_task_class_order', 'declared_task_class_resources',
-                  'ready_task_class_seconds_upper')
+                  'ready_task_class_seconds_upper', 'screen_revision')
         return dict(summary, **{key: live[key] for key in fields if key in live})
 
     def _timing_queue(self):
@@ -11499,6 +11507,10 @@ class DistributedExecutor(ConcurrentExecutor):
                 eligible.sort(key=lambda task: order.get(self._task_resource_class(rows[task.job.name], host), len(order))
                               if rows[task.job.name]['method'] == AuditPilot.AUDIT else len(order))
             class_claimed = Counter()
+            screening = unified and getattr(self, 'parallel_terminal', False)
+            claimed_foreground = False
+            if screening:
+                eligible.sort(key=lambda t: rows[t.job.name]['method'] == 'PREPARATION:determination')
             cold_predecessors = ({} if stale or stopping or unified
                                  else self._cold_q3_predecessors(host, queue, rows, upper_grid, deferred_grid, value))
             for task in (() if stale or stopping else eligible):
@@ -11517,6 +11529,10 @@ class DistributedExecutor(ConcurrentExecutor):
                     continue
                 row = claim_rows.get(task.job.name)
                 if task.status != 'QUEUED' or row is None or row['state']!='QUEUED':continue
+                if (screening and row['method'] == 'PREPARATION:determination'
+                        and (row['job_id'] not in live_positions or queued_count(s, 'q3')
+                             or claimed_foreground)):
+                    continue
                 if unified and ((live_budget is None and row['job_id'] not in live_positions)
                         or not AuditPilot.retry_fits(
                         (row.get('detail') or {}).get(AuditPilot.LIVE_RETRY), live_offer['free_bytes'], len(owned_now),
@@ -11631,6 +11647,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 if live_budget is not None:
                     live_budget.charge(cpu, phased, kind=task_class)
                 planned[row['job_id']] = (task, standby)
+                if screening and row['method'] != 'PREPARATION:determination':
+                    claimed_foreground = True
                 if class_quotas is not None:
                     class_claimed[task_class] += 1
                 details[row['job_id']] = detail

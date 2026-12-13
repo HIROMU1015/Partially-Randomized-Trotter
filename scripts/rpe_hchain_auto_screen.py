@@ -1,9 +1,14 @@
 """Phase-one postprocessing on the existing independent node and job queue."""
-from collections import Counter
+from collections import Counter, defaultdict, OrderedDict
+from contextlib import contextmanager
+import errno
+import heapq
+from queue import SimpleQueue
 from fractions import Fraction
 import json
 import os
 from pathlib import Path
+import sqlite3
 
 from rpe_hchain_phase2_backend import Backend
 from rpe_hchain_q3 import EPSILON
@@ -14,6 +19,18 @@ from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_phase1_screening import WORKER, plan_checks, worker_files
 from trottertracks.rpe_phase2_candidate_reduction import PASS
 from trottertracks.rpe_phase2_wave import DecisionWave
+from trottertracks.rpe_phase2_decision import allocation_id
+from trottertracks.rpe_large_shot_bounds import MAX_SHOTS_PER_AXIS
+from trottertracks.rpe_phase2_risk import VERSION
+from trottertracks.rpe_phase2_terminal_bound import VERSION as TERMINAL
+from trottertracks.rpe_price_policy import fraction
+
+
+def temporary(error):
+    if isinstance(error, OSError):
+        return error.errno in (errno.EIO, errno.ESTALE, errno.EAGAIN, errno.EBUSY, errno.ETIMEDOUT)
+    return (isinstance(error, sqlite3.OperationalError)
+            and any(word in str(error).lower() for word in ('busy', 'locked', 'disk i/o')))
 
 
 class ScreenPrices(RevisionWave):
@@ -28,6 +45,48 @@ class ScreenPrices(RevisionWave):
 
 class ScreenBackend(Backend):
     worker = WORKER
+    admission = None
+
+    def validate_original(self, action, req, prior):
+        if action['kind'] == 'TERMINAL':
+            if (prior.get('status') != 'INCONCLUSIVE' or not req.get('request_id')
+                    or req['method'] != self.cases[action['configuration_id']]['method']
+                    or fraction(prior['MSE_upper']) != self.upper[action['allocation']]
+                    or not fraction(prior['MSE_lower']) <= Fraction(EPSILON)**2 < fraction(prior['MSE_upper'])):
+                raise ValueError('Not an accepted inconclusive Q3 allocation')
+
+    def reserve(self, request):
+        if self.admission is None:
+            return super().reserve(request)
+        return self.executor.submit_preparation(request, budget=self.budget, approved=True,
+            contract=request['original_contract'], _screen_ready=self.admission)
+
+    def collect_one(self, rid, job, serialized):
+        action = json.loads(serialized)
+        if action['kind'] != 'TERMINAL':
+            return super().collect_one(rid, job, serialized)
+        try:
+            return super().collect_one(rid, job, serialized)
+        except Exception as error:
+            if temporary(error):
+                return False
+            self.holds[rid] = type(error).__name__
+            with self.wave.connection() as db:
+                db.execute("UPDATE work SET status='TECHNICAL_HOLD' WHERE id=? AND status='SUBMITTED'", (rid,))
+            return True
+
+    def accept(self, rid, job, action, receipt):
+        if action['kind'] == 'TERMINAL':
+            if (receipt['terminal_version'] != TERMINAL or receipt['evaluator'] != VERSION
+                    or not 0 <= fraction(receipt['lower']) <= self.upper[action['allocation']]):
+                raise ValueError('Invalid terminal bound')
+            # Adoption is idempotent. Keep SUBMITTED until it succeeds, so
+            # busy or EIO between the two stores never loses the owner.
+            self.executor.adopt_preparation(job)
+            self.wave.accept(rid, receipt)
+        else:
+            super().accept(rid, job, action, receipt)
+        self.accepted[rid] = (action, receipt)
 
     def required_files(self, kind):
         return self.screen_files[kind]
@@ -69,10 +128,12 @@ class AutoScreen:
                       self.option['budget'], self.option['plan_sha256']])
         self.wave = DecisionWave(self.directory, key, dict(mode='APPLY'))
         self.backend = ScreenBackend(run, executor, settings, self.wave, self.prices)
+        self.backend.upper = {}
+        self.wave.busy_timeout = 0.05
         self.backend.screen_files = {kind: worker_files(Path(__file__).resolve().parents[1], (kind,))
                                      for kind in self.option['actions']}
         self.backend.budget = self.option['budget']
-        self.accepted = {}
+        self.accepted = self.backend.accepted = {}
         self.status = {}
         self.runs = 0
         self.cases = None
@@ -102,23 +163,43 @@ class AutoScreen:
                     chosen[cid] = cases[cid]
                     allocations.append(row)
         self.backend.update_inputs(self.plan, chosen, allocations)
+        for row in allocations:
+            for a in row['allocations']:
+                if a.get('job') and a['status'] == 'INCONCLUSIVE':
+                    aid = allocation_id(dict(a, configuration_id=row['configuration_id']))
+                    self.backend.upper[aid] = fraction(a['MSE_upper'])
         self.prices.register(self.provider, self.plan, [c for cid, c in chosen.items() if cid in rows],
                              rows, all_methods=True)
         self.cases, self.rows = chosen, allocations
 
     def collect(self):
         with self.wave.connection() as db:
-            jobs = [rid for rid, in db.execute("SELECT id FROM work WHERE status='SUBMITTED'")]
-        if jobs and self.backend.collect():
-            with self.wave.connection() as db:
-                for rid in jobs:
-                    status, request, result = db.execute(
-                        'SELECT status,request,result FROM work WHERE id=?', (rid,)).fetchone()
-                    if status == 'ACCEPTED':
-                        self.accepted[rid] = (json.loads(request), json.loads(result))
+            jobs = db.execute("SELECT id,job,request FROM work WHERE status='SUBMITTED'").fetchall()
+        return [json.loads(request) for rid, job, request in jobs
+                if not self.backend.collect_one(rid, job, request)]
+
+    def issue(self, cohort, action):
+        rid = action['id']
+        try:
+            job = self.backend.submit(rid, action)
+        except Exception as error:
+            if action['kind'] != 'TERMINAL' or temporary(error):
+                raise
+            self.backend.holds[rid] = type(error).__name__
+            job = None
+        if not job and (action['kind'] != 'TERMINAL' or rid not in self.backend.holds):
+            return None
         with self.wave.connection() as db:
-            active = db.execute("SELECT request FROM work WHERE status='SUBMITTED'").fetchall()
-        return [json.loads(row[0]) for row in active]
+            # Keep the original bound for an owner restored before selector replay.
+            # Acceptance replaces this provisional value with the verified proof.
+            prior = None
+            if job and action['kind'] == 'TERMINAL':
+                bound = self.backend.upper[action['allocation']]
+                prior = json.dumps([hex(bound.numerator), hex(bound.denominator)])
+            db.execute('INSERT INTO work(id,cohort,allocation,status,job,request,result) VALUES(?,?,?,?,?,?,?)',
+                       (rid, cohort, action['allocation'], 'SUBMITTED' if job else 'TECHNICAL_HOLD',
+                        job, json.dumps(action), prior))
+        return job
 
     def tick(self, slots):
         """Called only at an idle boundary after the normal selector and preparation queue."""
@@ -169,12 +250,11 @@ class AutoScreen:
                 continue
             # Submit outside the SQLite transaction. The backend uses an
             # idempotent fixed request and retains the original attempt owner.
-            job = self.backend.submit(rid, action)
+            job = self.issue(cohort, action)
             if not job:
+                if action['kind'] == 'TERMINAL':
+                    held[rid] = action
                 continue
-            with self.wave.connection() as db:
-                db.execute("INSERT INTO work(id,cohort,allocation,status,job,request) VALUES(?,?,?,'SUBMITTED',?,?)",
-                           (rid, cohort, action['allocation'], job, json.dumps(action)))
             submitted += 1
             if action['kind'] == 'PRICE':
                 running_prices.add(action['physical_id'])
@@ -206,3 +286,188 @@ class AutoScreen:
                             upper=leader and str(leader['cost']['direct_upper']))
                 print(json.dumps(item, separators=(',', ':')), file=stream)
         os.replace(temp, path)
+
+
+def spare_launches(executor):
+    """Read the latest native worker offer. No diagnostics or historical idle flags."""
+    host = executor.hosts.get('local') or {}
+    report = host.get('resource_report') or {}
+    feedback = report.get('feedback') or {}
+    live = report.get('pbs_live_headroom') or {}
+    bounds = live.get('offer_bounds') or {}
+    index = executor.state.tasks
+    if (not executor._offer_fresh('local') or not host.get('accepting_new_jobs')
+            or feedback.get('controller_invocation') != executor.invocation
+            or feedback.get('screen_revision') != index.queued_revision or index.queued_q3
+            or not (host.get('host_admission') or {}).get('accepting', True)
+            or live.get('wait') not in ('NO_READY_DEMAND', 'LIVE_COMPILE_MEMORY_WAIT')
+            or live.get('jobs') or live.get('ready_q3_waiting_startup') or live.get('ready_q3_waiting_poll')
+            or live.get('observed_cpu_cores') is None or not live.get('guard_bytes')
+            or live['free_bytes'] <= live['guard_bytes']):
+        return 0
+    # Dynamic capacity equals occupied + jobs already offered. It can equal
+    # occupied precisely when demand is empty. Use actual hard limits only.
+    room = min(int(live['available_cpu']), bounds['launch'], bounds['admission'])
+    for limit in ((host.get('host_admission') or {}).get('max_slots'),
+                  (report.get('limits') or {}).get('explicit_max_slots')):
+        if type(limit) is int:
+            room = min(room, limit - live['occupied'])
+    return max(0, room - 1)
+
+
+class TerminalHeads:
+    """Selector threads offer accepted rows. Only the controller consumes and advances heads."""
+    def __init__(self):
+        self.inbox = SimpleQueue()
+        self.seen = set()
+        self.groups = defaultdict(list)
+        self.ready = OrderedDict()
+
+    def observe(self, row):
+        x = row['N_X']
+        if (row['status'] == 'INCONCLUSIVE' and row.get('job') and x == row['N_Y']
+                and 1 <= len(x) <= 13 and all(type(n) is int and n > 0 for n in x)):
+            self.inbox.put((row['configuration_id'], tuple(x), row['job'], row['MSE_upper']))
+
+    def update(self):
+        while not self.inbox.empty():
+            cid, shots, job, upper = self.inbox.get_nowait()
+            key = cid, shots
+            if key not in self.seen:
+                self.seen.add(key)
+                heapq.heappush(self.groups[cid], (sum(shots), shots, job, upper))
+                self.ready[cid] = None
+
+    def head(self, cid, accepted):
+        group = self.groups[cid]
+        while group:
+            _, shots, job, upper = group[0]
+            if shots[-1] > MAX_SHOTS_PER_AXIS:
+                break
+            row = dict(configuration_id=cid, N_X=list(shots), N_Y=list(shots))
+            action = dict(row, allocation=allocation_id(row), evaluator=VERSION,
+                          kind='TERMINAL', phase=1, terminal_version=TERMINAL)
+            rid = action['id'] = digest(action)
+            if rid not in accepted:
+                return action, job, upper
+            lower = fraction(accepted[rid][1]['lower'])
+            if lower <= Fraction(EPSILON)**2 or lower > fraction(upper):
+                break
+            heapq.heappop(group)
+
+
+class ParallelTerminal:
+    def __init__(self, engine, cases, stopped, *, executor=None, factory=None):
+        self.engine = None
+        self.executor = engine.executor if engine else executor
+        self.factory = factory
+        self.disabled = False
+        self.stopped = stopped
+        self.heads = TerminalHeads()
+        self.cases = {case['id']: case for case in cases}
+        if engine:
+            self.restore(engine)
+
+    def restore(self, engine):
+        engine.backend.update_inputs(engine.plan, self.cases, [])
+        self.running = {}
+        self.held = set()
+        with engine.wave.connection() as db:
+            for rid, status, payload, prior in db.execute(
+                    "SELECT id,status,request,result FROM work WHERE status IN ('SUBMITTED','TECHNICAL_HOLD')"):
+                if status == 'TECHNICAL_HOLD':
+                    self.held.add(rid)
+                else:
+                    action = json.loads(payload)
+                    self.running[rid] = action['configuration_id']
+                    if prior and action['kind'] == 'TERMINAL':
+                        num, den = json.loads(prior)
+                        engine.backend.upper[action['allocation']] = Fraction(int(num, 16), int(den, 16))
+        self.engine = engine
+
+    def room(self):
+        if self.stopped() or self.executor.state.failure or self.executor._user_stop_requested():
+            return False
+        budget = self.engine.backend.budget
+        if budget != 'UNLIMITED' and len(self.engine.accepted) + len(self.running) + len(self.held) >= budget:
+            return False
+        return spare_launches(self.executor) > len(self.running)
+
+    def poll(self, excluded, retired):
+        if self.disabled:
+            return
+        try:
+            self._poll(excluded, retired)
+        except Exception as error:
+            self.disabled = not temporary(error)
+            self.executor.log(event='TERMINAL_SCREEN_RETRY' if not self.disabled else 'TERMINAL_SCREEN_DISABLED',
+                              reason=str(error))
+
+    def _poll(self, excluded, retired):
+        engine = self.engine
+        if self.stopped() or self.executor.state.failure or self.executor._user_stop_requested():
+            return
+        if engine is None:
+            engine = self.factory()
+            try:
+                self.restore(engine)
+            except Exception:
+                engine.close()
+                raise
+        if self.running:
+            active = {a['id'] for a in engine.collect()}
+            for rid in self.running.keys() - active:
+                cid = self.running.pop(rid)
+                if rid not in engine.accepted:
+                    self.held.add(rid)
+                self.heads.ready[cid] = None
+        self.heads.update()
+        if not self.heads.ready or not self.room():
+            return
+        active_cases = set(self.running.values())
+        # Consume only changed configurations. Ordinary work can arrive even
+        # while the original packet is read, so recheck inside the queue lock.
+        while self.heads.ready and self.room():
+            cid, _ = self.heads.ready.popitem(last=False)
+            if cid in active_cases or cid in excluded or cid in retired or cid not in self.cases:
+                continue
+            case = self.cases[cid]
+            if cid in getattr(self.executor, 'execution_holds', {}).get(case['method'], {}):
+                continue
+            choice = self.heads.head(cid, engine.accepted)
+            if not choice:
+                continue
+            action, job, upper = choice
+            rid = action['id']
+            if rid in self.held or len(case['rounds']) != len(action['N_X']):
+                continue
+            engine.backend.inputs[action['allocation']] = job
+            engine.backend.upper[action['allocation']] = fraction(upper)
+            engine.backend.admission = self.room
+            try:
+                cohort = case['method'] + '/' + str(len(case['rounds']) - 1)
+                if engine.issue(cohort, action):
+                    self.running[rid] = cid
+                elif rid in engine.backend.holds:
+                    self.held.add(rid)
+                else:
+                    self.heads.ready[cid] = None
+                    break
+            except Exception:
+                self.heads.ready[cid] = None
+                raise
+            finally:
+                engine.backend.admission = None
+
+
+@contextmanager
+def parallel_session(run, executor, settings, plan, provider, cases, stopped):
+    parallel = ParallelTerminal(None, cases, stopped, executor=executor,
+                                factory=lambda: AutoScreen(run, executor, settings, plan, provider))
+    executor.parallel_terminal = True
+    try:
+        yield parallel
+    finally:
+        executor.parallel_terminal = False
+        if parallel.engine is not None:
+            parallel.engine.close()

@@ -41,10 +41,13 @@ def worker_files(root, kinds=KINDS):
 def configure(selected, settings, option, root, commit):
     """Only a new independent profile explicitly requesting screening gets a route."""
     if (not root or not settings or settings.get('shadow_determination')
-            or not isinstance(option, dict) or set(option) != {'plan_sha256','risk_view','actions','budget'}
+            or not isinstance(option, dict)
+            or set(option) - {'parallel_terminal'} != {'plan_sha256','risk_view','actions','budget'}
+            or type(option.get('parallel_terminal', False)) is not bool
             or option['plan_sha256'] != settings['plan']['sha256']
             or not Path(option['risk_view']).is_absolute()
             or not isinstance(option['actions'], list) or not option['actions']
+            or option.get('parallel_terminal') and 'TERMINAL' not in option['actions']
             or set(option['actions']) - set(KINDS)
             or option['budget'] != 'UNLIMITED' and not (
                 type(option['budget']) is int and option['budget'] > 0)):
@@ -64,6 +67,29 @@ def configure(selected, settings, option, root, commit):
     rules.append(dict(stage='determination', provider='HCHAIN_DETERMINATION',
                       source_commit=source, profile=profile))
     settings['phase1_screening'] = deepcopy(option)
+
+
+def migrate_screening(previous, current):
+    """Only add the requested route. Never replace an earlier policy or worker."""
+    before, after = previous['hchain'], current['hchain']
+    option = after['phase1_screening']
+    if (before.get('shadow_determination') or before['plan']['sha256'] != option['plan_sha256']
+            or before.get('phase1_screening', option) != option):
+        raise ValueError('Incompatible continued screening policy')
+    before['phase1_screening'] = deepcopy(option)
+    def profiles(spec):
+        dist = spec['executor']['distributed']
+        return dist['local_worker'], dist['preparation_profiles']['local']
+    for old, new in zip(profiles(previous), profiles(current), strict=True):
+        def routes(profile):
+            return [r for r in profile['preparation_profiles'] if r['stage'] == 'determination'
+                    and r['provider'] == 'HCHAIN_DETERMINATION']
+        rule, = routes(new)
+        existing = routes(old)
+        if not existing:
+            old['preparation_profiles'].append(deepcopy(rule))
+        elif existing != [rule]:
+            raise ValueError('Incompatible continued screening worker')
 
 
 def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold):
