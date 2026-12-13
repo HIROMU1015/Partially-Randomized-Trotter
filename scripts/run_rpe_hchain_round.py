@@ -1432,6 +1432,17 @@ class ScopedSignalReadiness:
         self.signals = set()
         self.excluded = set()
         self.retry = set()
+        self.inventory = None
+
+    @staticmethod
+    def inventory_key(directory, published):
+        try:
+            st = directory.stat()
+        except OSError:
+            return None
+        # The live producer appends to this dictionary after materialization.
+        # Partial recovery can also install files without a notification.
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, len(published))
 
     def affected(self, cases, signals, excluded):
         if self.cases is not cases:
@@ -1458,20 +1469,46 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     began = time.monotonic()
     changed = set()
     publication_delays = []
-    try:
-        signals = {path.stem for path in (run / 'signals').glob('*.json')}
-    except OSError:
-        return changed
     methods = spec['methods']
     caps = spec['max_new_q3_per_method']
     if any(caps[method] != 'UNLIMITED' for method in methods):
         readiness = None
+    if not plan['cases'] or not methods:
+        return changed
     candidates = {method: [] for method in methods}
-    cases = plan['cases'] if readiness is None else readiness.affected(plan['cases'], signals, excluded)
-    for case in cases:
-        cid = case['id']
-        if case['method'] in candidates and cid not in excluded and not rows[cid]['ready']:
-            candidates[case['method']].append(case)
+
+    def collect(cases):
+        for case in cases:
+            cid = case['id']
+            if case['method'] in candidates and cid not in excluded and not rows[cid]['ready']:
+                candidates[case['method']].append(case)
+        return any(candidates.values())
+
+    # Without an incremental watch, the normal candidate pass alone can
+    # prove that there is no work. Keep finite-method ordering intact.
+    if readiness is None and not collect(plan['cases']):
+        return changed
+    directory = run / 'signals'
+    key = None
+    if readiness is not None and signal_published is not None:
+        key = readiness.inventory_key(directory, signal_published)
+        if (not final and key is not None and readiness.inventory == key
+                and readiness.cases is plan['cases'] and not readiness.retry
+                and readiness.excluded == set(excluded)):
+            return changed
+        readiness.inventory = None
+    try:
+        if key is None:
+            signals = {path.stem for path in directory.glob('*.json')}
+        else:
+            with os.scandir(directory) as entries:
+                signals = {Path(entry.name).stem for entry in entries if entry.name.endswith('.json')}
+            if key == readiness.inventory_key(directory, signal_published):
+                readiness.inventory = key
+    except OSError:
+        return changed
+    if readiness is not None and not collect(readiness.affected(plan['cases'], signals, excluded)):
+        return changed
     price_cases = set(plan.get('exploratory_price_cases') or ())
     signal_cache = (readiness.cache if readiness is not None else
                     ScopedSignalInputCache(provider) if publish is not None else None)

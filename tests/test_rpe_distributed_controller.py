@@ -5973,3 +5973,56 @@ def test_empty_preparation_rotation_rests_until_inputs_change_or_time_passes():
         assert ex._pending_preparation_challenges('local', 2) == []
         clock[0] += C.PREPARATION_EMPTY_SCAN_MAX_SECONDS + 1
         assert ex._pending_preparation_challenges('local', 2) == [{'job_id': 'busy-7'}]
+
+
+def test_replayed_state_uses_contact_snapshot_only_until_owner_changes(tmp_path):
+    from trottertracks import rpe_local_audit_pilot as pilot
+    from trottertracks.rpe_q3_store import JobStore
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = dict(independent_local_search=True, execution_hosts=['local'])
+    ex.worker_contact, ex.worker_contact_lock = {}, threading.Lock()
+    ex.state = SimpleNamespace(cv=threading.Condition(), closed=False, failure=None)
+    store = ex.store = JobStore(tmp_path/'test.db')
+    assert store.reserve('PR_DF', 'job', dict(artificial=True), 2, True)
+    row, = store.claim('local', 1)
+    report = dict(host_id='local', job_id='job', attempt_id=row['attempt_id'],
+                  request_sha256=row['request_sha256'], state='UNKNOWN')
+    stale = dict(report, attempt_id='previous', detail={pilot.ENDED: True})
+    with store._connection(write=True) as db:
+        store._event(db, 'job', 'Q3_TECHNICAL_REQUEUED', dict(original=stale))
+    proof = store.retired_attempt('job', 'local', 'previous', row['request_sha256'])
+    assert proof
+    read = store.attempt_owner
+    expected = dict(ok=True, disposition='STATE_ALREADY_ACCEPTED', completion_sha256='f'*64)
+
+    def race(job):
+        before = read(job)
+        assert not ex.state.cv._is_owned()
+        store.complete_hashed('local', job, row['attempt_id'], row['request_sha256'], 'f'*64, outcome_status=O.PASS)
+        return before
+
+    with (patch.object(store, 'attempt_owner', side_effect=race),
+          patch.object(store, 'report_worker_state', wraps=store.report_worker_state) as write):
+        assert ex.rpc('/v1/state', report) == expected
+        write.assert_called_once()
+    with patch.object(store, 'report_worker_state', side_effect=AssertionError('unexpected writer')):
+        for ex.state.closed in (False, True):
+            assert ex.rpc('/v1/state', report) == expected
+            assert ex.rpc('/v1/state', stale) == dict(ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN',
+                                                       retired_attempt=proof)
+            assert ex.rpc('/v1/state', dict(report, request_sha256='wrong')) == dict(
+                ok=True, disposition='STATE_OUTSIDE_CURRENT_RUN')
+    assert read('job')['completion_sha256'] == 'f'*64
+
+
+def test_empty_and_already_published_preparations_do_not_read_profile(tmp_path):
+    ex = object.__new__(DistributedExecutor)
+    ex.distributed = dict(preparation_profiles={'local': {}})
+    ex.run_dir = tmp_path
+    ex.state = SimpleNamespace(tasks={tmp_path/'jobs/PREPARATION:compile/job': SimpleNamespace(status='QUEUED')})
+    proof = dict(request_sha256='fixed')
+    ex.preparation_pending = {'job': dict(request=dict(preparation=dict(stage='compile')), reports={'local': proof})}
+    with patch.object(ex, '_configured_preparation_profile', side_effect=AssertionError('profile read')):
+        for fingerprints in ({}, {'job': proof}, {'no-longer-pending': proof}):
+            assert not ex._check_pending_preparation_reports('local', fingerprints, {}, native=True)
+        assert ex._check_pending_preparation_reports('local', {}, {'job': 'retry'}, native=True)['job'][2] == 'retry'

@@ -1378,3 +1378,29 @@ def test_pbs_optional_index_full_keeps_reads_but_not_failed_writes(tmp_path, mon
             deferred.reserve('X', 'cannot-fit', dict(artificial=True, data='x'*100000), 2, True)
         assert error.value.sqlite_errorcode == sqlite3.SQLITE_FULL
     assert JobStore(path, pbs_resume=True).resume_rows() == expected
+
+
+def test_active_view_reuses_unchanged_jobs_and_includes_held_and_unknown(tmp_path, monkeypatch):
+    import pytest
+    store = JobStore(tmp_path/'view.db')
+    for job in ('a', 'b', 'held'):
+        assert store.reserve('PR_DF', job, dict(request_id=job, artificial=True), 3, True)
+    view = store.active_queue_view({'a', 'b'})
+    assert set(view[1]) == {'a', 'b', 'held'}
+    assert 'request' not in view[1]['held']
+    assert store.active_queue_view({'a', 'b'}, view)[1] is view[1]
+    unheld = store.active_queue_view({'a', 'b', 'held'}, view)
+    assert unheld[1]['held'] == store.row('held')
+    owner, = store.claim('local', 1, allowed_jobs=['a'])
+    store.update('local', 'a', owner['attempt_id'], 'UNKNOWN')
+    assert store.cancel('PR_DF', 'b')
+    changed = store.active_queue_view({'held'}, unheld)
+    assert changed[1]['held'] is unheld[1]['held']
+    assert changed[1]['a']['state'] == 'UNKNOWN' and 'b' not in changed[1]
+    assert view[1]['a']['state'] == 'QUEUED'
+    # Missing event interval invalidates the cache.
+    with store._connection(write=True) as db:
+        db.execute('DELETE FROM events WHERE sequence=?', (unheld[0]+1,))
+    assert store.active_queue_view({'held'}, unheld) == changed
+    monkeypatch.setattr(store, '_connection', lambda **kw: pytest.fail('empty state query'))
+    assert not store.preparation_states(iter(()))

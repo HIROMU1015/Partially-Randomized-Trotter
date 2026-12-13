@@ -177,6 +177,7 @@ _TRANSITIONS = {
     'ACCEPTED': set(),
 }
 
+_ACTIVE_STATES = ('QUEUED', 'ASSIGNED', 'STARTING', 'RUNNING', 'UNKNOWN', 'COMPLETED_PENDING_TRANSFER')
 _OWNED_FIELDS = ('job_id', 'host_id', 'attempt_id', 'request_sha256', 'state', 'method', 'detail', 'assigned_epoch')
 _OWNED_ROWS_SQL = (
     "SELECT " + ",".join(_OWNED_FIELDS) + " FROM jobs "
@@ -862,6 +863,24 @@ class JobStore:
             if values:database.executemany('INSERT OR REPLACE INTO preparation_readiness VALUES (?, ?)', values)
             if removed:database.executemany('DELETE FROM preparation_readiness WHERE job_id=?', removed)
 
+    @contextmanager
+    def retire_price_readiness(self, job):
+        """Keep the owner check and unowned pointer removal in one transaction."""
+        legacy = (self.distributed_directory/'PREPARATION_PENDING.json').exists()
+        with self._connection(write=True) as db:
+            owner = db.execute('SELECT state,attempt_id FROM jobs WHERE job_id=?', (job,)).fetchone()
+            if owner is not None and (owner[0] != 'CANCELLED' or owner[1] is not None):
+                yield None
+                return
+
+            def remove():
+                if legacy:
+                    db.execute('INSERT OR REPLACE INTO preparation_readiness VALUES (?,NULL)', (job,))
+                else:
+                    db.execute('DELETE FROM preparation_readiness WHERE job_id=?', (job,))
+
+            yield remove
+
     def preparation_compat_reissues(self):
         with self._connection() as db:
             return dict(db.execute("""SELECT job_id, json_extract(detail,'$.successor')
@@ -1016,13 +1035,7 @@ class JobStore:
         if not ids:
             return {}
         with self._connection(snapshot=True) as db:
-            result = {}
-            for start in range(0, len(ids), 500):
-                group = ids[start:start+500]
-                what = ','.join('?' for _ in group)
-                result.update((row['job_id'], self._decoded(row)) for row in db.execute(
-                    f'SELECT * FROM {self._read_jobs} WHERE job_id IN ({what})', group))
-            return result
+            return self._queue_rows(db, ids)
 
     def preparation_readiness_rows(self, job_ids):
         """Only publication state and proof; do not deserialize large REQUESTs."""
@@ -1207,12 +1220,50 @@ class JobStore:
             if changed is None:
                 changed = set(known) | ids
             needed = sorted((changed & ids) | (ids-set(known)))
-            result = {}
-            for start in range(0,len(needed),500):
-                group=needed[start:start+500];what=','.join('?' for _ in group)
-                result.update((row['job_id'],self._decoded(row)) for row in db.execute(
-                    f'SELECT * FROM {self._read_jobs} WHERE job_id IN ({what})',group))
-            return current,changed,result
+            return current, changed, self._queue_rows(db, needed)
+
+    def _queue_rows(self, db, needed):
+        result = {}
+        for start in range(0, len(needed), 500):
+            group = needed[start:start+500]
+            what = ','.join('?' for _ in group)
+            result.update((row['job_id'], self._decoded(row)) for row in db.execute(
+                f'SELECT * FROM {self._read_jobs} WHERE job_id IN ({what})', group))
+        return result
+
+    def active_queue_view(self, queued, previous=None):
+        """One advisory generation for wait reasons, owned resources and feedback."""
+        revision, known = previous or (None, {})
+        with self._connection(snapshot=True) as db:
+            current, changed = self._queue_changes(db, revision)
+            # The state index covers this initial inventory. On later
+            # observations only event-touched jobs may enter or leave it.
+            if changed is None:
+                active = dict(db.execute(
+                    'SELECT job_id,state FROM jobs WHERE state IN (SELECT value FROM json_each(?))',
+                    (json.dumps(_ACTIVE_STATES),)))
+                result = {}
+            else:
+                # A held job can become runnable without a ledger write.
+                reload = {job for job, row in known.items() if job in queued and 'request' not in row}
+                if not changed and not reload:
+                    return current, known
+                result = {job: row for job, row in known.items() if job not in changed}
+                # Filtering by both state and id lets SQLite scan every
+                # queued index entry. Probe changed primary keys instead.
+                active = {job: state for job, state in db.execute(
+                    'SELECT job_id,state FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))',
+                    (json.dumps(list(changed)),)) if state in _ACTIVE_STATES}
+                active.update((job, 'QUEUED') for job in reload - changed)
+            # PBS method holds may not have a runnable task. Count them
+            # without reading their potentially large request payloads.
+            held = [job for job, state in active.items() if state == 'QUEUED' and job not in queued]
+            if held:
+                result.update((row['job_id'], dict(row)) for row in db.execute(
+                    "SELECT job_id,method,state,host_id,started_epoch FROM jobs "
+                    "WHERE job_id IN (SELECT value FROM json_each(?))", (json.dumps(held),)))
+            result.update(self._queue_rows(db, sorted(active.keys() - set(held))))
+            return current, result
 
     def preparation_adoptions_after(self, sequence):
         """Follow only the new preparation adoptions, using the event sequence."""
@@ -1307,10 +1358,13 @@ class JobStore:
         """Read scheduling states without deserializing preparation payloads."""
         state_sql=(f"CASE WHEN {_PREPARATION_RETRY_CANDIDATE} THEN 'TECHNICAL_RETRY_CANDIDATE' ELSE state END"
                    if with_retry_candidates else 'state')
+        ids = list(job_ids)
+        if not ids:
+            return {}
         with self._connection() as db:
             return {job: (method, state) for job, method, state in db.execute(
                 f"SELECT job_id, method, {state_sql} FROM jobs WHERE job_id IN (SELECT value FROM json_each(?))",
-                (json.dumps(list(job_ids)),))}
+                (json.dumps(ids),))}
 
     def cancelled_job_ids(self, job_ids):
         """Cancellation exceptions for already proven advisory preparation work.

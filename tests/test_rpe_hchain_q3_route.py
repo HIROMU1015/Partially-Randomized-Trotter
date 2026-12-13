@@ -2353,3 +2353,45 @@ def test_history_seal_version_pins_the_elided_acceptance_rules():
     pinned = {'hchain-pbs-history-seal-v11': 'a0bcfdd75a7601e8c00b81faae9acaabb1f17a6afd8e1d842c22c089c64468c1'}
     source = hashlib.sha256('\n'.join(inspect.getsource(f) for f in rules).encode()).hexdigest()
     assert pinned.get(history.HISTORY_SEAL_VERSION) == source
+
+
+def test_empty_live_signal_scan_tracks_notifications_retries_and_exclusion(tmp_path, monkeypatch):
+    import run_rpe_hchain_round as runner
+
+    directory = tmp_path/'signals'
+    directory.mkdir()
+    method = 'PR_DF'
+    cases = [dict(id=name, method=method, rounds=[dict(id=name)]) for name in ('one', 'two')]
+    rows = {c['id']: dict(ready=False, M=0) for c in cases}
+    spec = dict(methods=[method], max_new_q3_per_method={method: 'UNLIMITED'})
+    readiness = runner.ScopedSignalReadiness(None)
+    published, scans = {}, []
+    scandir = runner.os.scandir
+
+    def count(path):
+        scans.append(path)
+        return scandir(path)
+
+    def install(excluded=(), final=False):
+        return runner.install_signal_ready(None, dict(cases=cases), tmp_path, rows, {method: []}, {}, spec,
+                                           excluded, final=final, readiness=readiness, signal_published=published)
+
+    def prepare(provider, run, plan, case, **kwargs):
+        if case['id'] == 'one' and not rows['one'].get('preparation_hold'):
+            raise OSError('temporary')
+        return dict(configuration_id=case['id'], signal_packet='fixture'), {}
+
+    monkeypatch.setattr(runner, 'prepared_signals', prepare)
+    monkeypatch.setattr(runner.os, 'scandir', count)
+    assert not install() and not install()
+    assert len(scans) == 1
+    (directory/'one.json').touch()
+    published['one'] = 1
+    assert not install()
+    assert install() == {method}
+    (directory/'two.json').touch()  # Partial recovery without a notification.
+    assert not install({'two'})
+    assert install() == {method}
+    assert len(scans) == 5
+    assert not install() and len(scans) == 5
+    assert not install(final=True) and len(scans) == 6

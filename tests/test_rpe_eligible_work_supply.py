@@ -26,7 +26,7 @@ def test_balanced_q3_backfill_uses_each_methods_grid_front():
              for name, method, k in cases]
     rows = {name: dict(method=method, state='QUEUED', request={}, eligibility={'eligible_host_ids': ['local']})
             for name, method, _ in cases}
-    executor = SimpleNamespace(pbs_held_methods=set(), _independent_local_host=lambda host: True,
+    executor = SimpleNamespace(distributed={}, pbs_held_methods=set(), _independent_local_host=lambda host: True,
                                _fits_host_walltime=lambda host, request: True,
                                live_readiness_grid_coordinates={('pr-probe', 'fixture'): (Fraction(-7, 4), 4, ('PR_DF', 11))})
 
@@ -112,7 +112,7 @@ def test_legacy_local_scope_cannot_veto_an_adaptive_host_probe(tmp_path):
         pass
 
     executor = SimpleNamespace(distributed=dict(local_worker={'host_id':'local'}), source_manifest={},
-                               _host_admission_policy=lambda: ({},None))
+                               state=SimpleNamespace(closed=False), _host_admission_policy=lambda: ({},None))
     with patch.object(rpe_live_q3_readiness,'controller_scope_hold',side_effect=local_scope), patch.object(
             rpe_live_q3_readiness,'controller_input_hashes',side_effect=HostProbeReached):
         assert local_scope(request,None)['reason'] == 'COUNT_ONLY_SCOPE_EXCEEDED'

@@ -1,5 +1,6 @@
 """Normal demand-driven recovery of unexecutable H-chain price preparations."""
 from collections import defaultdict
+from contextlib import ExitStack
 from functools import lru_cache
 import ast
 import hashlib
@@ -293,25 +294,64 @@ class PriceReissues:
         # original request and observations in the append-only progress log
         # before retiring that pointer, once all of its leaves are covered.
         # An already assigned or accepted attempt is never touched.
-        pending = self.executor.preparation_pending
         for old, _, reason, _ in predecessors:
             if reason != 'OBSOLETE_CAPABILITY':
                 continue
-            with self.executor.state.cv:
-                record = pending.get(old)
-                if not record or not obsolete_readiness(record, self.host):
-                    continue
-                keys = {(cid,index) for _,cid,index in price_probe_keys(record['request'])}
-                if not keys or not all(key in self.done or key in self.occupied for key in keys):
-                    continue
-                try:
-                    state = self.executor.store.preparation_states([old]).get(old)
-                    if state is not None and state[1] != 'CANCELLED':
-                        continue
-                    self.executor.log(event='HCHAIN_PRICE_PREPARATION_RETIRED_READINESS', job=old,
-                                      successor=job, saved_readiness=record)
-                    self.executor.discard_pending_preparation(old)
-                except (OSError, QueueConnectionBusy):
-                    continue  # The original readiness remains intact.
-                getattr(self.executor, 'preparation_holds', {}).pop(old, None)
-                self.retired.add(old)
+            try:
+                self._retire_obsolete(old, job)
+            except (OSError, QueueConnectionBusy):
+                continue  # The original readiness remains intact.
+
+    def _retire_obsolete(self, old, successor):
+        executor = self.executor
+        cv, pending, store = executor.state.cv, executor.preparation_pending, executor.store
+
+        def covered(record):
+            keys = price_probe_keys(record['request'])
+            return keys and all((cid, i) in self.done or (cid, i) in self.occupied for _, cid, i in keys)
+
+        def archive(record):
+            executor.log(event='HCHAIN_PRICE_PREPARATION_RETIRED_READINESS', job=old,
+                         successor=successor, saved_readiness=record)
+
+        # Request inputs are immutable. Failures/eligibility can change in
+        # place, so check them again after waiting for the durable writer.
+        record = pending.get(old)
+        if not record or not covered(record):
+            return
+        with ExitStack() as locks:
+            if hasattr(store, 'retire_price_readiness'):
+                with store.retire_price_readiness(old) as remove:
+                    if remove is None:
+                        return
+                    # Never wait for cv while holding the SQLite writer.
+                    if cv.acquire(blocking=False):
+                        locks.callback(cv.release)
+                        if pending.get(old) is record and obsolete_readiness(record, self.host):
+                            archive(record)
+                            remove()
+                        else:
+                            return
+                    else:
+                        remove = None
+                if remove is not None:
+                    # The transaction committed. A failed commit leaves the
+                    # in-memory pointer intact, just like the legacy path.
+                    pending.pop(old)
+                    getattr(executor, 'preparation_holds', {}).pop(old, None)
+                    self.retired.add(old)
+                    return
+
+        # Contended condition or older controller overlay. Re-read under
+        # the original lock order, including a possibly replaced request.
+        with cv:
+            record = pending.get(old)
+            if not record or not obsolete_readiness(record, self.host) or not covered(record):
+                return
+            state = store.preparation_states([old]).get(old)
+            if state is not None and state[1] != 'CANCELLED':
+                return
+            archive(record)
+            executor.discard_pending_preparation(old)
+            getattr(executor, 'preparation_holds', {}).pop(old, None)
+            self.retired.add(old)

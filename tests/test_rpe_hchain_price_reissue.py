@@ -265,3 +265,61 @@ def test_newly_observed_ordinary_owner_fences_cached_reissue(fixture):
     task = f.task(f.executor, f.plan, [('compile',f.cell,0)],f.settings,f.budgets)
     assert not r.bind(task, target, predecessors)
     assert r.consider(target, True) is None
+
+
+@pytest.mark.parametrize('race', ['writer', 'changed', 'busy-cv', 'rollback'])
+def test_retirement_rechecks_after_writer_wait_and_preserves_owner(fixture, monkeypatch, race):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    f = fixture
+    request = f.make(old=True)
+    job = request['request_id']
+    record = dict(request=request, decision={'eligible_host_ids': []}, failures={'local': CAPABILITY_FAILURE})
+    f.pending[job] = record
+    f.store.save_preparation_readiness({job: record})
+    f.initialize()
+    manager = f.executor.hchain_price_reissues
+    manager.done.add(('physical', 0))
+    cv = f.executor.state.cv
+    entered, resume, leaving = Event(), Event(), Event()
+    original = f.store.retire_price_readiness
+
+    @contextmanager
+    def delayed(old):
+        assert not cv._is_owned()
+        entered.set()
+        assert resume.wait(5)
+        with original(old) as remove:
+            yield remove
+            if race == 'rollback':
+                raise OSError('synthetic failed commit')
+        leaving.set()
+
+    monkeypatch.setattr(f.store, 'retire_price_readiness', delayed)
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(manager._retire_obsolete, job, 'new')
+        assert entered.wait(5)
+        with cv:
+            if race == 'changed':
+                record['decision']['eligible_host_ids'].append('local')
+            if race == 'writer':
+                f.reserve(request)
+                owner, = f.store.claim('local', 1, allowed_jobs=[job])
+            if race == 'busy-cv':
+                resume.set()
+                assert leaving.wait(5)  # No SQLite writer held while waiting for cv.
+                f.reserve(request)
+                owner, = f.store.claim('local', 1, allowed_jobs=[job])
+        resume.set()
+        if race == 'rollback':
+            with pytest.raises(OSError):
+                result.result(timeout=5)
+        else:
+            result.result(timeout=5)
+    assert f.pending[job] is record and not manager.retired
+    with f.store._connection() as db:
+        assert db.execute('SELECT record FROM preparation_readiness WHERE job_id=?', (job,)).fetchone()[0]
+    if race in ('writer', 'busy-cv'):
+        assert f.store.row(job)['attempt_id'] == owner['attempt_id']
