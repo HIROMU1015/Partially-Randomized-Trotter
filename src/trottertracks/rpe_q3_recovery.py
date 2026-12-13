@@ -111,6 +111,22 @@ def released_memory_preparation(row):
             and not retry_blocked_by_detail(detail))
 
 
+def ended_pressure_attempt(row):
+    """The memory pilot ended this attempt and released its resources.
+
+    Nothing of the attempt is running. A drain that may not requeue it (user
+    STOP or failure) stops waiting for it; its UNKNOWN row and owner remain for
+    the next controller, which requeues it under the ordinary contract.
+    """
+    from . import rpe_local_audit_pilot as pressure
+    detail = (row or {}).get('detail') or {}
+    proof = detail.get(pressure.ENDED)
+    return (bool(row) and row.get('state') == 'UNKNOWN' and row.get('host_id') == 'local'
+            and bool(row.get('attempt_id')) and detail.get(pressure.ASSIGNED) is True
+            and detail.get('resource_released') is True and isinstance(proof, dict)
+            and proof.get('drained') is True and all(proof.get(k) == row.get(k) for k in IDENTITY))
+
+
 def released_memory_preparation_evidence(row, worker, job, transfer, profile):
     """Verify only the immutable stopped attempt under its process/spool locks."""
     from . import rpe_local_audit_pilot as pressure
