@@ -2658,6 +2658,29 @@ class ControllerFailures(unittest.TestCase):
         ex._report_queue_snapshot()
         self.assertNotEqual(ex.state.last_queue_reasons[task.job.name],'RESOURCE_CLASS_OR_FORECAST_WAIT')
 
+    def test_queue_observation_shares_rows_and_falls_back_on_transient_read(self):
+        ex = self.executor(independent_local_search=True, execution_hosts=['local'],
+                           live_ready_refill=True, work_conserving_search=True)
+        task = self.enqueue(ex, 'observe-once')
+        with patch.object(ex, '_timing_queue'):
+            ex.rpc('/v1/poll', dict(host_id='local', source_sha=self.source, slots=0, capacity=0,
+                                   resource_report=dict(separate_task_resources=True)))
+        observed = []
+        for fail in (False, True):
+            ex.state.next_queue_timing = 0
+            with (patch.object(ex.store, 'active_queue_view', wraps=ex.store.active_queue_view,
+                               side_effect=OSError('temporary') if fail else None) as read,
+                  patch.object(ex.store, 'rows_for', wraps=ex.store.rows_for) as fallback):
+                ex._timing_queue()
+                with ex.state.cv:
+                    assert ex.state.cv.wait_for(lambda: not ex.state.queue_observation_active, timeout=5)
+                read.assert_called_once()
+                assert bool(fallback.call_count) == fail
+                observed.append(ex.state.last_queue_status)
+                assert task.job.name in ex.state.last_queue_reasons
+        assert observed[0] is not observed[1]
+        assert observed[0]['queued_task_reasons'] == observed[1]['queued_task_reasons']
+
     def test_queue_observation_explains_pbs_held_reservation_outside_runnable_tasks(self):
         ex = self.executor()
         task = self.enqueue(ex, 'pbs-held')
@@ -5999,7 +6022,8 @@ def test_replayed_state_uses_contact_snapshot_only_until_owner_changes(tmp_path)
         before = read(job)
         assert not ex.state.cv._is_owned()
         store.complete_hashed('local', job, row['attempt_id'], row['request_sha256'], 'f'*64, outcome_status=O.PASS)
-        return before
+        # A previous owner was observed, then the current one completed.
+        return dict(before, attempt_id='previous')
 
     with (patch.object(store, 'attempt_owner', side_effect=race),
           patch.object(store, 'report_worker_state', wraps=store.report_worker_state) as write):

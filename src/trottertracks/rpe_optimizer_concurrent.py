@@ -9668,13 +9668,19 @@ class DistributedExecutor(ConcurrentExecutor):
         if hasattr(self,'_host_admission_policy'):
             admission,admission_error=self._host_admission_policy()
         queued_tasks = tasks_with_status(s, 'QUEUED')
+        view = None
         if (hasattr(self, 'observed_generation') and self._independent_local_host('local')
                 and hasattr(self.store, 'active_queue_view')):
             # This executor copy lives for one observation. Never publish
             # these owner rows to the live allocation or claim caches.
-            s.observed_rows = self.store.active_queue_view(
-                {t.job.name for t in queued_tasks}, getattr(s, 'observed_rows', None))
-            self._observed_active = snapshot = s.observed_rows[1]
+            try:
+                view = self.store.active_queue_view(
+                    {t.job.name for t in queued_tasks}, getattr(s, 'observed_rows', None))
+            except (OSError, sqlite3.Error) as error:
+                self.log(event='QUEUE_OBSERVATION_FALLBACK', reason=str(error))
+        if view is not None:
+            s.observed_rows = view
+            self._observed_active = snapshot = view[1]
             self._observed_owners = owned_attempts = self._owned_attempts(
                 row for row in snapshot.values()
                 if row['state'] != 'QUEUED' and row['host_id'] is not None)
