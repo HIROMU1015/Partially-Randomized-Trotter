@@ -53,13 +53,20 @@ def release_signal(row):
     return release_preparation(row, 'signal')
 
 
+def release_audit(row):
+    return release_preparation(row, 'audit')
+
+
 def preparation_outputs_absent(row, worker):
     paths = preparation_output_paths(row, worker)
     return bool(paths) and not any(path.exists() for path in paths)
 
 
 def preparation_output_paths(row, worker):
-    outputs = row['request']['preparation'].get('outputs')
+    prep = row['request']['preparation']
+    outputs = prep.get('outputs')
+    if release_audit(row) and isinstance(outputs, list):
+        outputs = [*outputs, *prep.get('optional_outputs', ())]
     if not (isinstance(outputs,list) and outputs and all(
         isinstance(name,str) and bool(name) and not Path(name).is_absolute()
         and '..' not in Path(name).parts and (worker/name).resolve() == worker/name for name in outputs)):
@@ -68,7 +75,7 @@ def preparation_output_paths(row, worker):
 
 
 def release_budget(round_spec, row):
-    if release_compile(row) or release_signal(row):
+    if release_compile(row) or release_signal(row) or release_audit(row):
         return round_spec['executor']['distributed']['preparation']['budgets'][row['request']['preparation']['stage']]
     return round_spec['max_new_q3_per_method'][row['method']]
 
@@ -76,7 +83,7 @@ def release_budget(round_spec, row):
 def locations(part, row):
     if (not all(isinstance(row.get(key),str) and re.fullmatch(r'[A-Za-z0-9_-]+',row[key])
                 for key in ('job_id','attempt_id'))
-            or not (release_compile(row) or release_signal(row) or (isinstance(row.get('method'),str)
+            or not (release_compile(row) or release_signal(row) or release_audit(row) or (isinstance(row.get('method'),str)
                 and re.fullmatch(r'[A-Za-z0-9_-]+',row['method'])))):
         raise ValueError('Only exact Q3 or supported HCHAIN_SCOPED preparations may be interrupted')
     jid, attempt = row['job_id'], row['attempt_id']
@@ -98,7 +105,7 @@ def owned_attempt(part, row, root, sessions):
             or read(job/'REQUEST.json') != row['request'] or assignment.get('request') != row['request']
             or digest(row['request']) != row['request_sha256']
             or row['request'].get('route',{}).get('kind') == 'preparation'
-            and not (release_compile(row) or release_signal(row))):
+            and not (release_compile(row) or release_signal(row) or release_audit(row))):
         raise ValueError('Attempt ownership differs from the fixed queue')
     start = read(root/'allocations'/owner['token']/'SESSION_START.json')
     if owner['pbs_job_id'] != start['job_id']:
@@ -313,7 +320,8 @@ def _log_release(part, update, clock, requested, kept):
 
 
 def request_part_interruptions(part, root, sessions, update, *, include_compile=False, include_q3=True,
-                               include_signal=False, signal_peers=None, preview=False, preserve_signal_leaves=False):
+                               include_signal=False, signal_peers=None, preview=False, preserve_signal_leaves=False,
+                               price_attempts=()):
     """Request only positively owned, retry-budgeted Q3s in the local block.
 
     A finite entry and the allocation parent may overlap. Serialize only
@@ -337,16 +345,31 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
         round_spec=read(part/'ROUND.json')
         with closing(sqlite3.connect(queue.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
             db.row_factory=sqlite3.Row
-            rows=[JobStore._decoded(row) for row in db.execute(
+            db.execute('PRAGMA query_only=ON')
+            rows=[JobStore._decoded(row) for jid, attempt in price_attempts for row in db.execute(
+                "SELECT * FROM jobs WHERE job_id=? AND attempt_id=? AND state IN ('RUNNING','UNKNOWN')",
+                (jid, attempt))] if price_attempts else [JobStore._decoded(row) for row in db.execute(
                 "SELECT * FROM jobs WHERE state IN ('RUNNING','UNKNOWN') AND "
                 "(method NOT LIKE 'PREPARATION:%' OR method IN ('PREPARATION:compile','PREPARATION:signal'))")]
-            rows=[r for r in rows if (include_compile and release_compile(r)
-                    or include_signal and release_signal(r)
-                    or include_q3 and not r['method'].startswith('PREPARATION:'))]
+            if price_attempts:
+                from .rpe_local_audit_pilot import request_allows_pressure_stop
+
+                rows = [row for row in rows if (release_compile(row) or release_audit(row))
+                        and request_allows_pressure_stop(row['request'], row['contract'])
+                        and request_allows_pressure_stop(row['request'], (row['contract'] or {}).get('evaluation'))]
+                marked_rows = [JobStore._decoded(active) for method in {row['method'] for row in rows}
+                               for active in db.execute(
+                                   "SELECT * FROM jobs WHERE method=? AND state IN ('RUNNING','UNKNOWN')",
+                                   (method,))]
+            else:
+                rows = [row for row in rows if (include_compile and release_compile(row)
+                        or include_signal and release_signal(row)
+                        or include_q3 and not row['method'].startswith('PREPARATION:'))]
+                marked_rows = rows
             outstanding={}
             already=set()
             uncertain_methods=set()
-            for row in rows:
+            for row in marked_rows:
                 marker_exists=False
                 try:
                     worker,_,_=locations(part,row)
@@ -381,10 +404,11 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                             or signal and signal_peers and peer_supervisor(worker,owner,signal_peers))):
                         continue
                     state=read(worker/'WORKER_STATE.json')
-                    outputs = preparation_output_paths(row, worker) if signal or release_compile(row) else ()
+                    preparation = signal or release_compile(row) or release_audit(row)
+                    outputs = preparation_output_paths(row, worker) if preparation else ()
                     saved = sum(path.exists() for path in outputs)
                     if (state['state']!='RUNNING' or (worker/'PROCESS_RETURN.json').exists()
-                            or (signal or release_compile(row)) and (not outputs or saved and (
+                            or preparation and (not outputs or saved and (
                                 not preserve or saved == len(outputs)))
                             or (worker/attempt_control.REQUEST).exists()
                             or any(potential_scientific_evidence(p,allow_attempt_stop=p==worker)
@@ -397,7 +421,8 @@ def request_part_interruptions(part, root, sessions, update, *, include_compile=
                     continue
             clock=stamp()
             try:
-                kept=release_protections(part,[(row,worker) for row,worker,_ in candidates],len(already),clock)
+                kept={} if price_attempts else release_protections(
+                    part,[(row,worker) for row,worker,_ in candidates],len(already),clock)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
                 kept={}
             interrupted=[]

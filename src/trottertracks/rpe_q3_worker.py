@@ -1635,6 +1635,8 @@ class Worker:
                 if start:
                     job['compile_start_clock'] = start
             job['attempt_id'] = assignment['attempt_id']
+            if type(bound := assignment.get(AuditPilot.PRICE_MEMORY_BOUND)) is int and bound > 0:
+                job[AuditPilot.PRICE_MEMORY_BOUND] = bound
             if saved.get(AuditPilot.PHASED_Q3) is True and resource in ('ASSIGNED', 'STARTING'):
                 if (attempt/AuditPilot.Q3_PERMIT).is_file():
                     job[AuditPilot.PHASED_Q3] = 'permitted'
@@ -1757,6 +1759,28 @@ class Worker:
                                               state.get('task_resource_peaks', {}), pending_poll=pending_poll)
             headroom = report['pbs_live_headroom']
             self._note_live_cpu_accounting(headroom)
+            admission = headroom['memory_admission']
+            bounds = headroom['offer_bounds']
+            # Free/guard vary on every poll. Compare at GiB resolution and
+            # include changes of the limiting condition and a zero-window edge.
+            signature = (headroom['wait'], admission['limited_by'], admission['price_wait'],
+                         admission['history_samples'] >= 2,
+                         bounds['memory_window'], admission['price_active'], bool(headroom.get('price_offer_bytes')),
+                         tuple(None if value is None else value // AuditPilot.GIB for value in
+                               (admission['pbs_free_bytes'], headroom['part_free_bytes'], headroom['guard_bytes'],
+                                headroom['unseen_compile_bytes'], admission['unseen_price_bytes'],
+                                headroom['launch_unit_bytes'], admission['price_candidate_bytes'],
+                                headroom['compile_memory_bytes'])))
+            if signature != getattr(self, '_last_memory_admission_signature', None):
+                self._last_memory_admission_signature = signature
+                try:
+                    event(self.profile, 'PBS_MEMORY_ADMISSION', **admission, wait=headroom['wait'],
+                          part_free_bytes=headroom['part_free_bytes'], guard_bytes=headroom['guard_bytes'],
+                          launch_unit_bytes=headroom['launch_unit_bytes'], unseen_compile_bytes=headroom['unseen_compile_bytes'],
+                          compile_memory_bytes=headroom['compile_memory_bytes'], price_offer_bytes=headroom.get('price_offer_bytes', 0),
+                          memory_window=bounds['memory_window'], launch_window=headroom['launch_window'])
+                except OSError:
+                    pass  # The diagnostic is not part of worker admission.
             now = time.monotonic()
             previous_wait = getattr(self, '_live_q3_wait_sample', None)
             if not hasattr(self, '_live_q3_wait_seconds'):

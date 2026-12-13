@@ -27,6 +27,7 @@ UNIFIED_ENV = 'RPE_PBS_LIVE_HEADROOM_SCHEDULING'
 ALLOCATION_MEMORY_ENV = 'RPE_PBS_MEMORY_ALLOCATION'
 LIVE_RETRY = 'pbs_live_memory_retry'
 LIVE_LAUNCH = 'pbs_live_memory_launch'
+PRICE_MEMORY_BOUND = 'pbs_price_memory_bound_bytes'
 PHASED_Q3 = 'pbs_phased_q3_launch'
 BALANCED_Q3_ORDER = 'balanced_q3_order'
 LIVE_SELECTION_BUDGET = 'selection_budget'
@@ -431,7 +432,8 @@ def is_compile(kind):
     return isinstance(kind, str) and (kind == 'preparation:compile' or kind.startswith('preparation:compile:'))
 
 
-def compile_memory_room(binding, resources, occupied, peaks, kinds, declared, *, free, guard, pending):
+def compile_memory_room(binding, resources, occupied, peaks, kinds, declared, *, free, guard, pending,
+                        price_classes=()):
     """Charge owned bytes once and reserve the rest of each compile's peak."""
     active = []
     live = {}
@@ -441,7 +443,7 @@ def compile_memory_room(binding, resources, occupied, peaks, kinds, declared, *,
         resident = pss or job.get('current_rss_bytes') or 0
         resident_total += resident
         kind = job.get('resource_class')
-        if is_compile(kind):
+        if is_compile(kind) and kind not in price_classes:
             kinds.add(kind)
             active.append((kind, pss, resident))
             if pss and job['state'] == 'RUNNING':
@@ -459,6 +461,39 @@ def compile_memory_room(binding, resources, occupied, peaks, kinds, declared, *,
     lane_used = resident_total + sum(max(0, bounds[kind]-resident) for kind, _, resident in active)
     lane_free = binding['memory_bytes'] - resources.get('pbs_part_base_memory_bytes', 2*GIB) - lane_used
     return max(0, min(lane_free, free-unseen) - guard - pending), bounds, lane_free, unseen
+
+
+def price_memory_partition(binding, occupied, demand, peaks, declared, pending):
+    """One large H-chain price attempt per dedicated PBS reservation."""
+    resources_by_class = {}
+    owned_bounds = {}
+    for job in occupied:
+        kind = job.get('resource_class')
+        peak = max(job.get(field) or 0 for field in ('current_pss_bytes', 'current_rss_bytes',
+                                                    'peak_pss_bytes', 'peak_rss_bytes'))
+        resources_by_class[kind] = max(peak, resources_by_class.get(kind, 0))
+        owned_bounds[kind] = max(job.get(PRICE_MEMORY_BOUND, 0), owned_bounds.get(kind, 0))
+    cap = binding['memory_bytes'] * 2 // 3
+    bounds = {}
+    for kind in {row['class'] for row in demand} | resources_by_class.keys():
+        if not isinstance(kind, str) or not kind.startswith(('preparation:compile:HCHAIN_SCOPED:',
+                                                             'preparation:audit:HCHAIN_SCOPED:')):
+            continue
+        price = Resources._detailed_hchain_price_class(kind)
+        sample = peaks.get(kind) or {}
+        peak = max(resources_by_class.get(kind, 0), sample.get('peak_rss_bytes') or 0,
+                   sample.get('peak_pss_charge_bytes') or 0, sample.get('peak_pss_bytes') or 0)
+        explicit = (declared.get(kind) or {}).get('explicit_memory_bytes') or 0
+        owned = owned_bounds.get(kind, 0)
+        if owned or max(peak, explicit) >= 32 * GIB or price and price[1][0] >= 17:
+            # A cold large attempt receives the whole price allowance. A
+            # measured class reserves its high-water mark and growth margin.
+            bounds[kind] = max(explicit, owned, math.ceil(1.5 * peak) if peak else cap)
+    active = [job for job in occupied if job.get('resource_class') in bounds]
+    resident = sum(job.get('current_pss_bytes') or 0 for job in active)
+    unseen = pending + sum(max(0, bounds[job['resource_class']] - (job.get('current_pss_bytes') or 0))
+                           for job in active)
+    return bounds, cap, len(active), min(resident, cap), unseen
 
 
 def is_hchain_compile_class(kind):
@@ -568,6 +603,21 @@ def measured_compile_room(free, guard, launch_guard, starting, preflight, genera
     return max(0, (free-guard-unseen)//max(bounds[kind] for kind in classes))
 
 
+def preferred_live_jobs(demand, peaks):
+    seconds_default = max((row.get('seconds') or 0 for row in demand), default=0)
+    preferred = sorted(demand, key=lambda row: (
+        (row.get('seconds') or seconds_default)-row['age'],
+        peaks.get(row['class'], {}).get('peak_rss_bytes', 0)))
+    # The controller already compares the next staged allocation of
+    # each M. Keep that order within Q3 while sharing slots with other work.
+    balanced = iter(row for row in demand if row.get(BALANCED_Q3_ORDER))
+    signals = iter(row for row in demand if is_hchain_signal_class(row['class']))
+    # Signal order also carries the controller's closest-Q3-input priority.
+    preferred = [next(balanced) if row.get(BALANCED_Q3_ORDER) else
+                 next(signals) if is_hchain_signal_class(row['class']) else row for row in preferred]
+    return preferred
+
+
 def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_poll=None):
     """Replace the reservation offer with a single measured admission decision."""
     occupied = [job for job in jobs if job['state'] in Resources.OCCUPIED]
@@ -575,36 +625,56 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     binding = unified_binding(profile)
     allocation, scope = allocation_memory(binding) if binding else (None, None)
     free = pbs_headroom(allocation, resources) if allocation else None
+    raw_free = free
+    full_demand = report['feedback'].get('live_headroom_ready', ())
+    demand = full_demand
+    declared = report['feedback'].get('declared_task_class_resources') or {}
+    pending_slots = pending_poll['slots'] if pending_poll else 0
+    pending_headroom = (pending_poll['resource_report'].get('pbs_live_headroom') or {}) if pending_slots else {}
+    pending_budget = LiveSelectionBudget.from_offer(pending_headroom) if pending_slots else None
+    pending_price = pending_headroom.get('price_offer_bytes', 0)
+    pending_price_compile = pending_headroom.get('price_offer_compile_bytes', 0)
+    paced = binding is not None and 'pbs_part_base_memory_bytes' in resources
+    price_bounds, price_cap, price_active, price_resident, unseen_price = {}, 0, 0, 0, 0
+    if (paced and scope == 'VERIFIED_PBS_ALLOCATION' and binding['memory_bytes'] == allocation['memory_bytes']
+            and (Resources.shared_node_cpus(profile) or 0) <= (resources.get('allowed_cpu_count') or 0)):
+        price_bounds, price_cap, price_active, price_resident, unseen_price = price_memory_partition(
+            binding, occupied, demand, peaks, declared, pending_price)
+        demand = [row for row in full_demand if row['class'] not in price_bounds]
+    partitioned = bool(price_bounds or pending_price)
+    preference = preferred_live_jobs(full_demand, peaks) if price_bounds else None
     clock = resources.get('clock') or {}
     now = clock.get('monotonic')
     if now is None or free is None or (history and now < history[-1][0]):
         history.clear()
     if now is not None and free is not None:
         if not history or now > history[-1][0]:
-            history.append((now, free))
+            history.append((now, free + price_resident))
         while history and now-history[0][0] > 65:
             history.popleft()
     # Node-wide free memory can look flat when an older task frees memory
     # as a new one grows. Also account for measured growth of early starts.
     early = [job for job in occupied if 'startup_rss_growth_bytes' in job]
     points = list(history)
-    paced = binding is not None and 'pbs_part_base_memory_bytes' in resources
     early_growth = sum(job['startup_rss_growth_bytes'] for job in early
-                       if not (paced and is_compile(job.get('resource_class'))))
+                       if not (paced and is_compile(job.get('resource_class')))
+                       and job.get('resource_class') not in price_bounds)
     guard = max(admission_memory_guard(sustained_memory_loss(points)), PBS_MEMORY_FLOOR+early_growth)
     cpus = resources.get('allowed_cpu_count') or 0
     measured_cpu = resources.get('observed_live_cpu_cores')
-    demand = report['feedback'].get('live_headroom_ready', ())
-    pending_slots = pending_poll['slots'] if pending_poll else 0
-    pending_budget = (LiveSelectionBudget.from_offer(pending_poll['resource_report'].get('pbs_live_headroom'))
-                      if pending_slots else None)
     compile_memory, class_memory, lane_free, unseen_compile = None, {}, None, 0
-    pending_compile_bytes = (pending_budget.compile_memory or 0) if pending_budget else 0
-    declared = report['feedback'].get('declared_task_class_resources') or {}
+    pending_compile_bytes = max(0, (pending_budget.compile_memory or 0)-pending_price_compile) if pending_budget else 0
+    price_candidate = next((row for row in (preference or ()) if row['class'] in price_bounds), None)
+    price_offer = 0
+    price_first = False
     if paced and free is not None:
+        # Physical free already counts resident bytes. Reserve only their
+        # unseen growth and keep separate accounting for the ordinary lane.
+        free = max(0, free-unseen_price)
+        light_binding = dict(binding, memory_bytes=binding['memory_bytes']-unseen_price)
         compile_memory, class_memory, lane_free, unseen_compile = compile_memory_room(
-            binding, resources, occupied, peaks, {row['class'] for row in demand if is_compile(row['class'])},
-            declared, free=free, guard=guard, pending=pending_compile_bytes)
+            light_binding, resources, occupied, peaks, {row['class'] for row in demand if is_compile(row['class'])},
+            declared, free=free, guard=guard, pending=pending_compile_bytes, price_classes=price_bounds)
         free = max(0, min(lane_free, free))
     compile_bounds, compile_cpu = {}, {}
     if measured_cpu is not None and (profile.get('slot_policy') or {}).get('dynamic_cold_compile_backfill', True):
@@ -649,6 +719,25 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
         remaining_cpu = min(cpus-own_cpu-unseen_cpu, node_cpus-measured_cpu-unseen_cpu)
         cpu_accounting.update(shared_node_cpus=node_cpus, own_observed_cpu=own_cpu)
     cpu_accounting['initial_available_cpu'] = remaining_cpu
+    light_free = free
+    price_room = 0
+    if price_candidate is not None and not (price_active or pending_slots):
+        cost = price_bounds[price_candidate['class']]
+        explicit_slots = report['limits'].get('explicit_max_slots')
+        if (len(history) >= 2 and not any(job.get(PHASED_Q3) == 'ready' for job in preflight)
+                and price_candidate['cpu'] <= remaining_cpu and (type(explicit_slots) is not int or count < explicit_slots)
+                and report.get('storage', {}).get('accepting_new_jobs', True)
+                and retry_fits(price_candidate.get('retry'), free, count, guard)
+                and cost <= price_cap and free > cost + unseen_compile + max(guard, MEMORY_ADMISSION_FLOOR)):
+            price_room = cost
+            # Reserve the first ready task before admitting later work. A
+            # lower-ranked price task may use only slack after the light offer.
+            if price_candidate is preference[0] and not starting and not preflight:
+                price_offer = cost
+                price_first = True
+                free -= cost
+                compile_memory = max(0, compile_memory-cost)
+                remaining_cpu -= price_candidate['cpu']
     memory_window = 0
     launch_guard = launch_unit = None
     measured_launch_sizing = (profile.get('slot_policy') or {}).get('measured_q3_launch_sizing', True) is not False
@@ -706,7 +795,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
     signal_window = min(memory_window, launch_window + sum(n-1 for n in short_signals.values()))
     signal_budget = max(0, signal_window-len(starting)) - budget
     maximum = report['limits'].get('explicit_max_slots')
-    remaining_slots = max(0, maximum-count) if type(maximum) is int else len(demand)
+    remaining_slots = (max(0, maximum-count-int(price_first)) if type(maximum) is int
+                       else len(demand) + int(price_candidate is not None and not price_first))
     # New work in both phases shares this outer memory bound. A permit for
     # an existing dry-check converts one owner and does not add to the total.
     admission_budget = max(0, memory_window-len(starting)-len(preflight))
@@ -848,17 +938,8 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                         compile_budget, tuple(sorted(compile_classes)),
                                         compile_memory=compile_memory, compile_memory_by_class=class_memory)
         initial_cpu = selection.cpu
-        seconds_default = max((row.get('seconds') or 0 for row in demand), default=0)
-        preferred = sorted(demand, key=lambda row: (
-            (row.get('seconds') or seconds_default)-row['age'],
-            peaks.get(row['class'], {}).get('peak_rss_bytes', 0)))
-        # The controller already compares the next staged allocation of
-        # each M. Keep that order within Q3 while sharing slots with other work.
-        balanced = iter(row for row in demand if row.get(BALANCED_Q3_ORDER))
-        signals = iter(row for row in demand if is_hchain_signal_class(row['class']))
-        # Signal order also carries the controller's closest-Q3-input priority.
-        preferred = [next(balanced) if row.get(BALANCED_Q3_ORDER) else
-                     next(signals) if is_hchain_signal_class(row['class']) else row for row in preferred]
+        preferred = ([row for row in preference if row['class'] not in price_bounds] if preference is not None
+                     else preferred_live_jobs(demand, peaks))
         if mixed_compile_expansion:
             # Keep one already-prioritized dry-check in the mixed wave when
             # the extra compile slots would otherwise spend the last CPU.
@@ -917,6 +998,37 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                           if not budget and not signal_budget and not compile_budget and not preflight_budget
                           else 'CPU_CAPACITY_WAIT')
         offer_limit = dict(stop=stop, **({'skipped': dict(skipped)} if skipped else {}))
+    if price_room and not price_first and not starting and not preflight and (
+            len(chosen) < remaining_slots and price_candidate['cpu'] <= remaining_cpu
+            and free > price_room + unseen_compile + guard + (len(chosen)+len(permits))*(launch_guard or guard)
+                + selection_budget.get('compile_memory_bytes', 0)):
+        price_offer = price_room
+        remaining_cpu -= price_candidate['cpu']
+    if price_offer:
+        kind = price_candidate['class']
+        chosen.insert(0 if price_first else len(chosen), price_candidate['job'])
+        quota[kind] += 1
+        if not selection_budget:
+            selection_budget = dict(cpu=0, launches=0, preflights=0, admissions=0, measured_cpu={})
+        selection_budget['measured_cpu'][kind] = price_candidate['cpu']
+        for key, amount in (('cpu', price_candidate['cpu']), ('launches', 1), ('admissions', 1)):
+            selection_budget[key] += amount
+        if is_compile(kind):
+            selection_budget['compile_memory_bytes'] = selection_budget.get('compile_memory_bytes', 0) + price_offer
+            selection_budget.setdefault('compile_memory_by_class', {})[kind] = price_offer
+        reason = 'LIVE_HEADROOM_READY'
+    price_wait = None
+    if price_candidate and not price_offer:
+        price_wait = ('PRICE_OWNER_ACTIVE' if price_active or pending_price
+                      else 'PRICE_PEAK_EXCEEDS_CAP' if price_bounds[price_candidate['class']] > price_cap
+                      else 'PRICE_HEADROOM_WAIT' if not price_room else 'PRICE_LIGHT_PRIORITY')
+        if reason == 'NO_READY_DEMAND':
+            reason = price_wait
+    floor = max(guard, MEMORY_ADMISSION_FLOOR)
+    memory_block = ('NO_SAMPLE' if raw_free is None else 'HISTORY' if len(history) < 2
+                    else 'PART_RESERVATION' if lane_free is not None and lane_free <= floor and not memory_window
+                    else 'PRICE_GROWTH_RESERVATION' if unseen_price and raw_free > floor and not memory_window
+                    else 'PHYSICAL_OR_GUARD' if not memory_window else None)
     report.update(capacity=count+len(chosen), occupied=count, slots=len(chosen),
                   admitted_task_classes=list(quota), admitted_task_class_slots=dict(quota),
                   stage='PBS_LIVE_HEADROOM', reasons=[reason],
@@ -938,6 +1050,15 @@ def unified_offer(profile, report, jobs, resources, history, peaks, *, pending_p
                                          cpu_accounting=dict(cpu_accounting, available_cpu=remaining_cpu),
                                          launch_guard_bytes=launch_guard, launch_unit_bytes=launch_unit,
                                          offer_bounds=offer_bounds, offer_limit=offer_limit,
+                                         memory_admission=dict(pbs_free_bytes=raw_free, light_free_bytes=light_free,
+                                             history_samples=len(history), limited_by=memory_block,
+                                             price_cap_bytes=price_cap, price_active=price_active, price_wait=price_wait,
+                                             unseen_price_bytes=unseen_price, price_candidate_bytes=(
+                                                 price_bounds[price_candidate['class']] if price_candidate else 0)),
+                                         **({'exact_jobs': True, 'price_offer_bytes': price_offer,
+                                             'price_offer_job': price_candidate['job'] if price_offer else None,
+                                             'price_offer_compile_bytes': price_offer if price_offer and
+                                             is_compile(price_candidate['class']) else 0} if partitioned else {}),
                                          wait=None if chosen else reason,
                                          **({LIVE_SELECTION_BUDGET: selection_budget} if chosen else {})))
     report['memory_estimate_scope'] = 'OBSERVED_PBS_HEADROOM'

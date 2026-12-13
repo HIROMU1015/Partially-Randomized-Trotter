@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit release-only Q3/compile interruption and exact same-RUN replay.
+"""Explicit release-only Q3 and preparation interruption and exact same-RUN replay.
 
 Use the existing attempt supervisor even with an older worker. A permanent
 attempt STOP, scientific verdict, or missing exit evidence is never replayed.
@@ -28,7 +28,7 @@ from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, interr
 from trottertracks.rpe_q3_store import JobStore
 from trottertracks.rpe_pbs_release_interruption import (
     RELEASE_RETRY, locations, owned_attempt, release_q3_grace, request_part_interruptions,
-    release_compile, release_signal, release_budget, release_marker, release_prelaunch_proof)
+    release_audit, release_compile, release_signal, release_budget, release_marker, release_prelaunch_proof)
 
 def optional(path):
     try:
@@ -99,7 +99,7 @@ def active_signal_peers(root, sessions, *, preserve_signal_leaves=False):
 
 
 def request_interruptions(plan_path, sessions, update, *, include_compile=False, include_q3=True,
-                          include_signal=False, preview=False, preserve_signal_leaves=False):
+                          include_signal=False, preview=False, preserve_signal_leaves=False, price_attempts=()):
     """The finite compute entry uses the same local request path as the worker."""
     root,plan = context(plan_path,sessions,update)
     signal_peers = None
@@ -114,7 +114,8 @@ def request_interruptions(plan_path, sessions, update, *, include_compile=False,
         try:
             requested.extend(request_part_interruptions(part,root,sessions,update,
                     include_compile=include_compile,include_q3=include_q3,include_signal=include_signal,
-                    signal_peers=signal_peers,preview=preview,preserve_signal_leaves=preserve_signal_leaves))
+                    signal_peers=signal_peers,preview=preview,preserve_signal_leaves=preserve_signal_leaves,
+                    price_attempts=price_attempts))
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
             continue  # A later local request can recheck the same exact evidence.
     return requested
@@ -235,7 +236,8 @@ def retry_release_prelaunch(store, part, row, root, sessions, update, round_spec
 
 def release_preparation_retry_plan(store, part, row, root, sessions, update, inventory, *, user_resume=False):
     signal = release_signal(row)
-    if not (release_compile(row) or signal and not user_resume):
+    audit = release_audit(row)
+    if not (release_compile(row) or (signal or audit) and not user_resume):
         return None
     worker,job,transfer,owner=owned_attempt(part,row,root,sessions)
     marker = optional(worker/RELEASE_RETRY)
@@ -246,7 +248,8 @@ def release_preparation_retry_plan(store, part, row, root, sessions, update, inv
     with store._connection() as db:
         holds=list(ended_preparation_holds(part,db,inventory['sessions'],
                     retry_stopped_preparation={(row['job_id'],row['attempt_id'])},held_attempt=worker,
-                    retry_release_signal=signal,preserve_signal_leaves=preserve_signal_leaves))
+                    retry_release_signal=signal,preserve_signal_leaves=preserve_signal_leaves,
+                    retry_release_audit=audit))
         if not any(all(hold.get(k)==row[k] for k in attempt_control.IDENTITY) for hold in holds):
             return None
         count=db.execute("SELECT count(*) FROM events WHERE job_id=? AND event='PREPARATION_RELEASE_REQUEUED'",
@@ -509,7 +512,7 @@ def record_detached_signal_exit(store, part, row, root, sessions, update):
     from trottertracks.rpe_q3_worker import save_state
 
     signal = release_signal(row)
-    if row['state'] != 'RUNNING' or not (signal or release_compile(row)) or update is None:
+    if row['state'] != 'RUNNING' or not (signal or release_compile(row) or release_audit(row)) or update is None:
         return row
     worker, job, transfer, owner = owned_attempt(part,row,root,sessions)
     if (optional(worker/RELEASE_RETRY) != release_marker(owner,update,signal)
@@ -654,7 +657,7 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                             if retry_interrupted_preparation(store,part,row,inventory,round_spec):
                                 restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                             continue
-                        if not (release_compile(row) or release_signal(row)):
+                        if not (release_compile(row) or release_signal(row) or release_audit(row)):
                             continue
                     worker,job,_=locations(part,row)
                     with (worker/'WORKER_PROCESS.lock').open('rb') as owner_lock:
@@ -696,6 +699,7 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                             retry=release_preparation_retry_plan(store,part,row,root,attempt_sessions,original_update,
                                 attempt_inventory,user_resume=attempt_user_resume)
                             commit=(store.commit_release_signal_retry if release_signal(row)
+                                    else store.commit_release_audit_retry if release_audit(row)
                                     else store.commit_stopped_compile_retry if attempt_user_resume
                                     else store.commit_release_compile_retry)
                         else:
@@ -741,12 +745,14 @@ def main():
     parser.add_argument('--release-file',type=Path,required=True)
     parser.add_argument('--wait-seconds',type=float,default=600)
     parser.add_argument('--include-compile',action='store_true',help='Explicitly include HCHAIN_SCOPED compile during this same-RUN release drain')
+    parser.add_argument('--price-attempt', action='append', default=[], metavar='JOB=ATTEMPT',
+                        help='Select only these exact HCHAIN_SCOPED compile/audit attempts during a release drain')
     parser.add_argument('--signal-only',action='store_true',help='Select only HCHAIN_SCOPED signals during a release drain')
     parser.add_argument('--preserve-signal-leaves',action='store_true',
                         help='With explicit signal selection, permit an incomplete batch to stop and retain its files')
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--request-only',action='store_true',help='Interrupt eligible attempts during an already requested version drain')
-    mode.add_argument('--preview',action='store_true',help='Check which signals can be interrupted without requesting STOP')
+    mode.add_argument('--preview',action='store_true',help='Check the selected attempts without requesting STOP')
     mode.add_argument('--reconcile-only',action='store_true',help='Reconcile only after all old sessions ended')
     args=parser.parse_args()
     sessions=dict(s.split('=',1) for s in args.session)
@@ -754,7 +760,11 @@ def main():
         parser.error('Repeated session host')
     if args.include_compile and not args.request_only:
         parser.error('--include-compile applies to an already requested release drain')
-    if args.signal_only and not (args.request_only or args.preview) or args.preview and not args.signal_only:
+    if args.price_attempt and (not (args.request_only or args.preview) or args.signal_only or args.include_compile
+            or any(not re.fullmatch(r'prep-[A-Za-z0-9_-]+=[0-9a-f]{32}', value) for value in args.price_attempt)
+            or len(set(args.price_attempt)) != len(args.price_attempt)):
+        parser.error('Use distinct exact price attempts with --preview or --request-only')
+    if args.signal_only and not (args.request_only or args.preview) or args.preview and not (args.signal_only or args.price_attempt):
         parser.error('Signal selection requires --request-only or --preview')
     if args.signal_only and args.include_compile:
         parser.error('Select either signal-only or include-compile')
@@ -763,8 +773,9 @@ def main():
     update=read(args.release_file)
     if args.request_only or args.preview:
         result=dict(preview=args.preview,requested=request_interruptions(args.plan,sessions,update,
-            include_compile=args.include_compile,include_q3=not args.signal_only,
-            include_signal=args.signal_only,preview=args.preview,preserve_signal_leaves=args.preserve_signal_leaves))
+            include_compile=args.include_compile,include_q3=not (args.signal_only or args.price_attempt),
+            include_signal=args.signal_only,preview=args.preview,preserve_signal_leaves=args.preserve_signal_leaves,
+            price_attempts=tuple(tuple(value.split('=')) for value in args.price_attempt)))
     elif args.reconcile_only:
         inventory=ended_inventory(args.plan,sessions)
         restored=reconcile_interruptions(args.plan,sessions,update,inventory) if reconciliation_needed(inventory) else []

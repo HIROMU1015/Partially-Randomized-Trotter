@@ -288,6 +288,38 @@ def test_compile_release_requeues_only_proved_same_run_attempt(tmp_path,monkeypa
     assert not release.reconcile_interruptions(path,sessions,update,inventory)
 
 
+@pytest.mark.parametrize('fault', [None, 'wrong_attempt', 'existing_output', 'late_output', 'wrong_owner'])
+def test_named_audit_release_requeues_only_the_exact_resultless_attempt(tmp_path, monkeypatch, fault):
+    f = fixture(tmp_path, monkeypatch, preparation=('audit', 'HCHAIN_SCOPED'))
+    path, sessions, update, root, allocation, part, store, worker, job, owner = f
+    original = store.row('job')
+    chosen = (('job', 'b'*32 if fault == 'wrong_attempt' else owner['attempt_id']),)
+    if fault == 'existing_output':
+        put(worker/'compile-output.json', dict(result=True))
+    assert not release.request_interruptions(path, sessions, update, include_compile=True)
+    preview = release.request_interruptions(path, sessions, update, price_attempts=chosen, preview=True)
+    assert not (worker/release.attempt_control.REQUEST).exists()
+    requested = release.request_interruptions(path, sessions, update, price_attempts=chosen)
+    assert requested == preview
+    if fault in ('wrong_attempt', 'existing_output'):
+        assert not requested and store.row('job')['state'] == 'RUNNING'
+        return
+    assert len(requested) == 1
+    inventory = ended(f)
+    if fault == 'late_output':
+        put(worker/'compile-output.json', dict(result=True))
+    if fault == 'wrong_owner':
+        put(worker/release.attempt_control.OWNER, dict(owner, pbs_job_id='2.fixture'))
+    restored = release.reconcile_interruptions(path, sessions, update, inventory)
+    assert (store.row('job')['state'], restored) == (('UNKNOWN', []) if fault else ('QUEUED', requested))
+    if not fault:
+        row = store.row('job')
+        assert row['request'] == original['request'] and row['contract'] == original['contract']
+        assert store.technical_retry_charges('PREPARATION:audit') == 1
+        assert (worker/'PROCESS_RETURN.json').is_file()
+        assert not release.reconcile_interruptions(path, sessions, update, inventory)
+
+
 @pytest.mark.parametrize('fault',[None,'no_lock','wrong_peer','collector_exited','no_budget','saved_leaf','late_leaf','missing_marker'])
 def test_release_signal_requires_verified_owner_and_replays_exact_request(tmp_path,monkeypatch,fault):
     import fcntl

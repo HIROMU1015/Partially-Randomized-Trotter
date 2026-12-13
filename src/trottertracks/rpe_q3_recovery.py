@@ -857,7 +857,8 @@ def missing_preparation_workdir(worker, identity, request, log):
 
 
 def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stopped_preparation=(), held_attempt=None,
-                            same_run_interrupted_only=False, retry_release_signal=False, preserve_signal_leaves=False):
+                            same_run_interrupted_only=False, retry_release_signal=False, preserve_signal_leaves=False,
+                            retry_release_audit=False):
     """Classify strictly proved, uncollected H-chain preparation exits.
 
     The old record stays UNKNOWN and its evidence stays intact. Only a
@@ -993,7 +994,8 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                     if same_run_interrupted_only:
                         continue
                     if (not (method == 'PREPARATION:compile'
-                             or method == 'PREPARATION:signal' and retry_release_signal and held_attempt == worker)
+                             or method == 'PREPARATION:signal' and retry_release_signal and held_attempt == worker
+                             or method == 'PREPARATION:audit' and retry_release_audit and held_attempt == worker)
                             or (jid, attempt) not in retry_stopped_preparation
                             or detail.get('reason') != PREPARATION_OPERATOR_STOP
                             or read(worker/'PBS_ATTEMPT_STOP_REQUEST.json') != owner
@@ -1025,6 +1027,8 @@ def ended_preparation_holds(part, db, sessions, *, legacy_pf=False, retry_stoppe
                    for d in (worker,job,transfer)):
                 continue
             outputs=prep['outputs']
+            if method == 'PREPARATION:audit' and isinstance(outputs, list):
+                outputs = [*outputs, *prep.get('optional_outputs', ())]
             preserve = preserve_signal_leaves and retry_release_signal and operator_interruption and method == 'PREPARATION:signal'
             if (not isinstance(outputs,list) or not outputs or any(not isinstance(n,str)
                     or Path(n).is_absolute() or '..' in Path(n).parts or not n

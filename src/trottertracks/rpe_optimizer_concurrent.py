@@ -9170,6 +9170,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 value[AuditPilot.UNIFIED] = True
         if preparation and detail.get('preparation_workload') is not None:
             value['preparation_workload'] = detail['preparation_workload']
+        if preparation and detail.get(AuditPilot.PRICE_MEMORY_BOUND) is not None:
+            value[AuditPilot.PRICE_MEMORY_BOUND] = detail[AuditPilot.PRICE_MEMORY_BOUND]
         launch_fit = detail.get('pbs_launch_resources')
         if launch_fit is not None and row.get('state') == 'ASSIGNED':
             value['pbs_launch_resources'] = launch_fit
@@ -10910,6 +10912,8 @@ class DistributedExecutor(ConcurrentExecutor):
                 live_positions = {job: i for i, job in enumerate(offered)}
                 remaining = min(remaining, len(live_positions))
                 extra = 0
+                if live_offer.get('exact_jobs') is True:
+                    eligible = [task for task in eligible if task.job.name in live_positions]
                 eligible.sort(key=lambda task: live_positions.get(task.job.name, len(live_positions)))
             if live_budget is not None and native_readiness and not (stale or stopping):
                 current_fingerprints = self._native_worker_facts(task.job.name for task in eligible)
@@ -11037,6 +11041,9 @@ class DistributedExecutor(ConcurrentExecutor):
                 elif not remaining:
                     break
                 detail = {'pbs_launch_resources': launch_fit} if launch_fit else {}
+                if (unified and live_offer.get('exact_jobs') is True
+                        and live_offer.get('price_offer_job') == row['job_id']):
+                    detail[AuditPilot.PRICE_MEMORY_BOUND] = live_offer['price_offer_bytes']
                 if unified and self._may_interrupt_for_live_memory(row):
                     detail.update({AuditPilot.UNIFIED: True, AuditPilot.ASSIGNED: True,
                                    AuditPilot.LIVE_LAUNCH: dict(free_bytes=live_offer['free_bytes'],

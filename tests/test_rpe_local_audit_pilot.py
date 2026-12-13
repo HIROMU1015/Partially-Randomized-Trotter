@@ -1060,6 +1060,60 @@ def test_unified_offer_records_the_bound_that_limited_it(monkeypatch):
     assert tight['offer_limit'] == dict(stop='DEMAND_EXHAUSTED', skipped={'CPU': 29})
 
 
+@pytest.mark.parametrize('stage', ['compile', 'audit'])
+def test_h6_price_memory_keeps_one_heavy_owner_and_light_work(monkeypatch, stage):
+    g = Pilot.GIB
+    binding = dict(job_id='job.pbs', allocation_dir='/pbs/session', memory_bytes=350*g)
+    monkeypatch.setenv('PBS_JOBID', binding['job_id'])
+    monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', binding['allocation_dir'])
+    monkeypatch.setenv(Pilot.ALLOCATION_MEMORY_ENV, json.dumps(dict(binding, part_memory_bytes=350*g)))
+    profile = dict(host_id='local', **{Pilot.UNIFIED: True, Pilot.PBS_POLICY: binding})
+    kind = f'preparation:{stage}:HCHAIN_SCOPED:source:2:::HCHAIN_PRICE_LOAD_V1:shape:False:18:19:2:18'
+    heavy = [dict(job=jid, cpu=2, age=0, seconds=1000, **{'class': kind}) for jid in ('heavy1', 'heavy2')]
+    light = [dict(job=f'q{i}', cpu=1, age=0, seconds=60, **{'class': 'q3:light'}) for i in range(94)]
+    peaks = {kind: dict(peak_rss_bytes=132*g)}
+    terminal = dict(state='TRANSFERRED', resource_class='q3:light', terminal_success=True,
+                    terminal_samples=24, peak_rss_bytes=g)
+
+    def offer(demand, occupied=(), *, available=318, remaining=None, pending=None, samples=True, observed_cpu=1):
+        report = dict(limits={'explicit_max_slots': 96}, feedback={'live_headroom_ready': demand})
+        Pilot.unified_offer(profile, report, [*occupied, terminal], dict(
+            allocation_bounds_complete=True, allowed_cpu_count=96, observed_live_cpu_cores=observed_cpu,
+            machine_mem_total_bytes=376*g, machine_mem_available_bytes=available*g,
+            remaining_group_memory_bytes=None if remaining is None else remaining*g,
+            pbs_part_base_memory_bytes=2*g, clock={'monotonic': 2}),
+            deque([(0, (available-26)*g)] if samples else []), peaks, pending_poll=pending)
+        return report
+
+    first = offer([dict(heavy[0], age=5000), heavy[1], *light])['pbs_live_headroom']
+    assert first['jobs'][0] == 'heavy1' and 'heavy2' not in first['jobs']
+    assert first['price_offer_bytes'] == 198*g and first['exact_jobs']
+    assert len(first['jobs']) > 20
+    budget = Pilot.LiveSelectionBudget.from_offer(first)
+    assert budget.fit(kind, 2, False) == 2
+
+    heavy_owner = dict(state='RUNNING', resource_class=kind, current_pss_bytes=132*g,
+                       current_rss_bytes=132*g, peak_rss_bytes=132*g, **{Pilot.PRICE_MEMORY_BOUND: 198*g})
+    busy = offer(heavy[1:]+light, [heavy_owner], available=216)['pbs_live_headroom']
+    assert 'heavy2' not in busy['jobs'] and len(busy['jobs']) > 20
+    assert busy['memory_admission']['unseen_price_bytes'] == 66*g
+
+    pending_report = dict(slots=1, resource_report=dict(pbs_live_headroom=offer(heavy)['pbs_live_headroom']))
+    in_flight = offer(heavy[1:]+light, pending=pending_report)['pbs_live_headroom']
+    assert 'heavy2' not in in_flight['jobs'] and in_flight['memory_admission']['unseen_price_bytes'] == 198*g
+    blocked = offer(heavy+light, remaining=8)['pbs_live_headroom']
+    assert not blocked['jobs'] and blocked['wait'] == 'LIVE_MEMORY_HEADROOM_WAIT'
+    assert not offer(heavy+light, samples=False)['pbs_live_headroom']['jobs']
+    peaks[kind]['peak_rss_bytes'] = 165*g
+    too_large = offer(heavy+light)['pbs_live_headroom']
+    assert 'heavy1' not in too_large['jobs'] and too_large['jobs']
+    assert too_large['memory_admission']['price_wait'] == 'PRICE_PEAK_EXCEEDS_CAP'
+    peaks[kind]['peak_rss_bytes'] = 132*g
+    backfill = offer(light[:2]+heavy)['pbs_live_headroom']
+    assert backfill['jobs'] == ['q0', 'q1', 'heavy1']
+    assert 'heavy1' not in offer(light[:2]+heavy, observed_cpu=93)['pbs_live_headroom']['jobs']
+
+
 def test_measured_q3_classes_size_launches_by_their_own_peak(monkeypatch):
     monkeypatch.setenv('PBS_JOBID', 'job.pbs')
     monkeypatch.setenv('RPE_PBS_Q3_ALLOCATION_DIR', '/pbs/session')

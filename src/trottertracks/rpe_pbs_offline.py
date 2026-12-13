@@ -2164,7 +2164,7 @@ class OfflineSearch:
                 rows=db.execute("SELECT job_id,method,state,attempt_id,request_sha256,detail,request FROM jobs "
                     "WHERE state IN ('ASSIGNED','STARTING','RUNNING','COMPLETED_PENDING_TRANSFER','UNKNOWN')").fetchall()
             from .rpe_pbs_release_interruption import (
-                release_compile, release_signal, preparation_outputs_absent, release_prelaunch_proof)
+                release_audit, release_compile, release_signal, preparation_outputs_absent, release_prelaunch_proof)
             for job,method,state,attempt,sha,detail,raw_request in rows:
                 if state != 'UNKNOWN' or not attempt:
                     return False
@@ -2177,7 +2177,8 @@ class OfflineSearch:
                     continue
                 if method.startswith('PREPARATION:'):
                     row=dict(method=method,request=json.loads(raw_request))
-                    if (not (release_compile(row) or release_signal(row)) or not preparation_outputs_absent(row,worker)
+                    if (not (release_compile(row) or release_signal(row) or release_audit(row))
+                            or not preparation_outputs_absent(row,worker)
                             or detail.get('reason')!='OPERATOR_PBS_ATTEMPT_STOP'):
                         return False
                 marker=read(worker/'PBS_RELEASE_HANDOFF_RETRY.json')

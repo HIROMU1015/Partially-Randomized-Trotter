@@ -159,7 +159,7 @@ _OWNED_ROWS_SQL = (
     "('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"
 )
 _OWNER_RESERVATION_FIELDS = ('pbs_launch_resources', 'pbs_allocation_token',
-                             'storage_reservation_bytes', 'preparation_workload')
+                             'storage_reservation_bytes', 'preparation_workload', 'pbs_price_memory_bound_bytes')
 
 
 class QueueConnectionBusy(sqlite3.OperationalError):
@@ -1358,6 +1358,12 @@ class JobStore:
     def commit_release_signal_retry(self, plan, budget, directory):
         from .rpe_pbs_release_interruption import release_signal
         if not release_signal(plan[0]) or plan[1].get('reason') != 'PBS_RELEASE_SIGNAL_INTERRUPTED':
+            return False
+        return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
+
+    def commit_release_audit_retry(self, plan, budget, directory):
+        from .rpe_pbs_release_interruption import release_audit
+        if not release_audit(plan[0]) or plan[1].get('reason') != 'PBS_RELEASE_AUDIT_INTERRUPTED':
             return False
         return self._commit_attempt_retry(plan,budget,directory,event='PREPARATION_RELEASE_REQUEUED')
 
