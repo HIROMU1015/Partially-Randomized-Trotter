@@ -3000,3 +3000,82 @@ def test_receipt_pruning_reconciles_before_price_plan_and_reopens_candidate(tmp_
         failure=central.load(run/'SHADOW_DISABLED.json')
         assert failure['stage']=={'initialize':'initialize','register':'update_determination'}[shadow_fault]
         assert not (run/'STOP_REQUESTED.json').exists()
+
+
+def test_incremental_hchain_graph_matches_rebuild_and_rebinds_calibration(tmp_path):
+    def cell(cid, group, q):
+        return dict(id=cid, group=group, q=q, prefix=1, R_outer=2)
+    a, b, c = cell('a', 'fit', 1), cell('b', 'fit', 8), cell('c', 'direct', 2)
+    cases = [dict(id='early', M=0, rounds=[a]), dict(id='late', M=1, rounds=[a,b]),
+             dict(id='other', M=1, rounds=[b,c])]
+    designs = [dict(group='fit', mode='AFFINE_QR', anchors=[a], holdout={'id':'probe'}),
+               dict(group='direct', mode='DIRECT', anchors=[c], holdout=None)]
+    plan = dict(owner='fixture', cases=cases, designs=designs, scope=dict(M=1),
+                exploration_priority={'early': 0, 'late': 1, 'other': 1})
+    worker = SimpleNamespace(group_key=lambda c:c['group'], design_key=lambda d:d['group'])
+    ex = SimpleNamespace(distributed=dict(common_preparation_priority=True, finish_small_scaled_points=True))
+    desc = [('one','signal',[('a',0),('b',0)]), ('two','signal',[('c',0)])]
+    graph = hchain.PreparationGraph(plan, desc)
+    folder = tmp_path/'signals'
+    folder.mkdir()
+    for signals in (set(), {'c'}, {'b','c'}, {'a','b','c'}, {'a'}, set()):
+        for key in 'abc':
+            path = folder/f'{key}.json'
+            if key in signals:
+                path.touch()
+            else:
+                path.unlink(missing_ok=True)
+        expected = hchain.preparation_priorities({}, ex, plan, tmp_path, worker, descriptors=desc, q3_first=True)
+        assert graph.refresh(signals) == expected
+        assert graph.refresh(signals) == expected
+    graph.bind_prices(plan, worker, {'early':(-12,0), 'late':(-11,1)})
+    assert graph.price_leaves == {'a':(-12,0), 'probe':(-12,0)}
+    assert graph.price_horizons == {key:v for key,v in hchain.preparation_horizons(plan,worker).items()
+                                    if key[0]=='price'}
+    designs[0]['holdout'] = {'id':'next'}
+    graph.bind_prices(plan, worker, {'other':(-10,1)})
+    assert graph.price_leaves == dict(a=(-10,1), next=(-10,1), c=(-10,1))
+    requests = {job: dict(preparation=dict(stage=stage, outputs=outputs)) for job, stage, outputs in [
+        ('one','signal',['signals/a.json','signals/b.json']), ('new','signal',['signals/a.json']),
+        ('two','signal',['signals/c.json']), ('next','audit',['prices/next-0.json'])]}
+    graph.sync_jobs({'one','two','next'}, requests)
+    assert graph.jobs_for([cases[0]], plan, worker) == {'one','next'}
+    graph.sync_jobs({'new','two','next'}, requests)
+    assert graph.jobs_for([cases[0]], plan, worker) == {'new','next'}
+
+
+def test_point_delivery_leaves_receipt_overflow_in_producer(monkeypatch):
+    method = 'FULL_PF'
+    source = hchain.HChainReadySource(SimpleNamespace(state=SimpleNamespace(cv=Condition())), {})
+    monkeypatch.setattr(hchain, 'install_ready_candidates', lambda _,m,rows,*args:(rows,[]))
+    pending, take = source.subscribe_by_point(method, object(), order=lambda row:row['point'], limit=512,
+                                              history_sizes=lambda ids:dict.fromkeys(ids, 70))
+    def publish(cid, point):
+        source.publish({cid:dict(configuration_id=cid,method=method,ready=True,point=point)}, {}, {}, set())
+    for cid in 'abcd':
+        publish(cid,(1,1))
+    for expected in ('a','b'):
+        assert [r['configuration_id'] for r in take(None)[0]] == [expected]
+    assert set(source.pending[method]) == {'c','d'}
+    publish('low',(0,0))
+    assert [take(None)[0][0]['configuration_id'] for _ in range(3)] == ['low','c','d']
+    assert not pending()
+
+
+def test_front_price_hold_is_serviced_before_unrelated_registration(tmp_path, monkeypatch):
+    cases = [dict(id=cid,method='PR_DF') for cid in ['later','front']]
+    rows = {c['id']:dict(ready=True, prices=None, M=1) for c in cases}
+    plan = dict(cases=cases, exploratory_price_cases=set(rows))
+    provider = SimpleNamespace(select_cases=lambda p,cases: dict(p,cases=cases),
+                               ready_batch=lambda p,*a,**k:p, price_models=lambda *a,**k:({},{}))
+    spec = dict(methods=['PR_DF'], max_new_q3_per_method={'PR_DF':'UNLIMITED'})
+    events=[]
+    def check(provider,run,bound,case,*a,**k):
+        events.append(case['id'])
+        raise ValueError('Nonpositive H-chain price prediction at 0/X')
+    monkeypatch.setattr(hchain,'install_signal_ready',lambda *a,**k:set())
+    monkeypatch.setattr(hchain,'prepared_case',check)
+    result = hchain.install_ready(provider,plan,tmp_path,rows,{}, {},spec,final=False,
+        price_points={'front':(-12,1),'later':(-10,1)}, on_front_hold=lambda cid:events.append(('hold',cid)))
+    assert events == ['front',('hold','front'),'later']
+    assert not result and all(r.get('preparation_hold') and r['prices'] is None for r in rows.values())

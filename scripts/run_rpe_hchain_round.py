@@ -63,12 +63,13 @@ class HChainReadySource(ReadySnapshotSource):
                     for cid in islice(reversed(pending), max(0, len(pending) - before)):
                         self.published_at[cid] = stamp
 
-    def subscribe_by_point(self, method, view, *, order, limit):
+    def subscribe_by_point(self, method, view, *, order, limit, history_sizes=None):
         with self.publication_lock:
             self.tracked_methods.add(method)
         queued, indexed = [], set()
         points = Counter()
         sequence = count()
+        batch_sizes = {}
 
         def take(max_point):
             with self.publication_lock, self.lock:
@@ -89,9 +90,31 @@ class HChainReadySource(ReadySnapshotSource):
                 point = queued[0][0] if queued else None
                 if point is None or (max_point is not None and point > max_point):
                     return [], None, {}, point
+                # A single consumer owns this heap. Leave rows in pending
+                # (including the registration fence) during inventory lookup.
+                entries = []
+                maximum = limit
+                if history_sizes is not None:
+                    # Grow each point independently so two history lanes can
+                    # overlap even on a short delivery.
+                    maximum = min(limit, batch_sizes.get(point, 1))
+                    batch_sizes[point] = min(maximum * 2, 128 if points[point] >= 512 else 16)
+                while queued and queued[0][0] == point and len(entries) < maximum:
+                    entries.append(heappop(queued))
+            try:
+                sizes = history_sizes([e[2] for e in entries]) if history_sizes else {}
+            except (OSError, sqlite3.Error):
+                # Inventory is advisory. Retain one complete candidate.
+                sizes = dict.fromkeys((e[2] for e in entries), 128)
+            with self.publication_lock, self.lock:
                 rows, stamps = [], {}
-                while queued and queued[0][0] == point and len(rows) < limit:
-                    _, _, cid = heappop(queued)
+                receipts = 0
+                for i, (_, _, cid) in enumerate(entries):
+                    receipts += sizes.get(cid, 0)
+                    if i and receipts > 128:
+                        for entry in entries[i:]:
+                            heappush(queued, entry)
+                        break
                     indexed.remove(cid)
                     rows.append(pending.pop(cid))
                     points[point] -= 1
@@ -100,6 +123,7 @@ class HChainReadySource(ReadySnapshotSource):
                 routes, expected = self.routes.copy(), self.expected.copy()
                 if not points[point]:
                     del points[point]
+                    batch_sizes.pop(point, None)
                 next_point = queued[0][0] if queued else None
             added, deferred = install_ready_candidates(view, method, rows, routes, expected)
             if deferred:
@@ -507,7 +531,7 @@ def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
 
 
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *,
-                          dynamic_ranks=None, skip_cells=(), worker=None):
+                          dynamic_ranks=None, skip_cells=(), worker=None, dependencies=None):
     """Reconcile missing direct anchors and the next independent validation.
 
     The initial graph normally owns all direct compiles. On a continuation,
@@ -518,7 +542,9 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
     if executor._user_stop_requested():
         return
     finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
-    horizons = preparation_horizons(plan, worker or provider) if finish_small else {}
+    horizons = (dependencies.price_horizons if dependencies is not None else
+                preparation_horizons(plan, worker or provider) if finish_small else {})
+    price_leaves = dependencies.price_leaves if dependencies is not None else {}
     default_M = plan['scope']['M'] + 1 if finish_small else 0
     skip_cells = set(skip_cells)
     required = {
@@ -555,6 +581,8 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
         ordered = ordered_hchain_price_cells(executor, plan, [v[0] for v in missing.values()], stage, settings)
         if finish_small:
             ordered.sort(key=lambda cell: horizons.get(('price', cell['id']), default_M))
+            if price_leaves:
+                ordered.sort(key=lambda cell: price_leaves.get(cell['id'], (math.inf,)))
         for cell in ordered:
             for index, predecessors in missing[cell['id']][1]:
                 if executor._user_stop_requested():
@@ -890,12 +918,17 @@ class SavedPriceOrdering:
                     self.receipt_inputs[f"{cell['id']}-{index}.json"] = (cell, index, paths)
         self.seen = set()
         self.approximation = SimpleNamespace(estimates={})
+        self.by_cell = defaultdict(dict)
+        for case in plan['cases']:
+            for cell in case['rounds']:
+                self.by_cell[cell['id']][case['id']] = case
 
     def refresh(self, *, limit=256):
         """Bound receipt parsing per priority refresh; missing evidence is neutral."""
         from fractions import Fraction
         remaining = False
         count = 0
+        affected = {}
         try:
             with os.scandir(self.run / 'prices') as entries:
                 for entry in entries:
@@ -917,6 +950,7 @@ class SavedPriceOrdering:
                         value = Fraction(sum(axes.values()), paths)
                         self.observed_prices[cell['id']] += value
                         self.observed_paths[cell['id']] += 1
+                        affected.update(self.by_cell.get(cell['id'], {}))
                         if cell['id'] in self.direct_ids:
                             self.partial_prices[cell['id']] += value
                     except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
@@ -928,14 +962,14 @@ class SavedPriceOrdering:
         # observation. The observed-path mean is just a scheduling estimate
         # until all sampled paths are known. Missing rounds use the existing
         # size-based fallback; their exact partial floors still defer work.
-        self.approximation.estimates = {
+        self.approximation.estimates.update({
             case['id']: {'estimated_total_RZ': sum(
                 self.observed_prices[cell['id']] * self.path_counts[cell['id']]
                 * self.nominal_shots[cell['m']] / self.observed_paths[cell['id']]
                 for cell in case['rounds'])}
-            for case in self.plan['cases']
+            for case in affected.values()
             if case['rounds'] and all(self.observed_paths[cell['id']] for cell in case['rounds'])
-        }
+        })
         return remaining
 
 
@@ -1331,6 +1365,158 @@ def reissue_demanded_preparations(executor, jobs, pending, requests, withheld):
     return replacements
 
 
+class PreparationGraph:
+    """Reverse edges for the common exploratory graph (frozen signal batches).
+
+    Price designs are selected by the ordinary calibration code. Rebind the
+    active price edges on each design revision, never cache a scientific verdict.
+    """
+    def __init__(self, plan, descriptors):
+        self.cases = plan['cases']
+        self.by_id = {case['id']: case for case in self.cases}
+        self.by_signal = defaultdict(set)
+        self.first = set()
+        self.horizon = {}
+        self.cells = {}
+        coarse = plan.get('exploration_priority', {})
+        for cid, case in self.by_id.items():
+            M = case.get('M', plan['scope']['M'])
+            for cell in case['rounds']:
+                key = cell['id']
+                self.by_signal[key].add(cid)
+                self.cells[key] = cell
+                self.horizon[key] = min(M, self.horizon.get(key, M))
+                if not coarse.get(cid, 0):
+                    self.first.add(key)
+        self.jobs = {job: tuple(cid for cid, _ in targets) for job, _, targets in descriptors}
+        self.by_leaf = defaultdict(set)
+        for job, leaves in self.jobs.items():
+            for leaf in leaves:
+                self.by_leaf[leaf].add(job)
+        self.signals = None
+        self.scores = {}
+        self.minimum = {}
+        self.histogram = Counter()
+        self.ranks = {}
+        self.price_leaves = {}
+        self.price_horizons = {}
+        self.group_horizons = None
+        self.active_jobs = set()
+        self.producers = defaultdict(set)
+
+    def refresh(self, signals):
+        # Same integer effort, shared-leaf minimum and global fallback as
+        # preparation_priority(..., designs=[]). A lost file also invalidates.
+        if self.signals is None:
+            affected = self.by_id.keys()
+        else:
+            affected = set()
+            for leaf in self.signals ^ signals:
+                affected.update(self.by_signal.get(leaf, ()))
+        self.signals = signals
+        touched = set()
+        for cid in affected:
+            required = {}
+            for cell in self.by_id[cid]['rounds']:
+                key = cell['id']
+                touched.add(key)
+                if key not in signals:
+                    repeats = cell['q'] * (cell['R_outer'] or 0)
+                    required[key] = cell['q'].bit_length() + repeats.bit_length()
+            self.scores[cid] = sum(required.values()).bit_length()
+        dirty = set()
+        before = max(self.histogram, default=0)
+        for key in touched:
+            old = self.minimum.get(key)
+            value = None if key in signals else min(self.scores[cid] for cid in self.by_signal[key])
+            if old == value and self.ranks:
+                continue
+            if old is not None:
+                self.histogram[old] -= 1
+                if not self.histogram[old]:
+                    del self.histogram[old]
+            if value is not None:
+                self.histogram[value] += 1
+                self.minimum[key] = value
+            else:
+                self.minimum.pop(key, None)
+            dirty.update(self.by_leaf.get(key, ()))
+        maximum = max(self.histogram, default=0)
+        if maximum != before:
+            for key in signals & self.by_leaf.keys():
+                dirty.update(self.by_leaf[key])
+        for job in dirty:
+            leaves = self.jobs[job]
+            rank = min(dispatch_preparation_order('signal', self.cells[key],
+                       (int(key not in self.first), self.minimum.get(key, maximum + 1))) for key in leaves)
+            self.ranks[job] = (min(self.horizon[key] for key in leaves), *rank)
+        return self.ranks
+
+    def bind_prices(self, plan, worker, points):
+        # A fitted anchor is shared by the entire group. A DIRECT
+        # anchor belongs only to the matching physical cell. Calibration
+        # can replace the holdout, so never retain the old design edges.
+        if self.group_horizons is None:
+            self.group_horizons = {}
+            for key, cell in self.cells.items():
+                group = worker.group_key(cell)
+                self.group_horizons[group] = min(self.horizon[key], self.group_horizons.get(group, math.inf))
+        direct, fitted = {}, {}
+        for cid, point in points.items():
+            for cell in self.by_id[cid]['rounds']:
+                key, group = cell['id'], worker.group_key(cell)
+                direct[key] = min(point, direct.get(key, point))
+                fitted[group] = min(point, fitted.get(group, point))
+        self.price_leaves, self.price_horizons = {}, {}
+        for design in plan['designs']:
+            group = worker.design_key(design)
+            for cell in (*design['anchors'], design.get('holdout')):
+                if cell is None:
+                    continue
+                key = cell['id']
+                if design['mode'] == 'DIRECT':
+                    M, point = self.horizon.get(key), direct.get(key)
+                else:
+                    M, point = self.group_horizons.get(group), fitted.get(group)
+                if M is not None:
+                    edge = 'price', key
+                    self.price_horizons[edge] = min(M, self.price_horizons.get(edge, M))
+                if point is not None:
+                    self.price_leaves[key] = min(point, self.price_leaves.get(key, point))
+
+    def sync_jobs(self, active, requests):
+        # Job IDs bind immutable requests. Technical retries and reissues
+        # replace an ID, not the output list under the old ID.
+        for job in self.active_jobs ^ active:
+            prep = requests.get(job, {}).get('preparation', {})
+            for name in prep.get('outputs', ()):
+                if name.startswith('signals/') and name.endswith('.json'):
+                    key = 'signal', Path(name).stem
+                elif name.startswith('prices/') and name.endswith('.json'):
+                    key = 'price', Path(name).stem.rsplit('-', 1)[0]
+                else:
+                    continue
+                if job in active:
+                    self.producers[key].add(job)
+                else:
+                    self.producers[key].discard(job)
+        self.active_jobs = active
+
+    def jobs_for(self, cases, plan=None, worker=None):
+        jobs = set()
+        designs = {worker.design_key(d): d for d in plan['designs']} if plan else {}
+        for case in cases:
+            for cell in case['rounds']:
+                jobs.update(self.producers.get(('signal', cell['id']), ()))
+            if designs:
+                for key in price_dependencies(plan, worker, case, designs):
+                    jobs.update(self.producers.get(('price', key), ()))
+        return jobs
+
+    def selected(self, ids):
+        return [self.by_id[cid] for cid in ids if cid in self.by_id]
+
+
 def preparation_priority_descriptors(graph, executor):
     from trottertracks.rpe_preparation_queue import preparation_job_id
     descriptors = []
@@ -1565,7 +1751,8 @@ def price_hold_kind(error):
 
 def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, excluded=(),
                   publish_signals=None, signal_published=None, log=None, signal_readiness=None,
-                  ready_marks=None, nonpositive=None, matched_recovery=None):
+                  ready_marks=None, nonpositive=None, matched_recovery=None,
+                  price_points=None, on_front_hold=None):
     methods = spec["methods"]
     installed = {cid for cid, row in rows.items() if row["ready"]} | set(excluded)
     caps = spec["max_new_q3_per_method"]
@@ -1661,6 +1848,8 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
     ready_cases = ready['cases']
     if ordered_backfill:
         ready_cases = sorted(ready_cases, key=lambda case: priority[case['id']])
+    if price_cases is not None and price_points:
+        ready_cases = sorted(ready_cases, key=lambda case: price_points.get(case['id'], (math.inf,)))
     holds = Counter()
     examples = defaultdict(dict)
     changed_holds = {}
@@ -1688,6 +1877,10 @@ def install_ready(provider, plan, run, rows, routes, expected, spec, *, final, e
                 if rows[cid].get('preparation_hold') != reason:
                     changed_holds[cid] = reason
             rows[cid]["preparation_hold"] = reason
+            if (on_front_hold and price_points and cid in price_points
+                    and reason.startswith(('Nonpositive H-chain price prediction', 'PR price outside calibrated R'))):
+                on_front_hold(cid)
+                on_front_hold = None
             continue
         rows[cid].update(ready=True, needs=[], prices=prices, price_axes=axes,
                          price_status="SOURCE_BOUND_HCHAIN_PRICES")
@@ -3016,9 +3209,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
         priority_descriptors = preparation_priority_descriptors(graph, executor)
         ordering = (saved_price_ordering(provider, initial_price_plan or plan, run, distributed)
                     if screen is None else None)
-        ranks = preparation_priorities(graph, executor, plan, run, worker, screen,
-            small_price_size=small_price_size, descriptors=priority_descriptors,
-            ceilings=method_cost_ceilings(plan, cost_incumbents, results), q3_first=exploratory)
+        def rank_graph(scope_plan):
+            if (independent_round and exploratory and finish_small
+                    and distributed.get('common_preparation_priority') is True
+                    and all(stage == 'signal' for _, stage, _ in priority_descriptors)):
+                return PreparationGraph(scope_plan, priority_descriptors)
+
+        dependencies = rank_graph(plan)
+        if dependencies is not None:
+            ranks = dependencies.refresh({p.stem for p in (run/'signals').glob('*.json')})
+        else:
+            ranks = preparation_priorities(graph, executor, plan, run, worker, screen,
+                small_price_size=small_price_size, descriptors=priority_descriptors,
+                ceilings=method_cost_ceilings(plan, cost_incumbents, results), q3_first=exploratory)
         # The rank table is complete before graph registration begins. Large
         # independent graphs must not keep already eligible leaves idle while
         # the remaining leaves are registered on the shared filesystem.
@@ -3105,23 +3308,35 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             nonlocal published_ranks, published_kappa
             waiting = {cid for ids in input_waits.values() for cid in ids
                        if cid in rows and cid not in excluded and not rows[cid]['ready']}
+            frontier = dependencies.selected(waiting) if dependencies is not None else cases
+            if dependencies is not None and (waiting or prioritize_kappa):
+                dependencies.sync_jobs(pending | withheld.keys(), requests)
+            signal_jobs = dependencies.jobs_for(frontier) if dependencies is not None else None
             # A prior HOLD may already have left the ordinary result watcher.
             # Re-probe only the producer leaves of the selector's actual frontier.
             if waiting and independent_round and hasattr(executor, 'reissue_held_preparation'):
-                producers = pending_signal_outputs(pending | withheld.keys(), requests)
+                producers = pending_signal_outputs(
+                    signal_jobs if signal_jobs is not None else pending | withheld.keys(), requests)
                 diagnostic_producers.update(producers)
-                demanded = {job for case in cases if case['id'] in waiting for cell in case['rounds']
+                demanded = {job for case in frontier if case['id'] in waiting for cell in case['rounds']
                             if (job := producers.get(f"signals/{cell['id']}.json"))}
                 replacements = reissue_demanded_preparations(executor, demanded, pending, requests, withheld)
                 for old, new in replacements.items():
                     if rank := dynamic_ranks.get(old, ranks.get(old)):
                         dynamic_ranks[new] = rank
-            updated = rank_waited_signal_inputs(dict(ranks, **dynamic_ranks), waiting, cases, pending, requests)
+                if replacements and dependencies is not None:
+                    dependencies.sync_jobs(pending | withheld.keys(), requests)
+                    signal_jobs = dependencies.jobs_for(frontier)
+            updated = rank_waited_signal_inputs(dict(ranks, **dynamic_ranks), waiting, frontier,
+                                                pending if signal_jobs is None else pending & signal_jobs, requests)
             kappa = ({}, {})
             if prioritize_kappa:
                 candidates = adaptive.work_priorities(dict(completed_kappa, **settled),
                     excluded | held_kappa | selector_kappa_holds, configurations=rows)
-                prep = kappa_preparation_priorities(plan, worker, rows, pending | withheld.keys(), requests, candidates)
+                focused = dict(plan, cases=dependencies.selected(candidates)) if dependencies is not None else plan
+                jobs = (dependencies.jobs_for(focused['cases'], plan, worker)
+                        if dependencies is not None else pending | withheld.keys())
+                prep = kappa_preparation_priorities(focused, worker, rows, jobs, requests, candidates)
                 if independent_round and hasattr(executor, 'reissue_held_preparation'):
                     replacements = reissue_demanded_preparations(executor, prep, pending, requests, withheld)
                     for old, new in replacements.items():
@@ -3148,7 +3363,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             executor.note_search_progress('PR_DF_KAPPA_FAMILIES', adaptive.progress())
 
         def advance_adaptive(outcomes, *, updated_ids=None):
-            nonlocal cases, initial_price_plan, plan
+            nonlocal cases, initial_price_plan, plan, dependencies
             start_wave = len(adaptive.waves)
             added = adaptive.advance(revised_outcomes(outcomes), updated_ids=updated_ids,
                                      **({'returned':phase2_neighbors} if phase2_neighbors else {}))
@@ -3164,6 +3379,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 initial_price_plan = dict(initial_price_plan, exploration_priority=dict(
                     initial_price_plan['exploration_priority'], **{c['id']: 1 for c in added}))
             plan = initial_price_plan
+            dependencies = rank_graph(plan)
             submit_adaptive_signals(executor, seed_plan, adaptive, run, worker, settings, budgets,
                                     seen_adaptive_signals, pending, requests, dynamic_ranks=dynamic_ranks,
                                     start_wave=start_wave)
@@ -3182,6 +3398,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             future = None
             observations = None
             live_price_cases = set()
+            price_points = {}
             idle_marker = run/'HCHAIN_IDLE_WAIT.json'
             idle_marker.unlink(missing_ok=True)
             last_idle_check = 0.
@@ -3286,15 +3503,19 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                      methods=methods, extra_results=extra,
                                      max_new=spec["max_new_q3_per_method"], science_approved=True, **options)
 
-            def recover_price_holds():
+            def recover_price_holds(front=None):
                 if not (exploratory and settings.get('matched_pr_price') is True
                         and nonpositive_prices):
                     return False
                 previous = len(dynamic_ranks)
-                changed = matched_price_wave(executor, plan, full_plan, run, provider, worker, settings, budgets,
+                # Start the first proven missing campaign before installing
+                # unrelated prices. Do not change the model seen mid-batch.
+                recovery_plan = plan if front is None else dict(plan, exploratory_price_cases={front})
+                changed = matched_price_wave(executor, recovery_plan, full_plan, run, provider, worker, settings, budgets,
                                              {}, rows, seen_audits, pending, requests, matched_price_cache,
                                              dynamic_ranks=dynamic_ranks, prepare_only=True,
-                                             nonpositive=nonpositive_prices, matched_recovery=matched_recovery)
+                                             nonpositive=nonpositive_prices, matched_recovery=(
+                                                 matched_recovery if front is None else dict(matched_recovery)))
                 if len(dynamic_ranks) != previous:
                     publish_preparation_priorities()
                 return changed
@@ -3316,7 +3537,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                              signal_published=signal_published, log=executor.log if startup_timing else None,
                                              signal_readiness=signal_readiness, ready_marks=candidate_ready_marks(executor),
                                              nonpositive=nonpositive_prices,
-                                             matched_recovery=matched_recovery)
+                                             matched_recovery=matched_recovery,
+                                             price_points=price_points if dependencies is not None else None,
+                                             on_front_hold=recover_price_holds if live_price else None)
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise
@@ -3430,10 +3653,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                  pending=pass_pending, ready=pass_ready, remaining=len(pending))
                 if priority_dirty and time.monotonic() - last_priority_refresh >= 30:
                     remaining_prices = ordering.refresh() if ordering is not None else False
-                    ranks=preparation_priorities(graph, executor, initial_price_plan or plan, run, worker,
-                        screen if screen is not None else ordering,
-                        small_price_size=small_price_size, descriptors=priority_descriptors,
-                        ceilings=method_cost_ceilings(plan, cost_incumbents, results), q3_first=exploratory)
+                    if dependencies is not None:
+                        ranks = dependencies.refresh({p.stem for p in (run/'signals').glob('*.json')})
+                    else:
+                        ranks = preparation_priorities(graph, executor, initial_price_plan or plan, run, worker,
+                            screen if screen is not None else ordering,
+                            small_price_size=small_price_size, descriptors=priority_descriptors,
+                            ceilings=method_cost_ceilings(plan, cost_incumbents, results), q3_first=exploratory)
                     signal_order_dirty = True
                     if ordering is not None:
                         facts = (sum(ordering.observed_paths.values()), len(ordering.approximation.estimates),
@@ -3464,6 +3690,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     settled.clear()
                     selector_kappa_holds.clear()
                     live_price_cases.clear()
+                    price_points.clear()
                     if exploratory:
                         refresh = True  # The completed Q3 wave can make new price groups relevant.
                     if ordering is not None:
@@ -3538,6 +3765,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         elif observation.get('price_needed'):
                             if rows[cid]['prices'] is None and cid not in live_price_cases:
                                 new_prices.add(cid)
+                            if rows[cid]['prices'] is None and 'grid_k' in observation:
+                                point = observation['grid_k'], rows[cid]['M']
+                                price_points[cid] = min(price_points.get(cid, point), point)
                         elif settled.get(cid) != observation:
                             settled[cid] = observation
                             updated_ids.add(cid)
@@ -3610,6 +3840,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                      [c for c in initial_price_plan['cases'] if c['id'] in price_cases])
                         active = progress(provider, price_plan, run, cache=adaptive_price_cache, wait_for_calibration=True)
                         plan = dict(initial_price_plan, designs=active['designs'], exploratory_price_cases=price_cases)
+                        if dependencies is not None:
+                            dependencies.bind_prices(plan, worker, {cid: price_points[cid]
+                                                      for cid in price_points.keys() & price_cases})
                     else:
                         selected = provider.select_cases(initial_price_plan, [c for c in initial_price_plan['cases']
                                                          if c['id'] not in excluded and not rows[c['id']]['ready']])
@@ -3617,6 +3850,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                     prior_ranks = len(dynamic_ranks)
                     adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen_audits, pending, requests,
                                           dynamic_ranks=dynamic_ranks, worker=worker,
+                                          dependencies=dependencies,
                                           skip_cells=screen.state['skip_price_cells'] if screen is not None else receipt_skip_cells)
                     if (exploratory and settings.get('matched_pr_price') is True
                             and (future is None or (live_price and matched_work_dirty))):

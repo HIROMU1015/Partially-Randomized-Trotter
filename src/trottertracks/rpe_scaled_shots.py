@@ -1235,7 +1235,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 and row['smallest_grid_k'] is not None and row['status'] in (O.PASS, 'INCONCLUSIVE')):
             # Notify from the adoption path. Loading saved rows during grid
             # construction must not prepare prices for distant shot exponents.
-            on_preparation_progress(name, dict(configuration_id=c['configuration_id'], price_needed=True))
+            on_preparation_progress(name, dict(configuration_id=c['configuration_id'], price_needed=True,
+                                               grid_k=row['smallest_grid_k']))
 
     def publish_settled_grid(group):
         c = group['candidate']

@@ -2383,7 +2383,9 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                 if prioritize_late_history and search.get('native_hchain_horizons') is True:
                     point_subscription = getattr(ready_source, 'subscribe_by_point', None)
                 if point_subscription is not None:
-                    pending_ready, take_ready = point_subscription(name, ex, order=history_order, limit=bulk_arrival)
+                    pending_ready, take_ready = point_subscription(name, ex, order=history_order,
+                        limit=bulk_arrival, history_sizes=lambda ids: inventory.candidate_history_sizes(
+                            history_directories, ids))
                 else:
                     pending_ready, take_ready = ready_source.subscribe(name, context, base_candidates, ex)
                 ready_versions = Counter()
@@ -2649,8 +2651,10 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                             if finish_small:
                                 arrived.sort(key=history_order)
                             ready_marks = getattr(producer, 'hchain_candidate_ready', {})
-                            for batch in ready_batches(arrived, arrival_batch_limit(len(arrived)),
-                                                       bound_receipts=check_history_index):
+                            batches = ([arrived] if point_subscription is not None else
+                                       ready_batches(arrived, arrival_batch_limit(len(arrived)),
+                                                     bound_receipts=check_history_index))
+                            for batch in batches:
                                 point = history_order(batch[0]) if prioritize_late_history else ()
                                 versions = {c['configuration_id']: ready_versions[c['configuration_id']] for c in batch}
                                 marks = (ready_marks.get(c['configuration_id'])
@@ -2659,8 +2663,15 @@ def optimize(root, problem, *, context=None, methods=None, initial='all', extra_
                                 stamps = (published.get(c['configuration_id'])
                                           or published.get(c.get('source_configuration_id')) for c in batch)
                                 published_at = min((stamp for stamp in stamps if stamp is not None), default=None)
-                                heappush(late_batches, LateBatch(point, next(batch_numbers), batch, saved_snapshot,
-                                                                versions, received, ready_at, published_at))
+                                if point_subscription is not None:
+                                    # The producer owns all not-yet-started points. Take
+                                    # one receipt-bounded batch only with a free lane.
+                                    lane = next(lane for lane in late_lanes if lane not in ready_history)
+                                    stage_history(lane, batch, saved_snapshot, versions=versions,
+                                                  received=received, ready_at=ready_at, published_at=published_at)
+                                else:
+                                    heappush(late_batches, LateBatch(point, next(batch_numbers), batch, saved_snapshot,
+                                                                    versions, received, ready_at, published_at))
                             recheck_late_index = (check_history_index and not late_index_checked
                                                   and len(late_batches) > 1)
                     if history_pool is not None:
