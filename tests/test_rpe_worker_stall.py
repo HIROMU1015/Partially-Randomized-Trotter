@@ -4,7 +4,6 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from unittest.mock import Mock
 
 import pytest
 
@@ -63,32 +62,41 @@ def test_scan_skips_d_and_preserves_ambiguous_owner(tmp_path, since, code):
     assert result.returncode == code
 
 
-def test_drain_only_signals_pinned_direct_probe(monkeypatch, tmp_path):
+def test_only_marked_blocked_direct_probe_can_leave_drain(monkeypatch, tmp_path):
     probe = tmp_path/'20'
-    probe.mkdir()
+    (probe/'fd').mkdir(parents=True)
     (probe/'comm').write_text(tags._PROBE_NAME)
-    (probe/'stat').write_text('20 (probe) S '+str(os.getpid()))
+    (probe/'stat').write_text('20 (probe) D '+str(os.getpid()))
     monkeypatch.setattr(tags, 'Path', lambda path: tmp_path)
-    monkeypatch.setattr(tags.os,'pidfd_open',lambda pid: 77)
-    closed = []
-    monkeypatch.setattr(tags.os,'close',closed.append)
-    send = Mock()
-    monkeypatch.setattr(tags.signal,'pidfd_send_signal',send)
-    for command in ('run_rpe_preparation_job.py', tags._SCAN):
-        (probe/'cmdline').write_bytes(b'python\0-B\0-c\0'+command.encode()+b'\0TAG=x\0')
-        assert tags.cancel_adopted_probe(20) == (command == tags._SCAN)
-    assert closed == [77,77]
-    send.assert_called_once_with(77, tags.signal.SIGKILL)
+    monkeypatch.setattr(tags.os, 'kill', lambda *_: pytest.fail('signalled a child'))
+    assert not tags.blocked_probe(20)  # name alone is insufficient
+    (probe/'fd/3').symlink_to('/memfd:'+tags._PROBE_FD+' (deleted)')
+    assert tags.blocked_probe(20)  # no cmdline or environ to read
+    (probe/'stat').write_text('20 (probe) D 0')
+    assert not tags.blocked_probe(20)
+    (probe/'stat').write_text('20 (probe) R '+str(os.getpid()))
+    assert not tags.blocked_probe(20)
 
 
 def test_drain_reaps_probe_and_keeps_waiting_for_scientific_child(monkeypatch):
-    status = iter([(0,0),(21,0),(0,0),(22,0)])
+    status = iter([(0,0),(21,0),(0,0),(22,0),(0,0)])
     def reap(*args):
-        try:return next(status)
-        except StopIteration:raise ChildProcessError
+        return next(status)
     checks = []
     monkeypatch.setattr(launcher.os, 'waitpid', reap)
-    monkeypatch.setattr(launcher, 'cancel_shutdown_probes', lambda: checks.append(True))
+    monkeypatch.setattr(launcher.os, 'kill', lambda *_: pytest.fail('signalled a child'))
+    monkeypatch.setattr(launcher, 'only_blocked_probes', lambda: checks.append(True) or len(checks)==3)
     monkeypatch.setattr(launcher.time, 'sleep', lambda _: None)
     launcher.drain_worker_children()
-    assert len(checks)==2
+    assert len(checks)==3
+
+
+def test_blocked_pid_is_neither_a_positive_match_nor_an_exit(monkeypatch,tmp_path):
+    pid = tmp_path/'123'
+    pid.mkdir()
+    (pid/'stat').write_text('123 (python) D 5')
+    monkeypatch.setattr(W, 'Path', lambda p: tmp_path)
+    monkeypatch.setattr(W.os, 'kill', lambda pid,sig: None)
+    assert W.process_alive(123, 'job') is None
+    monkeypatch.setattr(W, 'launch_pids', lambda *a, **k: [123])
+    assert W.resource_state(tmp_path, 'UNKNOWN') == 'UNKNOWN'

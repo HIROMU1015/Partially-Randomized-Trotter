@@ -717,14 +717,14 @@ def configure_allocation_worker(profile, launcher):
             pbs.AllocationWorker = CombinedAllocationWorker
 
 
-def cancel_shutdown_probes():
-    from trottertracks.rpe_process_tags import cancel_adopted_probe
+def only_blocked_probes():
+    from trottertracks.rpe_process_tags import blocked_probe
     try:
-        for task in Path('/proc/self/task').glob('[0-9]*'):
-            for pid in (task/'children').read_text().split():
-                cancel_adopted_probe(int(pid))
+        children = {int(pid) for task in Path('/proc/self/task').glob('[0-9]*')
+                    for pid in (task/'children').read_text().split()}
+        return bool(children) and all(blocked_probe(pid) for pid in children)
     except (OSError, ValueError):
-        pass  # Retry on the next drain tick.
+        return False
 
 
 def drain_worker_children():
@@ -746,7 +746,8 @@ def drain_worker_children():
             continue
         except ChildProcessError:
             return
-        cancel_shutdown_probes()
+        if only_blocked_probes():
+            return  # No scientific child remains. Never signal an adopted PID.
         progress.report(lambda: owned_shutdown_children(os.getpid()))
         time.sleep(.2)
 
@@ -773,9 +774,8 @@ def drain_adopted_worker_children(pending_storage_groups=None, progress=None):
                     continue
                 ended, _ = os.waitpid(pid, os.WNOHANG)
                 if not ended:
-                    from trottertracks.rpe_process_tags import cancel_adopted_probe
-                    cancel_adopted_probe(pid)
-                waiting |= not ended
+                    from trottertracks.rpe_process_tags import blocked_probe
+                    waiting |= not blocked_probe(pid)
                 reaped |= bool(ended)
             except (ChildProcessError, ProcessLookupError):
                 pass

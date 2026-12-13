@@ -403,7 +403,11 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False, all_threads=
             elif line.startswith('VmSwap:'):
                 current_swap=int(line.split()[1])*1024
         rss+=current_rss
-        if include_pss and current_rss:
+        text = _read(directory/'stat')
+        blocked = text and text.rsplit(')',1)[-1].strip().startswith('D ')
+        if include_pss and current_rss and blocked:
+            pss_complete = private_complete = False
+        elif include_pss and current_rss:
             rollup={key: value.strip().split()[0] for line in (_read(directory/'smaps_rollup') or '').splitlines()
                     for key, sep, value in (line.partition(':'),) if sep and value.strip()}
             try:
@@ -422,7 +426,6 @@ def owned_tree_sample(pid, *, proc_root='/proc', include_pss=False, all_threads=
         # Individual high-water marks need not be simultaneous. Keep this
         # diagnostic separate from the sampled aggregate RSS peak.
         hwm+=max(current_rss,current_hwm)
-        text = _read(directory/'stat')
         if text and ')' in text:
             values = text.rsplit(')', 1)[1].split()
             try:
