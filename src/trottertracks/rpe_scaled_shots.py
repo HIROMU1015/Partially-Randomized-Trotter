@@ -1528,7 +1528,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                                     if total else None,
                                     compute_seconds=round(monotonic() - started, 3)))
 
-    def diagnose_frontier(reason, point, *, input_wait=()):
+    def diagnose_frontier(reason, point, *, input_wait=(), unresolved=None):
         nonlocal last_diagnostic, next_diagnostic
         if on_frontier_diagnostic is None:
             return
@@ -1553,10 +1553,43 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             samples.append(dict(configuration=c['configuration_id'], source=c.get('source_configuration_id'),
                                 condition=condition, needs=tuple(c.get('execution_needs') or c.get('needs', ()))[:3]))
         ready, missing = readiness_by_horizon.get(horizon, (0, 0))
-        on_frontier_diagnostic(dict(reason=reason, grid_k=k if k != float('inf') else None, M=horizon,
+        record = dict(reason=reason, grid_k=k if k != float('inf') else None, M=horizon,
             ready_candidates=ready, missing_candidates=missing, blocking_at_point=len(history)+len(input_wait),
             ready_heads=len(heads), initial_pending=len(pending_initial), scope_counts=diagnostic_counts.copy(),
-            ready_pending=len(pending_ready_registrations)+len(pending_ready_tiers), inputs=samples))
+            ready_pending=len(pending_ready_registrations)+len(pending_ready_tiers), inputs=samples)
+        if unresolved is not None:
+            # Why nothing is executable: the first unresolved groups and the
+            # condition that keeps each out of the heads (display only).
+            stuck = []
+            for group in unresolved:
+                c = group['candidate']
+                statuses = Counter(row['status'] for row in group['rows'])
+                open_points = sorted((row['smallest_grid_k'], row['M'] if 'M' in row else c.get('M'), row['status'])
+                                     for row in group['rows'] if row['status'] in PROGRESS_UNRESOLVED
+                                     and row['smallest_grid_k'] is not None)[:3]
+                if c.get('unsupported_horizon'):
+                    why = 'unsupported_horizon'
+                elif c.get('history_pending'):
+                    why = 'history_pending'
+                elif not c['ready']:
+                    why = 'candidate_not_ready'
+                elif c.get('execution_needs'):
+                    why = 'execution_needs'
+                elif group['prices'] is None and not exploratory:
+                    why = 'prices_unknown'
+                elif group['ready']:
+                    why = 'ready_without_head'
+                else:
+                    why = 'not_ready_other'
+                stuck.append(dict(configuration=c['configuration_id'], why=why, statuses=dict(statuses),
+                                  open_points=[list(p) for p in open_points],
+                                  needs=tuple(c.get('execution_needs') or c.get('needs', ()))[:3],
+                                  waiting_front=list(group['waiting_front']) if group.get('waiting_front') else None))
+                if len(stuck) >= 20:
+                    break
+            record['unresolved'] = stuck
+            record['unresolved_why'] = dict(Counter(item['why'] for item in stuck))
+        on_frontier_diagnostic(record)
 
     last_wait = None
     last_input_wait = None
@@ -1835,7 +1868,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 requested_stop = 'USER_REQUESTED_STOP'
             break
         if not proposals:
-            diagnose_frontier('NO_READY_HEADS', waiting_front or pending_point or front)
+            diagnose_frontier('NO_READY_HEADS', waiting_front or pending_point or front,
+                              unresolved=(group for group in groups.values()
+                                          if any(row['status'] in PROGRESS_UNRESOLVED for row in group['rows'])))
             if depth > 1:
                 offer_standby(None, [])
             if (not waiting_for_small and await_ready is not None
