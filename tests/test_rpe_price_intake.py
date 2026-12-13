@@ -178,3 +178,60 @@ def test_unrelated_prices_preserve_active_calibration_and_overlap_invalidates_it
         intake.next_check = 0.
         with pytest.raises(driver.PriceInputsChanged):
             intake.check()
+
+
+def test_unrelated_arrivals_do_not_postpone_hold_recovery():
+    recovered = []
+    def recover():
+        recovered.append('current')
+        return False
+    intake = SimpleNamespace(arrivals=True, retry=False)
+    for _ in range(3):
+        assert driver.refresh_after_prices(intake, recover)
+    intake.retry = True
+    assert driver.refresh_after_prices(intake, recover)
+    assert recovered == ['current']*3
+
+
+def test_busy_price_directory_allows_verified_progress(tmp_path, monkeypatch):
+    directory = tmp_path/'prices'
+    directory.mkdir()
+    cell = dict(id='a', m=0)
+    plan = dict(scope=dict(M=0), designs=[dict(mode='DIRECT', anchors=[cell], holdout=None)],
+                cases=[dict(id='a', rounds=[cell])])
+    provider = SimpleNamespace(path_count=lambda *_:1, receipt_counts=lambda *_:dict(X=1,Y=2))
+    ranking = driver.SavedPriceOrdering(provider, plan, tmp_path)
+    path = directory/'a-0.json'
+    path.touch()
+    ranking.notify(['prices/a-0.json'])
+    stamps = iter([(1,), (2,), (3,), (4,), (5,), (5,)])
+    monkeypatch.setattr(driver, 'directory_stamp', lambda _:next(stamps))
+    assert ranking.refresh() and ranking.partial_prices == {'a':Fraction(3)}
+    path.unlink()
+    assert ranking.refresh() and ranking.partial_prices == {'a':Fraction(3)}
+    assert not ranking.refresh() and not ranking.partial_prices
+
+
+def test_external_signal_wakes_watch_after_shared_filesystem_tick(tmp_path, monkeypatch):
+    directory = tmp_path/'signals'
+    directory.mkdir()
+    now = [100]
+    monkeypatch.setattr(driver.time, 'time_ns', lambda:now[0])
+    monkeypatch.setattr(driver, 'directory_stamp', lambda path: (1,2,100,100) if path == directory else ())
+    method = 'PR_DF'
+    cases = [dict(id='one', method=method, rounds=[dict(id='x')])]
+    rows = {'one':dict(ready=False, M=0)}
+    spec = dict(methods=[method], max_new_q3_per_method={method:'UNLIMITED'})
+    readiness = driver.ScopedSignalReadiness(None)
+    monkeypatch.setattr(driver, 'prepared_signals', lambda *a, **kw:
+                        (dict(configuration_id='one', signal_packet='fixture'), {}))
+    def install():
+        return driver.install_signal_ready(None, dict(cases=cases), tmp_path, rows, {method:[]}, {}, spec,
+                                           (), final=False, readiness=readiness, signal_published={})
+    known = driver.published_inputs(tmp_path)
+    assert not install()
+    (directory/'x.json').touch()
+    now[0] += 30_000_000_000
+    assert known != driver.published_inputs(tmp_path)
+    assert install() == {method} and rows['one']['ready']
+    assert not install()

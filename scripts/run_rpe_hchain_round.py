@@ -899,6 +899,18 @@ def directory_stamp(directory):
     return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
 
 
+def publication_stamp(directory):
+    """Reconcile once after the last timestamp tick can no longer hide another write."""
+    stamp = directory_stamp(directory)
+    if not stamp:
+        return stamp
+    return stamp, time.time_ns()-stamp[-1] < 1_000_000_000
+
+
+def published_inputs(run):
+    return publication_stamp(run/'signals'), publication_stamp(run/'prices')
+
+
 class SavedPriceOrdering:
     """Read verified price receipts for queue ranking only.
 
@@ -972,6 +984,7 @@ class SavedPriceOrdering:
                 dirty[case['id']] = case
 
         stamp = directory_stamp(directory)
+        unstable = False
         if stamp is None or stamp != self.inventory:
             try:
                 with os.scandir(directory) as entries:
@@ -980,15 +993,17 @@ class SavedPriceOrdering:
                 present = {}
             except OSError:
                 return True  # Keep verified observations on transient NFS errors.
-            if stamp != directory_stamp(directory):
-                return True
-            for name in self.seen.keys() - present.keys():
-                update(name, self.seen.pop(name), -1)
-            self.pending = {name: None for name in self.pending if name in present}
+            unstable = stamp is None or stamp != directory_stamp(directory)
+            # A busy producer can change the directory on every scan. Keep
+            # verifying arrivals, but only infer deletions from a stable view.
+            if not unstable:
+                for name in self.seen.keys() - present.keys():
+                    update(name, self.seen.pop(name), -1)
+                self.pending = {name: None for name in self.pending if name in present}
             self.pending.update((name, None) for name in present if name not in self.seen)
             # Several creates can share one filesystem clock tick. Reconcile
             # once more on the next refresh before trusting a fresh stamp.
-            self.inventory = None if stamp and time.time_ns()-stamp[-1] < 1_000_000_000 else stamp
+            self.inventory = None if unstable or (stamp and time.time_ns()-stamp[-1] < 1_000_000_000) else stamp
         from itertools import islice
         for name in list(islice(self.pending, limit)):
             self.pending.pop(name)
@@ -1014,7 +1029,7 @@ class SavedPriceOrdering:
                 self.observed_prices[cell['id']] * self.path_counts[cell['id']]
                 * self.nominal_shots[cell['m']] / self.observed_paths[cell['id']]
                 for cell in case['rounds'])}
-        return bool(self.pending)
+        return unstable or bool(self.pending)
 
 
 def saved_price_ordering(provider, plan, run, distributed):
@@ -1482,7 +1497,7 @@ class ScopedSignalReadiness:
 
     @staticmethod
     def inventory_key(directory, published):
-        stamp = directory_stamp(directory)
+        stamp = publication_stamp(directory)
         return (stamp, len(published)) if stamp else None
 
     def affected(self, cases, signals, excluded):
@@ -1716,6 +1731,14 @@ def published_cells(names):
         elif name.startswith('prices/') and name.endswith('.json'):
             cells.add(Path(name).stem.rsplit('-', 1)[0])
     return cells
+
+
+def refresh_after_prices(intake, recover):
+    # An unrelated arrival schedules another pass, but must not starve
+    # recovery for verified holds in the current generation.
+    if intake is not None and intake.retry:
+        return True
+    return recover() or (intake is not None and intake.arrivals)
 
 
 class PriceInputsChanged(Exception):
@@ -3513,6 +3536,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
             last_owned_watch = float('-inf')
             owned_watch_interval = 2.
             last_live_signal_watch = float('-inf')
+            next_input_check = 0.
+            watched_inputs = None
             live_signals_seen = {}
             matched_work_dirty = True
             initial_ready = {row["method"] for row in rows.values() if row["ready"]
@@ -3710,7 +3735,9 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 return None
 
             def install_live_ready():
-                nonlocal routes, expected, refresh
+                nonlocal routes, expected, refresh, watched_inputs
+                if independent_round and exploratory and pending:
+                    watched_inputs = published_inputs(run)
                 # The opt-in screened wave uses its original exclusion
                 # set; never re-screen while the selector is running.
                 updated_routes = {method:list(items) for method,items in routes.items()}
@@ -3732,14 +3759,13 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                 except BaseException as error:
                     executor._stop_after_failure(error)
                     raise
-                retry = intake is not None and (intake.retry or intake.arrivals)
-                refresh = retry or recover_price_holds()
+                refresh = refresh_after_prices(intake, recover_price_holds)
                 if changed:
                     routes, expected = updated_routes, updated_expected
                     with executor.state.cv:
                         publish_executor_routes()
                 live_source.publish(rows, executor.routes, expected, excluded)
-                if retry:
+                if intake is not None and (intake.retry or intake.arrivals and not pending):
                     return  # Keep registration open through the final adoption.
                 if input_wait_updates is not None:
                     publish_input_scope()
@@ -3792,6 +3818,14 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         withheld.pop(job, None)
                     reissues.retired.clear()
                 collect_ready()
+                if independent_round and exploratory and pending and now >= next_input_check:
+                    # A second producer need not send this driver a notification.
+                    # Only probe directory metadata while the selector is busy.
+                    current_inputs = published_inputs(run)
+                    if current_inputs != watched_inputs:
+                        refresh = True
+                        watched_inputs = current_inputs
+                    next_input_check = now + 30.
                 if time.monotonic() - last_priority_refresh >= 30 and (
                         priority_dirty or isinstance(ordering, SavedPriceOrdering) and ordering.changed()):
                     remaining_prices = ordering.refresh() if ordering is not None else False
@@ -4062,6 +4096,8 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         start_search_wave(search_methods, True, installing=True)
                         install_live_ready()
                         continue
+                    if independent_round and exploratory and pending:
+                        watched_inputs = published_inputs(run)
                     intake = price_intake()
                     changed = initial_ready | install_ready(provider, plan, run, rows, routes, expected, spec,
                                                             final=not pending, excluded=excluded,
@@ -4070,7 +4106,7 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                                                             ready_marks=candidate_ready_marks(executor),
                                                             nonpositive=nonpositive_prices,
                                                             matched_recovery=matched_recovery, intake=intake)
-                    if intake is not None and (intake.retry or intake.arrivals):
+                    if intake is not None and (intake.retry or intake.arrivals and not pending):
                         initial_ready.update(changed)
                         refresh = True
                         continue
