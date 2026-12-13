@@ -1011,6 +1011,28 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(record['node_max_resource_percent'], 83.3)
         self.assertEqual(record['wait_counts'], {'WORKER_READINESS_CHECK_WAIT':4})
 
+    def test_mixed_compile_repoll_after_503_with_assigned_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile, item = fixture(directory)
+            profile['slot_policy'] = dict(mode='auto', initial_slots=1, separate_task_resources=True,
+                                          pack_measured_task_classes=True, mixed_hchain_compile_shape_trials=True)
+            worker = W.Worker(profile, 'http://127.0.0.1:1')
+            self.addCleanup(worker.close)
+            worker.resource_snapshot = lambda: dict(allowed_cpu_count=8, allowed_memory_bytes=2**32)
+            attempt = worker.work/item['job_id']/item['attempt_id']
+            attempt.mkdir(parents=True)
+            worker.records[attempt] = item
+            W.atomic(attempt/'WORKER_PROFILE.json', profile)
+            W.save_state(attempt, 'ASSIGNED')
+            offline = W.urllib.error.HTTPError('/v1/poll', 503, 'busy', {}, None)
+            with patch.object(worker, '_post', side_effect=[offline, dict(assignments=[], stop=False)]) as post:
+                self.assertEqual(worker._poll_assignments(True), 1)
+                self.assertEqual(worker._poll_assignments(True), 1)
+            self.assertEqual([call.args[0] for call in post.call_args_list], ['/v1/poll'] * 2)
+            for call in post.call_args_list:
+                self.assertEqual(call.args[1]['slots'], 0)
+            self.assertEqual(W.read(attempt/'WORKER_STATE.json')['state'], 'ASSIGNED')
+
     def test_native_resource_offer_does_not_reread_transferred_history(self):
         with tempfile.TemporaryDirectory() as directory:
             profile,assignment=fixture(directory)

@@ -37,6 +37,20 @@ def feedback(count,seconds,wait=0,**extra):
                 measurement_seconds=seconds,decision_wait_seconds=wait,ready_jobs=8,**extra)
 
 
+@pytest.mark.parametrize('facts', [None, {}, {'mixed_task_class_quotas': True},
+                                  {'ready_task_classes': ['q3:other']}, {'ready_task_class_order': []}])
+def test_mixed_compile_restart_without_queue_order_keeps_existing_occupancy(facts):
+    policy = dict(separate_task_resources=True, pack_measured_task_classes=True)
+    jobs = [dict(state='ASSIGNED', resource_class='q3:PR_DF')]
+    # With no queue to backfill, the mixed trial policy must preserve the ordinary offer.
+    _, ordinary = R.decide_slots(profile(**policy), {}, resources(), jobs, facts)
+    _, mixed = R.decide_slots(profile(**policy, mixed_hchain_compile_shape_trials=True),
+                              {}, resources(), jobs, facts)
+    assert mixed['occupied'] == 1 and mixed['slots'] == 0
+    for key in ('capacity', 'slots', 'admitted_task_classes', 'admitted_task_class_slots'):
+        assert mixed.get(key) == ordinary.get(key)
+
+
 class ResourceTests(unittest.TestCase):
     def test_pbs_utilization_uses_cpu_intervals_and_fresh_pss(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -2594,15 +2594,13 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
             coarse = _coarse_hchain_reservations(measured_peaks, waiting_all - preparation_fallback)
             peaks.update(coarse)
             coarse_preparation.update(coarse)
-            inferred=comparable_q3_class_reservations(measured_peaks,
-                active | set(feedback.get('ready_task_class_order',())) | occupied_classes,
+            inferred=comparable_q3_class_reservations(measured_peaks, waiting_all,
                 compatible_sources=profile.get('q3_resource_compatible_sources',()))
             for kind,sample in inferred.items():
                 peaks[kind]=sample
                 inferred_classes.add(kind)
-            waiting = active | set(feedback.get('ready_task_class_order',())) | occupied_classes
             cross = cross_release_trial_reservations(measured_peaks,
-                [kind for kind in waiting if not peaks.get(kind,{}).get('peak_rss_bytes') and kind not in declarations])
+                [kind for kind in waiting_all if not peaks.get(kind,{}).get('peak_rss_bytes') and kind not in declarations])
             peaks.update(cross)
             cross_release_trials.update(cross)
             inferred_classes.update(cross)
@@ -2738,10 +2736,13 @@ def decide_slots(profile, previous, resources, jobs, feedback=None, *, now=None,
                         and completed.get('peak_rss_bytes') and _positive(completed.get('average_cpu_cores'))):
                     sample['measured_preparation_cpu'] = True
                     measured_cpu_classes.add(kind)
-        active = sorted(active) or state.get('task_resource_classes', [])
+        # Preserve queue order and repeated demand. Before the first successful
+        # poll, use each current ready/occupied class once in stable class order.
+        active = sorted(active)
+        waiting = list(feedback.get('ready_task_class_order', active))
+        active = active or state.get('task_resource_classes', [])
         state['task_resource_classes'] = active
         if 'ready_task_class_order' in feedback:
-            waiting = feedback['ready_task_class_order']
             cold_running = {kind for kind in occupied_classes if kind is not None and
                             not peaks.get(kind, {}).get('peak_rss_bytes')}
             previous_trial = state.get('isolated_resource_class')
