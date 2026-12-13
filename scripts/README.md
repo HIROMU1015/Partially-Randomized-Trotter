@@ -16,6 +16,20 @@ rankは固定4096標本の順序付け専用であり、除外・合格の根拠
 旧報告の再現を通過すると、新しい出力ファイルに両方の判断と差分を保存する。
 比較は受理済み試行と各時点までに追加済みの κ 点を対象とする。[再生モジュール](../src/trottertracks/rpe_hchain_decision_replay.py)
 
+### 保存配分の絞り込みとH4の厳密閉包
+
+実行許可のある範囲で、固定入力の写しを使う。各入口は独立しており、候補一覧からの自動投入、本番台帳の更新、価格の昇格は行わない。以下はリポジトリルートで `PYTHONPATH=src` を設定した場合の引数。
+
+1. `python scripts/run_rpe_phase2_screen.py RUN JOBS OWNER OUT [--terminal DIR] [--closure FILE] [--prices FILE]`。採用済みの同一スナップショットから、比較対象の合格と保留を両方含める。JOBS は1行1件の JSON で `method, job, request_id` を指定する。RUN は既存の独立評価器と同じ `jobs/<method>/<job>/{RESOLVED_REQUEST,OUTCOME}.json` の配置。参照を解決し、固定リスク版の view を用意する。OWNER は固定 PLAN の owner。M=0〜12、正の対称ショットを扱う。OUT は RUN 外の新規ディレクトリ。
+2. `decisions.jsonl` に配分ごとの根拠、`counts.json` に手法・M別件数、`confirmation.json` に合格構成の未確認ラウンドと不足する直接価格を出す。閉包の同一物理IDは先の構成にまとめる。保留は構成内で最少総ショットの1点を先にし、他は DEFERRED とする。後続の不合格は推定しない。先頭が未決着なら後続も待機のまま残る。
+3. 終端下限を計算する場合だけ、選択した `terminal-tasks.json` の項目を配列で `run_rpe_phase2_resolution.py terminal RUN TASKS DIR --workers N` に渡す。再集計で `--terminal DIR` を付ける。下限が閾値を超えた場合だけ FAIL に更新する。残る UNRESOLVED、計算対象外の TERMINAL_UNSUPPORTED は次の検討対象。
+4. H4の閉包を計算する場合だけ、`python scripts/run_rpe_phase2_raw_closure.py PLAN CASE REQUEST ASSETS PROVIDER M_ROUND ...` に固定PLAN、対象のcase単体、解決済み要求、固定アセット、固定providerディレクトリ、対象ラウンド番号を渡す。対象は scoped PR-DF と固定PFの raw 信号。標準出力の JSONL を物理IDごとに1件ずつまとめて `--closure FILE` で読む。raw との一致と独立伝播したベクトルの閉包を別々に確認する。
+5. `--prices FILE` は同じ owner の確認済み価格を1行1軸とした JSONL。共通項目は `owner, physical_id, axis, source, stage, point`。P4 は `basis.paths, lo, hi` も必要。値は整数・分数文字列または分子分母で渡す。今回の比較では両軸各8経路以上のP4だけを費用上限に使い、合格と全ラウンドの厳密閉包を要求する。下限は確認済みP4の寄与だけを積み上げる。未測定部分を含む総費用とは区別する。点価格と元の登録費用は確認順に限る。検証用の測定CSVはP4として直接読み込まない。
+
+人工データによる確認は `tests/test_rpe_phase2_screen.py` と `tests/test_rpe_hchain_q3_route.py` の H4 scoped PR・PF 試験にある。
+
+### その他の実行入口
+
 
 [H4の3方式・離散130条件](../docs/research/h4_three_method_discrete_20261120/HANDOFF.md)：通常 `run_rpe_search.py` の `delta_over_h_values` とPR-DF絶対κの `values`、保存候補の厳密な離散制限。
 

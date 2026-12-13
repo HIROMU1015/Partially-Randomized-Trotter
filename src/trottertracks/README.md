@@ -4,6 +4,8 @@
 
 [`rpe_phase2_terminal_bound.py`](rpe_phase2_terminal_bound.py) は最終ラウンドの全分枝から厳密MSE下限を計算し、全ラウンドの厳密評価が必要な配分を絞る。
 
+[`rpe_phase2_screen.py`](rpe_phase2_screen.py) は保存配分を手法・M別に比較し、終端下限、閉包、直接価格を確認する順序を返す。[オフライン入口](../../scripts/README.md#保存配分の絞り込みとh4の厳密閉包)。
+
 [PBS通常入口統合](../../docs/research/rpe_pbs_current_integration_20261118/HANDOFF.md)：`rpe_pbs`/`rpe_pbs_worker`と既存release部署・共通操作を接続し、SOURCE95で人工PBSと保存exact成果回収を検査。
 
 [価格検証統合・4環境配置](../../docs/research/rpe_price_release_integration_20261118/HANDOFF.md)：`rpe_release_deployment` が既存registry/profile/runtimeを照合し、`rpe_operation_client` が共通操作をRomuTailへ送る。共有価格storeを通常入口で再利用する。

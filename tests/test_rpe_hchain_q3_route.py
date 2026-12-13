@@ -940,7 +940,7 @@ def test_h4_raw_signal_uses_normal_scoped_q3_and_resume(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("source_kind", ["configuration", "prototype"])
-@pytest.mark.parametrize('formula,order', [('2nd', 2), ('4th', 4)])
+@pytest.mark.parametrize('formula,order', [('2nd', 2), ('4th', 4), ('4th(m5_best)', 2)])
 def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatch, source_kind, formula, order):
     from h2_df import h2_df_schedule as schedule
     from run_rpe_hchain_preparation import StartupMismatch, run as prepare
@@ -1011,7 +1011,8 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
 
     with pytest.raises(ValueError, match='exceeds the fixed PLAN limit'):
         mapped_case(plan, family, 65, provider, plan['adaptive_kappa_mapper'])
-    adaptive = mapped_case(plan, family, Fraction(51, 10), provider, plan['adaptive_kappa_mapper'])
+    kappa = Fraction(32) if formula == '4th(m5_best)' else Fraction(51, 10)
+    adaptive = mapped_case(plan, family, kappa, provider, plan['adaptive_kappa_mapper'])
     fresh = adaptive['rounds'][1]
     assert fresh['id'] not in {c['id'] for seed in setup['cases'] for c in seed['rounds']}
     plan['adaptive_case_definitions'] = [adaptive]
@@ -1033,10 +1034,44 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
     assert receipt['candidate'] == fresh and receipt['signal_closure']['status'] == 'UNMEASURED'
     assert 'B_candidate_id' not in receipt
     _, route = hchain.prepared_signals(provider, tmp_path, plan, adaptive, interpreter=sys.executable)
-    config = route['configurations'][adaptive['id']]
-    packet_rows = json.loads(config['signal_packet']['json'])['methods']['PR-DF']
+    bundle = route['configurations'][adaptive['id']]
+    packet_rows = json.loads(bundle['signal_packet']['json'])['methods']['PR-DF']
     assert packet_rows[1]['scoped_request'] == receipt['scoped_request']
     assert packet_rows[1]['signal'] == receipt['signal']
+
+    from run_rpe_phase2_raw_closure import check
+    provider.ROOT = ROOT
+    req = dict(route=route, method='PR_DF', configuration_id=adaptive['id'], cost=None,
+               expected=dict(configuration_id=adaptive['id']), N_X=[1, 1], N_Y=[1, 1])
+    proof, = check(plan, adaptive, req, tmp_path, provider, [1])
+    assert proof['strict']['status'] == 'WITHIN_STRICT_TOLERANCE'
+    assert proof['physical_id'] == fresh['id']
+    assert proof['expected'] == receipt['signal']['raw']
+    if source_kind == 'configuration' and formula == '2nd':
+        from run_rpe_phase2_screen import plan as screen_plan
+        req['request_id'] = 'offline'
+        job = tmp_path / 'jobs' / 'PR_DF' / 'mock'
+        job.mkdir(parents=True)
+        write(job / 'RESOLVED_REQUEST.json', req)
+        write(job / 'OUTCOME.json', dict(request_id='offline', status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD',
+              MSE_lower=0, MSE_upper=0, identity=hchain.request_inputs(req)[-1]))
+        index = tmp_path / 'jobs.jsonl'
+        write(index, dict(method='PR_DF', job='mock', request_id='offline'))
+        closure = tmp_path / 'closure.jsonl'
+        write(closure, proof)
+        args = SimpleNamespace(run=tmp_path, jobs=index, owner=plan['owner'], closure=closure,
+                               prices=None, terminal=None)
+        result, checks, tasks = screen_plan(args)
+        assert not tasks and not result['incumbents'] and checks[0]['rounds'] == [0]
+        first, = check(plan, adaptive, req, tmp_path, provider, [0])
+        closure.write_text(json.dumps(proof) + '\n' + json.dumps(first))
+        args.prices = tmp_path / 'prices.jsonl'
+        args.prices.write_text('\n'.join(json.dumps(dict(owner=plan['owner'], physical_id=cell['id'],
+            axis=ax, stage='P4', point=2, lo=1, hi=3, basis=dict(paths=8), source='fixture'))
+            for cell in adaptive['rounds'] for ax in 'XY'))
+        result, checks, tasks = screen_plan(args)
+        assert not tasks and not checks
+        assert result['incumbents']['PR_DF/1']['cost']['direct_upper'] == 12
 
     context.lambdas = {1: .5}
     with pytest.raises(StartupMismatch, match='adaptive_case'):
@@ -1105,6 +1140,12 @@ def test_h4_raw_pf_worker_reuses_the_fixed_signal_and_q3_intake(tmp_path, monkey
                    cost=None, N_X=[1], N_Y=[1], expected=dict(expected['case'], configuration_id='case'))
     _, [retained], *_ = hchain.request_inputs(request)
     assert retained['signal'] == round_result['signal']
+
+    from run_rpe_phase2_raw_closure import check
+    provider.ROOT = ROOT
+    proof, = check(plan, case, request, tmp_path, provider, [0])
+    assert proof['strict']['status'] == 'WITHIN_STRICT_TOLERANCE'
+    assert proof['expected'] == retained['signal']['raw']
 
 
 @pytest.mark.parametrize('live_startup', [False, True])

@@ -2,6 +2,7 @@
 
 H-chain の価格改訂と最小費用候補の再生には [保存済み探索の再生入口](scripts/replay_rpe_hchain_decisions.py) を使う。
 `--phase2-shadow` の入力・出力と、独立した決定フェーズの評価器は [スクリプト索引](scripts/README.md) を参照。
+[保存配分の絞り込みとH4の厳密閉包](scripts/README.md#保存配分の絞り込みとh4の厳密閉包) は本番から独立した処理。
 
 
 [H2のDF最適化](scripts/h2_df/README.md) — H-chain共通最適化器でのFull PF・B0I・PR-DFの入力と検証。
