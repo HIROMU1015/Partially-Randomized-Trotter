@@ -120,8 +120,13 @@ def ended_pressure_attempt(row):
             and proof.get('drained') is True and all(proof.get(k) == row.get(k) for k in IDENTITY))
 
 
-def released_memory_preparation_evidence(row, worker, job, transfer, profile):
-    """Verify only the immutable stopped attempt under its process/spool locks."""
+def released_memory_preparation_evidence(row, worker, job, transfer, profile, *, binding=None):
+    """Verify only the immutable stopped attempt under its process/spool locks.
+
+    `binding` names the owning allocation (job_id, allocation_dir) when the
+    caller is not that allocation itself: a stopped-resume keeper checks the
+    ended session that owned the attempt instead of its own PBS environment.
+    """
     from . import rpe_local_audit_pilot as pressure
     from .rpe_q3_store import digest
 
@@ -156,7 +161,7 @@ def released_memory_preparation_evidence(row, worker, job, transfer, profile):
         read(worker/name) or {} for name in ('ASSIGNMENT.json','WORKER_PROFILE.json','WORKER_STATE.json',
                                              'PROCESS_RETURN.json',pressure.PBS.OWNER,'SUPERVISOR_STARTED.json'))
     binding = saved_profile.get(pressure.PBS_POLICY) or pressure.unified_binding(saved_profile)
-    current = pressure.unified_binding(profile)
+    current = binding if binding is not None else pressure.unified_binding(profile)
     if (not binding or not current or saved_profile.get('host_id') != 'local'
             or any(owner.get(k) != binding.get(b) or owner.get(k) != current.get(b)
                    for k,b in (('pbs_job_id','job_id'),('allocation_dir','allocation_dir')))

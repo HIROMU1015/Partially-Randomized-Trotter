@@ -536,6 +536,51 @@ def record_detached_signal_exit(store, part, row, root, sessions, update):
     return store.row(row['job_id'])
 
 
+def requeue_stopped_memory_preparation(store, part, row, root, sessions, round_spec):
+    """Requeue a preparation the memory pilot ended during a user-stopped session.
+
+    A user STOP withholds the old controller's live requeue, so the attempt
+    stays UNKNOWN. Apply the controller's own evidence check and queue
+    transaction here, bound to the ended session that owned the attempt: it
+    must be one of the selected previous sessions with a normal WORKER_EXIT 0
+    end, and the attempt's owner must name that session's job and allocation.
+    """
+    from trottertracks.rpe_q3_recovery import released_memory_preparation, released_memory_preparation_evidence
+    from trottertracks import rpe_local_audit_pilot as pressure
+
+    if not released_memory_preparation(row):
+        return False
+    stage = row['request']['preparation']['stage']
+    if round_spec['executor']['distributed']['preparation']['budgets'].get(stage) != 'UNLIMITED':
+        return False  # the live requeue keeps the same fixed retry contract
+    jid, attempt = row['job_id'], row['attempt_id']
+    if not all(isinstance(x, str) and re.fullmatch(r'[A-Za-z0-9_-]+', x) for x in (jid, attempt)):
+        return False
+    worker, job, transfer = (part/'worker'/jid/attempt, part/'jobs'/row['method']/jid,
+                             part/'distributed/transfers'/jid/attempt)
+    owner = optional(worker/attempt_control.OWNER) or {}
+    token = owner.get('token')
+    if not isinstance(token, str) or token not in sessions.values():
+        return False
+    allocation = root/'allocations'/token
+    start, end = optional(allocation/'SESSION_START.json') or {}, optional(allocation/'SESSION_END.json') or {}
+    if (end.get('reason') != 'WORKER_EXIT' or end.get('returncode') != 0
+            or not start.get('job_id') or owner.get('pbs_job_id') != start.get('job_id')
+            or owner.get('allocation_dir') != str(allocation)):
+        return False
+    binding = dict(job_id=start['job_id'], allocation_dir=str(allocation))
+    with (worker/'WORKER_PROCESS.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verified = released_memory_preparation_evidence(row, worker, job, transfer,
+                                                        optional(worker/'WORKER_PROFILE.json') or {},
+                                                        binding=binding)
+        if verified is None:
+            return False
+        proof, versions = verified
+        return store.requeue_live_memory_task(row, proof, versions, 'UNLIMITED', job,
+                                              event='PREPARATION_RELEASE_REQUEUED')
+
+
 def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_resume=False):
     if (inventory.get('namespace')!=root.name or set(inventory['sessions'])!=set(sessions)
             or inventory.get('plan_sha256')!=hashlib.sha256(encode(plan)).hexdigest()
@@ -589,6 +634,9 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                 if row is None or any(row[k]!=entry[k] for k in ('method','state',*attempt_control.IDENTITY)):
                     continue
                 try:
+                    if user_resume and requeue_stopped_memory_preparation(store,part,row,root,sessions,round_spec):
+                        restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
+                        continue
                     if ended_sessions and reconcile_scheduler_q3(store,part,row,root,sessions,ended_sessions):
                         restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                         continue

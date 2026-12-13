@@ -2386,7 +2386,10 @@ def verify_stopped_attachment(root,spec,plan,resume,generation,*,launcher=None):
                     raise ValueError('Stopped resume requires user-stopped sessions with exact end evidence')
             # No older or unrelated session may still own this RUN.
             for directory in (root/'allocations').iterdir():
-                if directory.name in previous.values() or not (directory/'SESSION_START.json').exists():
+                # The selected successor may already have started: the keeper
+                # attaches it while the rollout probe applies the same packet.
+                if (directory.name in previous.values() or directory.name in selected.values()
+                        or not (directory/'SESSION_START.json').exists()):
                     continue
                 ended=directory/'SESSION_END.json'
                 if ended.exists():
