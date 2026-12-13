@@ -19,6 +19,12 @@ PINNED_RISK_FILES={
 
 
 class Backend:
+    worker = 'scripts/run_rpe_hchain_phase2_worker.py'
+    budget = 'UNLIMITED'
+
+    def required_files(self, kind):
+        return self.adapter_files
+
     def __init__(self, run, executor, settings, wave, revisions):
         self.run,self.executor,self.settings,self.wave,self.revisions=Path(run),executor,settings,wave,revisions
         self.inputs={}
@@ -95,16 +101,16 @@ class Backend:
         request=dict(method='HCHAIN', route=dict(kind='preparation'), original_contract=dict(
             scope_owner=plan['owner'],fixed_plan_sha256=self.settings['plan']['sha256'],phase2_policy=self.wave.policy_id),
             preparation=dict(stage='determination',provider='HCHAIN_DETERMINATION',source=fixed,
-                required_adapter_files=self.adapter_files,
+                required_adapter_files=self.required_files(kind),
                 required_paths={'hchain_assets':self.settings['assets']},inputs={'PHASE2_PACKET.json':sha},
                 outputs=['DECISION_RESULT.json'],required_views={'risk':dict(source=dict(commit=RISK_COMMIT,files=PINNED_RISK_FILES))},
                 runtime_requirements=dict(packages=(plan.get('provider_contract') or {}).get('packages',
                                               {'qiskit':'1.3.0','numpy':'1.26.4'})),
-                command=['@PYTHON@','-B','@TRANSPORT@/scripts/run_rpe_hchain_phase2_worker.py',
+                command=['@PYTHON@','-B','@TRANSPORT@/'+self.worker,
                          '@INPUTS@/PHASE2_PACKET.json','@SOURCE@/'+directory,'@PATH:hchain_assets@',
                          '@VIEW:risk@','@WORK@']))
         self.holds.pop(rid,None)
-        return self.executor.submit_preparation(request,budget='UNLIMITED',approved=True,contract=request['original_contract'])
+        return self.executor.submit_preparation(request,budget=self.budget,approved=True,contract=request['original_contract'])
 
     def path(self, cell, i):
         return self.run/'phase2'/'prices'/f"{cell['id']}-{i}.json"

@@ -28,6 +28,21 @@ rankは固定4096標本の順序付け専用であり、除外・合格の根拠
 
 人工データによる確認は `tests/test_rpe_phase2_screen.py` と `tests/test_rpe_hchain_q3_route.py` の H4 scoped PR・PF 試験にある。
 
+### 第1フェーズの自動絞り込み
+
+独立PBSで [通常の探索](run_rpe_hchain_round.py) が part 内のQ3選択と準備を終え、既存要求を再確認した時点で動く。一時的な `NO_READY_HEADS` だけでは起動しない。既定は無効。科学計算の許可範囲内で、対応する共通controllerとworkerを固定した新規プロファイルの `pbs.offline_phase1_screening` に以下の4項目を指定する。SHADOW、決定フェーズ、価格改訂との併用は不可。
+
+| 項目 | 指定内容 |
+| --- | --- |
+| `plan_sha256` | この探索の固定PLANのSHA256 |
+| `risk_view` | 計算ノード上の固定評価器 `cbc471c913072de45c25a0ed22d51dff8a9b7034` の絶対パス |
+| `actions` | 許可された項目のリスト。全項目なら `["TERMINAL", "STRICT_CLOSURE", "PRICE"]` |
+| `budget` | part ごとの追加要求数の正整数上限、または明示的な `UNLIMITED`。PRICEは物理ラウンドの一組の経路を1要求と数える |
+
+[選択処理](../src/trottertracks/rpe_phase1_screening.py) は対称配分で M ≤ 12 を追加確認の対象とする。保留配分は構成ごとに総ショット数の少ない先頭点から終端MSE下限を調べる。下限が閾値を超えた点を除外して再選択し、決まらなければ後続点も保留する。合格配分は手法・M別に有力候補から厳密閉包を確認する。費用上限には合格・全ラウンドの厳密閉包・X/Y各8経路以上の直接価格P4が必要。候補の直接価格下限が上限を厳密に超える場合に除外する。モデル価格は確認順にだけ使う。直接価格の追加取得は固定PLANが8経路以上のPR-DFに限る。
+
+[投入・回収](rpe_hchain_auto_screen.py) と [worker](run_rpe_phase1_screen_worker.py) は受理済み結果を再利用して再判定する。元のQ3判定、登録価格、κは維持する。part 内の `phase1-screen/STATUS.json` に進捗・保留・予算状態、処理終了時の `HANDOFF.jsonl` に対象配分ごとの判断理由と費用境界を出す。`PHASE_ONE_EXHAUSTED` は指定項目で追加投入が尽きたことを示す。保留点や未確認点は不合格に数えず、高精度MSEは実行しない。[模擬試験](../tests/test_rpe_phase1_screening.py)。
+
 ### その他の実行入口
 
 

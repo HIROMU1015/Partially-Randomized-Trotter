@@ -1055,6 +1055,25 @@ def test_h4_adaptive_kappa_binds_a_new_pr_df_signal_request(tmp_path, monkeypatc
         write(job / 'RESOLVED_REQUEST.json', req)
         write(job / 'OUTCOME.json', dict(request_id='offline', status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD',
               MSE_lower=0, MSE_upper=0, identity=hchain.request_inputs(req)[-1]))
+        from run_rpe_phase1_screen_worker import execute
+        from trottertracks.rpe_phase1_screening import plan_checks
+        from trottertracks.rpe_phase2_candidate_reduction import PASS
+        a = dict(status=PASS, N_X=[1,1], N_Y=[1,1], job='mock')
+        jobs, _, _ = plan_checks({adaptive['id']:adaptive},
+            [dict(configuration_id=adaptive['id'], allocations=[a])], {}, [],
+            actions=['STRICT_CLOSURE'], paths=8, threshold=Fraction(1,4))
+        action = jobs[0][1]
+        from copy import deepcopy
+        request = deepcopy(req)
+        screen_packet = dict(action=action, request=request, plan=plan, case=adaptive,
+                             outcome=json.loads((job/'OUTCOME.json').read_bytes()))
+        monkeypatch.setitem(sys.modules, 'mock_provider', provider)
+        plan['provider_contract']['worker_module'] = 'mock_provider'
+        request['route']['provider_contract']['worker_module'] = 'mock_provider'
+        measured = execute(screen_packet, ROOT/'tests', tmp_path, ROOT, tmp_path)
+        assert set(measured['rounds']) == {'0','1'}
+        assert measured['rounds']['1'] == proof
+        del plan['provider_contract']['worker_module']
         index = tmp_path / 'jobs.jsonl'
         write(index, dict(method='PR_DF', job='mock', request_id='offline'))
         closure = tmp_path / 'closure.jsonl'

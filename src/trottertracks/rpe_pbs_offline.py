@@ -1481,6 +1481,12 @@ def part_documents(plan, part, profile, path):
             if common_root is None or (spec.get('hchain') or {}).get('adaptive_kappa') is not True:
                 raise ValueError('Relative κ requires an adaptive H-chain controller')
             spec['hchain']['adaptive_kappa_rule'] = deepcopy(nested['adaptive_kappa_rule'])
+        if 'offline_phase1_screening' in nested:
+            from .rpe_phase1_screening import configure
+            if nested.get('offline_shadow_determination'):
+                raise ValueError('Independent screening cannot share a SHADOW determination')
+            configure(selected, spec.get('hchain'), nested['offline_phase1_screening'], common_root,
+                      offline_controller_release(plan, nested)['worker_source'])
         shadow = nested.get('offline_shadow_determination')
         if shadow is not None:
             from .rpe_hchain_live_shadow import validate_shadow_settings

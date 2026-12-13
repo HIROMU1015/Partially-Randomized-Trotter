@@ -4165,8 +4165,35 @@ def run_round(root, run, problem, spec, extra, *, make_executor, plan_only=False
                         restored |= rewatch_owned_preparations(executor.store, plan['owner'], pending, requests,
                                                               seen_audits, seen_adaptive_signals, withheld,
                                                               reissues=getattr(executor,'hchain_price_reissues',None))
-                        if not restored:
-                            break
+                    if not restored:
+                        if (independent_round and settings.get('phase1_screening') and results
+                                and spec.get('science_approved') is True
+                                and not executor._user_stop_requested() and not executor.state.failure
+                                and not controller_rollover_for_run(run)
+                                and not optimizer.shared_stop(results)
+                                and not any(r.get('stop_reason') in HCHAIN_LIMIT_STOPS for r in results.values())):
+                            # Only the idle boundary owns screening. No Q3 selector
+                            # or ordinary preparation is still issuing work.
+                            from rpe_hchain_auto_screen import AutoScreen
+                            idle_marker.unlink(missing_ok=True)
+                            automatic = AutoScreen(run, executor, settings, full_plan, provider)
+                            try:
+                                physical = {c['id']: c for c in cases if c['id'] not in excluded
+                                            and (adaptive is None or c['id'] not in adaptive.retired_ids)}
+                                automatic.initialize(physical, rows, results)
+                                while not controller_rollover_for_run(run):
+                                    busy = automatic.tick(len(os.sched_getaffinity(0)))
+                                    if executor.state.failure:
+                                        raise RuntimeError(executor.state.failure)
+                                    if not busy:
+                                        break
+                                    with executor.state.cv:
+                                        executor.state.cv.wait(1.)
+                                determination_status['phase1_screening'] = automatic.status
+                                note_determination()
+                            finally:
+                                automatic.close()
+                        break
                 if 'case_ids' in settings and hasattr(executor.store,'idle_revision'):
                     # Only the independent package driver knows that no
                     # selector is active. The scheduler rechecks the queue

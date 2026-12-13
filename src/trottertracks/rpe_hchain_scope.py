@@ -178,7 +178,8 @@ def apply_new_scoped_pbs_policy(distributed, offline, system, *, storage_waterma
         storage_watermarks = dict(zip(storage_fields, (100 * 1024**3, 40 * 1024**3, 35 * 1024**3)))
     # A fresh scoped RUN already has its own manifest-bound Q3 adapter.
     legacy_bindings = ('q3_storage_adapter', 'offline_controller_overlay', 'offline_fixed_controller',
-                       'offline_controller_supply', 'offline_shadow_determination', 'preparation_common_release')
+                       'offline_controller_supply', 'offline_shadow_determination', 'offline_phase1_screening',
+                       'preparation_common_release')
     for key in legacy_bindings:
         pbs.pop(key, None)
     for worker in pbs['workers']:
