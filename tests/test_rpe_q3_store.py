@@ -1208,6 +1208,25 @@ def test_cancelled_job_ids_read_only_the_covering_state_index(tmp_path):
     assert any('COVERING INDEX jobs_state_enqueue' in row[3] for row in plan)
 
 
+def test_preparation_projection_catches_changes_absent_rows_and_missing_events(tmp_path):
+    store = JobStore(tmp_path/'queue.sqlite')
+    watch = {'a', 'b'}
+    empty = store.preparation_state_view(watch)
+    assert not empty[2]
+    store.reserve('fixture', 'a', {'artificial': True}, 2, True)
+    first = store.preparation_state_view(watch, empty)
+    assert store.preparation_state_view(watch, first)[2] is first[2]
+    store.cancel('fixture', 'a')
+    store.reserve('fixture', 'b', {'artificial': True}, 2, True)
+    with store._connection() as db:
+        with db:
+            db.execute("DELETE FROM events WHERE job_id='a' AND sequence>?", (first[0],))
+    current = store.preparation_state_view(watch, first)
+    assert current[2] == store.preparation_states(watch, with_retry_candidates=True)
+    assert current[2]['a'][1] == 'CANCELLED' and first[2]['a'][1] == 'QUEUED'
+    assert store.preparation_state_view({'b'}, current)[2] == {'b': ('fixture', 'QUEUED')}
+
+
 def test_local_ledger_short_reads_do_not_queue_behind_the_shared_short_handle(tmp_path):
     """H4 staging 2026-12-12: with a local WAL ledger, readers waited ~0.7 s for one handle."""
     import threading

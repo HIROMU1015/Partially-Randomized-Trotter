@@ -25,7 +25,7 @@ def test_nonblocking_independent_preparations_skip_full_row_reads(tmp_path):
     n.store=Mock()
     n.store.preparation_states.return_value={'independent':('PREPARATION:compile','QUEUED'),
                                              'dependent':('PREPARATION:compile','QUEUED')}
-    n.store.row.side_effect=lambda name:{'job':name}
+    n.store.row.side_effect=lambda name:{'job':name,'state':'QUEUED'}
     n._preparation_dependency_hold=lambda row:row['job']=='dependent'
     ready=concurrent.DistributedExecutor.ready_preparations(n,{'independent','dependent'},wait=False,stop_requested=lambda:False)
     assert ready==['dependent']
