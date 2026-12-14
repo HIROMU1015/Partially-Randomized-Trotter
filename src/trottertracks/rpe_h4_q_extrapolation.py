@@ -65,11 +65,11 @@ def applicable(data, cell):
 
 
 def probes(cell):
-    """Same physical mapper as the fixed-R validation layout. No rounding of the step."""
+    """Same physical mapper as the fixed-R validation layout. Only the calibration time is binary64."""
     step = _step(cell['actual_step'])
     for q, count in zip(MODEL['q'], MODEL['paths']):
         t = float(q * step)
-        if Fraction(t / q) != step:
+        if t / q != float(step):
             raise ValueError('Calibration changes physical step')
         probe = dict(cell, q=q, T=t, m=None, delta=float(step), calibration_only=True)
         probe['id'] = physical_id(probe)
@@ -151,58 +151,80 @@ def compare(loop, data, spec, sized):
 
     old, new = defaultdict(dict), defaultdict(dict)
     # Plan the alternative once per physical cell. Do not offer its leaves to a worker.
-    quotes, needed, avoided = {}, set(), set()
+    quotes, needed, avoided, modeled_ids = {}, set(), set(), set()
     complete = Counter()
-    direct_axes.update(
-        (a['physical_id'], a['axis']) for record in existing.values()
-        for method in record['methods'].values() for a in method['axes']
-        if a.get('kind') == 'DIRECT_COMPILED_RZ' and 'physical_id' in a
-    )
+    invalid = {}
+    for cid, record in existing.items():
+        try:
+            direct_axes.update(
+                (a['physical_id'], a['axis'])
+                for method in record['methods'].values() for a in method['axes']
+                if a.get('kind') == 'DIRECT_COMPILED_RZ' and 'physical_id' in a
+            )
+        except (AttributeError, KeyError, TypeError) as exc:
+            invalid[cid] = type(exc).__name__
     holds = Counter()
     n = loop.plan['scope']['price_paths']
-    for cid, row in loop.search.allocations.items():
+    skipped = Counter()
+
+    def compare_case(cid, row):
+        # Commit contributions only after all cells and both rankings succeeded.
+        required, saved, used, ranked = set(), set(), set(), []
+
         case = loop.cases[cid]
         m = case['method']
         registered = existing.get(cid)
         axes = next(iter(registered['methods'].values()))['axes'] if registered else ()
         base = {(case['rounds'][a['m']]['id'], a['axis']): fraction(a['unit_price_RZ']) for a in axes}
         revised = dict(base)
-        modeled = False
         for cell in (case['rounds'] if m == 'PR_DF' else ()):
             pid = cell['id']
             if pid not in quotes:
                 if not applicable(data, cell) or any((pid, a) in direct_axes for a in 'XY'):
-                    quotes[pid] = {}
+                    quotes[pid] = {}, []
                 else:
-                    records, jobs = quote(data, spec['sha256'], cell, sample, n)
-                    quotes[pid] = records
-                    needed.update((c['id'], i) for _, c, i in jobs if c['id'] != pid)
-                    if records or any(c['id'] != pid for _, c, i in jobs):
-                        avoided.update((pid, i) for i in range(n) if (pid, i) in proposals)
-            if quotes[pid]:
-                modeled = True
-                revised.update({k: fraction(v['point']) for k, v in quotes[pid].items()})
-        if modeled and not registered:
+                    quotes[pid] = quote(data, spec['sha256'], cell, sample, n)
+            records, jobs = quotes[pid]
+            calibration = {(c['id'], i) for _, c, i in jobs if c['id'] != pid}
+            required.update(calibration)
+            if records or calibration:
+                saved.update((pid, i) for i in range(n) if (pid, i) in proposals)
+            if records:
+                used.add(pid)
+                revised.update({k: fraction(v['point']) for k, v in records.items()})
+        if used and not registered:
             # A held case may have ordinary prices on all remaining cells.
             for cell in case['rounds']:
                 if (cell['id'], 'X') in revised:
                     continue
-                try:
-                    part = price_axes(loop, loop.root, dict(case, rounds=[cell]), loop.models,
-                                      matched_recovery=loop.recovery)
-                except (KeyError, ValueError):
-                    continue
+                part = price_axes(loop, loop.root, dict(case, rounds=[cell]), loop.models,
+                                  matched_recovery=loop.recovery)
                 revised.update({(cell['id'], a['axis']): fraction(a['unit_price_RZ']) for a in part})
         for name, prices, costs in (('current', base, old), ('shadow', revised, new)):
             if not prices or not all((c['id'], a) in prices for c in case['rounds'] for a in 'XY'):
                 continue
-            complete[name] += 1
-            if name == 'shadow' and not registered:
-                holds[loop.rows.get(cid, {}).get('preparation_hold', 'unregistered').split(' at ')[0]] += 1
             feasible = [sum(prices[k] * w for k, w in shot_weights(case, x))
                         for x in row['allocations'] if x['status'] == PASS]
-            if feasible:
-                costs[m, len(case['rounds'])-1][cid] = min(feasible)
+            ranked.append((name, costs, min(feasible, default=None)))
+        reason = (loop.rows.get(cid, {}).get('preparation_hold') or 'unregistered').split(' at ')[0]
+        needed.update(required)
+        avoided.update(saved)
+        modeled_ids.update(used)
+        for name, costs, cost in ranked:
+            complete[name] += 1
+            if name == 'shadow' and not registered:
+                holds[reason] += 1
+            if cost is not None:
+                costs[m, len(case['rounds'])-1][cid] = cost
+
+    for cid, row in loop.search.allocations.items():
+        if cid in invalid:
+            skipped[invalid[cid]] += 1
+            continue
+        try:
+            compare_case(cid, row)
+        except Exception as exc:
+            skipped[type(exc).__name__] += 1
     avoided -= needed
     # A mixed batch cannot be counted as an entire saved job. Estimate the
     # counterfactual cost at proposal time, even if dispatch has since started.
@@ -223,7 +245,8 @@ def compare(loop, data, spec, sized):
                 avoided_compile=len(savings), avoided_paths=len(avoided),
                 estimated_cpu_hours=sum(times) / 3600 if all(times) else None,
                 additional_calibration_paths=len(needed - proposals.keys()),
-                modeled_cells=sum(map(bool, quotes.values())), complete_current=complete['current'],
+                skipped_cases=sum(skipped.values()), skipped_reasons=dict(skipped),
+                modeled_cells=len(modeled_ids), complete_current=complete['current'],
                 complete_shadow=complete['shadow'], newly_complete=dict(holds), PR_DF=by_m,
                 method_order=dict(current=_order(current_methods), shadow=_order(shadow_methods)))
 

@@ -92,3 +92,23 @@ def test_interval_and_status_do_not_change_selection(tmp_path):
         assert Planner(tmp_path).tick()['price_rule_shadow']['disabled']
     replace(tmp_path/'RUN.json',dict(run,price_rule=None))
     assert 'price_rule_shadow' not in Planner(tmp_path).tick()
+
+
+def test_nonbinary_step_and_isolated_shadow_failure(tmp_path):
+    c, data, run = fixture(tmp_path)
+    c = dict(c, actual_step='1/10')
+    data['layers'][0]['steps'] = ['1/10']
+    assert price.applicable(data, c)
+    assert [p['T'] for p, _ in price.probes(c)] == [0.1, 0.2, 0.4]
+    assert price.applicable(data, dict(c, actual_step=Fraction(0.1))) is None
+    row = dict(allocations=[])
+    loop = SimpleNamespace(
+        state=dict(prices={'broken': {}}, direct=[]), answers=SimpleNamespace(pending={}),
+        plan=dict(scope=dict(price_paths=8)), paid=set(), rows={},
+        search=SimpleNamespace(allocations={'bad':row, 'broken':row, 'good':row}),
+        cases={'bad':dict(method='PR_DF', rounds=[dict(c, id='bad', actual_step=0.1)]),
+               'good':dict(method='PR_DF', rounds=[c])})
+    shadow = price.compare(loop, data, run['price_rule'], lambda job: job)
+    assert shadow['skipped_cases'] == 2
+    assert shadow['skipped_reasons'] == {'ValueError': 1, 'KeyError': 1}
+    assert shadow['additional_calibration_paths'] == 40
