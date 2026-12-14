@@ -160,6 +160,91 @@ def publish(attempt, assignment, release):
     return record
 
 
+def rollover_exit(part):
+    """Called under WORKER.lock on the original node. Old daemons lack start ticks."""
+    directory = part/'distributed'
+    daemon = read(directory/'LOCAL_DAEMON.json')
+    ended = read(directory/'LOCAL_WORKER_EXIT.json')
+    pid = ended['pid']
+    controller = ended['controller_pid']
+    require(type(pid) is int and pid > 0 and type(daemon['pid']) is int and daemon['pid'] == pid
+            and type(controller) is int and controller > 0 and read(directory/'ENDPOINT.json')['pid'] == controller
+            and ended['reason'] == 'CONTROLLER_ROLLOVER'
+            and type(ended['returncode']) is int and ended['returncode'] == 0,
+            'Rollover poller exit differs')
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    else:
+        fields = stat.rsplit(b')', 1)[-1].split()
+        ticks = daemon.get('start_ticks')
+        require(type(ticks) is int and ticks > 0 and len(fields) > 19 and int(fields[19]) != ticks,
+                'Rollover poller may still be alive')
+    return dict(pid=pid, controller_pid=controller)
+
+
+def check_release_end(part, allocation, marker, preparation, sessions, update):
+    control, state, start, end = (read(allocation/name) for name in
+        ('CONTROL.json','STATE.json','SESSION_START.json','SESSION_END.json'))
+    original = control['transport_release_update']
+    chosen = release_target(control)
+    require(control['stop'] is True and original.get('handoff_completed_q3') is True
+            and chosen.get('handoff_completed_q3') is True and original['worker_source'] == marker['successor']
+            and (not preparation or original.get('handoff_completed_preparations') is True
+                 and chosen.get('handoff_completed_preparations') is True and marker.get('preparations') is True)
+            and state['source_sha'] == marker['source']
+            and state['clock_id'] == marker['clock_id']
+            and start['job_id'] == state['job_id'] == marker['pbs_job_id']
+            and state['state'] == 'EXITED' and state['exit_reason'] == 'CONTROLLER_STOP_DRAIN'
+            and end['reason'] == 'WORKER_EXIT' and end['returncode'] == 0,
+            'Pending Q3 predecessor has no exact release end')
+    if sessions is not None:
+        require(marker['token'] in sessions and chosen == update,
+                'Pending Q3 is outside the selected release')
+        part_stop = read(part/'STOP_REQUESTED.json')
+        require(not (part.parent.parent/'STOP_REQUESTED.json').exists()
+                and part_stop['reason'] == 'PBS_BLOCK_HANDOFF'
+                and part_stop['release_update']['source'] == marker['successor'],
+                'Pending Q3 release stop differs')
+    return chosen
+
+
+def recover_rollover_q3(part, row, sessions, update):
+    """Only the explicit ended release drain may finish the missing poller publication."""
+    from .rpe_q3_worker import safe_id
+    from .rpe_q3_timing import stamp
+
+    path = part/'worker'/safe_id(row['job_id'])/safe_id(row['attempt_id'])
+    require(path.resolve() == path.absolute() and not (path/MARKER).exists() and not (path/MARKER).is_symlink()
+            and row['state'] in ('RUNNING', 'COMPLETED_PENDING_TRANSFER')
+            and row['host_id'] == 'local' and not row['method'].startswith('PREPARATION:')
+            and not row['request'].get('preparation') and row['completion_sha256'] is None
+            and row['adopted_epoch'] is None, 'Not an unaccepted local Q3 attempt')
+    # The inventory caller holds OWNER.lock. Never replace a prior marker.
+    with ExitStack() as stack:
+        for name in ('FAST_DRIVER.lock', 'worker/WORKER.lock'):
+            stream = stack.enter_context((part/name).open('rb'))
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proof = rollover_exit(part)
+        owner = read(path/A.OWNER)
+        allocation = part.parents[2]/'allocations'/safe_id(owner['token'])
+        require(owner['token'] in sessions and allocation.resolve() == allocation.absolute()
+                and owner['pbs_job_id'] == os.environ.get('PBS_JOBID')
+                and owner['clock_id'] == stamp()['clock_id']
+                and all(owner[k] == row[k] for k in A.IDENTITY)
+                and read(part/'jobs'/safe_id(row['method'])/row['job_id']/'REQUEST.json') == row['request'],
+                'Rollover Q3 owner differs')
+        control = read(allocation/'CONTROL.json')
+        original = control['transport_release_update']
+        state = read(allocation/'STATE.json')
+        release = dict(token=owner['token'], allocation=str(allocation), pbs_job_id=owner['pbs_job_id'],
+                       clock_id=owner['clock_id'], source=state['source_sha'], successor=original['worker_source'],
+                       rollover_exit=proof)
+        check_release_end(part, allocation, release, False, sessions, update)
+        publish(path, read(path/'ASSIGNMENT.json'), release)
+
+
 def verify(part, row, *, sessions=None, update=None, successor=None):
     """Recheck exact ended owner and bytes; do not change either ledger.
 
@@ -195,38 +280,25 @@ def verify(part, row, *, sessions=None, update=None, successor=None):
     if preparation:
         require(marker.get('preparation_live_binding') == preparation_live_binding(profile, marker),
                 'Pending preparation allocation policy changed')
-    control, state, start, end = (read(allocation/name) for name in
-        ('CONTROL.json','STATE.json','SESSION_START.json','SESSION_END.json'))
-    original = control['transport_release_update']
-    chosen = release_target(control)
-    require(control['stop'] is True and original.get('handoff_completed_q3') is True
-            and chosen.get('handoff_completed_q3') is True and original['worker_source'] == marker['successor']
-            and (not preparation or original.get('handoff_completed_preparations') is True
-                 and chosen.get('handoff_completed_preparations') is True and marker.get('preparations') is True)
-            and state['source_sha'] == marker['source']
-            and state['clock_id'] == marker['clock_id']
-            and start['job_id'] == state['job_id'] == marker['pbs_job_id']
-            and state['state'] == 'EXITED' and state['exit_reason'] == 'CONTROLLER_STOP_DRAIN'
-            and end['reason'] == 'WORKER_EXIT' and end['returncode'] == 0,
-            'Pending Q3 predecessor has no exact release end')
+    chosen = check_release_end(part, allocation, marker, preparation, sessions, update)
     if sessions is not None:
-        require(marker['token'] in sessions and chosen == update,
-                'Pending Q3 is outside the selected release')
         # OWNER.lock is already held by ended_inventory. Hold the other two
         # old writer locks throughout this check, not merely a PID observation.
         with ExitStack() as stack:
             for lock in (part/'FAST_DRIVER.lock', part/'worker/WORKER.lock'):
                 stream = stack.enter_context(lock.open('rb'))
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            stop = read(part/'STOP_REQUESTED.json')
-            endpoint = read(part/'distributed/ENDPOINT.json')
-            exit_record = read(part/'distributed/LOCAL_WORKER_EXIT.json')
-            require(stop['reason'] == 'PBS_BLOCK_HANDOFF'
-                    and stop['release_update']['source'] == marker['successor']
-                    and exit_record['reason'] == 'RELEASE_PENDING_Q3_HANDOFF'
-                    and exit_record['returncode'] == 0
-                    and exit_record['controller_pid'] == endpoint['pid'],
-                    'Pending Q3 controller/poller stop differs')
+            if 'rollover_exit' in marker:
+                require(not preparation and marker['pbs_job_id'] == os.environ.get('PBS_JOBID')
+                        and marker['rollover_exit'] == rollover_exit(part),
+                        'Pending Q3 rollover proof differs')
+            else:
+                endpoint = read(part/'distributed/ENDPOINT.json')
+                exit_record = read(part/'distributed/LOCAL_WORKER_EXIT.json')
+                require(exit_record['reason'] == 'RELEASE_PENDING_Q3_HANDOFF'
+                        and exit_record['returncode'] == 0
+                        and exit_record['controller_pid'] == endpoint['pid'],
+                        'Pending Q3 controller/poller stop differs')
     if successor is not None:
         require(chosen['worker_source'] == successor, 'Pending Q3 belongs to another successor')
         job_id = os.environ.get('PBS_JOBID')
