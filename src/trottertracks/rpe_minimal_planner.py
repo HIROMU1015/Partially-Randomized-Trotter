@@ -270,11 +270,16 @@ class Planner:
             hb = beats.get(node)
             failed = (hb or {}).get('errors', {}).get(key)
             lost = node not in nodes or (not hb and now-self.beats[node][1] >= 600)
+            # A lost inbox can include work that never started. Only the
+            # last running set or an explicit wrapper error proves execution.
+            last = self.beats.get(node, (None, None, None))[2] or {}
+            execution_failed = lost and key in last.get('running', ())
             if failed and failed[0] == task['number']:
                 skipped.add((node, key))
                 reason = failed[1]
-                lost = reason not in ('disk', 'memory', 'reservation', 'withdrawn', 'stopped') and not reason.startswith('launch: ')
-            if lost and key not in rows:
+                execution_failed = (reason not in ('disk', 'memory', 'reservation', 'withdrawn', 'stopped')
+                                    and not reason.startswith('launch: '))
+            if execution_failed and key not in rows:
                 self.count[key] += 1
                 failures[node].append(key)
                 if self.count[key] >= self.limits:
@@ -343,7 +348,10 @@ class Planner:
             batches[node].append(task)
             self.waiting.pop(key, None)
         for node, keys in withdrawals.items():
-            append(self.inbox(node), dict(withdraw=keys, failed=failures[node]))
+            message = dict(withdraw=keys)
+            if node in failures:
+                message['failed'] = failures[node]
+            append(self.inbox(node), message)
         for node, batch in batches.items():
             for i in range(0, len(batch), 64):
                 append(self.inbox(node), dict(assign=batch[i:i+64]))

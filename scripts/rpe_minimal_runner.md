@@ -45,8 +45,12 @@ q3 の発行上限を指定できる。再起動しても受け箱の履歴を�
 
 変更可能な `OPS.json` の例。ノードの cpu、memory、end は割当済み資源と
 予約の終了時刻（Unix 秒）を使う。下の end は説明用の値で実際の予約には使わない。
-時間は秒、容量はバイト。仕事の期限は見積秒 × factor ＋ grace。
-resources は種類別の上書き。先積みは900〜1800秒。第10版の試験と初回切替では
+時間は秒、容量はバイト。見積秒 × factor ＋ grace を超えた仕事は heartbeat と status.json の overdue に表示し、実行を続ける。
+時間とメモリには標本の95百分位 × margin を使い、実効 CPU は CPU 秒 / 経過秒の95百分位を
+0.1単位で切り上げる（最低1）。実行時のスレッド数は整数に切り上げる。
+資源不足による拒否は max_assignments に含めない。系列や価格、判定の入力に問題があれば
+issue_count と issues（先頭10件）を見て、次の結果到着時の再処理を確認する。
+resources は種類別の上書き。実効 CPU が分かった種類ではその値を resources の cpu より優先する。先積みは900〜1800秒。第10版の試験と初回切替では
 `prefetch` を明示的に有効にする。先読みは通常の要求を優先した後の空きだけに流し、
 選択器の通常の順で採用する。status.json の prefetch で issued、used、withdrawn を見る。
 
@@ -128,8 +132,7 @@ H6 で終端下限を受理済み系列に絞った場合は、`seed_floor_snaps
 
 ## 段階3の手順案（本番未実施）
 
-1. 本番外で信号から次の要求までの通し試験を終え、同じ PBS ジョブから後継を起動する
-   入口を用意する。本番の切替は対象の RUN・予約を指定した利用者の承認後に行う。
+1. 過去の一周を再生し、本番外で同じ PBS ジョブからの後継起動を確認済み。本番の切替は対象の RUN・予約を指定した利用者の承認後に行う。
 2. 新しい版は別のディレクトリに固定し、RUN.json の参照は絶対パスにする。
    H4 は provider 4d5a78332cc、準備アダプタ 408c7f36885 を使う。compile と audit の
    preparation_profile 内の対象 stage ごとに source_commit、preparation_sources、root、
@@ -153,11 +156,11 @@ H6 で終端下限を受理済み系列に絞った場合は、`seed_floor_snaps
 5. 下記の既存 keeper の後継セッションとして、新しい持ち主を paused で起動する。
    同じジョブとノード、固定版、heartbeat を確認して running にする。
    確定・索引・採用まで確認して宣言を終了にする。
-6. 切り戻す場合は宣言の下で新しい RUN を paused で完走させるか、急ぐときは stopped にする。
+6. 切り戻す前に利用者に報告する。宣言の下で新しい RUN を paused で完走させるか、急ぐときは stopped にする。
    制御を旧側に戻し、元の配置と RUN ID で通常の Resume を行う。新しい RUN の結果は残し、
    旧側と混ぜない。再開と回収を確認し宣言を終了にする。予約を解放しない。
 
-### 予約270238での後継の起動方法（調査結果と未実施の手順）
+### 予約270238での後継の起動方法（本番外で実証）
 
 CPUcluster017 の worker.pbs は唯一の親として `keeper.pyz --serve` を exec する。
 予約 reserve-h4-ledger-20261213 の世代は `263860a8c1974dcaa99d8c6f0ebdc734`。
@@ -166,15 +169,18 @@ CPUcluster017 の worker.pbs は唯一の親として `keeper.pyz --serve` を e
 `scripts/run_rpe_pbs_worker.py --profile PROFILE.json` を子として起動する。
 現在の worker に任意の別コマンドを起動させる入口はない。pause だけでは次の子に進まない。
 
-このため、同一世代の通常のセッション交代を使う。新しい固定 transport に、最小系用の
-profile で `rpe_minimal_keeper.py CONTROL NODE` を起動する後継入口を用意し、
-通常の launcher の import・所有・停止の契約を維持する。**この入口は未実装**。
-先に本番外で同じ keeper と正規の引渡しを通す。承認後に旧セッションだけを通常停止し、
-SESSION_END の WORKER_EXIT と終了値0を経て、停止した前セッションと同じ世代を
-指定する管理型の後継登録を使う。予約の RELEASE、旧固定版の書換え、セッション記録の
-手製は行わない。旧セッションの再開と後継の起動を重ねない。
-切り戻しでも最小系の仕事を停止した後、後継セッションの持ち主まで終了させる。
-control の stopped だけでは持ち主が残るため、後継入口がセッション終了を処理する必要がある。
+同一世代の通常のセッション交代を使う。新しい固定 transport と同じ親ディレクトリに
+control/<slot>.json を置く。新規 launcher は scripts/rpe_minimal_launcher.sh の
+@INTERPRETER@ を固定 Python の絶対パスで置換し、実行権限を付けた後で SHA-256 を固定する。
+旧 keeper の import 試験と起動の両方を受け、--minimal-session を付ける。入口は
+PROFILE の allocation_dir と SPEC の予約 slot から control を選び、host_id を node とする。
+
+承認後に旧セッションだけを通常停止し、SESSION_END の WORKER_EXIT と終了値0を経て、
+同じ世代の assignments に --prepare-stopped-resume と --publish で登録する。
+切り戻しは control の stopped で子を終了し、同じ --stop と通常 Resume で旧版を指定する。
+paused では持ち主が残る。セッションとして動く持ち主は stopped で子の終了を待って
+旧 keeper に戻る。単独起動した持ち主は stopped でも待機する。旧版と新しい持ち主を
+重ねず、受付記録と予約は旧 keeper に任せる。
 
 試験270419では `pbs_attach -j` で指定ジョブに対し模擬子を起動・停止できた。
 ただし SSH の cgroup は attach 後も変わらず PBS_JOBID の自動設定もなかった。

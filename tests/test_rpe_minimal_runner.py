@@ -126,6 +126,11 @@ def test_loss_and_cap(tmp_path):
         Worker(root, n, 1).tick(cfg)
     assert p.tick()['assigned']==1
     for i in range(1, 4):
+        key, (active, _) = next(iter(p.assigned.items()))
+        heartbeat = beat(root,active)
+        replace(root/'nodes'/active/'heartbeat.json',
+                dict(heartbeat, seq=heartbeat['seq']+1, running=[key]))
+        p.tick()
         now[0] += 601
         node = 'ba'[i%2==0]
         Worker(root, node, 1).tick(dict(cfg, state='paused'))
