@@ -113,6 +113,23 @@ def category(task):
     return 'preparation' if task['kind'].startswith('PREPARATION:') else 'q3'
 
 
+def phase1_cpu_wait(tasks, assigned, live):
+    """Only runnable first-phase work blocked by CPU counts, not an idle memory queue."""
+    if not live:
+        return False
+    for key, task in tasks:
+        if task['kind'] == 'PREPARATION:determination' or task.get('standby'):
+            continue
+        if key in assigned:
+            node, issued = assigned[key]
+            hb = live.get(node)
+            if hb and key not in hb['running'] and issued['cpu'] > hb['cpu']:
+                return True
+        elif all(task['cpu'] > hb['cpu'] for hb in live.values()):
+            return True
+    return False
+
+
 class Planner:
     def __init__(self, root, *, clock=time.monotonic, selector=None):
         self.root, self.clock = root, clock
@@ -267,6 +284,16 @@ class Planner:
         def seconds(task):
             return task['cpu'] * task['seconds']
 
+        loop = getattr(self.selector, 'loop', None)
+        elastic = (loop is not None and self.run.get('molecule') == 'H4'
+                   and self.state.get('policy') is not None and 'screen_files' in self.run)
+        if elastic:
+            waiting = phase1_cpu_wait(((k, sized(t)) for k, t in pending.items()
+                                       if self.count[k] < self.limits and ready(t)), self.assigned, live)
+            if loop.check_slots is None or waiting != loop.cpu_wait:
+                loop.fill_checks(cpu_wait=waiting, beats=beats)
+            self.screen_status.update(check_slots=loop.check_slots, phase1_cpu_wait=waiting)
+
         tasks = {k: sized(v) for k,v in pending.items()
                  if self.count[k] < self.limits and ready(v)}
         # The existing selector generates admissible standby rows. Never adopt on prefetch.
@@ -321,7 +348,6 @@ class Planner:
 
         # Commit withdrawals before reusing a key on another node.
         refill = False
-        loop = getattr(self.selector, 'loop', None)
         for node, keys in withdrawals.items():
             message = dict(withdraw=keys)
             if node in failures:
@@ -339,7 +365,10 @@ class Planner:
                     if loop and key in getattr(loop, 'checks', ()):
                         refill = True
         if refill:
-            loop.fill_checks()
+            if elastic:
+                loop.fill_checks(cpu_wait=waiting, beats=beats)
+            else:
+                loop.fill_checks()
             for key in loop.checks:
                 if key in pending and ready(pending[key]) and self.count[key] < self.limits:
                     tasks[key] = sized(pending[key])

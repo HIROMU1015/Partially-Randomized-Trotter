@@ -98,6 +98,7 @@ class Round:
         self.matched_pending = set()
         self.finalists = {}
         self.checks = []
+        self.check_slots = None
         self.rebuild = True
         self.actions = []
         self.indexed = {k:dict(c, M=len(c['rounds'])-1) for k,c in self.cases.items()}
@@ -647,37 +648,66 @@ class Round:
         return records
 
     def determinations(self, rows):
-        from .rpe_minimal_wave import screen
+        from .rpe_minimal_wave import price_cohorts, screen
         from .rpe_minimal_store import interval
         from .rpe_method_optimizer import frac
+        allowed = None
+        if self.planner.run.get('molecule') == 'H4':
+            progress = getattr(self.adaptive, 'family_progress', {})
+            allowed = price_cohorts(self.cases, rows, self.state,
+                                    ((key[-1], progress.get(key, ('OPEN',))[0])
+                                     for key in self.adaptive.families))
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
-                                         lambda key:frac(interval(self.answers.rows[key])[1]))
-        if self.finalists:
+                                         lambda key:frac(interval(self.answers.rows[key])[1]),
+                                         allowed)
+        finalists = {m:v for m,v in self.finalists.items() if allowed is None or f'PR_DF/{m}' in allowed}
+        if finalists:
             from .rpe_phase1_screening import check_action
             from .rpe_phase2_decision import allocation_id
-            closed = {f'PR_DF/{m}' for m in self.finalists}
+            closed = {f'PR_DF/{m}' for m in finalists}
             self.actions = [(group,a) for group,a in self.actions if group not in closed]
-            for m, winner in self.finalists.items():
+            for m, winner in finalists.items():
                 for pid in sorted({pid for pid,_ in winner['required_p4']}):
                     action = check_action(dict(winner, allocation=allocation_id(winner)), 'PRICE',
                                           stage='P4', physical_id=pid)
                     self.actions.append((f'PR_DF/{m}', action))
         self.actions = [(result['details'].get(action.get('allocation'), {}).get('job'), action)
                         for _, action in self.actions]
-        self.fill_checks()
+        if allowed is None:
+            self.fill_checks()
+        else:
+            # Dispatch has the worker heartbeats and sized ready tasks.
+            self.check_slots = None
 
-    def fill_checks(self):
+    def fill_checks(self, *, cpu_wait=None, beats=None):
         from .rpe_phase2_decision import capacity
-        slots = capacity(sum(n['cpu'] for n in self.planner.ops['nodes'].values()),
-                         bool(self.matched_pending), self.state['policy'])
         if 'screen_files' not in self.planner.run:
             return
+        slots = capacity(sum(n['cpu'] for n in self.planner.ops['nodes'].values()),
+                         bool(self.matched_pending) if cpu_wait is None else cpu_wait, self.state['policy'])
+        self.check_slots = slots
+        self.cpu_wait = cpu_wait
         # A new P4 burst may move an unchanged terminal check below the slot
         # limit. Keep its assignment while the same inconclusive Q3 needs it.
         terminals = {source for source, a in self.actions if a.get('kind') == 'TERMINAL'}
-        offered = {key for key in self.checks if key in self.planner.assigned
-                   and key in self.answers.pending
-                   and terminals.intersection(self.answers.pending[key]['dependencies'])}
+        offered = set()
+        if beats is not None:
+            # After a version change assigned work is in the inbox but pending
+            # starts empty. Keep running checks (including gated PRICE) until intake.
+            for key, (node, task) in self.planner.assigned.items():
+                if task['kind'] != 'PREPARATION:determination' or key in self.answers.rows:
+                    continue
+                hb = beats.get(node)
+                if not hb or key not in hb['queued']:
+                    self.answers.pending.setdefault(key, task.copy())
+                    offered.add(key)
+        retained = (key for key in self.checks if key in self.planner.assigned
+                    and key in self.answers.pending
+                    and terminals.intersection(self.answers.pending[key]['dependencies']))
+        for key in sorted(retained, key=lambda k:self.answers.pending[k].get('priority', ())):
+            if len(offered) >= slots:
+                break
+            offered.add(key)
         exhausted = set()
         for rank, (source, action) in enumerate(self.actions):
             if len(offered) >= slots:

@@ -34,7 +34,36 @@ def completed_checks(decisions):
                        physical_rounds=[r['physical_id'] for r in item['rounds'].values()]), item
 
 
-def screen(cases, rows, state, paths, upper):
+def price_cohorts(cases, rows, state, frontier):
+    """Only PR_DF requests P4. Use the selection frontier, never a P4-only projection."""
+    from .rpe_hchain_determination import PASS, TERMINAL
+    from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
+
+    scope = state['plan']['scope']
+    complete, waiting = set(), set()
+    for m, status in frontier:
+        group = f"PR_DF/{scope['M'] if m is None else m}"
+        (complete if status in KAPPA_FAMILY_CLOSED else waiting).add(group)
+    complete -= waiting
+    # A registered price already suffices for ordinary selection. Requiring
+    # final P4 here would deadlock the transition to direct confirmation.
+    for row in rows:
+        cid = row['configuration_id']
+        case = cases[cid]
+        group = case['method'] + '/' + str(len(case['rounds']) - 1)
+        if group not in complete:
+            continue
+        allocations = row.get('allocations', ())
+        if (not allocations or row.get('execution_hold') or row.get('technical_recovery_only')
+                or (row.get('adaptive_shots') or {}).get('wait')
+                or any(a['status'] not in TERMINAL or
+                       (a['status'] in (PASS, 'INCONCLUSIVE') and a.get('cost') is None
+                        and cid not in state['prices']) for a in allocations)):
+            complete.discard(group)
+    return complete
+
+
+def screen(cases, rows, state, paths, upper, price_groups=None):
     """Read an exact upper endpoint only for a terminal proof which uses it."""
     checks = list(completed_checks(state.get('decisions', ())))
     proofs = {a['allocation'] for a, _ in checks if a['kind'] == 'TERMINAL'}
@@ -46,7 +75,7 @@ def screen(cases, rows, state, paths, upper):
     current = {(x['physical_id'], x['axis']): x for x in state.get('direct', ())}
     settings = state['round']['hchain']['phase1_screening']
     return plan_checks(cases, rows, current, checks, actions=settings['actions'], paths=paths,
-                       threshold=Fraction(EPSILON)**2)
+                       threshold=Fraction(EPSILON)**2, price_cohorts=price_groups)
 
 
 def grid_exclusions(plan, policy, cases, minima):

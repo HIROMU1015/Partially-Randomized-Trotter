@@ -1129,3 +1129,69 @@ def test_independent_screen_keeps_selection_and_only_closes_impossible_grid(monk
         active = dict(plan, phase2_policy=dict(mode=mode))
         assert wave.kappa_rows(active, {}, rows, {}, {}) == expected
     assert not wave.grid_exclusions(plan, dict(policy, adaptive_bounds=True), cases, {})
+
+
+def test_price_waits_for_its_own_selection_frontier_and_grid():
+    from fractions import Fraction
+    from test_rpe_phase1_screening import cases, row, KINDS, PASS, plan_checks
+    from trottertracks.rpe_minimal_wave import price_cohorts
+    data = cases('winner', 'other')
+    rows = [row('winner', 1, PASS), row('other', 2)]
+    state = dict(plan=dict(scope=dict(M=1)), prices={})
+    done = 'REFINED_TO_RELATIVE_TOLERANCE'
+    pending = 'WAITING_FOR_POINT'
+
+    def checks(front, proofs=()):
+        allowed = price_cohorts(data, rows, state, front)
+        jobs, _, _ = plan_checks(data, rows, {}, proofs, actions=KINDS, paths=8,
+                                 threshold=Fraction(1, 4), price_cohorts=allowed)
+        return [a for _, a in jobs]
+
+    blocked = [(0, done), (0, pending), (None, done)]
+    closed = [(0, done), (None, pending)]
+    closure, terminal = checks(blocked)
+    assert (closure['kind'], terminal['kind']) == ('STRICT_CLOSURE', 'TERMINAL')
+    proof = dict(physical_id='winner', raw_corrected_independent_propagation=True,
+                 numerical=dict(closure=0.), signal=dict(allowance_evidence=dict(raw_corrected_vector_closure=0.)))
+    proofs = [(closure, dict(rounds={'0':proof}))]
+    assert checks(blocked, proofs) == [terminal]
+    assert [a['kind'] for a in checks(closed, proofs)] == ['PRICE', 'TERMINAL']
+    rows[1]['allocations'][0]['cost'] = None
+    assert checks(closed, proofs) == [terminal]
+    state['prices']['other'] = {}
+    rows[1]['adaptive_shots'] = dict(wait=True)
+    assert checks(closed, proofs) == [terminal]
+
+
+def test_check_slots_follow_cpu_wait_and_retain_running_price(tmp_path):
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_loop import Round
+    from trottertracks.rpe_minimal_store import replace
+    fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    p.run.update(molecule='H4', screen_files={})
+    p.ops['nodes']['a']['cpu'] = 96
+    p.state['policy'] = dict(cpu_share='3/10')
+    loop = Round.__new__(Round)
+    loop.planner, loop.answers, loop.state = p, p.answers, p.state
+    loop.actions, loop.checks, loop.check_slots = [], set(), None
+    p.selector = SimpleNamespace(loop=loop)
+    price = dict(key='price', kind='PREPARATION:determination', cpu=1, seconds=30, memory=1024,
+                 number=11, priority=[13], dependencies=[])
+    p.assigned['price'] = 'a', price
+    task = dict(price, key='job', kind='PREPARATION:compile', cpu=2, number=12, priority=[0])
+    p.assigned['job'] = 'a', task
+    p.answers.pending['job'] = task.copy()
+    p.inbox('a').parent.mkdir(parents=True, exist_ok=True)
+
+    def run(seq, cpu, queued):
+        hb = dict(seq=seq, cpu=cpu, memory=0, state='running', errors={}, overdue={},
+                  running=['price'] if queued else ['price','job'], queued=['job'] if queued else [])
+        replace(p.inbox('a').with_name('heartbeat.json'), hb)
+        p.distribute()
+        assert 'price' in p.assigned and 'price' in loop.checks
+        return loop.check_slots
+
+    assert run(1, 1, True) == 28
+    assert run(2, 2, True) == 96  # A memory-only queue is not CPU pressure.
+    assert run(3, 0, False) == 96

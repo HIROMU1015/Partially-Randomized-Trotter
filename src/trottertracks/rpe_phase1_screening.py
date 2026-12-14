@@ -144,7 +144,7 @@ def check_action(a, kind, **fields):
 
 
 def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
-                model=None, p4_mode='LEGACY', p4_min_affected=None):
+                model=None, p4_mode='LEGACY', p4_min_affected=None, price_cohorts=None):
     """Rebuild decisions from accepted observations. Prices never change MSE."""
     scoped, allocations, pending, closure = {}, [], {}, {}
     terminal, measured = {}, {}
@@ -239,6 +239,9 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
                     reserved.update(physical)
                     break
             elif p4_mode == 'LEGACY' and a['cost']['missing'] and paths >= 8 and scoped[cid]['method'] == 'PR_DF':
+                # Do not reserve a shared cell on behalf of a still-open cohort.
+                if price_cohorts is not None and cohort not in price_cohorts:
+                    break
                 if 'PRICE' in actions and a['job']:
                     missing = a['cost']['missing']
                     if cohort in result['incumbents']:
@@ -264,6 +267,8 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
             if pid not in reserved:
                 for aid in impacts[pid]['affected']:
                     a = result['details'][aid]
+                    if price_cohorts is not None and a['cohort'] not in price_cohorts:
+                        continue
                     if a['job'] and len(a['N_X']) <= 13 and scoped[a['configuration_id']]['method'] == 'PR_DF':
                         add(a, 'PRICE', stage='P4', physical_id=pid)
                         reserved.add(pid)

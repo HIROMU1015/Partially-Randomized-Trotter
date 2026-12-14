@@ -222,15 +222,20 @@ class IncrementalSearch:
             planner.record(leaders=self.leaders.copy())
 
     def wave(self, planner):
-        from .rpe_minimal_wave import frontier, screen
+        from .rpe_minimal_wave import frontier, price_cohorts, screen
         from .rpe_minimal_store import interval
         state = planner.state
         cases = state['cases']
         rows = list(self.allocations.values())
         current = {(r['physical_id'], r['axis']): r for r in state.get('direct', ())}
         groups, prices, following = frontier(cases, rows, current, state['adaptive'], state['scope'], state=state)
-        actions, _, _ = screen({c['id']:c for c in cases}, rows, state, state['scope']['price_paths'],
-                               lambda k: optimizer.frac(interval(planner.answers.rows[k])[1]))
+        indexed = {c['id']:c for c in cases}
+        allowed = None
+        if planner.run.get('molecule') == 'H4':
+            allowed = price_cohorts(indexed, rows, state, ((v.get('M'), v['status']) for v in following))
+        actions, _, _ = screen(indexed, rows, state, state['scope']['price_paths'],
+                               lambda k: optimizer.frac(interval(planner.answers.rows[k])[1]),
+                               price_groups=allowed)
         return groups, prices, following, actions
 
     def changed(self, row):
