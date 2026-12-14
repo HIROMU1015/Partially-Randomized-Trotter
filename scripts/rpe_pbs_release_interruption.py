@@ -6,6 +6,7 @@ attempt STOP, scientific verdict, or missing exit evidence is never replayed.
 All actions are within the assigned compute reservation.
 """
 import argparse
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
@@ -202,7 +203,49 @@ def release_retry_plan(store, part, row, root, sessions, update, *, user_resume=
     return row,retry,count,versions
 
 
-def retry_release_prelaunch(store, part, row, root, sessions, update, round_spec):
+def stopped_poller_receipts(stack, store, part, root, sessions, update):
+    """Under OWNER.lock, bind an interrupted handoff to its quiescent local spool."""
+    from trottertracks.rpe_pbs_pending_q3 import poller_exit, require, require_process_gone
+    from trottertracks.rpe_q3_timing import stamp
+
+    for name in ('FAST_DRIVER.lock', 'worker/WORKER.lock'):
+        stream = stack.enter_context((part/name).open('rb'))
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    poller_exit(part, 'RELEASE_PENDING_Q3_HANDOFF', -9)
+    binding = read(part/'worker/WORKER.lock')
+    token = binding['allocation']
+    allocation = root/'allocations'/token
+    require(token in sessions.values() and binding['clock_id'] == stamp()['clock_id']
+            and binding['pbs_job_id'] == read(allocation/'SESSION_START.json')['job_id']
+            and read(allocation/'CONTROL.json')['transport_release_update'] == update
+            and read(part/'STOP_REQUESTED.json')['release_update']['source'] == update['worker_source'],
+            'Interrupted poller release differs')
+    with store._connection() as db:
+        active = list(db.execute("SELECT job_id FROM jobs INDEXED BY jobs_state_enqueue "
+                                 "WHERE state IN ('ASSIGNED','STARTING','RUNNING','UNKNOWN','COMPLETED_PENDING_TRANSFER')"))
+    receipts = {}
+    for (jid,) in active:
+        row = store.row(jid)
+        worker, job, transfer, owner = owned_attempt(part, row, root, sessions)
+        state = read(worker/'WORKER_STATE.json')
+        detail = state['detail']
+        proof = detail.get('pbs_attempt_exit') or {}
+        require(owner['token'] == token and owner['clock_id'] == binding['clock_id']
+                and row['host_id'] == 'local' and row['adopted_epoch'] is None and row['completion_sha256'] is None
+                and (row['state'] == 'UNKNOWN' or row['state'] == 'RUNNING' and release_compile(row))
+                and state['state'] == 'UNKNOWN' and detail.get('reason') == 'OPERATOR_PBS_ATTEMPT_STOP'
+                and not detail.get('collection_retry_pending') and not row['detail'].get('collection_retry_pending')
+                and detail.get('resource_released') is True and proof.get('session_ended') is True
+                and proof.get('operator_stop') is True and all(proof.get(k) == v for k,v in owner.items()),
+                'Interrupted poller has an unsettled attempt: '+jid)
+        require_process_gone(owner['supervisor_pid'], owner.get('supervisor_start_ticks'),
+                             'Attempt supervisor may still be alive: '+jid)
+        if not release_compile(row):
+            receipts[row['attempt_id']] = proof
+    return receipts
+
+
+def retry_release_prelaunch(store, part, row, root, sessions, update, round_spec, *, receipts=None):
     """update=None: a user STOP, which drains the same unlaunched Q3 attempts."""
     worker, job, transfer, owner = owned_attempt(part,row,root,sessions)
     allocation = root/'allocations'/owner['token']
@@ -211,7 +254,14 @@ def retry_release_prelaunch(store, part, row, root, sessions, update, round_spec
             or (update is None and 'transport_release_update' in control)
             or any((part/name).exists() for name in ('SEARCH_TERMINATION.json', 'STOP', 'STOP.json'))):
         return False
-    proof = release_prelaunch_proof(worker,row,allocation)
+    observed = row
+    if (receipts and row['attempt_id'] in receipts and 'pbs_attempt_exit' not in row['detail']
+            and 'resource_released' not in row['detail']):
+        # The last poll can lag behind the supervisor. Validate the immutable
+        # receipt in memory, but compare-and-commit against the original row.
+        observed = dict(row, detail=dict(row['detail'], resource_released=True,
+                                         pbs_attempt_exit=receipts[row['attempt_id']]))
+    proof = release_prelaunch_proof(worker,observed,allocation)
     if proof and update is None:
         proof = dict(proof, reason='USER_RESUME_STOP_BEFORE_Q3_LAUNCH')
     if not proof or any(potential_scientific_evidence(path,allow_attempt_stop=path==worker)
@@ -624,14 +674,18 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
         part=root/'independent-search/parts'/package['id']
         if (optional(part/'STOP_REQUESTED.json') or {}).get('reason')!='PBS_BLOCK_HANDOFF':
             continue
-        with (part/'OWNER.lock').open('rb') as lock:
+        with (part/'OWNER.lock').open('rb') as lock, ExitStack() as stack:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             if not user_resume and (root/'independent-search/STOP_REQUESTED.json').exists():
                 raise ValueError('Permanent RUN STOP')
             store=JobStore(part/'distributed/QUEUE.sqlite3')
             round_spec=read(part/'ROUND.json')
             failed_handoffs = {item['job_id']:item for item in record.get('pending_q3_handoff_holds', ())}
-            poller = optional(part/'distributed/LOCAL_WORKER_EXIT.json') if failed_handoffs else None
+            poller = optional(part/'distributed/LOCAL_WORKER_EXIT.json') or {}
+            receipts = None
+            if (update and update.get('handoff_completed_q3') is True
+                    and poller.get('reason') == 'RELEASE_PENDING_Q3_HANDOFF' and poller.get('returncode') != 0):
+                receipts = stopped_poller_receipts(stack, store, part, root, sessions, update)
             rollover = (poller or {}).get('reason') == 'CONTROLLER_ROLLOVER'
             for entry in unresolved:
                 if rollover and entry['job_id'] in failed_handoffs:
@@ -700,7 +754,8 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                             attempt_sessions,attempt_inventory=sessions,inventory
                         else:
                             if (not row['method'].startswith('PREPARATION:')
-                                    and retry_release_prelaunch(store,part,row,root,sessions,update,round_spec)):
+                                    and retry_release_prelaunch(store,part,row,root,sessions,update,round_spec,
+                                                                receipts=receipts)):
                                 restored.append(dict(package=package['id'],
                                                      **{k:row[k] for k in attempt_control.IDENTITY}))
                             continue

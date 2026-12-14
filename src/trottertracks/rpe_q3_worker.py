@@ -310,7 +310,53 @@ def saved_pbs_exit_proof(attempt, assignment, detail=None):
             and all(proof.get(key) == assignment.get(key) for key in PBSAttempt.IDENTITY))
 
 
-def q3_resource_state(attempt, state, assignment, detail=None):
+def observe_foreign_exit(worker, attempt, assignment, owner):
+    """Report the prior reservation only. Never mutate or release its UNKNOWN."""
+    reported = vars(worker).setdefault('_foreign_exits', {})
+    if reported.get(attempt):
+        return
+    try:
+        proof = PBSAttempt.exit_evidence(attempt, assignment, worker.profile, lambda _: False)
+        confirmed = bool(proof and proof.get('session_ended') is True
+                         and type(owner.get('supervisor_pid')) is int and owner['supervisor_pid'] > 0
+                         and all(proof.get(k) == v for k, v in owner.items()))
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        confirmed = False
+    if reported.get(attempt) == confirmed:
+        return
+    try:
+        event(worker.profile, 'PBS_FOREIGN_ATTEMPT_EXIT', count=1, confirmed=confirmed,
+              job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
+              token=owner.get('token'), clock_id=owner['clock_id'])
+    except OSError:
+        return
+    reported[attempt] = confirmed
+
+
+def unknown_owner(attempt, assignment, detail):
+    # Saved exit proofs contain the owner's clock. Reuse the same owner
+    # lookup as capacity accounting, without probing the old reservation.
+    if detail is not None and saved_pbs_exit_proof(attempt, assignment, detail):
+        return detail['pbs_attempt_exit']
+    return PBSAttempt.read(attempt/PBSAttempt.OWNER) or {}
+
+
+def capacity_owner(attempt, assignment, detail, cache=None):
+    # The PBS supervisor publishes the boot once per immutable attempt.
+    # No prior-session I/O or repeated clock checks in the poll loop.
+    if cache is not None and attempt in cache:
+        return cache[attempt]
+    try:
+        owner = unknown_owner(attempt, assignment, detail)
+    except OSError:
+        return False, None  # keep capacity reserved and retry next time
+    identity = PBSAttempt.foreign_clock(owner), owner
+    if cache is not None and owner.get('clock_id'):
+        cache[attempt] = identity
+    return identity
+
+
+def q3_resource_state(attempt, state, assignment, detail=None, *, identity=None):
     """Capacity observation, not proof of scientific attempt termination.
 
     An UNKNOWN Q3 without observed live processes need not occupy a slot
@@ -320,14 +366,20 @@ def q3_resource_state(attempt, state, assignment, detail=None):
     after 2 s, so on 2026-12-09 (H8-006) 62 stopped attempts with this proof
     kept 62 of 96 slots for hours.
     """
-    if state!='UNKNOWN' or Preparation.is_preparation(assignment):
+    if state != 'UNKNOWN':
+        return resource_state(attempt,state)
+    foreign, owner = identity or capacity_owner(attempt, assignment, detail)
+    if owner is None:
+        return 'UNKNOWN'
+    if foreign:
+        return 'EXITED'  # no local capacity, no change to the attempt
+    if Preparation.is_preparation(assignment):
         return resource_state(attempt,state)
     for pid in launch_pids(attempt, include_adapter=True):
         if pid is None or process_alive(pid, attempt) is not False:
             return 'UNKNOWN'
     if saved_pbs_exit_proof(attempt, assignment, detail):
         return 'EXITED'
-    owner=PBSAttempt.read(attempt/PBSAttempt.OWNER)
     if owner and PBSAttempt.detached_child_remains(owner, wait=False):
         return 'UNKNOWN'
     return 'EXITED'
@@ -957,6 +1009,7 @@ class Worker:
         self.resource_report = None
         self.mixed_task_class_quotas = False
         self._terminal_resources = {}
+        self._capacity_owners = {}
         self._pending_terminal_outcomes = {}
         self._terminal_prefixes = set()
         self._terminal_preparation_observations = {}
@@ -1585,7 +1638,8 @@ class Worker:
                 if state == 'UNKNOWN':
                     state = ('EXITED' if saved.get('detail', {}).get('resource_released') is True
                              and Preparation.is_preparation(self.records[path])
-                             else q3_resource_state(path,state,self.records[path],saved.get('detail') or {}))
+                             else q3_resource_state(path, state, self.records[path], saved.get('detail') or {},
+                                 identity=capacity_owner(path, self.records[path], saved.get('detail'), self._capacity_owners)))
                 jobs.append(dict(state=state))
             _, report = Resources.decide_slots(self.profile, {}, {}, jobs)
             self.slots = report['capacity']
@@ -1634,7 +1688,10 @@ class Worker:
             pss_due = use_pss and Resources.pss_sample_due(previous, observed)
             measure = pss_due and not background_pss
             sample = dict(rss_bytes=0, cpu_seconds=0)
-            pid = next((pid for pid in launch_pids(attempt) if process_alive(pid, attempt)), None)
+            identity = (capacity_owner(attempt, assignment, persisted['detail'], self._capacity_owners)
+                        if state == 'UNKNOWN' else None)
+            pid = (None if identity and (identity[0] or identity[1] is None) else
+                   next((pid for pid in launch_pids(attempt) if process_alive(pid, attempt)), None))
             if pid is not None:
                 sample = Resources.owned_tree_sample(pid, include_pss=True) if measure else Resources.owned_tree_sample(pid)
             if measure and 'pss_bytes' not in sample:
@@ -1649,7 +1706,8 @@ class Worker:
             peak = max(peak, q3_peak)
             cpu_observation=Resources.owned_cpu_observation(sample,previous,observed,window_seconds=5.)
             resource = ('EXITED' if state == 'UNKNOWN' and persisted['detail'].get('resource_released') is True
-                        and Preparation.is_preparation(assignment) else q3_resource_state(attempt,state,assignment,persisted['detail']))
+                        and Preparation.is_preparation(assignment) else q3_resource_state(
+                            attempt, state, assignment, persisted['detail'], identity=identity))
             kind = Resources.measured_resource_class(assignment['request'], assignment.get('q3_evaluator'), saved, preparation_detail=True,
                                                      workload=assignment.get('preparation_workload'))
             # Previously assigned attempts may predate evaluator metadata. Their
@@ -2953,6 +3011,14 @@ class Worker:
                 return True
             if state['state']=='UNKNOWN':
                 assignment=self.records[attempt]
+                try:
+                    owner = unknown_owner(attempt, assignment, state['detail'])
+                except OSError:
+                    return True  # retry this observation before assuming a foreign clock
+                if PBSAttempt.foreign_clock(owner):
+                    if not saved_pbs_exit_proof(attempt, assignment, state['detail']):
+                        observe_foreign_exit(self, attempt, assignment, owner)
+                    continue
                 if Preparation.is_preparation(assignment):
                     if PBSAttempt.unreleased_unknown(attempt,state):return True
                 elif (state['detail'].get('collection_retry_pending')
@@ -2962,7 +3028,7 @@ class Worker:
                     return True
                 elif saved_pbs_exit_proof(attempt, assignment, state['detail']):
                     continue
-                elif owner := PBSAttempt.read(attempt/PBSAttempt.OWNER):
+                elif owner:
                     owners.append(owner)
         # As in q3_resource_state(), but decided in one bounded scan. The
         # per-tag capacity observation expires before a long list completes.

@@ -555,6 +555,12 @@ def group_has_live_members(group):
     return False
 
 
+def foreign_clock(owner):
+    """Only an explicit different boot can rule out local descendants."""
+    clock = owner.get('clock_id')
+    return isinstance(clock, str) and bool(clock.strip()) and clock != stamp()['clock_id']
+
+
 def _probe_bound(owners):
     clock = stamp()['clock_id']
     bounds = [owner.get('supervisor_start_ticks') for owner in owners if owner.get('clock_id') == clock]
@@ -570,7 +576,9 @@ def detached_child_remains(owner, *, wait=True):
 
 def detached_children_remain(owners):
     """One bounded scan for the tagged descendants of several ended attempts."""
-    owners = list(owners)
+    owners = [owner for owner in owners if not foreign_clock(owner)]
+    if not owners:
+        return False
     return process_tags_remain((ATTEMPT_ENV+'='+attempt_tag(owner) for owner in owners), **_probe_bound(owners))
 
 

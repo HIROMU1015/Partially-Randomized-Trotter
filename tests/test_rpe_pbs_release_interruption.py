@@ -654,3 +654,50 @@ def test_release_keeps_long_attempt_only_if_discarded_work_exceeds_idle_wait(tmp
     assert requested==(set(extra) if kept else {'job',*extra})
     record=log_rows(part)[-1]
     assert record['interrupted_count']==len(requested) and record['kept_count']==(1 if kept else 0)
+
+
+@pytest.mark.parametrize('fault', [None, 'live', 'busy', 'pid', 'controller', 'token', 'unreleased', 'result'])
+def test_release_after_interrupted_poller_uses_missing_receipt_only_under_lock(tmp_path, monkeypatch, fault):
+    import os
+    from trottertracks.rpe_q3_timing import stamp
+    f = fixture(tmp_path, monkeypatch, starting=True)
+    path,sessions,update,root,allocation,part,store,worker,job,owner = f
+    update['handoff_completed_q3'] = True
+    put(allocation/'CONTROL.json', dict(stop=True, transport_release_update=update))
+    put(part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF',release_update=dict(source=update['worker_source'])))
+    owner.update(clock_id=stamp()['clock_id'], supervisor_pid=99999999)
+    put(worker/'PBS_ATTEMPT_OWNER.json', owner)
+    put(worker/'SUPERVISOR_STARTED.json', dict(pid=owner['supervisor_pid']))
+    inventory = ended(f)
+    put(worker/'PBS_ATTEMPT_INTERRUPTED.json', dict(owner,action='BEFORE_ADAPTER_LAUNCH',reason='RUN_STOP_REQUESTED'))
+    (worker/'PROCESS_RETURN.json').unlink()
+    with store._connection(write=True) as db:
+        db.execute("UPDATE jobs SET detail=json_remove(detail,'$.resource_released','$.pbs_attempt_exit')")
+    directory = part/'distributed'
+    pid = os.getpid() if fault == 'live' else 99999998
+    put(directory/'LOCAL_DAEMON.json', dict(pid=pid))
+    put(directory/'ENDPOINT.json', dict(pid=45))
+    put(directory/'LOCAL_WORKER_EXIT.json', dict(reason='RELEASE_PENDING_Q3_HANDOFF',returncode=-9,
+        pid=pid+int(fault=='pid'),controller_pid=45+int(fault=='controller')))
+    (part/'FAST_DRIVER.lock').touch()
+    lock = part/'worker/WORKER.lock'
+    put(lock,dict(allocation='wrong' if fault=='token' else owner['token'],pbs_job_id='1.fixture',clock_id=owner['clock_id']))
+    if fault == 'unreleased':
+        put(worker/'WORKER_STATE.json',dict(state='UNKNOWN',detail={}))
+    if fault == 'result':
+        put(worker/'OUTCOME.json',dict(status='MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'))
+    with lock.open('rb') as held:
+        if fault == 'busy':
+            release.fcntl.flock(held,release.fcntl.LOCK_EX)
+        if fault in (None, 'result'):
+            restored = release.reconcile_interruptions(path,sessions,update,inventory)
+            assert bool(restored) == (fault is None)
+        else:
+            with pytest.raises(BlockingIOError if fault == 'busy' else ValueError):
+                release.reconcile_interruptions(path,sessions,update,inventory)
+    row = store.row('job')
+    assert row['state'] == ('QUEUED' if fault is None else 'UNKNOWN')
+    assert row['request_sha256'] == owner['request_sha256']
+    if fault is None:
+        assert store.events()[-1]['detail']['original']['attempt_id'] == owner['attempt_id']
+        assert not release.reconcile_interruptions(path,sessions,update,inventory)
