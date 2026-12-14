@@ -137,6 +137,12 @@ def migrate_screening(previous, current):
             raise ValueError('Incompatible continued screening worker')
 
 
+def check_action(a, kind, **fields):
+    spec = dict(kind=kind, phase=1, allocation=a['allocation'], configuration_id=a['configuration_id'],
+                N_X=a['N_X'], N_Y=a['N_Y'], evaluator=VERSION, **fields)
+    return dict(spec, id=digest(spec))
+
+
 def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
                 model=None, p4_mode='LEGACY', p4_min_affected=None):
     """Rebuild decisions from accepted observations. Prices never change MSE."""
@@ -216,9 +222,7 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
     def add(a, kind, **fields):
         if kind not in actions or not a['job'] or len(a['N_X']) > 13:
             return
-        spec = dict(kind=kind, phase=1, allocation=a['allocation'], configuration_id=a['configuration_id'],
-                    N_X=a['N_X'], N_Y=a['N_Y'], evaluator=VERSION, **fields)
-        jobs.append((a['cohort'], dict(spec, id=digest(spec))))
+        jobs.append((a['cohort'], check_action(a, kind, **fields)))
 
     # First acquire a ceiling, one promising PASS per method and horizon.
     for cohort, group in sorted(candidates.items()):

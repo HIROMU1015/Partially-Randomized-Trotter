@@ -116,6 +116,7 @@ class Planner:
         self.root, self.clock = root, clock
         self.run, self.ops = read(root/'RUN.json'), read(root/'OPS.json')
         self.events = root/'plan/events.jsonl'
+        self.screen_status = {}
         self.streams, self.answers = Streams(), Answers()
         self.state, self.selector = {}, selector
         self.beats, self.assigned, self.waiting = {}, {}, {}
@@ -152,9 +153,12 @@ class Planner:
 
     def apply(self, patch):
         for name, value in patch.items():
-            if name in ('models', 'entries', 'routes', 'prices', 'terminal_minima', 'priorities', 'dependencies'):
+            if name in ('models', 'model_hashes', 'entries', 'routes', 'prices', 'terminal_minima', 'priorities', 'dependencies'):
                 self.state.setdefault(name, {}).update(value)
-            elif name in ('new_cases', 'new_decisions', 'new_direct'):
+            elif name == 'new_waves':
+                self.state['adaptive']['waves'].extend(value)
+                self.state['cases'].extend(c for wave in value for c in wave)
+            elif name in ('new_decisions', 'new_direct'):
                 self.state.setdefault(name[4:], []).extend(value)
             else:
                 self.state[name] = value
@@ -336,6 +340,7 @@ class Planner:
                       differences=self.differences, prefetch=self.prefetch_counts.copy(),
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
         status['leaders'] = self.state.get('leaders', {})
+        status['kappa_price_screen'] = self.screen_status
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
         replace(self.root/'status.json', status)
         return status

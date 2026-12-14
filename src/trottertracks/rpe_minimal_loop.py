@@ -39,8 +39,7 @@ class Inputs:
 class Cases(AdaptiveCases):
     def save(self):
         snapshot = self.planner.state['adaptive']
-        self.planner.record(adaptive=dict(snapshot, waves=list(self.waves)),
-                            new_cases=[c for wave in self.waves[len(snapshot['waves']):] for c in wave])
+        self.planner.record(new_waves=self.waves[len(snapshot['waves']):])
 
 
 class Round:
@@ -66,15 +65,18 @@ class Round:
         self.fixed = dict(self.plan, cases=seed)
         self.started = False
         self.matched_pending = set()
+        self.finalists = {}
         self.checks = []
+        self.rebuild = True
         self.actions = []
         self.indexed = {k:dict(c, M=len(c['rounds'])-1) for k,c in self.cases.items()}
         self.outputs, self.paid, self.seen = {}, set(), set()
+        self.calibration = {}
         self.cache, self.recovery, self.nonpositive = {}, {}, {}
         self.models = prices.PriceModels({}, None)
         self.proofs = {Path(path).stem: (path, model) for path, model in self.state['models'].items()
                        if Path(path).parent.name == 'price_models'}
-        self.hashes = {}
+        self.hashes = dict(self.state.get('model_hashes', {}))
         for record in self.state.get('prices', {}).values():
             for method in record['methods'].values():
                 for axis in method['axes']:
@@ -129,10 +131,13 @@ class Round:
         self.dependencies = list({self.outputs[f"prices/{c['id']}-{i}.json"]['key']
                                   for c, indices in calibration for i in indices})
         validation = matched.missing_paths([(q9, range(first))], 'audit', available)
-        if not any(self.outputs[f"prices/{cell['id']}-{i}.json"].get('ended')
+        if not (validation and 'inherited_inputs' in self.planner.run) and not any(
+                   self.outputs[f"prices/{cell['id']}-{i}.json"].get('ended')
                    for cell in [*design['anchors'], *design['adaptive_holdouts']]
                    for i in range(cap) if available(cell, i)):
-            # The inherited snapshot already owns the calibrated cohort.
+            # A proposals-only snapshot has no access to inherited files. An
+            # executable RUN must freeze its forecast before even the first
+            # audit, including when every calibration receipt was inherited.
             if not validation:
                 self.observed.add((self.worker.group_key(q9), design['matched_R']))
             return dict(status='WAITING_FOR_VALIDATION' if validation else 'INHERITED'), validation
@@ -151,7 +156,8 @@ class Round:
             decision = read(Path(path))
             forecast = decision['prediction']
             if path not in self.state['models']:
-                self.planner.record(models={path:decision, forecast:read(Path(forecast))})
+                self.planner.record(models={path:decision, forecast:read(Path(forecast))},
+                                    model_hashes={path:result['sha256']})
         return result, work
 
     def link_price(self, cell, index):
@@ -204,11 +210,54 @@ class Round:
         return getattr(self.provider, key)
 
     def sha(self, path):
+        # Evidence for a new registration points to the canonical model
+        # copied into the new RUN, never to a guessed digest of the old file.
         original, model = self.proofs[path.stem]
-        if original not in self.hashes:
-            self.hashes[original] = hashlib.sha256(json.dumps(model, sort_keys=True,
+        if path not in self.hashes:
+            self.hashes[path] = hashlib.sha256(json.dumps(model, sort_keys=True,
                 separators=(',', ':')).encode()).hexdigest()
-        return self.hashes[original]
+        return self.hashes[path]
+
+    def calibrate(self, selected, seen, ranks):
+        from .rpe_hchain_adaptive_price import designs, progress
+        # Only new physical groups need the original base calibration. All
+        # registered groups and inherited models stay in memory.
+        missing = [c for c in selected if c['id'] not in self.state['prices'] and
+                   any((self.worker.group_key(cell),axis) not in self.models
+                       for cell in c['rounds'] for axis in 'XY')]
+        if not missing:
+            return
+        plan = dict(self.plan, cases=missing, designs=designs(missing, self.worker))
+        for design in plan['designs']:
+            if all((self.worker.design_key(design),a) in self.models for a in 'XY'):
+                continue
+            for cell in [*design['anchors'], *design['adaptive_holdouts']]:
+                for i in range(self.provider.path_count(plan,cell)):
+                    if (cell['id'],i) in self.paid:
+                        self.link_price(cell, i)
+            subplan = progress(self.provider, dict(plan, designs=[design]), self.root,
+                               cache=self.calibration, wait_for_calibration=True)
+            active, = subplan['designs']
+            if active['adaptive_status'] in ('DIRECT', 'VALIDATED'):
+                fitted, _ = prices.fit_models(self.provider, subplan, self.root, require_holdout=True)
+                if fitted and all(m['direct'] for m in fitted.values()):
+                    records = {}
+                    for key,model in fitted.items():
+                        digest = self.provider.digest(str(key))
+                        path = str(self.root/'price_models'/(digest+'.json'))
+                        records[path] = model
+                        self.proofs[digest] = path, model
+                    self.planner.record(models=records)
+                    self.models.update(fitted)
+                    continue
+            self.dependencies = [self.outputs[f"prices/{cell['id']}-{i}.json"]['key']
+                                 for cell in active['anchors']
+                                 for i in range(self.provider.path_count(plan,cell))
+                                 if (cell['id'],i) in self.paid]
+            rnd.adaptive_price_audits(self, subplan, self.root, self.provider, self.settings,
+                self.budgets, seen, set(), {}, dynamic_ranks=ranks, worker=self.worker)
+        for c in missing:
+            self.axes(c)
 
     def price_wave(self, results):
         eligible = rnd.exploratory_price_candidates(results,
@@ -226,6 +275,7 @@ class Round:
         ranks = {}
         plan = dict(self.plan, cases=selected, exploratory_price_cases=eligible)
         seen = self.seen.copy()
+        self.calibrate(selected, seen, ranks)
         changed = False
         while True:
             before = len(self.observed), len(self.recovery)
@@ -269,20 +319,31 @@ class Round:
         else:
             updates = [r for r in updates if 'ended' in r]
         decisions = {r['request_id'] for r in self.state['decisions']}
-        additions = []
+        additions, direct = [], []
         for row in updates:
             if row.get('screen'):
                 decision = read(Path(row['directory'])/'artifacts/DECISION_RESULT.json')
                 if decision['request_id'] not in decisions:
+                    if 'receipts' in decision:
+                        direct.extend(self.revise_prices(row, decision))
                     additions.append(decision)
         if additions:
-            self.planner.record(new_decisions=additions)
+            self.planner.record(new_decisions=additions, new_direct=direct)
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
         if not scientific and not additions and all(r['kind'] in ('PREPARATION:compile','PREPARATION:audit')
                                                    for r in updates):
             self.price_wave(self.last_results)
             return
-        rows = list(self.search.allocations.values())
+        from .rpe_df_closure_screening import recorded_closure
+        closure = {item['physical_id']:recorded_closure(item)
+                   for check in self.state['decisions'] for item in check.get('rounds', {}).values()}
+        rows = []
+        for cid, row in self.search.allocations.items():
+            evidence = dict(self.state.get('entries', {}).get(cid, {}).get('signal_closure', {}))
+            if any(a['status'] == rnd.optimizer.PASS for a in row.get('allocations', ())):
+                evidence.update((str(i),closure[c['id']]) for i,c in enumerate(self.cases[cid]['rounds'])
+                                if c['id'] in closure)
+            rows.append(dict(row, signal_closure=evidence) if evidence else row)
         current = {(item['physical_id'],item['axis']):item for item in self.state['direct']}
         indexed = self.indexed
         groups, projected = phase1_wave(indexed, rows, current)
@@ -298,16 +359,44 @@ class Round:
         self.last_results = results
         if scientific:
             self.price_wave(results)
-        added = self.adaptive.advance(dict(PR_DF=dict(by_configuration=projected)))
+        from .rpe_minimal_screen import build_screen, report
+        boundary = dict(PR_DF=dict(by_configuration=projected))
+        options = {}
+        if self.planner.run.get('kappa_price_screen', {}).get('layers'):
+            # Rebuild only at an actual frontier, after a price change or a new leader.
+            if self.rebuild or additions or any(
+                    method == 'PR_DF' and ((method, cid) not in self.search.ready or
+                        any(a['status'] == rnd.optimizer.PASS for a in
+                            self.search.allocations.get(cid, {}).get('allocations', ())))
+                    for method, cid in changed):
+                self.search.price_screen = build_screen(self.planner.run, self.plan, self.adaptive.search_cases,
+                                                        rows, current)
+                self.rebuild = False
+                if self.state.get('routes'):
+                    self.search.refresh_routes(self.planner)
+            options['price_screen'] = self.search.price_screen
+            # Only this frontier sees the new, reversible allocation estimates.
+            # Neither the index nor the next screen is built from that projection.
+            if self.search.screened:
+                boundary = dict(PR_DF=dict(by_configuration=[
+                    self.search.screened.get(r['configuration_id'], r) for r in projected]))
+        added = self.adaptive.advance(boundary, **options)
+        if options:
+            screen = self.search.price_screen
+            temporary = screen.exploratory_results(boundary)['PR_DF']['by_configuration']
+            self.planner.screen_status, self.finalists = report(screen, self.adaptive, temporary,
+                                                                 self.search.deferred)
+            self.rebuild = bool(added)
         self.cases.update((c['id'],c) for c in added)
         self.indexed.update((c['id'],dict(c,M=len(c['rounds'])-1)) for c in added)
-        if not self.started or added or any(r['kind']=='PREPARATION:signal' for r in updates):
-            self.signal_wave()
+        signals = {name for r in updates if r['kind'] == 'PREPARATION:signal' for name in r.get('outputs', ())}
+        if not self.started or added or signals:
+            self.signal_wave(signals)
         if scientific or additions:
             self.determinations(rows)
         self.started = True
 
-    def signal_wave(self):
+    def signal_wave(self, signals=()):
         from .rpe_minimal_wave import prepare
         pending = [c for c in self.adaptive.seed if c['id'] not in self.adaptive.aliases
                    and any(f"signals/{cell['id']}.json" not in self.outputs for cell in c['rounds'])]
@@ -327,15 +416,28 @@ class Round:
         for key, rank in ranks.items():
             if key in self.answers.pending:
                 self.answers.pending[key]['priority'] = list(rank)
-        for wave in self.adaptive.waves:
-            for case in wave:
-                cid = case['id']
-                if (cid in self.adaptive.aliases or cid in self.adaptive.retired_ids
-                        or cid in self.state.get('routes', {}) or cid in self.state['terminal_minima']):
-                    continue
-                names = [f"signals/{cell['id']}.json" for cell in case['rounds']]
-                if all(name in self.outputs for name in names):
-                    self.route(case, names)
+        from itertools import chain
+        seed = (c for c in self.adaptive.seed if signals and any(
+                f"signals/{cell['id']}.json" in signals for cell in c['rounds']))
+        for case in chain(seed, *self.adaptive.waves):
+            cid = case['id']
+            if (cid in self.adaptive.aliases or cid in self.adaptive.retired_ids
+                    or cid in self.state.get('routes', {}) or cid in self.state['terminal_minima']):
+                continue
+            names = [f"signals/{cell['id']}.json" for cell in case['rounds']]
+            if all(name in self.outputs for name in names):
+                self.route(case, names)
+
+    def inherit_route(self, row):
+        from .rpe_preparation_artifacts import hchain_q3_hashes
+        template = read(Path(row['directory'])/'REQUEST.json')
+        for key in ('request_id','N_X','N_Y','origin','hchain_input_cache'):
+            template.pop(key, None)
+        for sha in hchain_q3_hashes(template).values():
+            path = Path(self.planner.run['inherited_inputs'])/sha[:2]/sha
+            self.artifact_cache.put({sha:base64.b64encode(path.read_bytes()).decode()})
+        self.artifact_cache.publish()
+        self.planner.record(routes={row['configuration_id']:template})
 
     def route(self, case, names):
         import rpe_hchain_q3 as q3
@@ -348,7 +450,7 @@ class Round:
         template = dict(method=case['method'], configuration_id=cid, route=route,
             expected=dict(configuration_id=cid, M=len(case['rounds'])-1, signal_source=entry['signal_packet']),
             hchain_proof_storage=self.planner.run['hchain_proof_storage'],
-            execution_profile=dict(dp_workers=None, **self.state['round']['executor']))
+            execution_profile=dict(self.state['round']['executor'], dp_workers=None))
         request = reference_hchain_q3(template, self.artifact_cache)
         self.artifact_cache.publish()
         self.planner.record(routes={cid:request}, entries={cid:entry},
@@ -364,14 +466,48 @@ class Round:
             row = next(iter(series.values()))
             request = read(Path(row['directory'])/'REQUEST.json')
             bundle = request['route']['configurations'][cid]
-            entry = dict(configuration_id=cid, configuration=str(self.root/'cases'/cid/'CONFIGURATION.json'),
+            entry = dict(configuration_id=cid, configuration=str(Path(
+                             request['expected']['signal_source']).with_name('CONFIGURATION.json')),
                          configuration_sha256=bundle['configuration']['sha256'],
                          signal_packet_sha256=bundle['signal_packet']['sha256'])
+        for axis in axes:
+            evidence = axis['price_evidence']
+            if isinstance(evidence, dict) and evidence.get('path'):
+                path = Path(evidence['path'])
+                if path.parent == self.root/'price_models':
+                    path.parent.mkdir(exist_ok=True)
+                    data = self.proofs[path.stem][1]
+                    tmp = path.with_suffix('.tmp')
+                    tmp.write_text(json.dumps(data, sort_keys=True, separators=(',', ':')))
+                    tmp.replace(path)
         record = {}
         from types import SimpleNamespace
         prices.register_prices(SimpleNamespace(retain=lambda path, data:record.update(data)),
                                self.plan, METHOD_LABELS[case['method']], entry, axes)
         self.planner.record(prices={cid:record})
+        self.rebuild = True
+
+    def revise_prices(self, row, decision):
+        from types import SimpleNamespace
+        from rpe_hchain_auto_screen import ScreenBackend
+        from .rpe_price_policy import PricePolicy
+        # Each packet is bound to just one physical cell. Use the existing P4
+        # aggregation with accepted paths, with events kept in the result tree.
+        request = read(Path(row['directory'])/'REQUEST.json')
+        sha = request['preparation']['inputs']['PHASE2_PACKET.json']
+        packet = read(self.artifact_cache.root/sha)
+        action = packet['action']
+        cell = next(c for c in packet['case']['rounds'] if c['id'] == action['physical_id'])
+        for i in range(self.plan['scope']['price_paths']):
+            if (cell['id'], i) in self.paid:
+                self.link_price(cell, i)
+        backend = ScreenBackend.__new__(ScreenBackend)
+        backend.plan, backend.run = self.plan, self.root
+        backend.wave = SimpleNamespace(directory=self.root/'results/inputs')
+        backend.revisions = SimpleNamespace(policy=PricePolicy(revision_mode='APPLY'))
+        records = backend.price_records(action, decision, cell)
+        decision.pop('receipts')
+        return records
 
     def determinations(self, rows):
         from .rpe_minimal_wave import screen
@@ -380,6 +516,16 @@ class Round:
         from .rpe_phase2_decision import capacity
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
                                          lambda key:frac(interval(self.answers.rows[key])[1]))
+        if self.finalists:
+            from .rpe_phase1_screening import check_action
+            from .rpe_phase2_decision import allocation_id
+            closed = {f'PR_DF/{m}' for m in self.finalists}
+            self.actions = [(group,a) for group,a in self.actions if group not in closed]
+            for m, winner in self.finalists.items():
+                for pid in sorted({pid for pid,_ in winner['required_p4']}):
+                    action = check_action(dict(winner, allocation=allocation_id(winner)), 'PRICE',
+                                          stage='P4', physical_id=pid)
+                    self.actions.append((f'PR_DF/{m}', action))
         slots = capacity(sum(n['cpu'] for n in self.planner.ops['nodes'].values()),
                          bool(self.matched_pending), self.state['policy'])
         if 'screen_files' not in self.planner.run:

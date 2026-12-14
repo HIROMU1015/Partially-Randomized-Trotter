@@ -68,6 +68,9 @@ class IncrementalSearch:
         self.allocations = {}
         self.leaders = {}
         self.loop = None
+        self.deferred = {}
+        self.screened = {}
+        self.price_screen = None
 
     def __call__(self, planner):
         state = planner.state
@@ -87,11 +90,38 @@ class IncrementalSearch:
             return
         self.refresh(planner)
         if self.loop:
-            changed = answers.dirty
-            answers.dirty = set()
-            self.loop.advance(changed)
-            if answers.dirty:
+            while True:
+                changed = answers.dirty
+                answers.dirty = set()
+                self.loop.advance(changed)
+                if not answers.dirty:
+                    break
                 self.refresh(planner)
+
+    def screening(self, planner, template):
+        if self.price_screen is None or template is None or template['method'] != 'PR_DF':
+            return {}
+        from .rpe_minimal_import import scientific_key
+
+        def owners(cid, vectors):
+            owned = set()
+            for v in vectors:
+                nx, ny = optimizer.split(v)
+                req = allocation_request(template, dict(N_X=nx, N_Y=ny, origin={}))
+                key = scientific_key(req)
+                if key in planner.count or key in planner.assigned or key in planner.answers.rows:
+                    owned.add(v)
+            return owned
+        return dict(price_screen=self.price_screen, allocation_owners=owners)
+
+    def refresh_routes(self, planner):
+        dirty = planner.answers.dirty
+        planner.answers.dirty = {(r['method'],cid) for cid,r in planner.state['routes'].items()
+                                 if r['method'] == 'PR_DF'}
+        try:
+            self.refresh(planner)
+        finally:
+            planner.answers.dirty = dirty
 
     def refresh(self, planner):
         state, answers = planner.state, planner.answers
@@ -115,10 +145,10 @@ class IncrementalSearch:
                              M=horizon, labels=[], needs=[],
                              terminal_shot_minimum=state.get('terminal_minima', {}).get(cid, 1),
                              prices=registered_prices([x['unit_price_RZ'] for x in axes]) if axes else None)
-            def ordinary():
+            def ordinary(**options):
                 return select(method, [candidate], (a for a in rows.values()
                               if not a.get('standby') or a['key'] in answers.adopted),
-                              state['problem']['search'])
+                              state['problem']['search'], **options)
             result = ordinary()
             # A standby answer is adopted only when the ordinary selector asks for it.
             while head := result['pending_request']:
@@ -133,6 +163,20 @@ class IncrementalSearch:
             changed.add(method)
             if state.get('cases'):
                 self.allocations[cid] = result['by_configuration'][0]
+            if not template and self.loop and rows and result['pending_request']:
+                # An inherited allocation may expose a new head after a price revision.
+                # Only open the accepted input when the selector actually asks for it.
+                self.loop.inherit_route(next(iter(rows.values())))
+                template = state['routes'][cid]
+            # Retain the unscreened rows for the next price revision.
+            if options := self.screening(planner, template):
+                result = ordinary(**options)
+                projected = result['by_configuration'][0]
+                self.deferred[cid] = projected.get('estimated_deferred', 0)
+                if self.deferred[cid]:
+                    self.screened[cid] = projected
+                else:
+                    self.screened.pop(cid, None)
             self.ready.pop(key, None)
             for previous in self.offered.pop(key, ()):
                 answers.pending.pop(previous, None)
@@ -181,7 +225,7 @@ class IncrementalSearch:
                 return allocation_request(template, row)
             view = offers.method(request)
             select(key[0], [candidate], self.series[key].values(), planner.state['problem']['search'],
-                   submit_standby=view.prefetch_standby)
+                   submit_standby=view.prefetch_standby, **self.screening(planner, template))
             deps = planner.state.get('dependencies', {}).get(key[1], ())
             self.standby[key] = [dict(item, dependencies=list(deps)) for item in offers.pending.values()]
             yield from self.standby[key]

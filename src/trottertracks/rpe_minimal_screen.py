@@ -1,0 +1,59 @@
+"""Transient price decisions at a PR-DF wave boundary. Nothing here is journaled."""
+from collections import Counter, defaultdict
+
+from .rpe_kappa_price_screen import KappaPriceScreen
+from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
+
+
+def layer(case):
+    return case['rounds'][0]['system'], case['formula'], case['prefix'], case['K']
+
+
+def configured_layers(plan):
+    return sorted({layer(c) for c in plan['cases'] if c['method'] == 'PR_DF'})
+
+
+class WaveScreen(KappaPriceScreen):
+    def defer_span(self, case, ordered):
+        if not super().defer_span(case, ordered):
+            return False
+        self.deferred[case['id']]['layer'] = layer(case)
+        return True
+
+
+def build_screen(config, plan, cases, rows, current):
+    options = config.get('kappa_price_screen') or {}
+    if not options.get('layers'):
+        return None
+    return WaveScreen(plan, cases, rows, current, layers=map(tuple, options['layers']),
+                      model_layers=map(tuple, options.get('model_layers', ())))
+
+
+def report(screen, adaptive, rows, deferred):
+    """Count intervals, individual endpoints, and unowned allocations separately."""
+    counts = {k:Counter(spans=0, points=0, allocations=0, closed=0, pending_p4=0)
+              for k in sorted(screen.layers)}
+    for entry in screen.deferred.values():
+        counts[entry['layer']]['spans'] += 1
+    for row in rows:
+        cid = row['configuration_id']
+        case = screen.cases.get(cid)
+        if case and layer(case) in counts:
+            dest = counts[layer(case)]
+            dest['allocations'] += deferred.get(cid, 0)
+            dest['points'] += row.get('determination_kappa', {}).get('status') == 'PRICE_RULE_DEFERRED'
+    states = defaultdict(set)
+    for (formula, prefix, _, order, m), (status, *_) in getattr(adaptive, 'family_progress', {}).items():
+        key = screen.system, formula, prefix, order
+        if key in counts and status == 'CLOSED_BY_PRICE_RULE':
+            counts[key]['closed'] += 1
+        states[screen.horizon if m is None else m].add(status)
+    closed = {m for m, statuses in states.items() if statuses <= KAPPA_FAMILY_CLOSED}
+    finalists = {m:r for m,r in screen.finalists().items() if m in closed}
+    for winner in finalists.values():
+        key = layer(screen.cases[winner['configuration_id']])
+        if key in counts:
+            counts[key]['pending_p4'] += len({pid for pid,_ in winner['required_p4']})
+    summary = {name:sum(v[name] for v in counts.values()) for name in next(iter(counts.values()))}
+    summary['layers'] = [dict(layer=list(key), **value) for key,value in counts.items()]
+    return summary, finalists

@@ -22,6 +22,12 @@ RUN 直下に一度だけ作る `RUN.json` の形を示す。例のパスは実�
   "python": "/runtime/python",
   "views": {"<commit>": "/fixed/risk"},
   "inputs": "/shared/inputs",
+  "inherited_inputs": "/previous/inputs",
+  "hchain_proof_storage": "GZIP_JSON_V1",
+  "price_root": "/fixed/provider",
+  "price_source": {"commit": "<provider commit>", "files": {}},
+  "screen_files": {"TERMINAL": {}, "STRICT_CLOSURE": {}, "PRICE": {}},
+  "kappa_price_screen": {"layers": [], "model_layers": []},
   "preparation_python": "/runtime/python",
   "preparation_root": "/fixed/preparation",
   "preparation_entry": "/release/scripts/rpe_minimal_preparation.py",
@@ -30,6 +36,12 @@ RUN 直下に一度だけ作る `RUN.json` の形を示す。例のパスは実�
   "tasks": []
 }
 ```
+
+上は形式例。実行時は固定版のファイル一覧と profile を入れ、H4 の層は下記の手順で生成する。
+`inherited_inputs` は旧側の受理済み要求が参照する入力の置き場。実行用 RUN には必ず指定する。
+新しい入力は `results/inputs/<SHA-256>` に置く。各包みは必要な入力だけを作業ディレクトリへ
+写す。仕事をまたいだローカル入力の再利用はしない。試験に限り `limits` に preparation と
+q3 の発行上限を指定できる。再起動しても受け箱の履歴を合算する。
 
 変更可能な `OPS.json` の例。ノードの cpu、memory、end は割当済み資源と
 予約の終了時刻（Unix 秒）を使う。下の end は説明用の値で実際の予約には使わない。
@@ -51,7 +63,7 @@ RUN 外の `control/<予約>.json` は同じディレクトリで一時ファイ
 `os.replace` で更新する。planner は全ノードで同じ1つの論理ノード名を指定する。
 
 ```json
-{"run":"/new/run","planner":"a","state":"paused","code":"/release/7","version":7}
+{"run":"/new/run","planner":"a","state":"paused","code":"/release/9","version":9}
 ```
 
 - 予約の持ち主は `scripts/rpe_minimal_owner.pbs`。PYTHON、KEEPER（固定した
@@ -77,33 +89,46 @@ RUN の inherited/ 配下に .jsonl として置く。増分と事前分の同�
 同条件なら完了時刻の新しい方を選んでから1本にする。差分同士の統合には export 前の
 採用フラグと完了時刻が必要で、単純なファイルの連結は使えない。
 
-plan/events.jsonl の先頭に problem、round、adaptive、prices、models、validation、
-decisions、direct、terminal_minima を含む時点の写しを置く。実行可能な系列には
-routes（構成 ID から固定 Q3 要求のひな型）、priorities、dependencies（前提の科学キー列）
-を渡す。後着価格・ひな型などの変更は計画係の record から構成単位で追記する。
-準備の入力は rpe_minimal_wave.prepare に選択済みのバッチと書込先 ArtifactCache を渡す。
-各バッチは優先順位、旧 round と同形の batch、前提キーの組。
+plan/events.jsonl の先頭に plan（固定 PLAN の共通部分）、cases、scope、problem、
+round、adaptive、prices、models、validation、policy、decisions、direct、terminal_minima
+を含む写しを置く。seed_ids は固定 PLAN の順序、waves は既存の波を保つ。価格登録のない
+系列のモデルも引き継ぐ。旧側の未受理要求や実行状態は引き継がない。
 
-cases、scope があるとき IncrementalSearch.wave は現在の価格・判定・κ 候補を返す。
-候補の一括投入は行わない。未登録価格の校正対象の絞り込み、次の κ 波の固定入力生成、
-判定の元入力からの packet 生成と自動接続は本番移行前に残る。固定版と同じ
-範囲・優先順位で取り込めるまで、本番の後継としては起動しない。
+計画係は受理済みの出力と科学キーから既存の準備・価格の波・判定・κ の選択器を呼ぶ。
+新しい信号がそろったら prepared_signals と既存の Q3 要求生成を使う。判定には元の Q3
+入力を含む PHASE2_PACKET.json と他の入力のハッシュを使う。価格、判定、追加の波、
+Q3 のひな型と依存は events.jsonl に追記する。先送りの投影は保存しない。
+status.json の kappa_price_screen に全体と層別の範囲数、点数、配分数、価格規則で
+閉じた系列数、首位の不足 P4 数が出る。既定の空の層では判定を渡さない。
 
-## H4 切替案（未実施）
+## 段階3の手順案（本番未実施）
 
-1. 利用者が対象 RUN、固定科学条件、同じ予約を使う切替と切り戻しを承認する。
-   Codex が事前取り込み、上記の接続と提案差の解消、現 keeper の引受方法を本番外で確かめる。
-2. 本番操作時だけ deploy-claim-H4 を作業中にする。旧 RUN の通常停止・保存・引き継ぎを行い、
-   予約の持ち主を残す。旧セッションの自動再開を重ねない。旧台帳の最終保存先から増分と
-   現行価格、判定、κ の写しを新しい親ディレクトリに取り込む。
-3. 旧 keeper が起動するのは固定 transport_root の run_rpe_pbs_worker.py。
-   新しい持ち主を同じ予約内の後継セッションとして呼ぶ入口は現状未接続。
-   そこで必要な変更は別途承認後に固定した後継用入口として用意し、同じ予約の中で
-   親が存続することを実証してから使う。旧 keeper の終了や代替予約取得を手順に含めない。
-4. 後継セッションで持ち主を paused で起動し、同じ PBS ジョブ、予定のノード、固定版、
-   既存入力と初回 heartbeat を確認。running に変更して割当・包み・確定・索引・採用まで
-   確認する。宣言を終了にする。
-5. 切り戻しは新 RUN を paused で完走させるか、急ぐときは stopped とする。
-   新 RUN の結果をそのまま残し、旧 RUN の結果と混ぜない。最小版の持ち主を同一予約内で
-   旧 keeper に制御を戻せる形で終了させ、通常の旧版 Resume を元の配置と RUN ID で行う。
-   この制御の受け渡しも段階2では未検証。再開と結果回収を確認して宣言を終了にする。
+1. 本番外で信号から次の要求までの通し試験を終え、同じ PBS ジョブから後継を起動する
+   入口を用意する。本番の切替は対象の RUN・予約を指定した利用者の承認後に行う。
+2. 新しい版は別のディレクトリに固定し、RUN.json の参照は絶対パスにする。
+   H4 は provider 4d5a78332cc、準備アダプタ 408c7f36885 を使う。compile と audit の
+   preparation_profile 内の対象 stage ごとに source_commit、preparation_sources、root、
+   preparation_adapter_root、preparation_adapter_manifest を固定先に合わせる。
+   H6・H8 に適用する場合は外側の provider 71a13a3471d、science 34cc05534dd を使い、
+   新規 hchain_assets の payload-bound/provider/src/trotterlib/rte_compiled_cost.py にも
+   aa02adf76ee を入れる。各分子の最初の compile と audit で各1回だけ実際の読込先を確認する。
+   Q3 固定版、旧ディレクトリ、引き継いだ結果・SOURCE とその科学キーは変えない。
+3. H4 初回は固定 PLAN の全 PR_DF 層で直接 P4 の転用を有効にする。RUN.json を書く前に
+   次を実行し、生成した一覧をそのまま格納する。モデル転用は空を保つ。
+
+   ```python
+   from trottertracks.rpe_minimal_screen import configured_layers
+   run["kappa_price_screen"] = dict(layers=configured_layers(fixed_plan), model_layers=[])
+   ```
+
+   無効にする場合は両リストを空にした新しい RUN を用意し、旧 RUN の停止後に
+   control の run を新しい絶対パスに切り替える。運転中の RUN.json や OPS.json では変更しない。
+4. 本番操作前に deploy-claim-H4 を作業中にする。旧 RUN の通常停止・保存・所有の照合後、
+   旧台帳の増分と最新の写しを新しい RUN に取り込む。予約は保持し、旧セッションの自動再開を防ぐ。
+5. 本番外では固定 run_rpe_pbs_worker.py --profile を通常の pause で PAUSED にし、
+   同じ PBS 親が別の子として rpe_minimal_keeper.py を起動できた。実予約にこの起動口が
+   あることは未確認。配備時は新しい持ち主を paused で起動し、同じジョブとノード、固定版、
+   heartbeat を確認して running にする。確定・索引・採用まで確認して宣言を終了にする。
+6. 切り戻す場合は宣言の下で新しい RUN を paused で完走させるか、急ぐときは stopped にする。
+   制御を旧側に戻し、元の配置と RUN ID で通常の Resume を行う。新しい RUN の結果は残し、
+   旧側と混ぜない。再開と回収を確認し宣言を終了にする。予約を解放しない。

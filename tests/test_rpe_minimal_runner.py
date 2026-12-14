@@ -1,4 +1,4 @@
-"""Artificial process and NFS protocol tests. No scientific entry is imported."""
+"""Artificial process and NFS protocol tests. No scientific calculation is run."""
 import json
 import os
 import signal
@@ -566,3 +566,120 @@ def test_new_wave_signal_packets_resume(tmp_path, monkeypatch):
     resumed.signal_wave()
     assert list(resumed.answers.pending) == [key]
     assert len(resumed.adaptive.waves) == 1
+    import hashlib
+    import rpe_hchain_q3 as q3
+    from trottertracks.rpe_minimal_selector import allocation_request
+    p.state['round']['executor'] = {}
+    p.run['hchain_proof_storage'] = 'GZIP_JSON_V1'
+    def prepared(provider, root, plan, case, **options):
+        cid = case['id']
+        bundle = {k:dict(json='{}', sha256=hashlib.sha256(b'{}').hexdigest())
+                  for k in ('configuration','signal_packet')}
+        entry = dict(configuration_id=cid, configuration='CONFIGURATION.json', signal_packet='SIGNALS.json',
+                     configuration_sha256=bundle['configuration']['sha256'],
+                     signal_packet_sha256=bundle['signal_packet']['sha256'])
+        return entry, dict(kind='hchain_scoped_q3', price_independent=True, configurations={cid:bundle})
+    monkeypatch.setattr(q3, 'prepared_signals', prepared)
+    receipt = dict(key=key, kind='PREPARATION:signal', directory=str(tmp_path),
+                   outcome_status='PREPARATION_COMPLETE', outputs=task['request']['preparation']['outputs'])
+    p.answers.ingest(receipt)
+    resumed.index([receipt])
+    resumed.signal_wave()
+    case = new[0]
+    cid = case['id']
+    assert p.state['dependencies'][cid] == [key]
+    req = allocation_request(p.state['routes'][cid], dict(N_X=[11], N_Y=[11], origin={}))
+    assert req['route']['input_storage'] and req['expected']['M'] == 0
+    resumed.register(case, [dict(price_evidence={}, unit_price_RZ=2)])
+    assert Planner(tmp_path).state['prices'][cid] == p.state['prices'][cid]
+
+
+def test_price_screen_is_transient_and_protects_dispatched_vectors(tmp_path):
+    from test_rpe_kappa_price_screen import scenario
+    from trottertracks.rpe_minimal_screen import build_screen, configured_layers
+    from trottertracks.rpe_minimal_selector import IncrementalSearch, allocation_request
+    sample = scenario('H4', leader_price=1)
+    fixture(tmp_path, [])
+    search = IncrementalSearch()
+    planner = Planner(tmp_path, selector=search)
+    assert build_screen({}, sample.plan, sample.cases, [sample.winner], sample.current) is None
+    enabled = dict(layers=configured_layers(dict(cases=sample.cases)), model_layers=[])
+    search.price_screen = build_screen(dict(kappa_price_screen=enabled), sample.plan,
+                                       sample.cases, [sample.winner], sample.current)
+    cid = sample.seed[0]['id']
+    template = dict(method='PR_DF', configuration_id=cid, expected=dict(M=0,configuration_id=cid),
+                    route=dict(kind='hchain_scoped_q3', price_independent=True))
+    row = dict(N_X=[11], N_Y=[11], origin={})
+    key = scientific_key(allocation_request(template, row))
+    owners = search.screening(planner, template)['allocation_owners']
+    assert not owners(cid, [(11,11)])
+    planner.count[key] = 1
+    assert owners(cid, [(11,11),(22,22)]) == {(11,11)}
+    planner.record(routes={cid:template}, problem=dict(search=dict(rule='RPE_SCALED_SHOTS_V1',
+        native_hchain_horizons=True, scaled_shots=sample.shots, exploratory_cost=True,
+        work_conserving_search=True, max_steps_per_method=None)), cases=sample.cases)
+    planner.tick()
+    assert search.deferred[cid] > 0
+    assert key in planner.answers.pending
+    assert 'price_estimate' not in planner.events.read_text()
+    assert 'ESTIMATED_PRICE_DEFERRED' not in str(search.allocations)
+    assert not planner.answers.rows
+
+
+def test_matched_price_pair_includes_event_archive(tmp_path):
+    from trottertracks.rpe_minimal_loop import Round
+    trial = Round.__new__(Round)
+    trial.root = tmp_path/'run'
+    trial.outputs = {}
+    for suffix in ('.json', '.events.json.xz'):
+        name = 'prices/a-0'+suffix
+        path = tmp_path/'accepted/artifacts'/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(b'archived')
+        trial.outputs[name] = dict(directory=str(tmp_path/'accepted'))
+    trial.link_price(dict(id='a'), 0)
+    assert all((trial.root/name).read_bytes() == b'archived' for name in trial.outputs)
+
+
+def test_inherited_calibration_freezes_forecast_before_first_audit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_loop import Round, matched
+    trial = Round.__new__(Round)
+    trial.planner = SimpleNamespace(run={'inherited_inputs': str(tmp_path)})
+    trial.root = tmp_path/'run'
+    anchor, probe = dict(id='anchor'), dict(id='probe')
+    design = dict(anchors=[anchor], holdout=probe, adaptive_holdouts=[probe])
+    trial.paid = {('anchor', 0)}
+    name = 'prices/anchor-0.json'
+    trial.outputs = {name:dict(key='calibration', directory=str(tmp_path))}
+    monkeypatch.setattr(matched, 'initial_look', lambda *_:(1, 1, [(anchor, [0])]))
+    calls = []
+    def progress(provider, plan, run, campaign, **options):
+        assert (run/name).is_symlink()
+        calls.append(campaign)
+        return dict(status='WAITING_FOR_VALIDATION'), [('audit', probe, 0)]
+    monkeypatch.setattr(matched, 'progress', progress)
+    _, work = trial.price_progress(None, {}, trial.root, design, allow_extra=True)
+    assert calls == [design] and work == [('audit', probe, 0)]
+    assert trial.dependencies == ['calibration']
+
+
+def test_closed_family_requests_only_unmeasured_final_p4():
+    from types import SimpleNamespace
+    from test_rpe_kappa_price_screen import scenario, price_record, PricePolicy
+    from trottertracks.rpe_minimal_screen import report, build_screen, configured_layers
+    from trottertracks.rpe_hchain_mapper import family_key
+    s = scenario('H4')
+    cell = s.leader['rounds'][0]
+    axis = cell['id'], 'X'
+    s.current[axis] = price_record(cell, 'X', 'P2', PricePolicy(delta_P2='1/10', revision_mode='SHADOW'),
+                                   [dict(path='fixture', sha256='a'*64)], point=80, validated_q=1)
+    options = dict(kappa_price_screen=dict(layers=configured_layers(dict(cases=s.cases)), model_layers=[]))
+    screen = build_screen(options, s.plan, s.cases, [s.winner], s.current)
+    family = family_key(s.seed[0])
+    adaptive = SimpleNamespace(family_progress={family:('PENDING',)})
+    assert report(screen, adaptive, [], {})[1] == {}
+    adaptive.family_progress[family] = ('CLOSED_BY_PRICE_RULE',)
+    counts, heads = report(screen, adaptive, [], {})
+    assert heads[0]['required_p4'] == [axis]
+    assert counts['pending_p4'] == counts['closed'] == 1
