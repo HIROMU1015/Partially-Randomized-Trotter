@@ -953,6 +953,9 @@ class Worker:
         self.source_sha = head(self.root)
         self.eligibility_challenges = []
         self.stop = threading.Event(); self.processes = {}; self.reported = {}; self.records = {}
+        # Only supervisors launched by this generation. Recovered attempts
+        # are billed and collected here, never watched by a second reaper.
+        self._launched_here = set()
         self.outside_current_run = {}
         self.resource_report = None
         self.mixed_task_class_quotas = False
@@ -1321,6 +1324,8 @@ class Worker:
 
     def _remember_terminal(self, attempt, assignment, *, persist_index=True):
         """A TRANSFERRED attempt cannot consume resources again in this spool."""
+        if hasattr(self, '_launched_here'):
+            self._launched_here.discard(attempt)
         if attempt in self._terminal_resources:
             return
         job, observation = self._terminal_summary(attempt, assignment, outcome_cache=self._pending_terminal_outcomes)
@@ -1597,6 +1602,7 @@ class Worker:
         unified = AuditPilot.unified_binding(self.profile) is not None
         previous_startup_rss = getattr(self, '_live_startup_rss', {})
         startup_rss = {}
+        charges = {}
         previous_launches = getattr(self, '_live_launch_records', {})
         launch_records = {}
         phased_q3 = unified and getattr(self, '_native_launch', None) is not None
@@ -1609,7 +1615,21 @@ class Worker:
         for attempt, assignment in self.records.items():
             if attempt in self._terminal_resources:
                 continue
-            persisted = read(attempt / 'WORKER_STATE.json')
+            try:
+                persisted = read(attempt / 'WORKER_STATE.json')
+            except OSError as error:
+                if error.errno not in (errno.EIO, errno.ESTALE):
+                    raise
+                # Keep billing the last measurement and full forecast. Physical
+                # headroom is still measured on this poll. No prior sample:
+                # defer only this offer, without losing other receipt transfers.
+                prior = getattr(self, '_last_active_charges', {}).get(attempt)
+                if prior is None:
+                    return dict(occupied=len(self.records), capacity=self.slots, slots=0,
+                                stage='SPOOL_READ_RETRY')
+                jobs.append(dict(prior, current_pss_bytes=0, launch_observed=False))
+                charges[attempt] = prior
+                continue
             state = persisted['state']
             if (state == 'RUNNING' and assignment.get(AuditPilot.ASSIGNED) is True
                     and (unified or self.profile.get(AuditPilot.PBS_POLICY))):
@@ -1744,6 +1764,8 @@ class Worker:
                         startup_rss[attempt] = point
                         if point[3] is not None:
                             job.update(launch_observed=True, startup_rss_growth_bytes=point[3])
+            if job['state'] in Resources.OCCUPIED:
+                charges[attempt] = job
             jobs.append(job)
             observation = Resources.owned_preparation_observation(attempt, assignment, saved, peak, memory_sample=job)
             if observation is not None:
@@ -1751,6 +1773,7 @@ class Worker:
                     self._bind_observation_host(observation,job['measurement_host'])
                 preparation_observations.append(observation)
         self._live_startup_rss = startup_rss
+        self._last_active_charges = charges
         self._live_launch_records = launch_records
         jobs.extend(getattr(self,'_terminal_class_resources',self._terminal_resources).values())
         preparation_observations.extend(self._terminal_preparation_observations.values())
@@ -2081,6 +2104,7 @@ class Worker:
             process = subprocess.Popen(command, cwd=profile['root'], env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             self.processes[attempt] = process
+            self._launched_here.add(attempt)
         exclusive(attempt / 'SUPERVISOR_LAUNCH.json', dict(pid=process.pid, epoch=time.time()))
 
     def _poll_supervisor(self, attempt, process):
@@ -2562,6 +2586,9 @@ class Worker:
             if not supervisor_session_ended(attempt):
                 return  # wait for the exact owner's supervisor to release its lock
         if state['state'] == 'ASSIGNED':
+            part = PBSAttempt.controller_rollover_part()
+            if part is not None and PBSAttempt.controller_rollover_requested(part):
+                return  # the successor will reconcile this same durable assignment
             self._launch(attempt); state = read(attempt / 'WORKER_STATE.json')
         payload = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
                        state=state['state'], detail=state['detail'])
@@ -2863,7 +2890,8 @@ class Worker:
                         del pending[attempt]
                         try:future.result()
                         except OSError as error:
-                            if error.errno not in (errno.ENOSPC,errno.EDQUOT):raise
+                            if error.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.ESTALE):
+                                raise
                             # The authoritative attempt remains in the spool.
                             # Retry the ordinary receipt/launch reconciliation.
                             continue
@@ -2877,8 +2905,14 @@ class Worker:
                 if (attempt in launches or attempt in self._native_receipts
                         or attempt in self._native_retired or attempt in self._terminal_resources):
                     continue
-                state = read(attempt/'WORKER_STATE.json')
+                try:
+                    state = read(attempt/'WORKER_STATE.json')
+                except OSError as error:
+                    if error.errno not in (errno.EIO, errno.ESTALE):
+                        raise
+                    continue
                 if state['state'] == 'SUPERSEDED':
+                    self._launched_here.discard(attempt)
                     self._native_retired.add(attempt)
                     continue
                 if state['state'] == 'TRANSFERRED':
@@ -3155,6 +3189,7 @@ class Worker:
                      if hasattr(PBSAttempt, 'local_controller_rollover_run') else None)
         pbs_part = PBSAttempt.independent_worker_part(self.work) if os.environ.get('PBS_JOBID') else None
         next_stop_check = 0.
+        retiring = False
         try:
             if type(self) is Worker and not once and not drain:
                 self._open_native_lanes()
@@ -3162,6 +3197,7 @@ class Worker:
             while controller_owner_pid is None or os.getppid() == controller_owner_pid:
                 if ((rollover_part is not None and PBSAttempt.controller_rollover_requested(rollover_part))
                         or (local_run is not None and PBSAttempt.local_controller_rollover_requested(local_run))):
+                    retiring = rollover_part is not None and pbs_part == rollover_part
                     break
                 if pbs_part is not None and not drain and time.monotonic() >= next_stop_check:
                     next_stop_check = time.monotonic()+1
@@ -3212,8 +3248,18 @@ class Worker:
                     self.stop.wait(self.poll_seconds)
         finally:
             # Stopping polling never signals the detached scientific process.
-            event(self.profile, 'WORKER_STOP', pending=self.pending())
-            self.close()
+            try:
+                # A live retirement has no drain decision. Do not rescan the
+                # retiring spool while the final RPC threads are still active.
+                if retiring:
+                    event(self.profile, 'WORKER_STOP', controller_rollover=True)
+                else:
+                    event(self.profile, 'WORKER_STOP', pending=self.pending())
+            finally:
+                self.close()
+        if retiring and (self.processes or getattr(self, '_launched_here', None)):
+            from .rpe_keeper_handoff import retire
+            retire(rollover_part, self._launched_here | self.processes.keys())
 
     def close(self):
         if (stop := getattr(self, '_native_readiness_stop', None)) is not None:

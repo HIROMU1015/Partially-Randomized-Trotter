@@ -3388,6 +3388,8 @@ class DistributedExecutor(ConcurrentExecutor):
     def _local_daemon_alive(self, pid, profile_path):
         if type(pid) is not int: return False
         try:
+            if Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[-1].strip().startswith(b'D '):
+                return None  # no positive owner match, never signal a blocked PID
             command = Path('/proc/%s/cmdline' % pid).read_bytes().decode(errors='replace')
             return str(profile_path) in command and str(self.worker_script) in command
         except OSError: return False
@@ -3409,6 +3411,8 @@ class DistributedExecutor(ConcurrentExecutor):
         pid = previous.get('pid')
         if type(pid) is int and pid > 0:
             try:
+                if Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[-1].strip().startswith(b'D '):
+                    return
                 args = Path('/proc/%s/cmdline' % pid).read_bytes().decode(errors='replace').split('\0')
                 if (str(profile_path) in args and '--profile' in args
                         and args[args.index('--profile')+1] == str(profile_path)
@@ -5743,6 +5747,8 @@ class DistributedExecutor(ConcurrentExecutor):
     def _capacity_feedback(self, host, *, history=None, now=None, queue_rows=None, ready_preparations=None,
                            advisory_only=False, ordered_queue=None):
         now=time.monotonic() if now is None else now
+        from . import rpe_keeper_handoff as keeper
+        prep_limit = keeper.preparation_limit(getattr(self, '_controller_rollover_part', None))
         if history is None:history=self.store.capacity_history(host,self.state.allocation_epoch,self._capacity_wait_totals(now))
         usable, adopted, selected = history
         local = self.distributed.get('local_worker') or {}
@@ -5871,6 +5877,9 @@ class DistributedExecutor(ConcurrentExecutor):
             if row is None or row['state'] != 'QUEUED' or row['method'] in self.pbs_held_methods:
                 continue
             if task.rule['kind']=='preparation':
+                if prep_limit and keeper.deferred(self, host, row, prep_limit):
+                    wait_counts['LONG_PREPARATION_DEFERRED'] += 1
+                    continue
                 deps_ready=(ready_preparations.get(task.job.name,False) if ready_preparations is not None
                        else self._task_ready(task,row,verify=False))
                 if not deps_ready:
@@ -10459,6 +10468,8 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _poll_prepared(self, host, value, mark, claim_timings):
         """Plan against current offers, then commit only live claims."""
+        from . import rpe_keeper_handoff as keeper
+        prep_limit = keeper.preparation_limit(getattr(self, '_controller_rollover_part', None))
         from . import rpe_q3_coordinator as Q
         s = self.state
         poll_started = time.monotonic()
@@ -11314,6 +11325,9 @@ class DistributedExecutor(ConcurrentExecutor):
                         live_offer['guard_bytes'])):
                     continue
                 if pilot is not None and not AuditPilot.revocable_audit(row):
+                    continue
+                if prep_limit and keeper.deferred(self, host, row, prep_limit):
+                    wait(task, 'LONG_PREPARATION_DEFERRED')
                     continue
                 if task.rule['kind']=='preparation' and not self._task_ready(task,row,verify=False):
                     wait(task, 'PREPARATION_DEPENDENCY_OR_ARTIFACT_WAIT')
@@ -12757,8 +12771,11 @@ class DistributedExecutor(ConcurrentExecutor):
         profile_path = self.run_dir/'distributed'/'LOCAL_WORKER.json'
         handoff = self._controller_rollover_requested()
         if self.local_worker is None:
-            if handoff and getattr(self, '_local_controller_rollover', False):
-                return  # The keeper checks the spool lock before replacing the controller.
+            if handoff:
+                from .rpe_pbs_attempt_control import controller_rollover_requested
+                if (getattr(self, '_local_controller_rollover', False)
+                        or controller_rollover_requested(self.run_dir)):
+                    return  # The keeper checks the spool lock before replacing the controller.
             if self._local_daemon_alive(self.local_worker_pid, profile_path):
                 os.kill(self.local_worker_pid, signal.SIGTERM)
             return
@@ -12772,7 +12789,13 @@ class DistributedExecutor(ConcurrentExecutor):
 
                 progress = ShutdownProgress()
                 progress.mark('controller', 'waiting_for_local_poller_handoff')
+                from .rpe_keeper_handoff import watching
                 while True:
+                    if watching(self.run_dir, worker.pid, os.getpid()):
+                        # The old process now only reaps its children. The gateway
+                        # independently requires WORKER.lock to be free.
+                        self.log(event='PBS_POLLER_RETIRED', pid=worker.pid)
+                        return
                     try:
                         worker.wait(timeout=2)
                         break
