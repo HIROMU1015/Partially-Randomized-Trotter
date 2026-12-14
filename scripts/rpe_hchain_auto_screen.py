@@ -16,7 +16,7 @@ from trottertracks.rpe_hchain_determination import digest
 from trottertracks.rpe_hchain_price_wave import RevisionWave
 from trottertracks.rpe_hchain_preparation_validation import price_counts
 from trottertracks.rpe_local0_search import write
-from trottertracks.rpe_phase1_screening import WORKER, plan_checks, worker_files
+from trottertracks.rpe_phase1_screening import PRICE_WORKER, WORKER, plan_checks, worker_files
 from trottertracks.rpe_phase2_candidate_reduction import PASS
 from trottertracks.rpe_phase2_wave import DecisionWave
 from trottertracks.rpe_phase2_decision import allocation_id
@@ -47,13 +47,64 @@ class ScreenBackend(Backend):
     worker = WORKER
     admission = None
 
+    def prices(self, action, receipt):
+        import base64
+        import hashlib
+        for item in receipt['receipts']:
+            archive = item.get('events')
+            if isinstance(archive, dict) and 'inline_json_xz' in archive:
+                raw = base64.b64decode(archive['inline_json_xz'], validate=True)
+                if len(raw) != archive['size_bytes'] or hashlib.sha256(raw).hexdigest() != archive['sha256']:
+                    raise ValueError('Changed phase-one event archive')
+        super().prices(action, receipt)
+
+    def original_path(self, original, action):
+        # Relative locators come from Executor.root or the RUN. A stale
+        # mount prefix or a short ID may be rebound only to that same job.
+        path = Path(original)
+        root = Path(getattr(self.executor, 'root', self.run))
+        source = (self.run if path.parts[:1] == ('jobs',) else root) / path
+        if (source/'REQUEST.json').is_file() or not hasattr(self.executor, 'store'):
+            return source
+        from trottertracks.rpe_q3_store import digest as request_digest
+        method = self.cases[action['configuration_id']]['method']
+        owner = self.executor.store.row(path.name)
+        candidate = self.run / 'jobs' / method / path.name
+        if (not owner or owner['state'] != 'ACCEPTED' or owner.get('adopted_epoch') is None
+                or owner['method'] != method or owner['request']['request_id'] != path.name
+                or request_digest(json.loads((candidate/'REQUEST.json').read_bytes())) != owner['request_sha256']):
+            raise ValueError('No matching adopted source for Q3 locator')
+        return candidate
+
+    def serialize(self, packet):
+        # Preserve the exact canonical bytes (also the preparation identity).
+        # Avoid Python's quadratic decimal encoder for huge raw Q3 bounds.
+        from trottertracks.rpe_method_optimizer import _outcome_text
+        def encode(value):
+            if type(value) is int and value.bit_length() > 12000:
+                if value.bit_length() <= 16384:
+                    from decimal import Decimal
+                    return str(Decimal(value))
+                return _outcome_text(value)
+            if isinstance(value, dict):
+                return '{' + ','.join(json.dumps(k) + ':' + encode(value[k]) for k in sorted(value)) + '}'
+            return json.dumps(value, sort_keys=True, separators=(',', ':'))
+        return ('{' + ','.join(json.dumps(k) + ':' + (encode(v) if k == 'outcome' else
+                json.dumps(v, sort_keys=True, separators=(',', ':'))) for k,v in sorted(packet.items())) + '}').encode()
+
     def validate_original(self, action, req, prior):
         if action['kind'] == 'TERMINAL':
             if (prior.get('status') != 'INCONCLUSIVE' or not req.get('request_id')
                     or req['method'] != self.cases[action['configuration_id']]['method']
                     or fraction(prior['MSE_upper']) != self.upper[action['allocation']]
-                    or not fraction(prior['MSE_lower']) <= Fraction(EPSILON)**2 < fraction(prior['MSE_upper'])):
+                    or not 0 <= fraction(prior['MSE_lower']) <= Fraction(EPSILON)**2 < self.upper[action['allocation']]):
                 raise ValueError('Not an accepted inconclusive Q3 allocation')
+
+    def preparation(self, plan, kind, sha):
+        request = super().preparation(plan, kind, sha)
+        if kind == 'PRICE':
+            request['preparation']['command'][2] = '@TRANSPORT@/' + PRICE_WORKER
+        return request
 
     def reserve(self, request):
         if self.admission is None:
@@ -117,6 +168,15 @@ class AutoScreen:
                 or plan.get('phase2_policy', {}).get('mode', 'OFF') != 'OFF'
                 or plan.get('price_policy', {}).get('revision_mode', 'OFF') != 'OFF'):
             raise ValueError('Separate phase-one screening requires an unmixed fixed PLAN')
+        self.comparison = dict(p4_mode=self.option.get('p4_mode','LEGACY'),
+                               p4_min_affected=self.option.get('p4_min_affected'))
+        self.model_error = None
+        if 'fixed_r_model' in self.option:
+            from trottertracks.rpe_phase1_model import load_model
+            try:
+                self.comparison['model'] = load_model(self.option['fixed_r_model'], self.option['plan_sha256'])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                self.model_error = str(exc)[:320]
         self.provider = provider
         self.plan = plan
         # The private price ledger cannot change registration, κ or the Q3 verdict.
@@ -133,6 +193,16 @@ class AutoScreen:
         self.backend.screen_files = {kind: worker_files(Path(__file__).resolve().parents[1], (kind,))
                                      for kind in self.option['actions']}
         self.backend.budget = self.option['budget']
+        self.price_worker_pending = False
+        if 'PRICE' in self.backend.screen_files and hasattr(executor, 'distributed'):
+            local = executor.distributed.get('local_worker') or {}
+            required = self.backend.screen_files['PRICE'].get(PRICE_WORKER)
+            if not required or not any(
+                    r['profile'].get('preparation_adapter_manifest', {}).get('files', {}).get(PRICE_WORKER) == required
+                    for r in local.get('preparation_profiles', ())
+                    if r.get('stage') == 'determination' and r.get('provider') == 'HCHAIN_DETERMINATION'):
+                self.price_worker_pending = True
+                self.comparison['p4_mode'] = 'DEFER'
         self.accepted = self.backend.accepted = {}
         self.status = {}
         self.runs = 0
@@ -142,8 +212,62 @@ class AutoScreen:
         with self.wave.connection() as db:
             db.execute('CREATE INDEX IF NOT EXISTS screen_status ON work(status)')
             db.execute('CREATE INDEX IF NOT EXISTS screen_allocation ON work(allocation,status)')
+            for rid, result in db.execute("SELECT id,result FROM work WHERE status='TECHNICAL_HOLD' "
+                                          "AND job IS NULL AND result IS NOT NULL"):
+                self.backend.holds[rid] = json.loads(result)['reason']
             for rid, request, receipt in db.execute("SELECT id,request,result FROM work WHERE status='ACCEPTED'"):
                 self.accepted[rid] = (json.loads(request), json.loads(receipt))
+
+        if ('TERMINAL' in self.option['actions']
+                and hasattr(getattr(executor, 'store', None), 'unstarted_determinations')):
+            try:
+                self.restore_queued()
+            except Exception:
+                self.close()
+                raise
+
+    def restore_queued(self):
+        """Repair the reserve/record gap. Never create a reservation or change its state."""
+        from trottertracks.rpe_preparation_queue import normalize_preparation_request
+        from trottertracks.rpe_method_optimizer import _outcome_int
+        from trottertracks.rpe_q3_store import digest as request_digest
+        store = self.executor.store
+        with self.wave.connection() as db:
+            known = {r[0] for r in db.execute("SELECT job FROM work WHERE job IS NOT NULL")}
+        for job in store.unstarted_determinations():
+            if job in known:
+                continue
+            try:
+                owner = store.row(job)
+                if not owner or owner['state'] != 'QUEUED' or owner['attempt_id'] is not None:
+                    continue
+                request = owner['request']
+                sha = request['preparation']['inputs']['PHASE2_PACKET.json']
+                expected = normalize_preparation_request(self.backend.preparation(self.plan, 'TERMINAL', sha))
+                if request != expected or expected['request_id'] != job:
+                    continue
+                if request_digest(request) != owner['request_sha256']:
+                    raise ValueError('Queued request hash differs')
+                packet = json.loads(self.executor.artifact_cache.read_verified_bytes(sha), parse_int=_outcome_int)
+                a, req, prior = packet['action'], packet['request'], packet['outcome']
+                case = packet['case']
+                aid = allocation_id(req)
+                if (a['kind'] != 'TERMINAL' or a['phase'] != 1 or a['terminal_version'] != TERMINAL
+                        or a['evaluator'] != VERSION or a['id'] != digest({k:v for k,v in a.items() if k!='id'})
+                        or aid != a['allocation'] or allocation_id(a) != aid or case['id'] != req['configuration_id']
+                        or req['method'] != case['method'] or packet['plan']['owner'] != self.plan['owner']
+                        or req['request_id'] != prior['request_id'] or prior['status'] != 'INCONCLUSIVE'):
+                    raise ValueError('Mismatched queued terminal packet')
+                bound = fraction(prior['MSE_upper'])
+                if not 0 <= fraction(prior['MSE_lower']) <= Fraction(EPSILON)**2 < bound:
+                    raise ValueError('Invalid queued terminal interval')
+                cohort = case['method'] + '/' + str(len(a['N_X'])-1)
+                self.record_owner(cohort, a, job, json.dumps([hex(bound.numerator), hex(bound.denominator)]))
+            except (KeyError, ValueError, TypeError, ArithmeticError, OSError) as exc:
+                if temporary(exc):
+                    raise
+                self.skipped['queued_identity_hold'] += 1
+                self.executor.log(event='SCREEN_OWNER_HOLD', job=job, reason=str(exc)[:320])
 
     def close(self):
         self.prices.ledger.close()
@@ -190,26 +314,43 @@ class AutoScreen:
 
     def issue(self, cohort, action, *, peak=None):
         rid = action['id']
+        detail = None
         try:
             job = self.backend.submit(rid, action)
         except Exception as error:
             if action['kind'] != 'TERMINAL' or temporary(error):
                 raise
+            detail = str(error)[:320]
             self.backend.holds[rid] = type(error).__name__
             job = None
         if not job and (action['kind'] != 'TERMINAL' or rid not in self.backend.holds):
             return None
+        # Keep the original bound for an owner restored before selector replay.
+        # Acceptance replaces this provisional value with the verified proof.
+        prior = json.dumps(dict(peak=peak)) if peak else None
+        if not job:
+            prior = json.dumps(dict(reason=self.backend.holds[rid], detail=detail,
+                                    source=str(self.backend.inputs.get(action['allocation']))))
+        if job and action['kind'] == 'TERMINAL':
+            bound = self.backend.upper[action['allocation']]
+            prior = json.dumps([hex(bound.numerator), hex(bound.denominator)])
+        self.record_owner(cohort, action, job, prior)
+        return job
+
+    def record_owner(self, cohort, action, job, prior):
+        rid = action['id']
         with self.wave.connection() as db:
-            # Keep the original bound for an owner restored before selector replay.
-            # Acceptance replaces this provisional value with the verified proof.
-            prior = json.dumps(dict(peak=peak)) if peak else None
-            if job and action['kind'] == 'TERMINAL':
-                bound = self.backend.upper[action['allocation']]
-                prior = json.dumps([hex(bound.numerator), hex(bound.denominator)])
-            db.execute('INSERT INTO work(id,cohort,allocation,status,job,request,result) VALUES(?,?,?,?,?,?,?)',
+            # Requalify only legacy pre-reservation holds, once, on normal
+            # selection. Never overwrite a bound attempt or diagnosed failure.
+            changed = db.execute("""INSERT INTO work(id,cohort,allocation,status,job,request,result)
+                       VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                       status=excluded.status, job=excluded.job, result=excluded.result
+                       WHERE work.status='TECHNICAL_HOLD' AND work.job IS NULL AND work.result IS NULL
+                       AND work.allocation=excluded.allocation AND work.cohort=excluded.cohort""",
                        (rid, cohort, action['allocation'], 'SUBMITTED' if job else 'TECHNICAL_HOLD',
                         job, json.dumps(action), prior))
-        return job
+            if not changed.rowcount:
+                raise ValueError('Another screening owner already exists')
 
     def tick(self, slots):
         """Called only at an idle boundary after the normal selector and preparation queue."""
@@ -231,14 +372,15 @@ class AutoScreen:
         jobs, result, counts = plan_checks(
             self.cases, self.rows, self.prices.current, self.accepted.values(),
             actions=self.option['actions'], paths=self.plan['scope']['price_paths'],
-            threshold=Fraction(EPSILON)**2)
+            threshold=Fraction(EPSILON)**2, **self.comparison)
         busy = {a['id'] for a in active}
         terminal_cases = {a['configuration_id'] for a in active if a['kind'] == 'TERMINAL'}
         used = {pid for a in active for pid in a.get('physical_rounds', ())}
         used.update(a['physical_id'] for a in active if a['kind'] == 'PRICE')
         with self.wave.connection() as db:
             held = {rid: json.loads(req) for rid, req in db.execute(
-                "SELECT id,request FROM work WHERE status='TECHNICAL_HOLD'")}
+                "SELECT id,request FROM work WHERE status='TECHNICAL_HOLD' "
+                "AND (job IS NOT NULL OR result IS NOT NULL OR json_extract(request,'$.kind')!='TERMINAL')")}
         for action in held.values():
             used.update(action.get('physical_rounds', ()))
             if action['kind'] == 'PRICE':
@@ -280,7 +422,8 @@ class AutoScreen:
             state = 'INPUT_HOLD'
         self.status = dict(status=state, submitted=running, accepted=len(self.accepted), skipped=dict(self.skipped),
                            technical_holds=len(held), waiting=dict(Counter(self.backend.holds.values())),
-                           cohorts=counts)
+                           cohorts=counts, model_error=self.model_error,
+                           p4_mode=self.comparison['p4_mode'], price_worker_pending=self.price_worker_pending)
         write(self.directory / 'STATUS.json', self.status, compact=True, only_changed=True)
         if not running and not self.executor._user_stop_requested():
             self.handoff(result)
@@ -297,6 +440,8 @@ class AutoScreen:
                             missing_direct=row['cost']['missing'], dominated_by=row.get('dominated_by'),
                             incumbent=leader and leader['allocation'],
                             upper=leader and str(leader['cost']['direct_upper']))
+                if 'conditional' in row:
+                    item['conditional'] = row['conditional']
                 print(json.dumps(item, separators=(',', ':')), file=stream)
         os.replace(temp, path)
 
@@ -485,9 +630,9 @@ class CostChecks:
         actions = set(engine.option['actions']) - {'TERMINAL'}
         jobs, result, _ = plan_checks(engine.backend.cases, rows, prices, (engine.accepted[r] for r in proofs),
                                      actions=actions, paths=engine.plan['scope']['price_paths'],
-                                     threshold=Fraction(EPSILON)**2)
+                                     threshold=Fraction(EPSILON)**2, **engine.comparison)
         self.dirty.pop(group)
-        if result['incumbents'] and group not in self.ceilings:
+        if (result['incumbents'] or result.get('conditional_leaders')) and group not in self.ceilings:
             self.ceilings.add(group)
             for cid in self.groups[group]:
                 if cid not in self.registered:
@@ -538,6 +683,8 @@ class ParallelTerminal:
                     "SELECT id,status,request,result,job FROM work WHERE status IN ('SUBMITTED','TECHNICAL_HOLD')"):
                 action = json.loads(payload)
                 if status == 'TECHNICAL_HOLD':
+                    if job is None and prior is None and action['kind'] == 'TERMINAL':
+                        continue
                     self.held.add(rid)
                     if self.cost_enabled and action['kind'] != 'TERMINAL':
                         self.cost.changed(action, held=True)

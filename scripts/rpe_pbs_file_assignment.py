@@ -1626,12 +1626,12 @@ def updated_worker_spec(before, token, update, *, peers=None, plan=None):
             raise ValueError('Expected an adaptive H-chain RUN without a different active κ rule')
         pbs['adaptive_kappa_rule'] = deepcopy(rule)
     if 'phase1_screening' in update:
-        from trottertracks.rpe_phase1_screening import validate_settings
+        from trottertracks.rpe_phase1_screening import compatible_screening, validate_settings
         screening = update['phase1_screening']
         settings = (plan or {}).get('round', {}).get('hchain')
         validate_settings(settings, screening, update['worker_root'])
-        if (pbs.get('offline_phase1_screening', screening) != screening
-                or settings.get('phase1_screening', screening) != screening):
+        if (not compatible_screening(pbs.get('offline_phase1_screening'), screening)
+                or not compatible_screening(settings.get('phase1_screening'), screening)):
             raise ValueError('Incompatible continued screening policy')
         pbs['offline_phase1_screening'] = deepcopy(screening)
     if 'offline_phase1_screening' in pbs and ('shadow_determination' in update or pbs.get('offline_shadow_determination')):

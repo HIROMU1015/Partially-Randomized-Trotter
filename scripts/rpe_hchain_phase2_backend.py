@@ -49,6 +49,12 @@ class Backend:
                 if a.get('job') and a.get('status') in ('INCONCLUSIVE','MODEL_BOUND_MEETS_ADOPTED_THRESHOLD'):
                     self.inputs[allocation_id(dict(a,configuration_id=cid))]=a['job']
 
+    def original_path(self, original, action):
+        return self.run/original
+
+    def serialize(self, packet):
+        return json.dumps(packet,sort_keys=True,separators=(',',':')).encode()
+
     def submit(self, rid, action):
         if rid in self.holds:
             self.holds.pop(rid)
@@ -60,12 +66,13 @@ class Backend:
         if not original:
             self.holds[rid]='WAITING_FOR_ORIGINAL_ALLOCATION'
             return None
-        source=self.run/original
+        source=self.original_path(original, action)
         if not (source/'REQUEST.json').is_file() or not (source/'OUTCOME.json').is_file():
             self.holds[rid]='WAITING_FOR_ORIGINAL_Q3_FILES'
             return None
         req=json.loads((source/'REQUEST.json').read_bytes())
-        prior=json.loads((source/'OUTCOME.json').read_bytes())
+        from trottertracks.rpe_method_optimizer import _outcome_int
+        prior=json.loads((source/'OUTCOME.json').read_bytes(), parse_int=_outcome_int)
         cid=action['configuration_id']
         if prior['request_id']!=req['request_id'] or allocation_id(req)!=action['allocation']:
             raise ValueError('Different historical Q3 allocation')
@@ -97,9 +104,14 @@ class Backend:
                 self.holds[rid]='INSUFFICIENT_FIXED_PATHS'
                 return None
             packet['indices']=[i for i in range(count) if not self.available_path(cell,i).is_file()]
-        raw=json.dumps(packet,sort_keys=True,separators=(',',':')).encode()
+        raw=self.serialize(packet)
         sha=hashlib.sha256(raw).hexdigest()
         self.executor.artifact_cache.put({sha:base64.b64encode(raw).decode()})
+        request=self.preparation(plan, kind, sha)
+        self.holds.pop(rid,None)
+        return self.reserve(request)
+
+    def preparation(self, plan, kind, sha):
         fixed=self.settings['provider_source']
         directory=(plan.get('provider_contract') or {}).get('provider_directory','scripts/h6_fixed_run')
         request=dict(method='HCHAIN', route=dict(kind='preparation'), original_contract=dict(
@@ -113,8 +125,7 @@ class Backend:
                 command=['@PYTHON@','-B','@TRANSPORT@/'+self.worker,
                          '@INPUTS@/PHASE2_PACKET.json','@SOURCE@/'+directory,'@PATH:hchain_assets@',
                          '@VIEW:risk@','@WORK@']))
-        self.holds.pop(rid,None)
-        return self.reserve(request)
+        return request
 
     def reserve(self, request):
         return self.executor.submit_preparation(request,budget=self.budget,approved=True,contract=request['original_contract'])

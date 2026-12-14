@@ -1380,6 +1380,12 @@ class JobStore:
                 return None
             return db.execute('SELECT COALESCE(max(sequence),0) FROM events').fetchone()[0]
 
+    def unstarted_determinations(self):
+        with self._connection(short=True) as db:
+            return [r[0] for r in db.execute(
+                "SELECT job_id FROM jobs WHERE method='PREPARATION:determination' "
+                "AND state='QUEUED' AND attempt_id IS NULL")]
+
     def unsettled_hchain_preparation_ids(self):
         """Owned/live preparation reservations and received, unpublished successes.
 

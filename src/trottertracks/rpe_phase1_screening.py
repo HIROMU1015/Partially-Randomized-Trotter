@@ -16,6 +16,7 @@ from .rpe_price_policy import fraction
 
 KINDS = ('TERMINAL', 'STRICT_CLOSURE', 'PRICE')
 WORKER = 'scripts/run_rpe_phase1_screen_worker.py'
+PRICE_WORKER = 'scripts/run_rpe_phase1_price_worker.py'
 
 
 def worker_files(root, kinds=KINDS):
@@ -34,14 +35,22 @@ def worker_files(root, kinds=KINDS):
         modules.extend(['rpe_phase2_closure','rpe_df_closure_screening','rpe_hchain_signal_primitives'])
     if 'PRICE' in kinds:
         modules.append('rpe_hchain_price_lowering')
+        # A continued profile may still pin a pre-fix release.
+        if (Path(root) / PRICE_WORKER).is_file():
+            names.append(PRICE_WORKER)
     names.extend('src/trottertracks/' + name + '.py' for name in modules)
     return {name: hashlib.sha256((Path(root) / name).read_bytes()).hexdigest() for name in names}
 
 
 def validate_settings(settings, option, root):
+    optional = {'parallel_terminal', 'parallel_cost', 'fixed_r_model', 'p4_mode', 'p4_min_affected'}
     if (not root or not settings or settings.get('shadow_determination')
             or not isinstance(option, dict)
-            or set(option) - {'parallel_terminal', 'parallel_cost'} != {'plan_sha256','risk_view','actions','budget'}
+            or set(option) - optional != {'plan_sha256','risk_view','actions','budget'}
+            or option.get('p4_mode', 'LEGACY') not in ('LEGACY', 'DEFER', 'IMPACT')
+            or ('p4_min_affected' in option or option.get('p4_mode') == 'IMPACT') and (
+                option.get('p4_mode') != 'IMPACT' or type(option.get('p4_min_affected')) is not int
+                or option['p4_min_affected'] < 1)
             or type(option.get('parallel_terminal', False)) is not bool
             or type(option.get('parallel_cost', False)) is not bool
             or option['plan_sha256'] != settings['plan']['sha256']
@@ -53,6 +62,17 @@ def validate_settings(settings, option, root):
             or option['budget'] != 'UNLIMITED' and not (
                 type(option['budget']) is int and option['budget'] > 0)):
         raise ValueError('Invalid independent phase-one screening settings')
+    if 'fixed_r_model' in option:
+        model = option['fixed_r_model']
+        if (not isinstance(model,dict) or set(model) - {'calibration_sha256'} != {'directory','final_sha256','groups'}
+                or 'calibration_sha256' in model and (not isinstance(model['calibration_sha256'],str)
+                                                        or len(model['calibration_sha256']) != 64)
+                or not isinstance(model['directory'],str) or not Path(model['directory']).is_absolute()
+                or not isinstance(model['final_sha256'],str) or len(model['final_sha256']) != 64
+                or not isinstance(model['groups'],list) or not model['groups']
+                or not all(isinstance(k,str) for k in model['groups'])
+                or option.get('p4_mode') not in ('DEFER','IMPACT')):
+            raise ValueError('Expected a pinned fixed-R validation and explicit phase-one price mode')
 
 
 def configure(selected, settings, option, root, commit):
@@ -83,12 +103,22 @@ def enable_local_determination(distributed):
         distributed['host_stage_capabilities']['local'] = [*caps, 'determination']
 
 
+def compatible_screening(before, after):
+    # An explicit controller update may add a comparison layer once. Original
+    # actions, worker, budget, plan and all earlier comparison inputs stay pinned.
+    if before is None:
+        return True
+    extra = set(after) - set(before)
+    return (extra <= {'fixed_r_model', 'p4_mode', 'p4_min_affected'}
+            and all(k in after and after[k] == value for k, value in before.items()))
+
+
 def migrate_screening(previous, current):
     """Only add the requested route. Never replace an earlier policy or worker."""
     before, after = previous['hchain'], current['hchain']
     option = after['phase1_screening']
     if (before.get('shadow_determination') or before['plan']['sha256'] != option['plan_sha256']
-            or before.get('phase1_screening', option) != option):
+            or not compatible_screening(before.get('phase1_screening'), option)):
         raise ValueError('Incompatible continued screening policy')
     before['phase1_screening'] = deepcopy(option)
     enable_local_determination(previous['executor']['distributed'])
@@ -107,7 +137,8 @@ def migrate_screening(previous, current):
             raise ValueError('Incompatible continued screening worker')
 
 
-def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold):
+def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
+                model=None, p4_mode='LEGACY', p4_min_affected=None):
     """Rebuild decisions from accepted observations. Prices never change MSE."""
     scoped, allocations, pending, closure = {}, [], {}, {}
     terminal, measured = {}, {}
@@ -163,6 +194,9 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold):
     direct = {k: p if p['stage'] == 'P4' else dict(stage='P1', point=p.get('point'))
               for k, p in prices.items()}
     result = classify(allocations, scoped, direct, closure)
+    if model:
+        from .rpe_phase1_model import narrow
+        narrow(result, {cid: cases[cid] for cid in scoped}, direct, closure, model)
     candidates = defaultdict(list)
     heads = {}
     for a in result['details'].values():
@@ -200,7 +234,7 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold):
                     add(a, 'STRICT_CLOSURE', rounds=rounds, physical_rounds=physical)
                     reserved.update(physical)
                     break
-            elif a['cost']['missing'] and paths >= 8 and scoped[cid]['method'] == 'PR_DF':
+            elif p4_mode == 'LEGACY' and a['cost']['missing'] and paths >= 8 and scoped[cid]['method'] == 'PR_DF':
                 if 'PRICE' in actions and a['job']:
                     missing = a['cost']['missing']
                     if cohort in result['incumbents']:
@@ -218,9 +252,11 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold):
 
     # A competing cell is useful when its estimated contribution alone
     # could close the remaining gap. This is only a priority test.
-    if 'PRICE' in actions and paths >= 8:
+    if p4_mode != 'DEFER' and 'PRICE' in actions and paths >= 8:
         impacts = price_discriminants(result, scoped, direct)
         for pid in sorted(impacts, key=lambda p: (-impacts[p]['count'], p)):
+            if p4_mode == 'IMPACT' and impacts[pid]['count'] < p4_min_affected:
+                continue
             if pid not in reserved:
                 for aid in impacts[pid]['affected']:
                     a = result['details'][aid]

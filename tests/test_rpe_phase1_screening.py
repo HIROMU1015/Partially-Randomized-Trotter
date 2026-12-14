@@ -622,3 +622,224 @@ def test_final_owner_blocks_parallel_alias_after_restart(tmp_path, kind):
     feed.poll(set(),{'retired'})
     assert not feed.disabled and feed.deferred == 1 and sent == []
     engine.close()
+
+
+def fixed_screen(tmp_path, **options):
+    cache, queue = {}, {}
+    from trottertracks.rpe_q3_store import digest as request_digest
+
+    def submit(request, **kwargs):
+        request = normalize_preparation_request(request)
+        job = request['request_id']
+        assert job not in queue
+        queue[job] = dict(state='QUEUED', attempt_id=None, request=request, request_sha256=request_digest(request))
+        return job
+
+    store = SimpleNamespace(unstarted_determinations=lambda:list(queue), row=queue.get)
+    executor = SimpleNamespace(state=SimpleNamespace(failure=None), _user_stop_requested=lambda:False,
+        artifact_cache=SimpleNamespace(put=cache.update, read_verified_bytes=lambda k:base64.b64decode(cache[k])),
+        submit_preparation=submit, preparation_result=lambda *a,**kw:None, store=store, log=lambda **kw:None)
+    settings = dict(plan=dict(sha256='p'),provider_source=dict(commit='1'*40,files={}),assets=dict(files={}),
+                    phase1_screening=dict(plan_sha256='p',actions=list(KINDS),budget=4,parallel_terminal=True,**options))
+    case = cases('a')
+    original = tmp_path/'jobs/PR_DF/a1'
+    original.mkdir(parents=True)
+    request = dict(configuration_id='a',method='PR_DF',N_X=[1],N_Y=[1],request_id='a1',route={})
+    (original/'REQUEST.json').write_text(json.dumps(request))
+    prior = dict(request_id='a1',status='INCONCLUSIVE',MSE_lower=0,MSE_upper=2000)
+    (original/'OUTCOME.json').write_text(json.dumps(prior))
+    owner = dict(method='PR_DF',request=request,request_sha256=request_digest(request),state='ACCEPTED',adopted_epoch=1)
+    store.row = lambda job: owner if job=='a1' else queue.get(job)
+    def start():
+        engine = AutoScreen(tmp_path,executor,settings,dict(owner='test',scope=dict(price_paths=8)),None)
+        engine.initialize(case,{},dict(PR_DF=dict(by_configuration=[row('a',1)])))
+        return engine
+    return start, queue, executor, owner
+
+
+@pytest.mark.parametrize('problem', ['none','attempt','identity','held'])
+def test_queue_handoff_requires_unstarted_identical_owner(tmp_path, problem):
+    start, queue, _, _ = fixed_screen(tmp_path)
+    engine = start()
+    assert engine.tick(1)
+    job, = queue
+    with engine.wave.connection() as db:
+        if problem == 'held':
+            db.execute("UPDATE work SET status='TECHNICAL_HOLD'")
+        else:
+            db.execute('DELETE FROM work')  # crash after reserve, before recording ownership
+    engine.close()
+    if problem=='attempt':
+        queue[job]['attempt_id']='t'
+    if problem=='identity':
+        queue[job]['request_sha256']='bad'
+    for i in range(2):
+        engine = start()
+        feed = ParallelTerminal(engine, cases('a').values(),lambda:False)
+        assert list(feed.jobs.values()) == ([job] if problem=='none' else [])
+        if problem=='none':
+            assert list(engine.backend.upper.values())==[2000]
+            assert engine.tick(1)
+        engine.close()
+    assert list(queue)==[job]
+
+
+@pytest.mark.parametrize('valid', [True,False])
+def test_requalify_unreserved_legacy_only_once(tmp_path, valid):
+    start, queue, _, owner = fixed_screen(tmp_path)
+    engine = start()
+    cohort, a = check(cases('a'),[row('a',1)],{})[0][0]
+    engine.record_owner(cohort,a,None,None)
+    engine.close()
+    if not valid:
+        owner['adopted_epoch']=None
+    engine = start()
+    feed = ParallelTerminal(engine,cases('a').values(),lambda:False)
+    assert not feed.held
+    assert engine.tick(1) is valid
+    with engine.wave.connection() as db:
+        status, prior = db.execute('SELECT status,result FROM work').fetchone()
+    assert status==('SUBMITTED' if valid else 'TECHNICAL_HOLD')
+    if not valid:
+        assert 'adopted source' in json.loads(prior)['detail']
+    engine.close()
+    owner['adopted_epoch']=1
+    engine = start()
+    assert engine.tick(1) is valid
+    assert len(queue)==int(valid)
+    engine.close()
+
+
+def test_raw_bound_canonical_bytes(tmp_path):
+    from trottertracks.rpe_method_optimizer import _outcome_int
+    start, *_ = fixed_screen(tmp_path)
+    engine = start()
+    raw = b'{"action":{},"outcome":{"MSE_upper":{"denominator":1,"numerator":1'+b'0'*10000+b'}}}'
+    assert engine.backend.serialize(json.loads(raw,parse_int=_outcome_int)) == raw
+    engine.close()
+
+
+def resolved(cid):
+    item = dict(physical_id=cid, raw_corrected_independent_propagation=True,
+                numerical=dict(closure=0.), signal=dict(allowance_evidence=dict(raw_corrected_vector_closure=0.)))
+    return (dict(kind='STRICT_CLOSURE',rounds=['0'],physical_rounds=[cid]),dict(rounds={'0':item}))
+
+
+def direct_price(n):
+    return dict(stage='P4',point=n,lo=n,hi=n,basis=dict(paths=8))
+
+
+def test_fixed_r_conditional_price_requires_anchors_and_confirmed_leader(tmp_path):
+    from trottertracks.rpe_phase1_model import load_model
+    def save(name, data):
+        raw=json.dumps(data).encode()
+        (tmp_path/name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+    design=save('DESIGN.json',dict(plan='p'))
+    final=save('FINAL.json',dict(design=design,sources='s',report='r',widths_pp={'2nd/minimum':10,'2nd/tail':None}))
+    spec=dict(directory=str(tmp_path),final_sha256=final,groups=['2nd/minimum','2nd/tail'])
+    model=load_model(spec,'p')
+    assert model['widths']=={'2nd/minimum':Fraction(1,10)}
+    with pytest.raises(ValueError):
+        load_model(spec,'other')
+    data=cases('a','b','d','lead','higher','tie','outside')
+    for cid,q in zip(data,[1,2,4,8,64,8,32]):
+        data[cid]['rounds'][0].update(system='H4',q=q,K=2,actual_step=dict(numerator=1,denominator=2))
+    rows=[row(k,9 if k=='lead' else 11 if k=='tie' else 3 if k=='higher' else 1,
+              PASS if k=='lead' else 'INCONCLUSIVE') for k in data]
+    prices={(cid,ax):direct_price(q) for cid,q in zip('abd',[1,2,4]) for ax in 'XY'}
+    def evaluate(done, policy=model):
+        jobs, result, counts = plan_checks(data,rows,prices,done,actions=KINDS,paths=8,threshold=Fraction(1,4),
+                                          model=policy,p4_mode='DEFER')
+        assert all(j['kind']!='PRICE' for _,j in jobs)
+        assert not result['incumbents']
+        return {a['configuration_id']:a for a in result['details'].values()}
+    assert evaluate([])['higher']['reason']=='PENDING'
+    done=[resolved('lead')]
+    r=evaluate(done)
+    assert r['higher']['reason']=='PRICE_MODEL_CONDITIONAL'
+    assert r['higher']['conditional']['leader']==r['lead']['allocation']
+    assert r['higher']['mse']=='INCONCLUSIVE' and r['higher']['cost']['direct_upper'] is None
+    assert r['tie']['conditional']['lo']==r['lead']['conditional']['hi']
+    assert r['tie']['reason']==r['outside']['reason']=='PENDING'
+    assert evaluate(done,None)['higher']['reason']=='PENDING'
+    prices['a','X']['basis']['paths']=7
+    assert evaluate(done)['higher']['reason']=='PENDING'
+    prices['a','X']['basis']['paths']=8
+    data['higher']['rounds'][0]['R_outer']=2
+    assert evaluate(done)['higher']['reason']=='PENDING'
+
+
+def test_price_impact_gate_and_legacy_worker(tmp_path):
+    from trottertracks.rpe_phase1_screening import PRICE_WORKER, worker_files, compatible_screening
+    data=cases('a','b')
+    rows=[row('a',1,PASS),row('b',2)]
+    prices={('a',ax):direct_price(10) for ax in 'XY'}
+    prices.update({('b',ax):dict(stage='P1',point=20) for ax in 'XY'})
+    for minimum in (1,2):
+        jobs,_,_=plan_checks(data,rows,prices,[resolved('a')],actions=KINDS,paths=8,
+                             threshold=1,p4_mode='IMPACT',p4_min_affected=minimum)
+        assert sum(j['kind']=='PRICE' for _,j in jobs)==int(minimum==1)
+    assert PRICE_WORKER in worker_files(ROOT)
+    assert PRICE_WORKER not in worker_files(ROOT, ('STRICT_CLOSURE','TERMINAL'))
+    assert compatible_screening({'budget':3}, {'budget':3,'p4_mode':'DEFER'})
+    assert not compatible_screening({'budget':3,'p4_mode':'DEFER'}, {'budget':3,'p4_mode':'IMPACT'})
+    start, _, executor, _=fixed_screen(tmp_path)
+    executor.distributed=dict(local_worker=dict(preparation_profiles=[]))
+    engine=start()
+    assert engine.price_worker_pending and engine.comparison['p4_mode']=='DEFER'
+    engine.close()
+
+
+def test_price_native_event_roundtrip(tmp_path,monkeypatch):
+    import lzma
+    import run_rpe_phase1_price_worker as worker
+    import run_rpe_phase1_screen_worker as screen
+    native=SimpleNamespace(to_dict=lambda:dict(phase=3))
+    events=[[native,dict(angle=2),native],[]]
+    monkeypatch.setattr(screen,'execute',lambda *args:dict(receipts=[dict(events=events,index=2)]))
+    packet=tmp_path/'packet'
+    packet.write_text(json.dumps(dict(action=dict(kind='PRICE'))))
+    worker.main(packet,None,None,None,tmp_path)
+    item,=json.loads((tmp_path/'DECISION_RESULT.json').read_bytes())['receipts']
+    archive=item['events']
+    raw=base64.b64decode(archive['inline_json_xz'])
+    assert archive['sha256']==hashlib.sha256(raw).hexdigest() and archive['size_bytes']==len(raw)
+    assert json.loads(lzma.decompress(raw))==[[dict(phase=3),dict(angle=2),dict(phase=3)],[]]
+
+
+def test_external_calibration_bound_to_final_sources(tmp_path):
+    from trottertracks.rpe_phase1_model import estimates, load_model
+    def save(name, data):
+        raw=json.dumps(data).encode()
+        (tmp_path/name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+    def cell(q):
+        return dict(id=str(q),system='H4',method='PR',formula='2nd',K=2,prefix=2,
+                    actual_step=dict(numerator=1,denominator=2),R_outer=1,q=q)
+    anchors={str(q):cell(q) for q in (1,2,4)}
+    design=save('DESIGN.json',dict(plan='p',groups=[dict(cells=anchors)]))
+    sources={f'{pid}-{i}':hashlib.sha256(f'{pid}/{i}'.encode()).hexdigest() for pid in anchors for i in range(8)}
+    final=save('FINAL.json',dict(design=design,sources=save('sources.json',sources),report='r',
+                                 widths_pp={'2nd/minimum':5}))
+    paths={pid:[dict(sha256=sources[f'{pid}-{i}'],X=int(pid),Y=2*int(pid)) for i in range(8)] for pid in anchors}
+    spec=dict(directory=str(tmp_path),final_sha256=final,groups=['2nd/minimum'],
+              calibration_sha256=save('CALIBRATION.json',dict(design=design,paths=paths)))
+    model=load_model(spec,'p')
+    intervals, evidence=estimates({'c':dict(method='PR_DF',rounds=[cell(8)])},{},model)
+    assert intervals['8','X']==(Fraction(38,5),Fraction(42,5))
+    assert intervals['8','Y']==(Fraction(76,5),Fraction(84,5))
+    assert evidence['8']['anchors']==['1','2','4']
+    paths['1'][0]['sha256']='different'
+    spec['calibration_sha256']=save('CALIBRATION.json',dict(design=design,paths=paths))
+    with pytest.raises(ValueError,match='calibration path'):
+        load_model(spec,'p')
+
+
+def test_missing_model_falls_back_and_preserves_direct(tmp_path):
+    start, *_=fixed_screen(tmp_path,fixed_r_model=dict(directory=str(tmp_path),final_sha256='0'*64,
+                                                       groups=['2nd/minimum']),p4_mode='DEFER')
+    engine=start()
+    assert engine.model_error and engine.tick(1)
+    assert engine.status['p4_mode']=='DEFER'
+    engine.close()
