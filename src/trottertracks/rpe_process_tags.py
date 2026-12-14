@@ -17,6 +17,8 @@ _SCAN = f"""
 import os
 import pathlib
 import sys
+import time
+started = time.monotonic()
 try:
     marker = os.memfd_create('{_PROBE_FD}')
     pathlib.Path('/proc/self/comm').write_text('{_PROBE_NAME}')
@@ -24,26 +26,46 @@ except (AttributeError, OSError):
     pass
 since = int(sys.argv.pop(1)[8:]) if sys.argv[1].startswith('--since=') else 0
 targets = {{os.fsencode(value) for value in sys.argv[1:]}}
-uncertain = False
 uid = os.getuid()
+def inspect_pid(path):
+    try:
+        name, rest = (path/'stat').read_bytes().rsplit(b')', 1)
+        if name.partition(b'(')[2] == b'{_PROBE_NAME}':
+            return False
+        fields = rest.split()
+        if fields[0] == b'D':
+            # A tagged descendant cannot predate its own supervisor.
+            # Parent and age alone cannot identify an old Python probe.
+            return not since or int(fields[19]) >= since
+        if targets.intersection((path/'environ').read_bytes().split(bytes(1))):
+            sys.exit(0)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    return False
+
+pending = []
 try:
     for path in pathlib.Path('/proc').glob('[0-9]*'):
         try:
             if int(path.name) != os.getpid() and path.stat().st_uid == uid:
-                fields = (path/'stat').read_bytes().rsplit(b')', 1)[1].split()
-                if fields[0] == b'D':
-                    # A tagged descendant cannot predate its own supervisor.
-                    # Old receipts without a boot-local lower bound stay ambiguous.
-                    if not since or int(fields[19]) >= since:
-                        uncertain = True
-                    continue
-                if targets.intersection((path/'environ').read_bytes().split(bytes(1))):
-                    sys.exit(0)
+                if inspect_pid(path):
+                    pending.append(path)
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
+    # One shared schedule for all blocked PIDs. Most I/O clears in tens
+    # of ms, but the observed p99 reached 1.55 s. Leave room for startup.
+    for ms in (10, 25, 50, 100, 175, 275, 400, 550, 725, 925, 1150, 1400, 1600, 1800):
+        if not pending:
+            break
+        delay = started + ms/1000 - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        elif ms != 1800:
+            continue
+        pending = [path for path in pending if inspect_pid(path)]
 except (OSError, ValueError, IndexError):
     sys.exit(2)
-sys.exit(2 if uncertain else 1)
+sys.exit(2 if pending else 1)
 """
 
 _lock = threading.Lock()

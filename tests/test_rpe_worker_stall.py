@@ -62,6 +62,64 @@ def test_scan_skips_d_and_preserves_ambiguous_owner(tmp_path, since, code):
     assert result.returncode == code
 
 
+@pytest.mark.parametrize('tagged', [False, True])
+def test_drain_and_unknown_recheck_only_transient_d_tasks(tmp_path, monkeypatch, tagged):
+    from types import SimpleNamespace
+
+    control = W.PBSAttempt
+    monkeypatch.setenv('PBS_JOBID', 'synthetic')
+    monkeypatch.setattr(W, 'process_alive', lambda *a: False)
+    row = dict(method='PR_DF', job_id='job', attempt_id='attempt', request_sha256='sha')
+    owner = dict(row, token='token', supervisor_pid=123, pbs_job_id='synthetic',
+                 clock_id=control.stamp()['clock_id'], allocation_dir=str(tmp_path))
+    W.atomic(tmp_path/control.OWNER, owner)
+    W.atomic(tmp_path/'SUPERVISOR_STARTED.json', dict(pid=123))
+    W.save_state(tmp_path, 'UNKNOWN', resource_released=True)
+    worker = SimpleNamespace(records={tmp_path:row}, _terminal_resources={})
+    profile = dict(pbs=dict(allocation_dir=str(tmp_path)))
+    # Replay the measured medians and p99s (ms) on a virtual clock in
+    # the helper. The final task may carry the tag after leaving D.
+    setup = """
+durations = [10, 10, 22, 573, 211, 1545]
+now = 0.
+def advance(seconds):
+    global now
+    now += seconds
+time.monotonic = lambda: now
+time.sleep = advance
+seen = set()
+class Task:
+    def __init__(self, i):
+        self.i = i
+        self.name = str(10000000+i)
+    def stat(self):
+        assert self.i not in seen
+        seen.add(self.i)
+        return os.stat('.')
+    def __truediv__(self, key):
+        self.key = key
+        return self
+    def read_bytes(self):
+        if self.i == len(durations):
+            assert self.key == 'stat'
+            return b'1 (rpe-tag-probe) D 2'
+        blocked = now*1000 < durations[self.i]
+        if self.key == 'stat':
+            return b'1 (python) ' + (b'D' if blocked else b'R') + b' 2'
+        assert self.key == 'environ' and not blocked
+        return next(iter(targets)) if TAGGED and self.i == len(durations)-1 else b''
+tasks = [Task(i) for i in range(len(durations)+1)]
+""".replace('TAGGED', str(tagged))
+    program = tags._SCAN.replace('started =', setup+'started =').replace(
+        "pathlib.Path('/proc').glob('[0-9]*')", 'tasks')
+    monkeypatch.setattr(tags, '_SCAN', program)
+    monkeypatch.setattr(tags, '_scan', None)
+    monkeypatch.setattr(tags, '_exit_probe', None)
+    assert W.Worker.pending(worker) is tagged
+    proof = control.exit_evidence(tmp_path, row, profile, lambda *_: True)
+    assert (proof is None) is tagged
+
+
 def test_only_marked_blocked_direct_probe_can_leave_drain(monkeypatch, tmp_path):
     probe = tmp_path/'20'
     (probe/'fd').mkdir(parents=True)
