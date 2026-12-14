@@ -686,7 +686,7 @@ def test_live_releases_all_preparation_stages_without_a_keeper_handoff(tmp_path,
     assert worker.read(spool/'PROCESS_RETURN.json')[pressure.ENDED] == proof
 
 
-@pytest.mark.parametrize('fault', ['none', 'pid', 'controller', 'reason', 'code', 'alive', 'lock', 'hash',
+@pytest.mark.parametrize('fault', ['none', 'retarget', 'pid', 'controller', 'reason', 'code', 'alive', 'lock', 'hash',
                                    'owner', 'missing'])
 def test_release_after_failed_rollover_keeps_mixed_attempts(draining_compile, monkeypatch, fault):
     import fcntl
@@ -708,6 +708,13 @@ def test_release_after_failed_rollover_keeps_mixed_attempts(draining_compile, mo
     spec['executor']['distributed']['local_worker'] = profile
     f.put(f.part/'ROUND.json', spec)
     f.put(f.first/'CONTROL.json', dict(stop=True, release_when_idle=True, transport_release_update=f.update))
+    if fault == 'retarget':
+        # Keep the original STOP and handoff owner, select only the new transport.
+        original = dict(f.update, worker_source='d'*40, worker_root='/fixed/original')
+        f.put(f.part/'STOP_REQUESTED.json', dict(reason='PBS_BLOCK_HANDOFF', release_update=dict(source='d'*40)))
+        for token in f.prepared['sessions'].values():
+            f.put(f.root/'allocations'/token/'CONTROL.json', dict(stop=True, release_when_idle=True,
+                  transport_release_update=original, transport_release_targets=[f.update]))
     f.put(f.first/'CONTROLLER_ROLLOVER.json', dict(status='HOLD', reason='SUCCESSOR_CONTROLLER_EXITED'))
     binding = worker.read(f.first/'PILOT.json')
     pool = pilot.session_pool(f.root, binding)
@@ -754,7 +761,7 @@ def test_release_after_failed_rollover_keeps_mixed_attempts(draining_compile, mo
         original = (leaf/handoff.MARKER).read_bytes()
         report = f.inventory()
         assert (leaf/handoff.MARKER).read_bytes() == original
-    if fault == 'none':
+    if fault in ('none', 'retarget'):
         assert report['status'] == 'PASS', report
         assert report['ended_preparation_settlement'][0]['status'] == 'ACCEPTED'
         proof, = assignment.pending_q3_deliveries(report)[f.part.name]
@@ -762,6 +769,10 @@ def test_release_after_failed_rollover_keeps_mixed_attempts(draining_compile, mo
         for duplicate in (False, True):
             marker = handoff.verify(f.part, f.store.row('q3'), successor=f.update['worker_source'])
             assert all(marker[k] == v for k,v in proof.items())
+            if fault == 'retarget':
+                assert marker['successor'] == 'd'*40
+                with pytest.raises(ValueError, match='another successor'):
+                    handoff.verify(f.part, f.store.row('q3'), successor='d'*40)
             _, repeated = f.store.complete_hashed('local', 'q3', row['attempt_id'], row['request_sha256'],
                                                   proof['completion_sha256'], outcome_status='INCONCLUSIVE')
             assert repeated == duplicate
@@ -773,4 +784,4 @@ def test_release_after_failed_rollover_keeps_mixed_attempts(draining_compile, mo
     for job, attempt in ((f.job, f.token), ('q3', row['attempt_id'])):
         assert f.store.row(job)['attempt_id'] == attempt
         assert count_events(f.store, job, 'ASSIGN') == 1 and not count_events(f.store, job, 'UNKNOWN')
-        assert count_events(f.store, job, 'ACCEPT') == int(fault == 'none' or (fault == 'hash' and job == f.job))
+        assert count_events(f.store, job, 'ACCEPT') == int(fault in ('none', 'retarget') or (fault == 'hash' and job == f.job))

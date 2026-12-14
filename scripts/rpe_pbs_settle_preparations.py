@@ -79,7 +79,17 @@ def drain_scope(part, allocation, *, ended=False):
             and stop['release_update']['source'] == update.get('worker_source')
             and update.get('handoff_completed_q3') is True,
             'Not the selected local release drain')
-    return session['job_id'], session['clock_id'], update['worker_source']
+    scope = session['job_id'], session['clock_id'], update['worker_source']
+    if ended:
+        # The STOP remains bound to the original release. A prior retarget
+        # changes only the receiver of the completed Q3 deliveries.
+        from trottertracks.rpe_pbs_pending_q3 import release_target
+        chosen = release_target(control)
+        require(chosen.get('handoff_completed_q3') is True
+                and chosen.get('handoff_completed_preparations') is True,
+                'Selected successor cannot receive completed attempts')
+        return (*scope, chosen['worker_source'])
+    return scope
 
 
 def accepted_result(row, stage, job, worker, *, execute, store):
@@ -116,7 +126,11 @@ def complete_preparation(store, row, job, worker, stage, profile, cache, *, exec
         validate_preparation_result(row, receipt, outcome, cache, legacy_live_binding=binding)
     else:
         for sha in set(artifacts.values()):
-            with cache.path(sha).open('rb') as stream:
+            # Preview the same immutable worker bytes execute would import.
+            source = cache.path(sha)
+            if not source.is_file():
+                source = worker_cache(profile).path(sha)
+            with source.open('rb') as stream:
                 require(hashlib.file_digest(stream, 'sha256').hexdigest() == sha,
                         'Preparation artifact hash differs')
     files = keep_staged_transfer_timing(result_bundle(worker), stage/'TRANSPORT_TIMING.jsonl')
@@ -313,7 +327,7 @@ def settle_owned(part, allocation, targets, *, execute, ended):
             row = JobStore._decoded(db.execute('SELECT * FROM jobs WHERE job_id=?', (job,)).fetchone())
             require(not row['method'].startswith('PREPARATION:') and row['completion_sha256'] is None
                     and row['adopted_epoch'] is None, 'Unexpected active preparation or completed owner')
-            marker = verify(part, row, successor=expected[2])
+            marker = verify(part, row, successor=expected[-1])
             require(marker.get('rollover_exit') == rollover and marker['token'] == allocation.name,
                     'Unresolved rollover Q3 owner')
     store = JobStore(part/'distributed/QUEUE.sqlite3') if execute else None
