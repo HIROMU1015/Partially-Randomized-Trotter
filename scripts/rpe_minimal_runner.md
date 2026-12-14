@@ -110,6 +110,22 @@ Q3 のひな型と依存は events.jsonl に追記する。先送りの投影は
 status.json の kappa_price_screen に全体と層別の範囲数、点数、配分数、価格規則で
 閉じた系列数、首位の不足 P4 数が出る。既定の空の層では判定を渡さない。
 
+### H6 の接続用 RUN
+
+ROUND に provider_directory がない場合は、RUN.json の `provider_directory` に
+`scripts/h6_fixed_run` を設定する。価格用 provider は `price_root` の下で読み込む。
+外部入力を読む Q3 は local_worker の `adapter_root` を `science_root` に指定する。
+phase1-screen がない写しは policy を null にし、判定要求を作らない。
+`kappa_rule` は現行規則では null、5% への初回変更時は
+`{"version":1,"relative_percent":5}`。規則を変えるときは別の RUN を用意する。
+
+H6 で終端下限を受理済み系列に絞った場合は、`seed_floor_snapshot` に同じ PLAN の
+絞り込み前の写し（1行の JSON）の絶対パスを指定する。初回だけその終端下限を参照し、
+信号がそろい、格子に届く可能性があり、まだ Q3 を受理していない初期系列も選択器へ渡す。
+旧側の未受理要求は入力にしない。判定方針がなく `inputs` と `inherited_inputs` が同じなら、
+実行係が共有領域から入力を読むので、計画係はその入力を複製しない。
+この場合は引き継いだ共有入力領域を RUN の利用中は保持する。
+
 ## 段階3の手順案（本番未実施）
 
 1. 本番外で信号から次の要求までの通し試験を終え、同じ PBS ジョブから後継を起動する

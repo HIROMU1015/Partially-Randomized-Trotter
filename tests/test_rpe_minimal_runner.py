@@ -606,6 +606,23 @@ def test_new_wave_signal_packets_resume(tmp_path, monkeypatch):
     resumed.register(case, [dict(price_evidence={}, unit_price_RZ=2)])
     assert Planner(tmp_path).state['prices'][cid] == p.state['prices'][cid]
 
+    # The H6 snapshot supplies the provider directory via RUN and has no phase 2.
+    cfg.update(provider_directory=settings.pop('provider_directory'),
+               price_root=str(tmp_path), kappa_rule=dict(version=1, relative_percent=5))
+    replace(tmp_path/'RUN.json', cfg)
+    p.record(round=dict(hchain=settings), policy=None)
+    reloaded = Round(Planner(tmp_path), IncrementalSearch())
+    from trottertracks.rpe_scaled_shots import settings as shot_settings
+    reloaded.state['problem'] = dict(search=dict(scaled_shots=shot_settings(dict(compare_paper=False))))
+    floors = tmp_path/'floors.json'
+    reloaded.planner.run['seed_floor_snapshot'] = str(floors)
+    replace(floors, dict(adaptive=state['adaptive'], terminal_minima={cases[0]['id']:10**8}))
+    ready = {c['id'] for c in reloaded.unstarted_seeds()}
+    assert cases[0]['id'] not in ready and cases[1]['id'] in ready
+    assert reloaded.adaptive.seed == cases
+    assert reloaded.adaptive.relative_percent == 5
+    assert Planner(tmp_path).state['adaptive']['adaptive_kappa_rule'] == cfg['kappa_rule']
+
 
 def test_price_screen_is_transient_and_protects_dispatched_vectors(tmp_path):
     from test_rpe_kappa_price_screen import scenario

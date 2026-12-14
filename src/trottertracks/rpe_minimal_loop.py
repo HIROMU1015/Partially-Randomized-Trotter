@@ -39,7 +39,11 @@ class Inputs:
 class Cases(AdaptiveCases):
     def save(self):
         snapshot = self.planner.state['adaptive']
-        self.planner.record(new_waves=self.waves[len(snapshot['waves']):])
+        if self.rule and not snapshot.get('adaptive_kappa_rule'):
+            self.planner.record(adaptive=dict(snapshot, adaptive_kappa_rule=self.rule,
+                                              adaptive_kappa_activation=self.activation))
+        if len(self.waves) > len(snapshot['waves']):
+            self.planner.record(new_waves=self.waves[len(snapshot['waves']):])
 
 
 class Round:
@@ -54,17 +58,25 @@ class Round:
         self.plan = dict(self.state['plan'])
         if 'adaptive_price_calibration' in self.settings:
             self.plan['adaptive_price_calibration'] = self.settings['adaptive_price_calibration']
+        directory = self.settings.get('provider_directory') or planner.run['provider_directory']
         self.provider, self.worker = rnd.load_provider(
-            Path(planner.run['price_root'])/self.settings['provider_directory'], self.plan['provider_contract'])
+            Path(planner.run['price_root']) / directory, self.plan.get('provider_contract'))
         profiles = planner.run.get('preparation_profile', {}).get('preparation_profiles', ())
         self.adapters = {p['stage']:p['profile']['preparation_adapter_root'] for p in profiles}
         self.distributed = dict(finish_small_scaled_points=True, stage_adapter_roots=self.adapters)
         self.cases = {c['id']: c for c in self.state['cases']}
         saved = self.state['adaptive']
-        seed = [self.cases[k] for k in saved['seed_ids']]
+        # seed_ids is sorted for identity checks. The first physical owner
+        # within a family must follow selected_plan's fixed case order.
+        seed_ids = set(saved['seed_ids'])
+        seed = [case for cid, case in self.cases.items() if cid in seed_ids]
         self.adaptive = Cases(self.plan, seed, self.worker, planner.events, saved['fixed_plan_sha256'],
                               snapshot=saved)
         self.adaptive.planner = planner
+        if rule := planner.run.get('kappa_rule'):
+            from .rpe_pbs_paths import adaptive_kappa_percent
+            percent = adaptive_kappa_percent(dict(adaptive_kappa_rule=rule))
+            self.adaptive.activate(rule, 'minimal', self.adaptive.redundant_midpoints(percent))
         self.fixed = dict(self.plan, cases=seed)
         self.started = False
         self.matched_pending = set()
@@ -349,8 +361,10 @@ class Round:
             rows.append(dict(row, signal_closure=evidence) if evidence else row)
         current = {(item['physical_id'],item['axis']):item for item in self.state['direct']}
         indexed = self.indexed
-        groups, projected = phase1_wave(indexed, rows, current)
-        self.groups = decide_price_groups({k:c for k,c in indexed.items() if c['method']=='PR_DF'}, rows, current)
+        projected = rows
+        if self.state.get('policy') is not None:
+            _, projected = phase1_wave(indexed, rows, current)
+            self.groups = decide_price_groups({k:c for k,c in indexed.items() if c['method']=='PR_DF'}, rows, current)
         leaders = {}
         for (method,cid), best in self.search.results.items():
             if best and method == 'PR_DF':
@@ -395,9 +409,30 @@ class Round:
         signals = {name for r in updates if r['kind'] == 'PREPARATION:signal' for name in r.get('outputs', ())}
         if not self.started or added or signals:
             self.signal_wave(signals)
-        if scientific or additions:
+        if self.state.get('policy') is not None and (scientific or additions):
             self.determinations(rows)
         self.started = True
+
+    def unstarted_seeds(self):
+        # The ordinary import retains floors only for series with accepted Q3.
+        # A ready seed without a first Q3 will never see a new signal event.
+        source = self.planner.run.get('seed_floor_snapshot')
+        if self.started or not source:
+            return
+        from .rpe_scaled_shots import fixed_grid_start
+        snapshot = read(Path(source))
+        if snapshot['adaptive']['fixed_plan_sha256'] != self.adaptive.fixed_sha:
+            raise ValueError('Seed floors belong to another fixed PLAN')
+        floors = snapshot['terminal_minima']
+        del snapshot
+        policy = self.state['problem']['search']['scaled_shots']
+        for case in self.adaptive.seed:
+            cid = case['id']
+            if cid in self.state['terminal_minima'] or cid in self.adaptive.aliases:
+                continue
+            candidate = dict(M=len(case['rounds'])-1, terminal_shot_minimum=floors.get(cid, 1))
+            if policy.get('compare_paper') or fixed_grid_start(candidate, policy)[0] != float('inf'):
+                yield case
 
     def signal_wave(self, signals=()):
         from .rpe_minimal_wave import prepare
@@ -422,7 +457,7 @@ class Round:
         from itertools import chain
         seed = (c for c in self.adaptive.seed if signals and any(
                 f"signals/{cell['id']}.json" in signals for cell in c['rounds']))
-        for case in chain(seed, *self.adaptive.waves):
+        for case in chain(seed, self.unstarted_seeds(), *self.adaptive.waves):
             cid = case['id']
             if (cid in self.adaptive.aliases or cid in self.adaptive.retired_ids
                     or cid in self.state.get('routes', {}) or cid in self.state['terminal_minima']):
@@ -436,10 +471,14 @@ class Round:
         template = read(Path(row['directory'])/'REQUEST.json')
         for key in ('request_id','N_X','N_Y','origin','hchain_input_cache'):
             template.pop(key, None)
-        for sha in hchain_q3_hashes(template).values():
-            path = Path(self.planner.run['inherited_inputs'])/sha[:2]/sha
-            self.artifact_cache.put({sha:base64.b64encode(path.read_bytes()).decode()})
-        self.artifact_cache.publish()
+        # Workers already stage from this CAS. Only a separate input root
+        # or local phase-2 packet construction needs another published copy.
+        source = self.planner.run['inherited_inputs']
+        if source != self.planner.run.get('inputs') or self.state.get('policy') is not None:
+            for sha in hchain_q3_hashes(template).values():
+                path = Path(source)/sha[:2]/sha
+                self.artifact_cache.put({sha:base64.b64encode(path.read_bytes()).decode()})
+            self.artifact_cache.publish()
         self.planner.record(routes={row['configuration_id']:template})
 
     def route(self, case, names):
