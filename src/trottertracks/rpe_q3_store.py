@@ -1849,7 +1849,28 @@ class JobStore:
         reason = dict(proof, reason=cause, scientific_execution_started=True)
         return self._commit_attempt_retry((row, reason, 0, versions), budget, directory, event=AuditPilot.REQUEUE)
 
-    def requeue_live_memory_task(self, row, proof, versions, budget, directory, *, event):
+    @staticmethod
+    def confirm_late_audit_exit(row, proof, worker):
+        """Recheck the old process group and both tags under the settlement lock."""
+        from . import rpe_pbs_attempt_control as pbs
+        from .rpe_q3_worker import session_has_live_members
+        owner = pbs.read(worker/pbs.OWNER) or {}
+        launch = pbs.read(worker/'WORKER_LAUNCH.json') or {}
+        pid, group = launch.get('supervisor_pid'), launch.get('pid')
+        if (row['method'] != AuditPilot.AUDIT or proof.get('reason') != 'MEMORY_EMERGENCY_BOUNDARY'
+                or proof.get('drained') is not False or row['detail'].get('resource_released') is not False
+                or worker.name != row['attempt_id'] or worker.parent.name != row['job_id']
+                or any(type(n) is not int or n <= 0 for n in (pid, group))
+                or owner.get('supervisor_pid') != pid or owner.get('clock_id') != stamp()['clock_id']
+                or not owner.get('pbs_job_id') or owner['pbs_job_id'] != os.environ.get('PBS_JOBID')
+                or any(proof.get(k) != owner.get(k) for k in (*pbs.IDENTITY, 'token', 'clock_id',
+                                                              'supervisor_pid', 'allocation_dir', 'pbs_job_id'))
+                or session_has_live_members(pid) or pbs.group_has_live_members(group)
+                or pbs.detached_child_remains(owner) or AuditPilot.tagged_child_remains(row['attempt_id'])):
+            return None
+        return dict(stamp(), supervisor_pid=pid, adapter_group=group)
+
+    def requeue_live_memory_task(self, row, proof, versions, budget, directory, *, event, recheck_worker=None):
         detail = row['detail']
         launch = detail.get(AuditPilot.LIVE_LAUNCH) or {}
         expected_event = ('PREPARATION_RELEASE_REQUEUED' if row['method'].startswith('PREPARATION:')
@@ -1857,14 +1878,17 @@ class JobStore:
         if (row['state'] != 'UNKNOWN' or row['host_id'] != 'local' or event != expected_event
                 or detail.get(AuditPilot.ASSIGNED) is not True or detail.get(AuditPilot.UNIFIED) is not True
                 or not AuditPilot.request_allows_pressure_stop(row['request'], row.get('contract'))
-                or detail.get(AuditPilot.ENDED) != proof or proof.get('drained') is not True
-                or proof.get('live_headroom') is not True or detail.get('resource_released') is not True
+                or detail.get(AuditPilot.ENDED) != proof or proof.get('live_headroom') is not True
                 or any(row.get(k) is not None for k in ('completion_sha256','adopted_epoch'))
                 or not all(proof.get(k) == row[k] for k in AuditPilot.IDENTITY)
                 or type(launch.get('free_bytes')) is not int or type(launch.get('occupied')) is not int):
             return False
         cause = AuditPilot.STALLED if proof.get('reason') == AuditPilot.STALLED else 'PBS_LIVE_MEMORY_PRESSURE'
         reason = dict(proof, reason=cause, scientific_execution_started=True)
+        if proof.get('drained') is not True or detail.get('resource_released') is not True:
+            if recheck_worker is None or not (exit_check := self.confirm_late_audit_exit(row, proof, recheck_worker)):
+                return False
+            reason['release_recheck'] = exit_check
         if row['method'].startswith('PREPARATION:'):
             reason['terminal_status'] = 'RESULTLESS'
         return self._commit_attempt_retry((row, reason, 0, versions), budget, directory, event=event)

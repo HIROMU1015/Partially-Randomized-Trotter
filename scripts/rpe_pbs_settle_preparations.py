@@ -157,6 +157,8 @@ def release_pressure_attempt(store, row, job, worker, stage, assignment, profile
     receipt = read(worker/'PROCESS_RETURN.json')
     state = read(worker/'WORKER_STATE.json')
     binding = profile.get(pressure.PBS_POLICY) or {}
+    drained = proof.get('drained') if isinstance(proof, dict) else None
+    late = drained is False
     require(isinstance(proof, dict) and profile['host_id'] == row['host_id'] == 'local'
             and profile.get(pressure.UNIFIED) is True and assignment.get(pressure.UNIFIED) is True
             and assignment.get(pressure.ASSIGNED) is True
@@ -165,11 +167,11 @@ def release_pressure_attempt(store, row, job, worker, stage, assignment, profile
             and type(binding.get('memory_bytes')) is int and binding['memory_bytes'] > 0
             and pressure.request_allows_pressure_stop(row['request'], row.get('contract'))
             and row['detail'].get(pressure.ASSIGNED) is True and row['detail'].get(pressure.UNIFIED) is True
-            and state['state'] == 'UNKNOWN' and state['detail'].get('resource_released') is True
+            and state['state'] == 'UNKNOWN' and state['detail'].get('resource_released') is drained
             and proof == receipt.get(pressure.ENDED) == state['detail'].get(pressure.ENDED)
-            and proof['pbs_job_id'] == owner['pbs_job_id'] and proof.get('drained') is True
+            and proof['pbs_job_id'] == owner['pbs_job_id'] and type(drained) is bool
             and proof.get('live_headroom') is True and not proof.get('operator_stop')
-            and row['detail'].get('resource_released') is True
+            and row['detail'].get('resource_released') is drained
             and all(proof[key] == row[key] for key in pbs.IDENTITY)
             and receipt.get('signal') in (9, 15) and receipt.get('automatic_retry') is False
             and row['adopted_epoch'] is None and row['completion_sha256'] is None
@@ -177,14 +179,30 @@ def release_pressure_attempt(store, row, job, worker, stage, assignment, profile
             'Memory exit is not a released retryable attempt')
     no_results = tuple(directory/name for directory in (worker, job, stage)
                        for name in ('OUTCOME.json', 'PREPARATION_RECEIPT.json', 'COLLECTED_OUTCOME.json'))
+    versions = {}
+    if late:
+        from trottertracks.rpe_q3_recovery import (potential_scientific_evidence, preparation_output_paths,
+                                                   retry_blocked_by_detail, retry_blocked_by_saved_evidence)
+        require(row['method'] == pressure.AUDIT and not retry_blocked_by_detail(row['detail'])
+                and not row['detail'].get('collection_retry_pending')
+                and pressure.request_allows_pressure_stop(row['request'], (row.get('contract') or {}).get('evaluation'))
+                and not retry_blocked_by_saved_evidence((worker, job, stage), versions=versions)
+                and not any(potential_scientific_evidence(d) for d in (worker, job, stage)),
+                'Unresolved audit evidence or STOP')
+        no_results += tuple(preparation_output_paths(row, worker))
+        for path in (worker/'WORKER_LAUNCH.json', worker/'WORKER_PROFILE.json', job/'REQUEST.json'):
+            versions[path] = evidence_version(path)
+        if not execute:
+            require(JobStore.confirm_late_audit_exit(row, proof, worker), 'Audit release still unconfirmed')
     require(not any(path.exists() or path.is_symlink() for path in no_results),
             'Memory exit has result or receipt evidence')
     if not execute:
         return 'RELEASE_VERIFIED'
-    versions = {path: evidence_version(path) for path in (*no_results, worker/'ASSIGNMENT.json',
-        worker/'PROCESS_RETURN.json', worker/'WORKER_STATE.json', worker/pbs.OWNER)}
+    versions.update({path: evidence_version(path) for path in (*no_results, worker/'ASSIGNMENT.json',
+        worker/'PROCESS_RETURN.json', worker/'WORKER_STATE.json', worker/pbs.OWNER)})
     recheck()
-    require(store.requeue_live_memory_task(row, proof, versions, budget, job, event='PREPARATION_RELEASE_REQUEUED'),
+    require(store.requeue_live_memory_task(row, proof, versions, budget, job, event='PREPARATION_RELEASE_REQUEUED',
+                                           recheck_worker=worker if late else None),
             'Preparation changed before recovery')
     retired = store.retired_attempt(row['job_id'], row['host_id'], row['attempt_id'], row['request_sha256'])
     require(retired and retired.get('event') == 'PREPARATION_RELEASE_REQUEUED',
@@ -325,7 +343,9 @@ def settle_released_during_drain(root, plan, sessions):
                     targets = db.execute("""SELECT job_id,attempt_id,request_sha256 FROM jobs
                         WHERE host_id='local' AND state='UNKNOWN'
                           AND method IN ('PREPARATION:signal','PREPARATION:compile','PREPARATION:audit')
-                          AND json_extract(detail,'$.resource_released')=1 AND json_type(detail,?)='object'""",
+                          AND (json_extract(detail,'$.resource_released')=1 OR
+                               (method='PREPARATION:audit' AND json_extract(detail,'$.local_audit_pressure_exit.drained')=0))
+                          AND json_type(detail,?)='object'""",
                         ('$.'+pressure.ENDED,)).fetchall()
                 if targets:
                     list(settle(part,allocation,targets,execute=True))

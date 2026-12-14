@@ -205,3 +205,58 @@ def test_ended_settlement_allows_only_named_active_rows(attempt, tmp_path, monke
         assert [r['status'] for r in result] == ['ACCEPTED']
     with pytest.raises(ValueError, match='still has active attempts'):
         list(settle.settle_owned(part, tmp_path/'session', targets, execute=False, ended=False))
+
+
+def test_late_audit_release_during_drain(attempt, monkeypatch):
+    from trottertracks import rpe_q3_worker as worker_module
+    store, name, token, sha, request, worker, job, stage = attempt
+    prep = request['preparation']
+    prep.update(stage='audit', outputs=['price.json'])
+    sha = digest(request)
+    identity = dict(job_id=name, attempt_id=token, request_sha256=sha)
+    owner = dict(identity, allocation_dir='/fixed/allocation', token='allocation', pbs_job_id='fixed.job',
+                 supervisor_pid=41, clock_id=settle.pbs.stamp()['clock_id'])
+    assignment = dict(identity, request=request, **{pressure.ASSIGNED: True, pressure.UNIFIED: True})
+    profile = dict(host_id='local', **{pressure.UNIFIED: True, pressure.PBS_POLICY: dict(
+        allocation_dir=owner['allocation_dir'], job_id=owner['pbs_job_id'], memory_bytes=1024)})
+    proof = dict(owner, drained=False, live_headroom=True, reason='MEMORY_EMERGENCY_BOUNDARY')
+    detail = dict(resource_released=False, reason='LOCAL_AUDIT_MEMORY_PRESSURE',
+                  **{pressure.ENDED: proof, pressure.ASSIGNED: True, pressure.UNIFIED: True,
+                     pressure.LIVE_LAUNCH: dict(free_bytes=400, occupied=2)})
+    with store._connection(write=True) as db:
+        db.execute("UPDATE jobs SET method=?,request=?,request_sha256=?,state='UNKNOWN',detail=? WHERE job_id=?",
+                   (pressure.AUDIT, json.dumps(request), sha, json.dumps(detail), name))
+    write(job/'REQUEST.json', request)
+    write(worker/settle.pbs.OWNER, owner)
+    write(worker/'ASSIGNMENT.json', assignment)
+    write(worker/'WORKER_LAUNCH.json', dict(supervisor_pid=41, pid=43))
+    write(worker/'WORKER_STATE.json', dict(state='UNKNOWN', detail=detail))
+    write(worker/'PROCESS_RETURN.json', dict(signal=15, automatic_retry=False, **{pressure.ENDED: proof}))
+    monkeypatch.setenv('PBS_JOBID', 'fixed.job')
+    probes = [(worker_module, 'session_has_live_members'), (settle.pbs, 'group_has_live_members'),
+              (settle.pbs, 'detached_child_remains'), (pressure, 'tagged_child_remains')]
+    for module, key in probes:
+        monkeypatch.setattr(module, key, lambda _: False)
+    def release(execute=True):
+        return settle.release_pressure_attempt(store, store.row(name), job, worker, stage, assignment, profile,
+                                               owner, 'UNLIMITED', execute=execute, recheck=lambda: None)
+    for module, key in probes:
+        with monkeypatch.context() as patch:
+            patch.setattr(module, key, lambda _: True)
+            with pytest.raises(ValueError):
+                release()
+    for filename in ('price.json', 'STOP.json'):
+        (worker/filename).touch()
+        with pytest.raises(ValueError):
+            release()
+        (worker/filename).unlink()
+    assert release(False) == 'RELEASE_VERIFIED'
+    assert store.row(name)['state'] == 'UNKNOWN'
+    assert release() == 'RELEASED_WITHOUT_RESULT'
+    assert store.row(name)['state'] == 'QUEUED'
+    assert json.loads((worker/'PROCESS_RETURN.json').read_bytes())[pressure.ENDED]['drained'] is False
+    with store._connection() as db:
+        event, = db.execute("SELECT detail FROM events WHERE event='PREPARATION_RELEASE_REQUEUED'").fetchall()
+        record = json.loads(event[0])
+        assert record['charged'] == 1 and record['retry']['release_recheck']['adapter_group'] == 43
+        assert not record['original']['detail']['resource_released']
