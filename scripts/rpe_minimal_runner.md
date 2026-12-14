@@ -163,3 +163,35 @@ control の stopped だけでは持ち主が残るため、後継入口がセッ
 試験270419では `pbs_attach -j` で指定ジョブに対し模擬子を起動・停止できた。
 ただし SSH の cgroup は attach 後も変わらず PBS_JOBID の自動設定もなかった。
 通常の SSH、pbs_attach、pbs_tmrsh を常駐する持ち主の起動経路にはしない。
+
+## H4 の固定 R 外挿の比較（既定は無効）
+
+`RUN.json` の `price_rule` を省略すると比較しない。比較には次の4項目を指定する。
+`artifact` は検証担当のファイルの絶対パス、`sha256` はファイル自体の SHA-256。
+以下は形式例であり、実際の条件・誤差幅は検証担当の確定を待つ。
+
+```json
+{"price_rule":{"name":"h4_q_extrapolation_v1","artifact":"/path/to/validated.json",
+               "validation_version":"example","sha256":"<file sha256>"}}
+```
+
+```json
+{"validation_version":"example","fixed_plan_sha256":"<PLAN sha256>",
+ "model":{"form":"affine_ols","q":[1,2,4],"paths":[8,8,24]},"layers":[]}
+```
+
+層の欄は `id`、`status`、`formula`、`LD`（整数のリスト）、`steps`（厳密な有理数のリスト）
+または `step_range`、`R`、`q`、`delta`。範囲はすべて両端を含む2要素。
+離散的な q だけを許す場合は `q_values` も指定する。H4 PR-DF K=2 で、幅のある
+VALIDATED 層に一意に入った q>4 の未測定セルに限る。
+`rpe_h4_q_extrapolation.quote` は同じ公式・分割・実刻み・R の較正で不足した経路か、
+X・Y 各軸の P3 区間を返す。対象外は通常の直接測定に戻す。
+
+`status.json.price_rule_shadow` は受理結果が変わったときに作り直す。
+`avoided_compile` と `estimated_cpu_hours` は現在の提案から全経路を省ける仕事の数と
+計画係の見積もりの合計。割当済みも含む比較値で、追加較正の費用は差し引かない。
+`additional_calibration_paths` は提案と重ならない不足経路数。
+`complete_current` と `complete_shadow` は選択器が扱った全軸のそろう構成の数。
+`PR_DF` は M 別の首位と順位変動数、`method_order` は手法順。順位は保存済みの
+合格配分の単価の点推定による。比較用の仕事と価格はキューや履歴に入れない。
+首位の直接 P4 と閉包の確認は維持する。読込失敗時は比較だけを無効にする。

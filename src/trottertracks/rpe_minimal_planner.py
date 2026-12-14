@@ -117,6 +117,7 @@ class Planner:
         self.run, self.ops = read(root/'RUN.json'), read(root/'OPS.json')
         self.events = root/'plan/events.jsonl'
         self.screen_status = {}
+        self.price_rule_shadow = None
         self.streams, self.answers = Streams(), Answers()
         self.state, self.selector = {}, selector
         self.beats, self.assigned, self.waiting = {}, {}, {}
@@ -341,6 +342,11 @@ class Planner:
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
         status['leaders'] = self.state.get('leaders', {})
         status['kappa_price_screen'] = self.screen_status
+        if self.run.get('price_rule'):
+            if self.price_rule_shadow is None:
+                from .rpe_h4_q_extrapolation import status as shadow_status
+                self.price_rule_shadow = shadow_status(self, sized)
+            status['price_rule_shadow'] = self.price_rule_shadow
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
         replace(self.root/'status.json', status)
         return status
@@ -350,6 +356,8 @@ class Planner:
         self.intake()
         if paused:
             return
+        if self.answers.dirty:
+            self.price_rule_shadow = None
         if self.selector:
             self.selector(self)
         used = self.prefetched.intersection(self.answers.adopted)
