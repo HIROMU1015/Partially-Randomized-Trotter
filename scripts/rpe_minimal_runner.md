@@ -46,7 +46,9 @@ q3 の発行上限を指定できる。再起動しても受け箱の履歴を�
 変更可能な `OPS.json` の例。ノードの cpu、memory、end は割当済み資源と
 予約の終了時刻（Unix 秒）を使う。下の end は説明用の値で実際の予約には使わない。
 時間は秒、容量はバイト。仕事の期限は見積秒 × factor ＋ grace。
-resources は種類別の上書き。先積みは900〜1800秒。
+resources は種類別の上書き。先積みは900〜1800秒。第10版の試験と初回切替では
+`prefetch` を明示的に有効にする。先読みは通常の要求を優先した後の空きだけに流し、
+選択器の通常の順で採用する。status.json の prefetch で issued、used、withdrawn を見る。
 
 ```json
 {
@@ -54,7 +56,7 @@ resources は種類別の上書き。先積みは900〜1800秒。
   "default": {"cpu": 1, "memory": 1073741824, "seconds": 60},
   "resources": {"PREPARATION:compile": {"memory": 2147483648}},
   "factor": 3, "grace": 60, "margin": 1.25, "ahead_seconds": 1200,
-  "prefetch": false, "effective_cores": true,
+  "prefetch": true, "effective_cores": true,
   "disk_reserve": 2147483648, "disk_per_task": 1073741824
 }
 ```
@@ -63,7 +65,7 @@ RUN 外の `control/<予約>.json` は同じディレクトリで一時ファイ
 `os.replace` で更新する。planner は全ノードで同じ1つの論理ノード名を指定する。
 
 ```json
-{"run":"/new/run","planner":"a","state":"paused","code":"/release/9","version":9}
+{"run":"/new/run","planner":"a","state":"paused","code":"/release/10","version":10}
 ```
 
 - 予約の持ち主は `scripts/rpe_minimal_owner.pbs`。PYTHON、KEEPER（固定した
@@ -88,6 +90,13 @@ Q3 の不足した要約だけを補う。欠けた行は索引に含めない�
 RUN の inherited/ 配下に .jsonl として置く。増分と事前分の同一キーは採用済みを優先し、
 同条件なら完了時刻の新しい方を選んでから1本にする。差分同士の統合には export 前の
 採用フラグと完了時刻が必要で、単純なファイルの連結は使えない。
+
+試験用の RUN の確定結果も、新しい RUN の索引へ平らに取り込む。前回の loopb・loopd と
+今回の試験の index から、確定した結果の行を親 RUN に依存しない1本の索引にまとめる。
+引継ぎ済みの行を再度足さず、科学キーが本番と重なる場合は本番の受理済み行を残す。
+原本と参照先の入力は保持する。試験の plan/events.jsonl、価格登録、実行中の仕事、受け箱は
+持ち込まない。価格登録は新しい計画係が固定入力と受理済み結果から作る。検証前の予測が
+残っていない場合、検証後の値から予測をさかのぼって固定しない。
 
 plan/events.jsonl の先頭に plan（固定 PLAN の共通部分）、cases、scope、problem、
 round、adaptive、prices、models、validation、policy、decisions、direct、terminal_minima
@@ -125,10 +134,32 @@ status.json の kappa_price_screen に全体と層別の範囲数、点数、配
    control の run を新しい絶対パスに切り替える。運転中の RUN.json や OPS.json では変更しない。
 4. 本番操作前に deploy-claim-H4 を作業中にする。旧 RUN の通常停止・保存・所有の照合後、
    旧台帳の増分と最新の写しを新しい RUN に取り込む。予約は保持し、旧セッションの自動再開を防ぐ。
-5. 本番外では固定 run_rpe_pbs_worker.py --profile を通常の pause で PAUSED にし、
-   同じ PBS 親が別の子として rpe_minimal_keeper.py を起動できた。実予約にこの起動口が
-   あることは未確認。配備時は新しい持ち主を paused で起動し、同じジョブとノード、固定版、
-   heartbeat を確認して running にする。確定・索引・採用まで確認して宣言を終了にする。
+5. 下記の既存 keeper の後継セッションとして、新しい持ち主を paused で起動する。
+   同じジョブとノード、固定版、heartbeat を確認して running にする。
+   確定・索引・採用まで確認して宣言を終了にする。
 6. 切り戻す場合は宣言の下で新しい RUN を paused で完走させるか、急ぐときは stopped にする。
    制御を旧側に戻し、元の配置と RUN ID で通常の Resume を行う。新しい RUN の結果は残し、
    旧側と混ぜない。再開と回収を確認し宣言を終了にする。予約を解放しない。
+
+### 予約270238での後継の起動方法（調査結果と未実施の手順）
+
+CPUcluster017 の worker.pbs は唯一の親として `keeper.pyz --serve` を exec する。
+予約 reserve-h4-ledger-20261213 の世代は `263860a8c1974dcaa99d8c6f0ebdc734`。
+固定版の `rpe_pbs_pilot.serve` は、現セッションの worker と子孫の終了を待ってから
+`process_inbox` と `claim` に戻り、次の SPEC の python と transport_root で
+`scripts/run_rpe_pbs_worker.py --profile PROFILE.json` を子として起動する。
+現在の worker に任意の別コマンドを起動させる入口はない。pause だけでは次の子に進まない。
+
+このため、同一世代の通常のセッション交代を使う。新しい固定 transport に、最小系用の
+profile で `rpe_minimal_keeper.py CONTROL NODE` を起動する後継入口を用意し、
+通常の launcher の import・所有・停止の契約を維持する。**この入口は未実装**。
+先に本番外で同じ keeper と正規の引渡しを通す。承認後に旧セッションだけを通常停止し、
+SESSION_END の WORKER_EXIT と終了値0を経て、停止した前セッションと同じ世代を
+指定する管理型の後継登録を使う。予約の RELEASE、旧固定版の書換え、セッション記録の
+手製は行わない。旧セッションの再開と後継の起動を重ねない。
+切り戻しでも最小系の仕事を停止した後、後継セッションの持ち主まで終了させる。
+control の stopped だけでは持ち主が残るため、後継入口がセッション終了を処理する必要がある。
+
+試験270419では `pbs_attach -j` で指定ジョブに対し模擬子を起動・停止できた。
+ただし SSH の cgroup は attach 後も変わらず PBS_JOBID の自動設定もなかった。
+通常の SSH、pbs_attach、pbs_tmrsh を常駐する持ち主の起動経路にはしない。
