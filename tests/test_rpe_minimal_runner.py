@@ -551,7 +551,8 @@ def test_new_wave_signal_packets_resume(tmp_path, monkeypatch):
     cases = plan.pop('cases')
     plan['provider_contract'] = None
     settings = dict(provider_directory='provider', provider_source=dict(commit='fixture', files={}),
-                    plan=dict(sha256='fixed'), assets={}, batch_sizes=dict(signal=2))
+                    plan=dict(sha256='fixed'), assets={}, batch_sizes=dict(signal=2),
+                    matched_pr_price=True, adaptive_price_calibration=True)
     state = dict(cases=cases, plan=plan, round=dict(hchain=settings), models={}, terminal_minima={},
                  adaptive=dict(seed_ids=sorted(c['id'] for c in cases), fixed_plan_sha256='fixed', waves=[]))
     append(tmp_path/'plan/events.jsonl', state)
@@ -561,6 +562,9 @@ def test_new_wave_signal_packets_resume(tmp_path, monkeypatch):
                outputs=[name], outcome_status='PREPARATION_COMPLETE'))
     planner = Planner(tmp_path)
     r = Round(planner, IncrementalSearch())
+    batch = [('compile', cases[0]['rounds'][0], 0)]
+    base = dict(plan, adaptive_price_calibration=True)
+    assert rnd.preparation_packet(r.plan, batch)[-1] == rnd.preparation_packet(base, batch)[-1]
     results = dict(PR_DF=dict(by_configuration=[dict(configuration_id=c['id'], best=dict(cost=3-i),
                    minimum_status='GRID_MINIMUM_CONFIRMED') for i,c in enumerate(cases)]))
     new = r.adaptive.advance(results)

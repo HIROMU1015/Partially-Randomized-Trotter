@@ -49,8 +49,11 @@ class Round:
         self.root = planner.root
         self.artifact_cache = Inputs(self.root)
         self.settings = self.state['round']['hchain']
-        self.plan = dict(self.state['plan'], **{k:self.settings[k] for k in (
-            'adaptive_price_calibration', 'matched_pr_price') if k in self.settings})
+        # matched_price_wave adds matched_pr_price only to its own packets.
+        # Adding the setting here changes the base calibration's PLAN digest.
+        self.plan = dict(self.state['plan'])
+        if 'adaptive_price_calibration' in self.settings:
+            self.plan['adaptive_price_calibration'] = self.settings['adaptive_price_calibration']
         self.provider, self.worker = rnd.load_provider(
             Path(planner.run['price_root'])/self.settings['provider_directory'], self.plan['provider_contract'])
         profiles = planner.run.get('preparation_profile', {}).get('preparation_profiles', ())
