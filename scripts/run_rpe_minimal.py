@@ -26,6 +26,8 @@ def main(role, control, node, root, version):
                     if (cfg['run'] != str(root) or cfg['state'] == 'stopped'
                             or cfg['version'] != version or cfg.get('planner') != node):
                         return 0
+                    if cfg.get('samer_price') and service.run['molecule'] == 'H4':
+                        service.run['samer_price'] = cfg['samer_price']
                     service.tick(paused=cfg['state'] == 'paused')
             except OSError as exc:
                 print(exc, file=sys.stderr, flush=True)

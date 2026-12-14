@@ -287,6 +287,13 @@ class Planner:
         loop = getattr(self.selector, 'loop', None)
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
+        if getattr(loop, 'samer', None):
+            # Keep the preceding adapter on already running price work only.
+            for key, (node, task) in self.assigned.items():
+                if (task['kind'] in ('PREPARATION:compile', 'PREPARATION:audit') and key not in rows
+                        and key in (beats.get(node) or {}).get('running', ())):
+                    pending.setdefault(key, task)
+            loop.samer.fill(sized, ahead, nodes, beats)
         if elastic:
             waiting = phase1_cpu_wait(((k, sized(t)) for k, t in pending.items()
                                        if self.count[k] < self.limits and ready(t)), self.assigned, live)
@@ -451,6 +458,8 @@ class Planner:
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
         status['leaders'] = self.state.get('leaders', {})
         status['kappa_price_screen'] = self.screen_status
+        if getattr(loop, 'samer', None):
+            status['samer_price'] = loop.samer.status
         if self.run.get('price_rule'):
             if self.price_rule_shadow is None:
                 from .rpe_h4_q_extrapolation import status as shadow_status

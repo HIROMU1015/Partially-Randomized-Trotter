@@ -219,7 +219,10 @@ class IncrementalSearch:
             else:
                 self.leaders.pop(method, None)
         if changed and state.get('leaders', {}) != self.leaders:
-            planner.record(leaders=self.leaders.copy())
+            if getattr(self.loop, 'samer', None):
+                state['leaders'] = self.leaders.copy()
+            else:
+                planner.record(leaders=self.leaders.copy())
 
     def wave(self, planner):
         from .rpe_minimal_wave import frontier, price_cohorts, screen

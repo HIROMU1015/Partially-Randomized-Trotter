@@ -1,4 +1,4 @@
-"""H4 fixed-R prices. A shadow quote never publishes a revision or owns a job."""
+"""H4 fixed-R prices for shadow reporting and opt-in production selection."""
 from collections import Counter, defaultdict
 from fractions import Fraction
 import hashlib
@@ -21,7 +21,7 @@ def load_rule(run):
     if not spec:
         return None
     if spec['name'] != RULE or run['molecule'] != 'H4':
-        raise ValueError('Expected an H4 fixed-R shadow rule')
+        raise ValueError('Expected an H4 fixed-R rule')
     raw = Path(spec['artifact']).read_bytes()
     if hashlib.sha256(raw).hexdigest() != spec['sha256']:
         raise ValueError('Price validation hash differs')
@@ -76,16 +76,33 @@ def probes(cell):
         yield probe, count
 
 
-def quote(data, sha256, cell, sample, direct_paths):
+def quote(data, sha256, cell, sample, direct_paths, *, production=False, available=None):
     """Return (axis prices, missing compile leaves). sample(id, i) reads both RZs."""
     def direct():
         return {}, [('compile', cell, i) for i in range(direct_paths) if sample(cell['id'], i) is None]
 
     layer = applicable(data, cell)
-    if layer is None or all(sample(cell['id'], i) is not None for i in range(direct_paths)):
+    if production:
+        rows = ([sample(cell['id'], i) for i in range(direct_paths)]
+                if available is None or all((cell['id'],i) in available for i in range(direct_paths)) else [])
+        if rows and all(row is not None for row in rows):
+            from .rpe_price_policy import direct_interval
+            records = {}
+            for axis in 'XY':
+                point, (lo, hi), _ = direct_interval([row[axis] for row in rows])
+                records[cell['id'], axis] = dict(physical_id=cell['id'], axis=axis, stage='P4',
+                    mode='APPLY', state='ADMITTED', point=point, lo=lo, hi=hi, basis=dict(paths=direct_paths))
+            return records, []
+    elif layer is None or all(sample(cell['id'], i) is not None for i in range(direct_paths)):
         return direct()
     means, missing, ids = [], [], []
-    for probe, count in probes(cell):
+    calibration = list(probes(cell))
+    if available is not None:
+        # No receipt reads for incomplete cohorts in an inherited NFS index.
+        missing = [('compile', p, i) for p, n in calibration for i in range(n) if (p['id'],i) not in available]
+        if missing:
+            return {}, missing
+    for probe, count in calibration:
         pid = probe['id']
         ids.append(pid)
         rows = [sample(pid, i) for i in range(count)]
@@ -100,14 +117,26 @@ def quote(data, sha256, cell, sample, direct_paths):
     for axis in 'XY':
         point = sum(w * r[axis] for r, w in zip(means, weights, strict=True))
         if point <= 0:
+            if production:
+                raise NonpositivePrice(cell['id'])
             return direct()
+        if layer is None:
+            records[cell['id'], axis] = dict(physical_id=cell['id'], axis=axis, stage='P3',
+                mode='APPLY', state='UNRESOLVED', point=point, lo=None, hi=None,
+                basis=dict(calibration=ids, sha256=sha256))
+            continue
         lo, hi = model_interval(point, layer['delta'])
         basis = dict(delta=str(fraction(layer['delta'])), q=cell['q'], validated_q=layer['q'][1],
                      layer=layer['id'], conditions=layer, validation_version=data['validation_version'],
                      sha256=sha256, model=MODEL, calibration=ids, fixed_plan_sha256=data['fixed_plan_sha256'])
-        records[cell['id'], axis] = dict(stage='P3', mode='SHADOW', state='SHADOW', policy=RULE,
+        records[cell['id'], axis] = dict(stage='P3', mode='APPLY' if production else 'SHADOW',
+            state='ADMITTED' if production else 'SHADOW', policy=RULE,
             physical_id=cell['id'], axis=axis, basis=basis, point=str(point), lo=str(lo), hi=str(hi))
     return records, []
+
+
+class NonpositivePrice(ValueError):
+    pass
 
 
 def _order(costs):

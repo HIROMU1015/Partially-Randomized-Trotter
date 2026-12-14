@@ -63,6 +63,8 @@ def terminal_upper(row):
 
 
 class Round:
+    samer = None
+
     def __init__(self, planner, search):
         self.planner, self.search = planner, search
         self.state, self.answers = planner.state, planner.answers
@@ -130,6 +132,10 @@ class Round:
         self.observed = set()
         self.dependencies = ()
         self.index(self.answers.rows.values())
+        self.samer = None
+        if planner.run.get('samer_price') and planner.run['molecule'] == 'H4':
+            from .rpe_minimal_samer import SameR
+            self.samer = SameR(self)
 
     def index(self, rows):
         for row in rows:
@@ -308,6 +314,9 @@ class Round:
             adaptive=self.state['problem']['search']['scaled_shots'].get('adaptive_bounds') is True)
         winners = {a['configuration_id'] for a in results['PR_DF']['scaled_shots']['estimated_order']}
         selected = [c for cid,c in self.cases.items() if cid in eligible or cid in winners]
+        if self.samer:
+            self.samer.update(c['id'] for c in selected if c['method'] == 'PR_DF')
+            selected = [c for c in selected if c['method'] != 'PR_DF']
         held = set()
         pending_prices = {}
         for key in self.matched_pending:
@@ -467,8 +476,11 @@ class Round:
         results = dict(PR_DF=dict(by_configuration=rows, stop_reason=None,
                                   scaled_shots=dict(estimated_order=list(leaders.values()))))
         self.last_results = results
-        if scientific:
+        if scientific or (self.samer and direct):
             self.price_wave(results)
+            if self.samer and self.answers.dirty:
+                # Select again with the new points before advancing any family.
+                return
         from .rpe_minimal_screen import build_screen, report
         boundary = dict(PR_DF=dict(by_configuration=projected))
         options = {}
@@ -480,7 +492,8 @@ class Round:
                             self.search.allocations.get(cid, {}).get('allocations', ())))
                     for method, cid in changed):
                 self.search.price_screen = build_screen(self.planner.run, self.plan, self.adaptive.search_cases,
-                                                        rows, current)
+                                                        rows, {**current, **self.samer.current}
+                                                        if self.samer else current)
                 self.rebuild = False
                 if self.state.get('routes'):
                     self.search.refresh_routes(self.planner)

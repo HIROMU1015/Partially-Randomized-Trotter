@@ -1,0 +1,213 @@
+"""Transient H4 PR-DF prices, rebuilt from accepted paths on each planner start."""
+from collections import Counter
+import json
+import math
+from pathlib import Path
+import time
+
+from .rpe_h4_q_extrapolation import NonpositivePrice, load_rule, quote
+from .rpe_price_policy import fraction
+
+
+class SameR:
+    def __init__(self, loop):
+        self.loop = loop
+        run = loop.planner.run
+        self.spec = run['samer_price']
+        self.data = load_rule(dict(run, price_rule=self.spec))
+        layers = run['kappa_price_screen']
+        layers['model_layers'] = [k for k in layers['layers'] if any(
+            a['formula'] == k[1] and k[2] in a['LD'] and a.get('delta') is not None
+            for a in self.data['layers'])]
+        self.samples = {}
+        self.current = {}
+        self.jobs = {}
+        self.needed = {}
+        self.backlog = []
+        # Keep in-flight physical paths across a restart, even if the price
+        # that first requested the calibration has since become direct.
+        for key, (_, item) in loop.planner.assigned.items():
+            if item['kind'] not in ('PREPARATION:compile', 'PREPARATION:audit'):
+                continue
+            for output in item['request']['preparation']['outputs']:
+                if output.startswith('prices/') and output.endswith('.json'):
+                    pid, index = Path(output).stem.rsplit('-', 1)
+                    self.jobs[pid, int(index)] = key
+        self.status = {}
+        self.seed = {c['id'] for c in loop.fixed['cases']}
+        self.active = set()
+        prices = loop.state['prices']
+        for cid in list(prices):
+            if loop.cases[cid]['method'] == 'PR_DF':
+                self.active.add(cid)
+                del prices[cid]
+
+    def sample(self, pid, index):
+        key = pid, index
+        if key in self.p4_paths and key not in self.loop.paid:
+            if key not in self.samples:
+                axes = json.loads(Path(self.p4_paths[key]).read_bytes())['axes']
+                self.samples[key] = {a: axes[a]['rz'] for a in 'XY'}
+            return self.samples[key]
+        if key not in self.loop.paid:
+            return None
+        if key not in self.samples:
+            name = f'prices/{pid}-{index}.json'
+            row = self.loop.outputs[name]
+            axes = row.get('price', {}).get('artifacts/'+name)
+            if axes is None:
+                axes = json.loads((Path(row['directory'])/'artifacts'/name).read_bytes())['axes']
+            self.samples[key] = {a: axes[a]['rz'] for a in 'XY'}
+        return self.samples[key]
+
+    def fill(self, sized, ahead, nodes, beats):
+        # Materialize packets only for the same window that distribute can
+        # assign. All probes share the compile resource class.
+        loop = self.loop
+        capacity = sum(n['cpu'] for n in nodes.values())
+        task = sized(dict(kind='PREPARATION:compile'))
+        parallel = math.ceil(capacity/task['cpu'])
+        window = parallel + math.ceil(capacity*ahead/(task['seconds']*task['cpu']))
+        pending = loop.answers.pending
+        for pair, key in list(self.jobs.items()):
+            if key in loop.planner.assigned and key not in loop.answers.rows:
+                node, job = loop.planner.assigned[key]
+                if pair in self.needed and (job.get('samer_adapter') or
+                        key in (beats.get(node) or {}).get('running', ())):
+                    pending.setdefault(key, job)
+            if key not in pending and pair in self.needed and key not in loop.answers.rows:
+                del self.jobs[pair]
+                self.backlog.append(pair)
+        count = sum(key in pending and key not in loop.planner.assigned for key in self.jobs.values())
+        while self.backlog and count < window:
+            pair = self.backlog.pop()
+            if pair in self.jobs:
+                continue
+            args = self.needed[pair]
+            try:
+                key = self.offer(*args)
+                self.jobs[pair] = key
+                count += key in pending
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                loop.planner.issue('price', args[0]['id'], exc)
+
+    def offer(self, case, target, probe, index):
+        import run_rpe_hchain_round as rnd
+        loop = self.loop
+        packet = dict(loop.plan, matched_pr_price=True, adaptive_price_calibration=True,
+                      samer_calibration=target, adaptive_case_definitions=[] if case['id'] in self.seed else [case])
+        adapter = self.spec['adapter']
+        from types import SimpleNamespace
+        executor = SimpleNamespace(artifact_cache=loop.artifact_cache, distributed=dict(
+            stage_adapter_roots=dict(compile=Path(__file__).resolve().parents[2])))
+        task = rnd.batch_definition(executor, packet, [('compile', probe, index)], loop.settings, loop.budgets)
+        req = task['request']
+        priority = [len(case['rounds'])-1, *rnd.dispatch_preparation_order('price', probe, (0, 1))]
+        loop.dependencies = ()
+        key = loop.submit_preparation(req)
+        item = loop.answers.pending.get(key)
+        if item is not None:
+            item.update(priority=priority, samer_adapter=adapter)
+            if priority[1] == 2:
+                item['seconds'] = max(60, 15 + priority[3]*loop.planner.ops.get('price_seconds_per_unit', .05))
+        return key
+
+    def update(self, candidates):
+        start = time.monotonic()
+        loop = self.loop
+        self.active.update(candidates)
+        prices = loop.state['prices']
+        # Independent P4 wins over any calibration or earlier price registration.
+        direct = {(r['physical_id'], r['axis']): r for r in loop.state['direct'] if r['stage'] == 'P4'}
+        self.p4_paths = {(pid, i): e['path'] for (pid, axis), rec in direct.items()
+                         if axis == 'X' and rec['basis']['paths'] >= 8
+                         for i,e in enumerate(rec.get('evidence', ()))}
+        available = loop.paid | self.p4_paths.keys()
+        current, missing, invalid, failed = {}, set(), set(), set()
+        needed = {}
+        holds = Counter()
+        waiting = 0
+        n = loop.plan['scope']['price_paths']
+        for cid in sorted(self.active, key=lambda k: (len(loop.cases[k]['rounds']), k)):
+            case = loop.cases[cid]
+            axes = []
+            wait, reason = False, None
+            for m, cell in enumerate(case['rounds']):
+                pid = cell['id']
+                if pid in failed:
+                    reason = 'input'
+                    continue
+                if pid in invalid:
+                    reason = 'nonpositive'
+                    continue
+                if pid in missing:
+                    wait = True
+                    continue
+                if (pid, 'X') not in current:
+                    try:
+                        if all((pid, a) in direct for a in 'XY'):
+                            current.update({(pid, a): direct[pid, a] for a in 'XY'})
+                        else:
+                            records, jobs = quote(self.data, self.spec['sha256'], cell, self.sample, n,
+                                                  production=True, available=available)
+                            if jobs:
+                                missing.add(pid)
+                                wait = True
+                                for _, probe, i in jobs:
+                                    needed.setdefault((probe['id'], i), (case, pid, probe, i))
+                                continue
+                            current.update(records)
+                    except NonpositivePrice:
+                        invalid.add(pid)
+                        reason = 'nonpositive'
+                        continue
+                    except (OSError, KeyError, ValueError, TypeError) as exc:
+                        failed.add(pid)
+                        loop.planner.issue('price', cid, exc)
+                        reason = 'input'
+                        continue
+                for a in 'XY':
+                    rec = current[pid, a]
+                    axes.append(dict(m=m, axis=a, physical_id=pid, unit_price_RZ=fraction(rec['point']),
+                                     kind='DIRECT_COMPILED_RZ' if rec['stage']=='P4' else 'SAME_R_AFFINE_OLS'))
+            if reason:
+                holds[reason] += 1
+            elif wait:
+                waiting += 1
+            if wait or reason:
+                loop.rows[cid] = dict(prices=None, M=len(case['rounds'])-1)
+                if reason:
+                    loop.rows[cid]['preparation_hold'] = reason
+                if cid not in prices:
+                    continue
+                del prices[cid]
+            else:
+                record = dict(methods={'PR-DF':dict(axes=axes)})
+                if prices.get(cid) == record:
+                    continue
+                prices[cid] = record
+                loop.rows[cid] = dict(prices=True, price_axes=axes, M=len(case['rounds'])-1)
+            loop.answers.dirty.add(('PR_DF', cid))
+        loop.rebuild |= self.current != current
+        self.current = current
+        elapsed = time.monotonic()-start
+        for pair in self.jobs.keys() - needed.keys():
+            loop.answers.pending.pop(self.jobs.pop(pair), None)
+        if self.needed.keys() != needed.keys():
+            from run_rpe_hchain_round import dispatch_preparation_order
+            def order(pair):
+                case, _, probe, i = needed[pair]
+                return len(case['rounds']), dispatch_preparation_order('price', probe, (0, 1)), pair
+            self.backlog = sorted((pair for pair in needed if pair not in self.jobs
+                                  and not any((stage, *pair) in loop.seen for stage in ('compile', 'audit'))),
+                                  key=order, reverse=True)
+        self.needed = needed
+        # Accepted failed attempts retain their original retry/STOP state.
+        failed_paths = sum(pair in needed and pair not in available
+                           for stage, pid, i in loop.seen for pair in [(pid, i)])
+        self.status = dict(version=self.data['validation_version'], sha256=self.spec['sha256'],
+            configurations=len(self.active), waiting=waiting, preparation_hold=dict(holds),
+            nonpositive_cells=len(invalid), missing_paths=len(needed), failed_paths=failed_paths, price_seconds=round(elapsed, 3),
+            wave_seconds=round(time.monotonic()-start, 3),
+            cells=dict(Counter('direct' if r['stage']=='P4' else 'interval' if r['hi'] is not None else 'point'
+                               for (_,a),r in current.items() if a=='X')))

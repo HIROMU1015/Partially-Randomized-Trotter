@@ -112,3 +112,100 @@ def test_nonbinary_step_and_isolated_shadow_failure(tmp_path):
     assert shadow['skipped_cases'] == 2
     assert shadow['skipped_reasons'] == {'ValueError': 1, 'KeyError': 1}
     assert shadow['additional_calibration_paths'] == 40
+
+
+def test_production_direct_wait_point_and_table(tmp_path):
+    import pytest
+    c, data, run = fixture(tmp_path)
+    samples = {(p['id'],i):dict(X=100+10*p['q'], Y=200+10*p['q'])
+               for p,n in price.probes(c) for i in range(n)}
+
+    def lookup(cell):
+        return price.quote(data, 'mock', cell, lambda p,i:samples.get((p,i)), 8, production=True)
+
+    last = next(reversed(samples))
+    v = samples.pop(last)
+    records, jobs = lookup(c)
+    assert not records and len(jobs) == 1 and jobs[0][1]['q'] == 4 and jobs[0][2] == 23
+    samples[last] = v
+    for q in (3, 65, 1366):
+        rows, jobs = lookup(dict(c, q=q))
+        assert not jobs and rows['target','X']['point'] == 100+10*q
+        assert _interval(rows['target','X']) is None
+    assert _interval(lookup(c)[0]['target','X']) == (162,198)
+    data['layers'][0]['delta'] = '1/20'
+    data['validation_version'] = 'mock-v2'
+    spec = run['price_rule']
+    from pathlib import Path
+    artifact = Path(spec['artifact'])
+    replace(artifact, data)
+    spec.update(validation_version='mock-v2', sha256=hashlib.sha256(artifact.read_bytes()).hexdigest())
+    data = price.load_rule(run)
+    assert _interval(lookup(c)[0]['target','X']) == (171,189)
+    for p,n in price.probes(c):
+        for i in range(n):
+            samples[p['id'],i]['X'] = 8-p['q']
+    with pytest.raises(price.NonpositivePrice):
+        lookup(c)
+    samples.update({('target',i):dict(X=321,Y=654) for i in range(8)})
+    direct, jobs = lookup(c)
+    assert not jobs and direct['target','X']['point'] == 321 and direct['target','Y']['stage'] == 'P4'
+
+
+def test_calibration_scope_and_restoration(tmp_path):
+    import pytest
+    from trottertracks import rpe_hchain_adaptive_price as adaptive, rpe_hchain_schedule as schedule
+    from run_rpe_hchain_preparation import leaves
+    from run_rpe_hchain_round import preparation_packet
+    c, _, _ = fixture(tmp_path)
+    c['R_outer'] = 1
+    case = dict(method='PR_DF', rounds=[c])
+    worker = SimpleNamespace(calibration_design=schedule.physical_id)
+    restored, = adaptive.samer_designs([case], c['id'], worker)
+    assert adaptive.samer_designs([case], 'foreign', worker) == []
+    plan = dict(scope=dict(price_paths=8), samer_calibration=c['id'])
+    for probe, n in price.probes(c):
+        assert probe in restored['anchors']
+        packet, stage, targets, *_ = preparation_packet(plan, [('compile', probe, n-1)])
+        assert list(leaves(packet, stage, targets))[0][1] == n-1
+        with pytest.raises(ValueError):
+            list(leaves(packet, stage, [[probe['id'], n]]))
+        if n == 24:
+            packet.pop('samer_calibration')
+            with pytest.raises(ValueError):
+                list(leaves(packet, stage, targets))
+
+
+def test_samer_wave_uses_admitted_paths_and_does_not_publish(tmp_path):
+    from trottertracks.rpe_minimal_samer import SameR
+    from trottertracks.rpe_minimal_planner import Answers
+    c, data, run = fixture(tmp_path)
+    run.update(samer_price=run.pop('price_rule'), kappa_price_screen=dict(layers=[['H4','2nd',4,2]]))
+    planner = SimpleNamespace(run=run, assigned={})
+    case = dict(method='PR_DF', id='case', rounds=[c])
+    state = dict(prices={'case':'old', 'pf':'preserved'}, direct=[])
+    loop = SimpleNamespace(planner=planner, answers=Answers(), fixed=dict(cases=[case]), state=state,
+        rows={}, cases={'case':case,'pf':dict(method='FULL_PF')}, plan=dict(scope=dict(price_paths=8)),
+        paid=set(), seen=set(), outputs={}, rebuild=False)
+    market = SameR(loop)
+    market.update([])
+    assert market.status['waiting'] == 1 and state['prices'] == {'pf':'preserved'}
+    assert run['kappa_price_screen']['model_layers'] == run['kappa_price_screen']['layers']
+    for probe, n in price.probes(c):
+        for i in range(n):
+            pair = probe['id'], i
+            loop.paid.add(pair)
+            market.samples[pair] = dict(X=8-probe['q'], Y=33)
+    market.update([])
+    assert market.status['nonpositive_cells'] == 1
+    assert loop.rows['case']['preparation_hold'] == 'nonpositive' and not market.needed
+    for pair in loop.paid:
+        market.samples[pair]['X'] = 42
+    market.update([])
+    assert _interval(market.current['target','X']) == (Fraction(189,5), Fraction(231,5))
+    assert loop.answers.dirty == {('PR_DF','case')}
+    state['direct'] = [dict(physical_id='target', axis=a, stage='P4', point='45', basis=dict(paths=8))
+                       for a in 'XY']
+    market.update([])
+    assert all(x['unit_price_RZ']==45 for x in state['prices']['case']['methods']['PR-DF']['axes'])
+    assert state['prices']['pf'] == 'preserved' and not loop.answers.pending

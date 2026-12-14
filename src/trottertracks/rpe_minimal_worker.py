@@ -32,6 +32,10 @@ def command(run, task, work):
     request = task['request']
     replace(work/'REQUEST.json', request)
     if 'preparation' in request:
+        if adapter := task.get('samer_adapter'):
+            entry = Path(adapter['preparation_adapter_root'])/'scripts/rpe_minimal_preparation.py'
+            return [run['preparation_python'], '-B', str(entry), str(work), str(run['run_file']),
+                    json.dumps(adapter)]
         return [run['preparation_python'], '-B', run['preparation_entry'], str(work), str(run['run_file'])]
     if request['route']['kind'] != 'hchain_scoped_q3':
         raise ValueError('Only scoped H-chain requests are supported')

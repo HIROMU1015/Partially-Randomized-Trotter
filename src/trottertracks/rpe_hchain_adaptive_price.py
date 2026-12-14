@@ -55,6 +55,23 @@ def designs(cases, worker):
     return output
 
 
+def samer_designs(cases, target, worker):
+    mapper = import_module(worker.calibration_design.__module__)
+    for case in cases:
+        if case['method'] != 'PR_DF':
+            continue
+        for cell in case['rounds']:
+            if cell['id'] == target:
+                step = Fraction(**cell['actual_step'])
+                anchors = []
+                for q in (1, 2, 4):
+                    probe = dict(cell, m=None, T=float(q*step), delta=float(step), q=q, calibration_only=True)
+                    probe['id'] = mapper.physical_id(probe)
+                    anchors.append(probe)
+                return [dict(anchors=anchors, holdout=None)]
+    return []
+
+
 def allowed_designs(cases, worker):
     """All bounded calibration targets, for the worker's normal identity check."""
     result = []
