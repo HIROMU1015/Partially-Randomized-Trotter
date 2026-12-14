@@ -69,6 +69,15 @@ def entries(root):
     return list(Streams().tail(root/'index/a.jsonl'))
 
 
+def test_import_missing_status_counted_without_changing_index(tmp_path):
+    stats = {}
+    records = [(str(i), 'PR_DF', json.dumps(dict(route={}, N_X=[i])), json.dumps(detail),
+                False, i, 1) for i, detail in enumerate(({}, dict(outcome_status='MEETS')))]
+    rows, duplicates = imported(records, tmp_path, stats)
+    assert not duplicates and [row['outcome_status'] for row in rows] == [None, 'MEETS']
+    assert stats['counts'] == [['PR_DF', 'MEETS', 1, 1], ['PR_DF', 'NONE', 1, 1]]
+
+
 def test_inputs_and_duplicates(tmp_path):
     r = dict(route=dict(kind='preparation'), preparation=dict(stage='compile', outputs=['prices/1-0.json'],
              command=['old'], inputs={'PLAN.json':'1'}))

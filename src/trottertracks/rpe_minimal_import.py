@@ -73,12 +73,16 @@ def summary(outcome):
 def imported(rows, part, stats):
     """Stream inputs, resolve duplicate keys before writing the flat index."""
     chosen, duplicates = {}, []
+    def count_key(method, answer):
+        status = answer['outcome_status']
+        return method, 'NONE' if status is None else status
+
     counts = Counter()
     for job, method, raw, detail, adopted, completed, wall in rows:
         answer = summary(json.loads(detail))
         if answer['outcome_status'] == 'UNKNOWN':
             continue
-        counts[method, answer['outcome_status']] += 1
+        counts[count_key(method, answer)] += 1
         try:
             request = json.loads(raw)
             key = scientific_key(request)
@@ -99,7 +103,7 @@ def imported(rows, part, stats):
             duplicates.append(previous[1])
         chosen[key] = rank, row
     index = [v for _, v in chosen.values()]
-    indexed = Counter((v['kind'], v['outcome_status']) for v in index)
+    indexed = Counter(count_key(v['kind'], v) for v in index)
     stats.update(rows=sum(counts.values()), keys=len(index), duplicates=len(duplicates),
                  counts=[[m, s, n, indexed[m, s]] for (m, s), n in sorted(counts.items())])
     return index, duplicates
