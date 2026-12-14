@@ -64,7 +64,7 @@ def frontier(cases, rows, current, adaptive, scope):
     return groups, prices, following
 
 
-def prepare(planner, plan, ordered_batches, *, cache=None):
+def prepare(planner, plan, ordered_batches, *, cache=None, adapter_root=None):
     """Translate already selected round batches. A replay never writes input packets."""
     import base64
     from run_rpe_hchain_round import preparation_packet, dispatch_preparation_order
@@ -74,7 +74,7 @@ def prepare(planner, plan, ordered_batches, *, cache=None):
     for priority, batch, dependencies in ordered_batches:
         packet, stage, targets, raw, checksum = preparation_packet(plan, batch)
         request = preparation_request(packet, checksum, stage, targets, source=settings['provider_source'],
-                                      assets=settings['assets'], fixed_plan_sha256=settings['plan']['sha256'],
+                                      adapter_root=adapter_root, assets=settings['assets'], fixed_plan_sha256=settings['plan']['sha256'],
                                       spectral_signals=settings.get('spectral_signals', False),
                                       openblas_coretype=settings.get('openblas_coretype'))
         kind = 'signal' if stage == 'signal' else 'price'

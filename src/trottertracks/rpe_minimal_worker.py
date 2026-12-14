@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .rpe_minimal_local import local_dir, stage_inputs, trim
+from .rpe_minimal_local import local_dir, stage_inputs
 from .rpe_minimal_store import (Streams, append, publish, read, recover, replace, result_path)
 
 
@@ -58,13 +58,13 @@ def wrapper():
     packet = sys.stdin.buffer.read()
     if not packet:
         return
-    root, marker, task, info, cache_enabled = json.loads(packet)
+    root, marker, task, info = json.loads(packet)
     run = dict(read(Path(root)/'RUN.json'), run_file=str(Path(root)/'RUN.json'))
     local = Path(marker).parent.parent
     work = Path(tempfile.mkdtemp(dir=local, prefix='rpe-'))
     try:
         init = time.monotonic()
-        run['inputs'] = str(stage_inputs(task['request'], Path(run['inputs']), local, work, cache_enabled))
+        run['inputs'] = str(stage_inputs(task['request'], Path(run['inputs']), work, Path(root)/'results/inputs'))
         input_seconds = time.monotonic()-init
         cmd = command(run, task, work)
         start = time.time()
@@ -97,9 +97,7 @@ class Worker:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.local = local_dir(root, node)
         self.markers = self.local/'running'
-        self.cache = self.local/'cache'
-        self.cache.mkdir(exist_ok=True, parents=True)
-        self.next_trim = 0
+        self.local.mkdir(exist_ok=True, parents=True)
         self.markers.mkdir(exist_ok=True, parents=True)
         self.index = root/'index'/(node+'.jsonl')
         self.version, self.memory = version, memory
@@ -186,7 +184,7 @@ class Worker:
         try:
             replace(marker, info)
             with proc.stdin:
-                proc.stdin.write(json.dumps([str(self.root), str(marker), task, info, ops.get('cache_inputs', True)]).encode())
+                proc.stdin.write(json.dumps([str(self.root), str(marker), task, info]).encode())
         except Exception:
             kill_group(proc.pid)
             raise
@@ -229,9 +227,6 @@ class Worker:
         mem = min(self.memory(), cap['memory'] - sum(v['memory'] for v in self.active.values()))
         if state == 'running':
             required = ops.get('disk_reserve', 0)
-            if self.clock() >= self.next_trim or shutil.disk_usage(self.local).free < required:
-                trim(self.cache, ops.get('cache_fraction', .2), required)
-                self.next_trim = self.clock()+30
             reserved = sum(info.get('disk', 0) for info in self.active.values())
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task['cpu'] > cpu:
@@ -241,13 +236,11 @@ class Worker:
                 disk = task.get('disk', ops.get('disk_per_task', 1024**2))
                 need = required + reserved + disk
                 if free_disk < need:
-                    trim(self.cache, ops.get('cache_fraction', .2), need)
-                    if shutil.disk_usage(self.local).free < need:
-                        if reserved:
-                            self.queue[key] = task
-                            continue
-                        self.report(task, 'disk')
+                    if reserved:
+                        self.queue[key] = task
                         continue
+                    self.report(task, 'disk')
+                    continue
                 if task['memory'] > mem and self.active:
                     # A preloaded job can wait for this node's own allocations.
                     self.queue[key] = task

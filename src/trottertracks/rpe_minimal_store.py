@@ -155,6 +155,8 @@ def publish(root, task, work, metrics):
                 raise IOError(f'incomplete copy of {name}')
         row = dict(key=task['key'], kind=task['kind'], directory=str(target), **metrics)
         req = task['request']
+        if 'preparation' in req:
+            row['outputs'] = req['preparation'].get('outputs', [])
         if 'configuration_id' in req:
             row.update({k: req[k] for k in ('configuration_id', 'N_X', 'N_Y')})
         row.update(compact(outcome))

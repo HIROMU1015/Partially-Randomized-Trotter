@@ -67,6 +67,7 @@ class IncrementalSearch:
         self.standby = {}
         self.allocations = {}
         self.leaders = {}
+        self.loop = None
 
     def __call__(self, planner):
         state = planner.state
@@ -79,6 +80,21 @@ class IncrementalSearch:
                     self.series[row['kind'], row['configuration_id']][row['key']] = row
             answers.dirty.update((r['method'], cid) for cid, r in state.get('routes', {}).items())
             self.started = True
+        if 'plan' in state and self.loop is None:
+            from .rpe_minimal_loop import Round
+            self.loop = Round(planner, self)
+        if not answers.dirty and self.loop is not None and self.loop.started:
+            return
+        self.refresh(planner)
+        if self.loop:
+            changed = answers.dirty
+            answers.dirty = set()
+            self.loop.advance(changed)
+            if answers.dirty:
+                self.refresh(planner)
+
+    def refresh(self, planner):
+        state, answers = planner.state, planner.answers
         changed = set()
         for method, cid in sorted(answers.dirty):
             if method.startswith('PREPARATION:'):
@@ -122,7 +138,7 @@ class IncrementalSearch:
                 answers.pending.pop(previous, None)
             if template and (head := result['pending_request']):
                 self.ready[key] = candidate, template
-                request = dict(template, **{k: head[k] for k in ('N_X', 'N_Y', 'origin')})
+                request = allocation_request(template, head)
                 self.offered[key].add(answers.offer(
                     request, priority=state.get('priorities', {}).get(cid, [0]),
                     dependencies=state.get('dependencies', {}).get(cid, ())))
@@ -162,10 +178,24 @@ class IncrementalSearch:
                 continue
             offers = Answers()
             def request(row):
-                return dict(template, **{k: row[k] for k in ('N_X', 'N_Y', 'origin')})
+                return allocation_request(template, row)
             view = offers.method(request)
             select(key[0], [candidate], self.series[key].values(), planner.state['problem']['search'],
                    submit_standby=view.prefetch_standby)
             deps = planner.state.get('dependencies', {}).get(key[1], ())
             self.standby[key] = [dict(item, dependencies=list(deps)) for item in offers.pending.values()]
             yield from self.standby[key]
+
+
+def allocation_request(template, row):
+    if template['route'].get('kind') != 'hchain_scoped_q3':
+        return dict(template, **{k:row[k] for k in ('N_X', 'N_Y', 'origin')})
+    from pathlib import Path
+    cid = template['configuration_id']
+    executor = optimizer.Executor.__new__(optimizer.Executor)
+    executor.expected = {cid:template['expected']}
+    executor.method = template['method']
+    executor.optimizer_source = template.get('optimizer_source')
+    proposal = dict(configuration_id=cid, vector=optimizer.interleave(row['N_X'], row['N_Y']),
+                    origin=row['origin'], cost=None)
+    return dict(template, **executor.request(proposal, Path(cid), template['route']))

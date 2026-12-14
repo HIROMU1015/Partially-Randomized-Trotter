@@ -123,11 +123,12 @@ class AdaptiveCases:
     This is candidate-generation state, not a separate execution/approval
     ledger. The normal preparation and Q3 stores own all actual attempts.
     """
-    def __init__(self, plan, seed, worker, path, fixed_sha, *, preserve_seed=False, protected_seeds=None):
+    def __init__(self, plan, seed, worker, path, fixed_sha, *, preserve_seed=False, protected_seeds=None, snapshot=None):
         self.plan, self.seed, self.worker = plan, list(seed), worker
         self.path, self.fixed_sha = Path(path), fixed_sha
         self.mapping = plan['adaptive_kappa_mapper']
-        verify_mapper(dict(plan, cases=self.seed), worker, self.mapping)
+        if snapshot is None:
+            verify_mapper(dict(plan, cases=self.seed), worker, self.mapping)
         self.families = {}
         for case in self.seed:
             if case['method'] == 'PR_DF':
@@ -138,7 +139,9 @@ class AdaptiveCases:
         self.waves = []
         self.cases, self.aliases, self.schedules, self.ids = [], {}, {}, set()
         self.cases_by_family, self.family_by_id = defaultdict(list), {}
-        record = json.loads(self.path.read_bytes()) if self.path.is_file() else None
+        record = snapshot
+        if record is None and self.path.is_file():
+            record = json.loads(self.path.read_bytes())
         self.rule = (record or {}).get('adaptive_kappa_rule')
         self.activation = (record or {}).get('adaptive_kappa_activation')
         self.retired_ids = set((self.activation or {}).get('extra_case_ids', ()))
@@ -164,7 +167,8 @@ class AdaptiveCases:
             for wave in record['waves']:
                 for case in wave:
                     seed = self.families.get(family_key(case), [])
-                    if not seed or mapped_case(plan, seed[0], case['kappa'], worker, self.mapping) != case:
+                    if snapshot is None and (not seed or mapped_case(
+                            plan, seed[0], case['kappa'], worker, self.mapping) != case):
                         raise ValueError('Saved adaptive case differs from its fixed family')
                     self._add(case)
                 self.waves.append(wave)

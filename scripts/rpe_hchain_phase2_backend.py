@@ -18,6 +18,14 @@ PINNED_RISK_FILES={
 }
 
 
+def decision_packet(fixed, case, action, req, prior, previous):
+    plan={k:v for k,v in fixed.items() if k not in ('cases','designs','adaptive_case_definitions')}
+    plan.update(cases=[case],designs=[])
+    if 'adaptive_kappa_mapper' in plan and case['method']=='PR_DF':
+        plan['adaptive_cases']=[case]
+    return dict(action=action, case=case, plan=plan, request=req, outcome=prior, prior_intervals=previous)
+
+
 class Backend:
     worker = 'scripts/run_rpe_hchain_phase2_worker.py'
     budget = 'UNLIMITED'
@@ -83,14 +91,11 @@ class Backend:
                 item['json']=self.executor.artifact_cache.read_verified_bytes(item['sha256']).decode()
             route.pop('input_storage')
         case=self.cases[cid]
-        plan={k:v for k,v in self.plan.items() if k not in ('cases','designs','adaptive_case_definitions')}
-        plan.update(cases=[case],designs=[])
-        if 'adaptive_kappa_mapper' in plan and case['method']=='PR_DF':
-            plan['adaptive_cases']=[case]
         with self.wave.connection() as db:
             past=db.execute("SELECT result FROM work WHERE allocation=? AND status='ACCEPTED'",(action['allocation'],))
             previous=[(r['MSE_lower'],r['MSE_upper']) for r in map(lambda x: json.loads(x[0]),past) if 'MSE_lower' in r]
-        packet=dict(action=action,case=case,plan=plan,request=req,outcome=prior,prior_intervals=previous)
+        packet=decision_packet(self.plan, case, action, req, prior, previous)
+        plan=packet['plan']
         if kind=='PRICE':
             cell=next(c for c in case['rounds'] if c['id']==action['physical_id'])
             policy=self.revisions.policy.for_cell(cell)

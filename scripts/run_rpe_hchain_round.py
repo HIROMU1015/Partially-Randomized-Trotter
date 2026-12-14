@@ -268,7 +268,7 @@ def preparation_horizons(plan, worker):
     return horizons
 
 
-def batches(plan, run, worker, sizes, budgets, *, common_priority=False, finish_small=False):
+def batches(plan, run, worker, sizes, budgets, *, common_priority=False, finish_small=False, outputs=None):
     priority = preparation_priority(plan, run, worker, common=common_priority)
     horizons = preparation_horizons(plan, worker) if finish_small else {}
     work = []
@@ -280,7 +280,7 @@ def batches(plan, run, worker, sizes, budgets, *, common_priority=False, finish_
             paths = plan["scope"]["price_paths"] if kind == "price" and cell["method"] == "PR" else 1
             for index in range(paths):
                 name = f"signals/{cell['id']}.json" if kind == "signal" else f"prices/{cell['id']}-{index}.json"
-                if (run / name).is_file():
+                if (name in outputs if outputs is not None else (run / name).is_file()):
                     continue
                 rank = preparation_order(kind, cell, priority((kind, cell, index, name, plan["owner"])))
                 M = horizons.get((kind, cell['id']), plan['scope']['M'] + 1) if finish_small else 0
@@ -328,6 +328,7 @@ def batch_definition(executor, plan, batch, settings, budgets):
     adapter_root = common_preparation_request_root(distributed.get('local_worker') or {}, stage,
                                                    legacy_spectral=settings.get('spectral_signals', False)
                                                    and 'signal_backend' not in plan)
+    adapter_root = distributed.get('stage_adapter_roots', {}).get(stage, adapter_root)
     executor.artifact_cache.put({checksum: base64.b64encode(raw).decode()})
     request = preparation_request(packet, checksum, stage, targets, source=settings["provider_source"],
                                   assets=settings["assets"], spectral_signals=settings.get("spectral_signals", False),
@@ -500,7 +501,7 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
 
 def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settings, budgets,
                        results, rows, seen, pending, requests, cache, *, dynamic_ranks=None, prepare_only=False,
-                       nonpositive=None, matched_recovery=None, revisions=None):
+                       nonpositive=None, matched_recovery=None, revisions=None, price_progress=None):
     """Check matched PR prices for the evaluated leaders, independently of Q3."""
     from trottertracks import price_model_validation as linear
     from trottertracks import rpe_hchain_matched_price as matched
@@ -548,6 +549,9 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     # introduced in this package so their physical probes can be rederived.
     changed = False
     work_in_flight = {}
+    if price_progress:
+        from collections import ChainMap
+        fixed_cells = {c['id']:c for case in fixed_plan['cases'] for c in case['rounds']}
     for case in selected:
         cid = case['id']
         row = rows[cid]
@@ -560,7 +564,10 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         if revisions is not None:
             packet.update(matched_pr_all_formulas=True,pr_price_domain_validation=True)
         accepted, matches = {}, []
-        campaigns = matched_designs([case], worker, fixed_cases=[*fixed_plan['cases'], *extra], policy=policy,
+        source = (dict(fixed_cells=ChainMap({cell['id']:cell for c in extra for cell in c['rounds']},
+                                             fixed_cells)) if price_progress else
+                  dict(fixed_cases=[*fixed_plan['cases'], *extra]))
+        campaigns = matched_designs([case], worker, **source, policy=policy,
                                     all_formulas=(revisions is not None or plan.get('matched_pr_all_formulas') is True),
                                     domain_validation=domain_enabled)
         # One endpoint fit can cover every affected R in this case's group.
@@ -593,7 +600,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                     if revisions is not None and domain:
                         result, work = revisions.campaign(provider,plan,design,worker,cells)
                     else:
-                        result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
+                        result, work = (price_progress or matched.progress)(provider, plan, run, design, allow_extra=allow_extra)
                     if work:
                         work_in_flight[probe] = result
                     else:
@@ -826,7 +833,7 @@ def adaptive_signal_batches(plan, adaptive, worker, size, *, finish_small=False,
 
 
 def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, budgets, seen, pending, requests, *,
-                            dynamic_ranks=None, start_wave=0):
+                            dynamic_ranks=None, start_wave=0, outputs=None):
     if not budgets.get('signal') or executor._user_stop_requested():
         return
     finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
@@ -836,7 +843,8 @@ def submit_adaptive_signals(executor, plan, adaptive, run, worker, settings, bud
         if identity in seen:
             continue
         seen.add(identity)
-        if all((run/'signals'/f"{cid}.json").is_file() for cid in identity):
+        if all((f"signals/{cid}.json" in outputs if outputs is not None else
+                (run/'signals'/f"{cid}.json").is_file()) for cid in identity):
             continue
         task = batch_definition(executor, packet, batch, settings, budgets)
         request = task['request']

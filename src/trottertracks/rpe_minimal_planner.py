@@ -107,6 +107,10 @@ def estimates(samples, margin):
     return result
 
 
+def category(task):
+    return 'preparation' if task['kind'].startswith('PREPARATION:') else 'q3'
+
+
 class Planner:
     def __init__(self, root, *, clock=time.monotonic, selector=None):
         self.root, self.clock = root, clock
@@ -116,6 +120,7 @@ class Planner:
         self.state, self.selector = {}, selector
         self.beats, self.assigned, self.waiting = {}, {}, {}
         self.count = collections.Counter()
+        self.issued = collections.Counter()
         self.differences, self.recent = [], collections.deque()
         self.prefetched = set()
         self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
@@ -137,6 +142,7 @@ class Planner:
                         del self.assigned[key]
                 for task in msg.get('assign', ()):
                     key = task['key']
+                    self.issued[category(task)] += 1
                     if task['number'] >= self.count[key]:
                         self.count[key] = task['number']
                         if key not in self.answers.rows:
@@ -146,8 +152,10 @@ class Planner:
 
     def apply(self, patch):
         for name, value in patch.items():
-            if name in ('routes', 'prices', 'terminal_minima', 'priorities', 'dependencies'):
+            if name in ('models', 'entries', 'routes', 'prices', 'terminal_minima', 'priorities', 'dependencies'):
                 self.state.setdefault(name, {}).update(value)
+            elif name in ('new_cases', 'new_decisions', 'new_direct'):
+                self.state.setdefault(name[4:], []).extend(value)
             else:
                 self.state[name] = value
 
@@ -278,34 +286,12 @@ class Planner:
             return t['cpu'] <= free[n][0] and t['memory'] <= free[n][1]
 
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
-        reserve = None
-        waited = 0
-        if tasks:
-            head = tasks[0]
-            candidates = [n for n in live if eligible(n, head)]
-            if candidates and not any(fits(n, head) for n in candidates):
-                waited = now - self.waiting.setdefault(head['key'], now)
-                if self.ops.get('reserve_large', False) and waited < 1800:
-                    def earliest(n):
-                        running = (self.assigned[k][1] for k in live[n]['running'] if k in self.assigned)
-                        return (sum(seconds(t) for t in running)/nodes[n]['cpu'], -free[n][0], n)
-                    reserve = min(candidates, key=earliest)
-                    for key in live[reserve]['queued']:
-                        if (key in self.assigned and self.assigned[key][0] == reserve
-                                and self.count[key] < self.limits):
-                            if self.assigned[key][1].get("standby"):
-                                self.prefetch_counts["withdrawn"] += 1
-                            withdrawals[reserve].append(key)
-                            del self.assigned[key]
-
         for task in tasks:
-            if reserve is not None and task is head:
-                continue
             key = task['key']
             self.waiting.setdefault(key, now)
             options = []
             for node in live:
-                if node == reserve or not eligible(node, task):
+                if not eligible(node, task):
                     continue
                 immediate = fits(node, task)
                 delay = load[node]/nodes[node]['cpu']
@@ -316,6 +302,10 @@ class Planner:
             if not options:
                 continue
             queued, _, _, node = min(options)
+            kind = category(task)
+            if self.issued[kind] >= self.run.get('limits', {}).get(kind, math.inf):
+                continue
+            self.issued[kind] += 1
             self.count[key] += 1
             task['number'] = self.count[key]
             self.assigned[key] = node, task
@@ -344,7 +334,6 @@ class Planner:
                       exhausted=[k for k in pending if self.count[k]>=self.limits and k not in self.assigned],
                       stalled=[n for n in nodes if not beats[n] and self.clock()-self.beats[n][1]>=600],
                       differences=self.differences, prefetch=self.prefetch_counts.copy(),
-                      large_wait_seconds=waited, reserved_node=reserve,
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
         status['leaders'] = self.state.get('leaders', {})
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))

@@ -240,6 +240,16 @@ def domain_progress(provider, plan, run, design, *, saved_decisions=None):
     return dict(status=status, models=models, path=str(path), sha256=provider.sha(path)), []
 
 
+def initial_look(provider, plan, design):
+    cap = provider.path_count(plan, design['anchors'][-1])
+    first = min(8, cap // 2)
+    return cap, first, [(cell, range(first)) for cell in design['anchors']]
+
+
+def missing_paths(specs, stage, available):
+    return [(stage, cell, i) for cell, indices in specs for i in indices if not available(cell, i)]
+
+
 def progress(provider, plan, run, design, *, allow_extra=True):
     """Request only the next independent look within the frozen path count.
 
@@ -251,8 +261,7 @@ def progress(provider, plan, run, design, *, allow_extra=True):
     anchors = design['anchors']
     match = anchors[-1]
     q9, *subsequent = design['adaptive_holdouts']
-    cap = provider.path_count(plan, match)
-    first = min(8, cap // 2)
+    cap, first, calibration = initial_look(provider, plan, design)
     if first < 2:
         return dict(status='WAITING_FOR_PATH_BUDGET'), []
 
@@ -263,7 +272,7 @@ def progress(provider, plan, run, design, *, allow_extra=True):
         return run/'prices'/f"{cell['id']}-{index}.json"
 
     def acquire(specs, stage):
-        missing = [(stage, cell, i) for cell, indices in specs for i in indices if not raw_path(cell, i).is_file()]
+        missing = missing_paths(specs, stage, lambda cell, i: raw_path(cell, i).is_file())
         if missing:
             return None, missing
         return [(cell, *_samples(provider, plan, run, cell, indices)) for cell, indices in specs], []
@@ -327,7 +336,6 @@ def progress(provider, plan, run, design, *, allow_extra=True):
                     calibration_target=calibration_target, models=models, path=str(path),
                     sha256=provider.sha(path)), []
 
-    calibration = [(cell, range(first)) for cell in anchors]
     result, work = look(calibration, q9, range(first), 'initial')
     used = range(first)
     if result['status'] == 'HOLD':

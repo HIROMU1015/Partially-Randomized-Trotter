@@ -14,6 +14,10 @@ def without(obj, *keys):
 
 def scientific_request(request):
     """Keep unknown fields, fixed input bindings, exact allocations and relative output names."""
+    prep = request.get('preparation', {})
+    if prep.get('stage') == 'determination' and 'PHASE2_PACKET.json' in prep['inputs']:
+        return dict(stage='determination', inputs=prep['inputs'],
+                    input_hashes=[item['sha256'] for item in prep.get('input_hashes', ()) if 'sha256' in item])
     r = without(request, 'request_id', 'attempt_id', 'attempt', 'host_id', 'host', 'timestamp',
                 'resources', 'hchain_input_cache', 'optimizer_source', 'completion_transport_version', 'hchain_proof_storage',
                 'origin', 'root', 'created_epoch')
@@ -82,6 +86,8 @@ def imported(rows, part, stats):
             stats.setdefault('errors', []).append([job, str(exc)])
             continue
         row = dict(key=key, kind=method, directory=str(Path(part)/'jobs'/method/job), **answer)
+        if 'preparation' in request:
+            row['outputs'] = request['preparation'].get('outputs', [])
         if 'configuration_id' in request:
             row.update(configuration_id=request['configuration_id'], N_X=request['N_X'], N_Y=request['N_Y'])
         rank = (bool(adopted), completed or 0)

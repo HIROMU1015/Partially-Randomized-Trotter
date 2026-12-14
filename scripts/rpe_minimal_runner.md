@@ -42,8 +42,7 @@ resources は種類別の上書き。先積みは900〜1800秒。
   "default": {"cpu": 1, "memory": 1073741824, "seconds": 60},
   "resources": {"PREPARATION:compile": {"memory": 2147483648}},
   "factor": 3, "grace": 60, "margin": 1.25, "ahead_seconds": 1200,
-  "prefetch": false, "reserve_large": false, "effective_cores": true,
-  "cache_inputs": true, "cache_fraction": 0.2,
+  "prefetch": false, "effective_cores": true,
   "disk_reserve": 2147483648, "disk_per_task": 1073741824
 }
 ```

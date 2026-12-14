@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src'))
-from trottertracks.rpe_minimal_local import local_dir, stage_inputs, trim
+from trottertracks.rpe_minimal_local import local_dir, stage_inputs
 from trottertracks.rpe_minimal_import import imported, scientific_key
 from trottertracks.rpe_minimal_store import (append, decision, interval, publish, read, replace,
                                              result_path, Streams)
@@ -292,29 +292,6 @@ def test_actual_worker_kill(tmp_path):
     assert len(log(root))==1
 
 
-def test_reserve_one_and_release(tmp_path):
-    cfg = fixture(tmp_path, [.1]*5, nodes=('a','b'))
-    p = Planner(tmp_path)
-    for name in 'ab':
-        w = Worker(tmp_path, name, 1)
-        w.tick(cfg)
-    ops = read(tmp_path/'OPS.json')
-    for cap in ops['nodes'].values():
-        cap['cpu']=4
-    replace(tmp_path/'OPS.json',dict(ops,reserve_large=True))
-    tasks = list(p.answers.pending.values())
-    tasks[0].update(cpu=4)
-    first = p.tick()
-    assert first['reserved_node']=='a'
-    assert {n for n,t in p.assigned.values()}=={'b'}
-    p.clock = lambda: time.monotonic()+1800
-    for node in 'ab':
-        replace(p.inbox(node).with_name('heartbeat.json'),dict(beat(tmp_path,node),seq=3))
-    second = p.tick()
-    assert second['reserved_node'] is None and second['large_wait_seconds']>=1800
-    assert p.assigned[tasks[0]['key']][0]=='a'
-
-
 def test_prefetch_and_cores(tmp_path):
     class Standby:
         def __call__(self, planner):
@@ -338,7 +315,7 @@ def test_prefetch_and_cores(tmp_path):
     replace(tmp_path/'OPS.json',ops)
     default = p.tick()
     assert default['assigned']==1 and default['effective_cores']=={'TEST':2}
-    assert default['reserved_node'] is None and p.assigned[head['key']][1]['cpu']==2
+    assert p.assigned[head['key']][1]['cpu']==2
     replace(tmp_path/'OPS.json',dict(ops,prefetch=True))
     assert p.tick()['prefetch']['issued']==2
     p.answers.pending[selector.offers[0]['key']] = selector.offers[0]
@@ -363,24 +340,10 @@ def test_batch_order_cap_and_reservation(tmp_path):
     assert [v['seconds'] for v in batch['assign']]==[400,350,100]
 
 
-def test_cache_and_disk(tmp_path):
-    import hashlib
-    from trottertracks.rpe_minimal_local import trim
+def test_disk(tmp_path):
     cfg = fixture(tmp_path)
     worker = Worker(tmp_path, 'a', 1)
     worker.tick(cfg)
-    data = b'fixed'
-    sha = hashlib.sha256(data).hexdigest()
-    raw = tmp_path/sha[:2]/sha
-    raw.parent.mkdir()
-    raw.write_bytes(data)
-    request = dict(preparation=dict(inputs={'signal':sha}))
-    stage_inputs(request, tmp_path, worker.local, tmp_path/'one', True)
-    raw.unlink()
-    path = stage_inputs(request, tmp_path, worker.local, tmp_path/'two', True)
-    trim(worker.cache, 0, 0)
-    assert not (worker.cache/sha).exists()
-    assert (path/sha[:2]/sha).read_bytes()==data
     plan = Planner(tmp_path)
     next(iter(plan.answers.pending.values()))['disk'] = 2**60
     plan.tick()
@@ -432,7 +395,7 @@ def test_delayed_price_and_standby(tmp_path):
     assert restarted.tick()['leaders']==status['leaders']
 
 
-def test_cache_disabled_and_exact_answer(tmp_path):
+def test_private_input_and_exact_answer(tmp_path):
     from fractions import Fraction
     from trottertracks.rpe_minimal_store import compact
     import hashlib
@@ -441,9 +404,9 @@ def test_cache_disabled_and_exact_answer(tmp_path):
     shared.parent.mkdir()
     shared.write_bytes(b'bytes')
     request = dict(route={}, preparation=dict(stage='audit', inputs={'price':digest}))
-    staged = stage_inputs(request, tmp_path, tmp_path, tmp_path/'local', False)
+    staged = stage_inputs(request, tmp_path, tmp_path/'local')
     assert (staged/digest[:2]/digest).read_bytes()==b'bytes'
-    assert not (tmp_path/'cache'/digest).exists()
+    assert not staged.joinpath(digest[:2],digest).samefile(shared)
     answers = Answers()
     q3 = dict(route={}, method='FULL_PF', configuration_id='a')
     key = scientific_key(q3)
@@ -529,13 +492,77 @@ def test_local_code_immutable_and_versioned(tmp_path, monkeypatch):
     assert old.parent == new.parent and new.parent.is_relative_to(tmp_path/'job')
 
 
-def test_cache_evict_oldest(tmp_path, monkeypatch):
-    from collections import namedtuple
-    usage = namedtuple('usage','total free')
-    monkeypatch.setattr(shutil,'disk_usage',lambda path:usage(100,40))
-    for i in (1,2,3):
-        path = tmp_path/(str(i)*64)
-        path.write_bytes(b'1234567890')
-        os.utime(path,(i,i))
-    trim(tmp_path,.2,10)
-    assert {p.name for p in tmp_path.iterdir()}=={'2'*64, '3'*64}
+def test_packet_key_and_private_staging(tmp_path):
+    import base64
+    import hashlib
+    from trottertracks.rpe_minimal_loop import Inputs
+    packet = b'{"case":"candidate"}'
+    sha = hashlib.sha256(packet).hexdigest()
+    store = Inputs(tmp_path)
+    store.put({sha:base64.b64encode(packet).decode()})
+    store.publish()
+    prep = dict(stage='determination', inputs={'PHASE2_PACKET.json':sha, 'other':'1'*64})
+    req = dict(preparation=prep)
+    assert scientific_key(req) == scientific_key(dict(req, request_id='old', action='elsewhere'))
+    assert scientific_key(req) != scientific_key(dict(preparation=dict(prep, inputs={'PHASE2_PACKET.json':sha})))
+    assert scientific_key(req) != scientific_key(dict(preparation=dict(prep, inputs={'PHASE2_PACKET.json':'2'*64,
+                                                                                  'other':'1'*64})))
+    (store.root/('1'*64)).write_bytes(b'other')
+    private = stage_inputs(req, tmp_path/'empty', tmp_path/'work', store.root)
+    assert (private/sha[:2]/sha).read_bytes() == packet
+
+
+def test_trial_budget_survives_planner_restart(tmp_path):
+    control = fixture(tmp_path, [1]*4)
+    cfg = read(tmp_path/'RUN.json')
+    replace(tmp_path/'RUN.json', dict(cfg, limits=dict(preparation=1, q3=2)))
+    Worker(tmp_path, 'a', 1).tick(control)
+    for _ in range(2):
+        planner = Planner(tmp_path)
+        for index in range(3):
+            planner.answers.offer(dict(method='HCHAIN', route={}, preparation=dict(
+                stage='compile', inputs={'PLAN.json':str(index)})))
+        planner.tick()
+        assert planner.issued == dict(preparation=1, q3=2)
+
+
+def test_new_wave_signal_packets_resume(tmp_path, monkeypatch):
+    from test_rpe_adaptive_common_driver import fixture as family
+    from trottertracks.rpe_minimal_loop import Round
+    from trottertracks.rpe_minimal_selector import IncrementalSearch
+    from trottertracks import rpe_hchain_schedule as schedule
+    import run_rpe_hchain_round as rnd
+    plan, provider = family('H4')
+    provider.group_key = schedule.group_key
+    provider.design_key = schedule.design_key
+    monkeypatch.setattr(rnd, 'load_provider', lambda *args:(provider,provider))
+    fixture(tmp_path, [])
+    cfg = read(tmp_path/'RUN.json')
+    replace(tmp_path/'RUN.json', dict(cfg, price_root=str(tmp_path)))
+    cases = plan.pop('cases')
+    plan['provider_contract'] = None
+    settings = dict(provider_directory='provider', provider_source=dict(commit='fixture', files={}),
+                    plan=dict(sha256='fixed'), assets={}, batch_sizes=dict(signal=2))
+    state = dict(cases=cases, plan=plan, round=dict(hchain=settings), models={}, terminal_minima={},
+                 adaptive=dict(seed_ids=sorted(c['id'] for c in cases), fixed_plan_sha256='fixed', waves=[]))
+    append(tmp_path/'plan/events.jsonl', state)
+    for i,case in enumerate(cases):
+        name = 'signals/'+case['rounds'][0]['id']+'.json'
+        append(tmp_path/'inherited/test.jsonl', dict(key=str(i), kind='PREPARATION:signal',
+               outputs=[name], outcome_status='PREPARATION_COMPLETE'))
+    planner = Planner(tmp_path)
+    r = Round(planner, IncrementalSearch())
+    results = dict(PR_DF=dict(by_configuration=[dict(configuration_id=c['id'], best=dict(cost=3-i),
+                   minimum_status='GRID_MINIMUM_CONFIRMED') for i,c in enumerate(cases)]))
+    new = r.adaptive.advance(results)
+    assert new
+    r.signal_wave()
+    key, = r.answers.pending
+    task = r.answers.pending[key]
+    packet = read(tmp_path/'results/inputs'/task['request']['preparation']['inputs']['PLAN.json'])
+    assert packet['adaptive_cases'] == new
+    p = Planner(tmp_path)
+    resumed = Round(p, IncrementalSearch())
+    resumed.signal_wave()
+    assert list(resumed.answers.pending) == [key]
+    assert len(resumed.adaptive.waves) == 1
