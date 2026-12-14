@@ -2,6 +2,7 @@
 import collections
 import math
 import time
+import zlib
 from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
@@ -32,12 +33,14 @@ class Answers:
             if artifact:
                 value = (Path(row['directory'])/'artifacts'/artifact).read_bytes()
             elif 'configuration_id' in row:
-                lo, hi = interval(row)
+                from .rpe_method_optimizer import frac
+                lo, hi = map(frac, interval(row))
                 value = dict(status=row['outcome_status'], MSE_lower=lo, MSE_upper=hi,
                              source=key, calls=row['scientific_evaluation_calls'])
             else:
                 value = row
-        except (KeyError, OSError, ValueError, EOFError):
+        except (KeyError, OSError, ValueError, EOFError, zlib.error, TypeError, ZeroDivisionError):
+            self.dirty.add((row['kind'], row.get('configuration_id', key)))
             del self.rows[key]
             self.adopted.pop(key, None)
             self.offer(request)
@@ -114,11 +117,12 @@ class Planner:
         self.beats, self.assigned, self.waiting = {}, {}, {}
         self.count = collections.Counter()
         self.differences, self.recent = [], collections.deque()
+        self.prefetched = set()
         self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
         self.samples = collections.deque(self.run.get('samples', ()), maxlen=4096)
         self.limits = self.run['max_assignments']
         for patch in self.streams.tail(self.events):
-            self.state.update(patch)
+            self.apply(patch)
         for path in sorted((root/'inherited').glob('*.jsonl')):
             for row in self.streams.tail(path):
                 self.answers.ingest(row)
@@ -140,9 +144,23 @@ class Planner:
         for spec in self.run.get('tasks', ()):
             self.answers.offer(**spec)
 
+    def apply(self, patch):
+        for name, value in patch.items():
+            if name in ('routes', 'prices', 'terminal_minima', 'priorities', 'dependencies'):
+                self.state.setdefault(name, {}).update(value)
+            else:
+                self.state[name] = value
+
     def record(self, **patch):
         append(self.events, patch)
-        self.state.update(patch)
+        self.apply(patch)
+        for name in ('routes', 'prices', 'terminal_minima', 'priorities', 'dependencies'):
+            for cid in patch.get(name, {}):
+                template = self.state.get('routes', {}).get(cid)
+                if template:
+                    self.answers.dirty.add((template['method'], cid))
+                elif hasattr(self.selector, 'series'):
+                    self.answers.dirty.update(k for k in self.selector.series if k[1] == cid)
 
     def intake(self):
         for path in (self.root/'index').glob('*.jsonl'):
@@ -152,6 +170,8 @@ class Planner:
                     self.differences.append(dict(key=key, **row['difference']))
                 if key in self.answers.rows:
                     continue
+                if row.get('standby'):
+                    self.prefetched.add(key)
                 self.answers.ingest(row)
                 if hasattr(self.selector, 'changed'):
                     self.selector.changed(row)
@@ -209,12 +229,17 @@ class Planner:
         tasks = {k: sized(v) for k,v in pending.items()
                  if self.count[k] < self.limits and ready(v)}
         # The existing selector generates admissible standby rows. Never adopt on prefetch.
-        supply = sum(seconds(t) for t in tasks.values())
-        if (self.ops.get('prefetch', False) and supply < 1800*sum(nodes[n]['cpu'] for n in live)
+        supply = sum(seconds(t) for k, t in tasks.items() if k not in self.assigned)
+        # Count only capacity not already committed in this window.
+        demand = sum(max(0, min(1800, nodes[n].get('end', math.inf)-time.time()))
+                     * nodes[n]['cpu'] for n in live)
+        occupied = sum(min(1800, t['seconds'])*t['cpu'] for n,t in self.assigned.values()
+                       if n in live and not t.get('standby'))
+        if (self.ops.get('prefetch', False) and supply < demand-occupied
                 and hasattr(self.selector, 'prefetch_standby')):
             for item in self.selector.prefetch_standby(self):
                 k = item['key']
-                if k not in rows and k not in pending and ready(item) and self.count[k] < self.limits:
+                if k not in rows and k not in pending and ready(item) and (k in self.assigned or self.count[k] < self.limits):
                     tasks[k] = dict(sized(item), standby=True, priority=[math.inf])
 
         for key, (node, task) in list(self.assigned.items()):
@@ -227,7 +252,12 @@ class Planner:
             if standby and key in pending:
                 self.prefetch_counts['used'] += 1
                 task.pop('standby')
-            needed = key in pending or (standby and key in tasks)
+                self.prefetched.discard(key)
+            # An ordinary queued job may change priority after a price arrives.
+            reorder = (hb and key in hb.get('queued', ()) and key in pending
+                       and not standby and task['priority'] != [2**63-1] and self.count[key] < self.limits
+                       and task['priority'] != pending[key]['priority'])
+            needed = (key in pending and not reorder and ready(pending[key])) or (standby and key in tasks)
             if lost or (node, key) in skipped or not needed or key in rows:
                 if key not in rows or (hb and key in hb['running']):
                     withdrawals[node].append(key)
@@ -316,6 +346,8 @@ class Planner:
                       differences=self.differences, prefetch=self.prefetch_counts.copy(),
                       large_wait_seconds=waited, reserved_node=reserve,
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
+        status['leaders'] = self.state.get('leaders', {})
+        status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
         replace(self.root/'status.json', status)
         return status
 
@@ -326,5 +358,8 @@ class Planner:
             return
         if self.selector:
             self.selector(self)
+        used = self.prefetched.intersection(self.answers.adopted)
+        self.prefetch_counts['used'] += len(used)
+        self.prefetched.difference_update(used)
         self.answers.dirty.clear()
         return self.distribute()

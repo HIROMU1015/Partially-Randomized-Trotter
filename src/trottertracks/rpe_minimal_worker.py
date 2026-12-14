@@ -1,5 +1,6 @@
 """One polling worker per PBS node. All science runs in fresh process groups."""
 import sys
+import contextlib
 import resource
 import json
 import os
@@ -76,6 +77,8 @@ def wrapper():
                        startup_seconds=init-info['launch'], input_seconds=input_seconds,
                        cpu_seconds=usage.ru_utime+usage.ru_stime, peak_bytes=usage.ru_maxrss*1024,
                        exit_code=code)
+        if task.get('standby'):
+            metrics['standby'] = True
         row = publish(Path(root), task, work, metrics)
         info['finished'] = True
         if 'difference' in row:
@@ -104,13 +107,19 @@ class Worker:
         self.streams = Streams()
         self.heartbeat = self.directory/'heartbeat.json'
         self.seq = 0
-        if self.heartbeat.exists():
+        with contextlib.suppress(FileNotFoundError):
             previous = read(self.heartbeat)
-            self.seq, self.errors = previous['seq'], previous['errors']
+            self.seq, self.errors = previous['seq'], previous.get('errors', {})
         self.next_beat = 0
         self.children = []
         self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        # A restart replays the whole inbox. Only the last assignment can fail.
+        errors, self.errors = self.errors, {}
         self.receive()
+        for key, error in errors.items():
+            if key in self.queue and self.queue[key]['number'] == error[0]:
+                self.errors[key] = error
+                del self.queue[key]
         done = {row['key'] for row in self.streams.tail(self.index)}
         for key in done:
             self.queue.pop(key, None)
@@ -171,7 +180,8 @@ class Worker:
         self.children.append(proc)
         marker = self.markers/(key+'.json')
         info = {k: task[k] for k in ('key', 'kind', 'number', 'cpu', 'memory')}
-        info.update(launch=launch, pid=proc.pid, ticks=identity(proc.pid), pgid=proc.pid, node=self.node, boot=self.boot,
+        info.update(disk=task.get('disk', ops.get('disk_per_task', 1024**2)),
+                    launch=launch, pid=proc.pid, ticks=identity(proc.pid), pgid=proc.pid, node=self.node, boot=self.boot,
                     version=self.version, deadline=self.clock()+task['seconds']*ops['factor']+ops['grace'])
         try:
             replace(marker, info)
@@ -222,17 +232,26 @@ class Worker:
             if self.clock() >= self.next_trim or shutil.disk_usage(self.local).free < required:
                 trim(self.cache, ops.get('cache_fraction', .2), required)
                 self.next_trim = self.clock()+30
+            reserved = sum(info.get('disk', 0) for info in self.active.values())
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task['cpu'] > cpu:
                     continue
                 del self.queue[key]
                 free_disk = shutil.disk_usage(self.local).free
-                need = required + task.get('disk', ops.get('disk_per_task', 1024**2))
+                disk = task.get('disk', ops.get('disk_per_task', 1024**2))
+                need = required + reserved + disk
                 if free_disk < need:
                     trim(self.cache, ops.get('cache_fraction', .2), need)
                     if shutil.disk_usage(self.local).free < need:
+                        if reserved:
+                            self.queue[key] = task
+                            continue
                         self.report(task, 'disk')
                         continue
+                if task['memory'] > mem and self.active:
+                    # A preloaded job can wait for this node's own allocations.
+                    self.queue[key] = task
+                    continue
                 if task['memory'] > mem or time.time()+task['seconds'] > cap.get('end', float('inf')):
                     self.report(task, 'memory' if task['memory'] > mem else 'reservation')
                     continue
@@ -241,6 +260,7 @@ class Worker:
                 except (OSError, ValueError, KeyError) as exc:
                     self.report(task, str(exc))
                     continue
+                reserved += disk
                 cpu -= task['cpu']
                 mem -= task['memory']
                 self.next_beat = 0

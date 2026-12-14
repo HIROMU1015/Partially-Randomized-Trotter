@@ -58,7 +58,7 @@ def accepted(path, since=None):
             yield from db.execute(sql + ' AND completed_epoch>=?', (since,))
 
 
-FIELDS = ('MSE_lower', 'MSE_upper', 'scientific_evaluation_calls', 'price', 'calls', 'RZ', 'depth')
+FIELDS = ('MSE_lower', 'MSE_upper', 'scientific_evaluation_calls', 'price', 'calls', 'RZ', 'depth', 'screen')
 
 
 def summary(outcome):
@@ -97,3 +97,20 @@ def imported(rows, part, stats):
     stats.update(rows=sum(counts.values()), keys=len(index), duplicates=len(duplicates),
                  counts=[[m, s, n, indexed[m, s]] for (m, s), n in sorted(counts.items())])
     return index, duplicates
+
+
+def fill_missing(row):
+    """Run off the ledger node. Missing values leave a single request eligible."""
+    if 'configuration_id' not in row or ('scientific_evaluation_calls' in row and
+            ('interval_z' in row or {'MSE_lower', 'MSE_upper'} <= row.keys())):
+        return row
+    from .rpe_minimal_store import compact
+    try:
+        with (Path(row['directory'])/'OUTCOME.json').open('rb') as stream:
+            value = json.load(stream, parse_int=str)
+        if value['status'] == 'UNKNOWN' or value.get('MSE_lower') is None or value.get('MSE_upper') is None:
+            return None
+        value['scientific_evaluation_calls'] = int(value['scientific_evaluation_calls'])
+        return dict(without(row, 'MSE_lower', 'MSE_upper'), **compact(value))
+    except (OSError, ValueError, TypeError, KeyError):
+        return None

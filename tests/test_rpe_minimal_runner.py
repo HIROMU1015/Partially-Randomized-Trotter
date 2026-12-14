@@ -393,3 +393,114 @@ def test_key_excludes_transport_not_inputs():
                N_X=[2], N_Y=[3], configuration_id='a')
     assert scientific_key(req)==scientific_key(dict(req, host_id='node', cost=1, request_id='x'))
     assert scientific_key(req)!=scientific_key(dict(req,N_X=[3]))
+
+
+def test_delayed_price_and_standby(tmp_path):
+    from trottertracks.rpe_minimal_selector import IncrementalSearch
+    from trottertracks.rpe_minimal_store import compact
+    from trottertracks.rpe_method_optimizer import PASS, FAIL
+    fixture(tmp_path, [])
+    plan = Planner(tmp_path, selector=IncrementalSearch())
+    template = dict(method='FULL_PF', configuration_id='series', expected=dict(M=1),
+                    route=dict(kind='hchain_scoped_q3', price_independent=True))
+    search = dict(rule='RPE_SCALED_SHOTS_V1', exploratory_cost=True, max_steps_per_method=None,
+                  native_hchain_horizons=True, work_conserving_search=True, lookahead=4,
+                  scaled_shots=dict(M=[1], adaptive_bounds=False, compare_paper=False,
+                                    grid=dict(divisor=4, min_k=-12, max_k=16)))
+    plan.record(routes={'series':template}, problem=dict(search=search))
+    plan.tick()
+    head, = plan.answers.pending.values()
+    offers = list(plan.selector.prefetch_standby(plan))
+    assert offers
+    def complete(task, standby):
+        r = task['request']
+        row = dict(key=task['key'], kind=r['method'], configuration_id='series',
+                   N_X=r['N_X'], N_Y=r['N_Y'], standby=standby,
+                   **compact(dict(status=PASS if standby else FAIL, MSE_lower=int(not standby), MSE_upper=int(not standby), scientific_evaluation_calls=1)))
+        append(tmp_path/'index/b.jsonl',row)
+        return plan.tick()
+    complete(offers[0], True)
+    assert not plan.answers.adopted and head['key'] in plan.answers.pending
+    complete(head, False)
+    assert not plan.selector.leaders
+    price = dict(methods={'FULL_PF':dict(axes=[dict(unit_price_RZ=1)] * 4)})
+    plan.record(prices={'series':price})
+    status = plan.tick()
+    assert status['leaders']['FULL_PF']['configuration_id']=='series'
+    assert status['prefetch']['used']==1
+    restarted = Planner(tmp_path, selector=IncrementalSearch())
+    assert restarted.tick()['leaders']==status['leaders']
+
+
+def test_cache_disabled_and_exact_answer(tmp_path):
+    from fractions import Fraction
+    from trottertracks.rpe_minimal_store import compact
+    import hashlib
+    digest = hashlib.sha256(b'bytes').hexdigest()
+    shared = tmp_path/digest[:2]/digest
+    shared.parent.mkdir()
+    shared.write_bytes(b'bytes')
+    request = dict(route={}, preparation=dict(stage='audit', inputs={'price':digest}))
+    staged = stage_inputs(request, tmp_path, tmp_path, tmp_path/'local', False)
+    assert (staged/digest[:2]/digest).read_bytes()==b'bytes'
+    assert not (tmp_path/'cache'/digest).exists()
+    answers = Answers()
+    q3 = dict(route={}, method='FULL_PF', configuration_id='a')
+    key = scientific_key(q3)
+    row = dict(key=key, kind='FULL_PF', configuration_id='a', **compact(dict(
+        status='INCONCLUSIVE', scientific_evaluation_calls=1, MSE_lower=0,
+        MSE_upper=dict(numerator='0x8',denominator='0x10'))))
+    answers.ingest(row)
+    view = answers.method(lambda _: q3)
+    assert view.answer_accepted(None)['MSE_upper']==Fraction(1,2)
+    assert key not in answers.adopted
+    view.answer(None)
+    assert key in answers.adopted
+    answers.ingest(dict(row, interval_z='broken'))
+    assert view.answer(None)['status']=='DISPATCH_PENDING' and key in answers.pending
+
+
+def test_duplicate_price_values(tmp_path):
+    request = dict(route={},preparation=dict(stage='compile',inputs={}))
+    task = dict(request=request,kind='PREPARATION:compile',key=scientific_key(request))
+    replace(tmp_path/'REQUEST.json',request)
+    (tmp_path/'prices').mkdir()
+    replace(tmp_path/'OUTCOME.json',dict(status='PREPARATION_COMPLETE',artifacts={'prices/a.json':'x'}))
+    for depth in (2, 3):
+        replace(tmp_path/'prices/a.json',dict(axes=dict(X=dict(rz=7,metrics=dict(rz_depth=depth)))))
+        row = publish(tmp_path,task,tmp_path,{})
+    assert row['difference']['later']['price']['artifacts/prices/a.json']['X']['depth']==3
+    assert row['price']['artifacts/prices/a.json']['X']['depth']==2
+
+
+def test_offline_fill(tmp_path):
+    from trottertracks.rpe_minimal_import import fill_missing
+    row = dict(configuration_id='a', directory=str(tmp_path), outcome_status='INCONCLUSIVE')
+    assert fill_missing(row) is None
+    replace(tmp_path/'OUTCOME.json',dict(status='INCONCLUSIVE', scientific_evaluation_calls=3,
+                                        MSE_lower=0, MSE_upper=1))
+    filled = fill_missing(row)
+    (tmp_path/'OUTCOME.json').unlink()
+    assert interval(filled)==['0','1']
+    assert fill_missing(filled) is filled
+
+
+def test_standby_at_limit(tmp_path):
+    class Standby:
+        def __call__(self, planner):
+            pass
+
+        def prefetch_standby(self, planner):
+            return [self.offer]
+
+    cfg = fixture(tmp_path)
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    selector = Standby()
+    p = Planner(tmp_path, selector=selector)
+    _, selector.offer = p.answers.pending.popitem()
+    p.limits = 1
+    replace(tmp_path/'OPS.json',dict(p.ops,prefetch=True))
+    assert p.tick()['assigned']==1
+    assert p.tick()['prefetch']==dict(issued=1,used=0,withdrawn=0)
+    assert len(p.assigned)==1

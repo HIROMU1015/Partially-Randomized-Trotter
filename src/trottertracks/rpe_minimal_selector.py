@@ -64,6 +64,9 @@ class IncrementalSearch:
         self.offered = defaultdict(set)
         self.started = False
         self.ready = {}
+        self.standby = {}
+        self.allocations = {}
+        self.leaders = {}
 
     def __call__(self, planner):
         state = planner.state
@@ -74,12 +77,18 @@ class IncrementalSearch:
             for row in answers.rows.values():
                 if 'configuration_id' in row:
                     self.series[row['kind'], row['configuration_id']][row['key']] = row
+            answers.dirty.update((r['method'], cid) for cid, r in state.get('routes', {}).items())
             self.started = True
+        changed = set()
         for method, cid in sorted(answers.dirty):
             if method.startswith('PREPARATION:'):
                 continue
             key = method, cid
             rows = self.series[key]
+            for k in list(rows):
+                if k not in answers.rows:
+                    del rows[k]
+            self.standby.pop(key, None)
             template = state.get('routes', {}).get(cid)
             if not rows and not template:
                 continue
@@ -90,15 +99,55 @@ class IncrementalSearch:
                              M=horizon, labels=[], needs=[],
                              terminal_shot_minimum=state.get('terminal_minima', {}).get(cid, 1),
                              prices=registered_prices([x['unit_price_RZ'] for x in axes]) if axes else None)
-            result = select(method, [candidate], rows.values(), state['problem']['search'])
+            def ordinary():
+                return select(method, [candidate], (a for a in rows.values()
+                              if not a.get('standby') or a['key'] in answers.adopted),
+                              state['problem']['search'])
+            result = ordinary()
+            # A standby answer is adopted only when the ordinary selector asks for it.
+            while head := result['pending_request']:
+                saved = next((r for r in rows.values() if r.get('standby')
+                              and r['key'] not in answers.adopted
+                              and all(head[k] == r[k] for k in ('N_X', 'N_Y'))), None)
+                if saved is None:
+                    break
+                answers.adopted[saved['key']] = saved
+                result = ordinary()
             self.results[key] = result['scaled_shots']['all_M_best']
+            changed.add(method)
+            if state.get('cases'):
+                self.allocations[cid] = result['by_configuration'][0]
             self.ready.pop(key, None)
             for previous in self.offered.pop(key, ()):
                 answers.pending.pop(previous, None)
             if template and (head := result['pending_request']):
                 self.ready[key] = candidate, template
                 request = dict(template, **{k: head[k] for k in ('N_X', 'N_Y', 'origin')})
-                self.offered[key].add(answers.offer(request, priority=template.get('priority', [0])))
+                self.offered[key].add(answers.offer(
+                    request, priority=state.get('priorities', {}).get(cid, [0]),
+                    dependencies=state.get('dependencies', {}).get(cid, ())))
+        for method in changed:
+            best = min((r for (m, _), r in self.results.items() if m == method and r),
+                       key=lambda r: (r['cost'], r['M'], r['configuration_id']), default=None)
+            if best:
+                self.leaders[method] = dict(configuration_id=best['configuration_id'], M=best['M'],
+                                            cost=str(best['cost']), key=best['evidence'])
+            else:
+                self.leaders.pop(method, None)
+        if changed and state.get('leaders', {}) != self.leaders:
+            planner.record(leaders=self.leaders.copy())
+
+    def wave(self, planner):
+        from .rpe_minimal_wave import frontier, screen
+        from .rpe_minimal_store import interval
+        state = planner.state
+        cases = state['cases']
+        rows = list(self.allocations.values())
+        current = {(r['physical_id'], r['axis']): r for r in state.get('direct', ())}
+        groups, prices, following = frontier(cases, rows, current, state['adaptive'], state['scope'])
+        actions, _, _ = screen({c['id']:c for c in cases}, rows, state, state['scope']['price_paths'],
+                               lambda k: optimizer.frac(interval(planner.answers.rows[k])[1]))
+        return groups, prices, following, actions
 
     def changed(self, row):
         if 'configuration_id' in row:
@@ -107,11 +156,16 @@ class IncrementalSearch:
     def prefetch_standby(self, planner):
         """Use the scaled selector's own pruning and standby order, without adopting."""
         from .rpe_minimal_planner import Answers
-        offers = Answers()
         for key, (candidate, template) in self.ready.items():
+            if key in self.standby:
+                yield from self.standby[key]
+                continue
+            offers = Answers()
             def request(row):
                 return dict(template, **{k: row[k] for k in ('N_X', 'N_Y', 'origin')})
             view = offers.method(request)
             select(key[0], [candidate], self.series[key].values(), planner.state['problem']['search'],
                    submit_standby=view.prefetch_standby)
-        return offers.pending.values()
+            deps = planner.state.get('dependencies', {}).get(key[1], ())
+            self.standby[key] = [dict(item, dependencies=list(deps)) for item in offers.pending.values()]
+            yield from self.standby[key]

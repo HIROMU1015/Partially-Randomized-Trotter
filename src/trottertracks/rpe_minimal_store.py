@@ -114,6 +114,23 @@ def commit_directory(stage, target):
         link.unlink()
 
 
+def preparation_values(stage, files):
+    # Compare the values used for decisions, not proof bytes or execution metadata.
+    prices = {}
+    for name in files:
+        if name.startswith('artifacts/prices/') and name.endswith('.json'):
+            item = read(stage/name)
+            prices[name] = {axis: dict(rz=v['rz'], depth=v['metrics']['rz_depth'])
+                            for axis, v in item['axes'].items()}
+    if prices:
+        return dict(price=prices)
+    if 'artifacts/DECISION_RESULT.json' in files:
+        decision = read(stage/'artifacts/DECISION_RESULT.json')
+        return dict(screen={k: decision[k] for k in ('allocation', 'lower', 'closure_status',
+                                                     'MSE_lower', 'MSE_upper') if k in decision})
+    return {}
+
+
 def publish(root, task, work, metrics):
     target = result_path(root, task)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -141,6 +158,8 @@ def publish(root, task, work, metrics):
         if 'configuration_id' in req:
             row.update({k: req[k] for k in ('configuration_id', 'N_X', 'N_Y')})
         row.update(compact(outcome))
+        if outcome['status'] == 'PREPARATION_COMPLETE':
+            row.update(preparation_values(stage, files))
         replace(stage/'RESULT.json', dict(row, files=hashes))
         try:
             commit_directory(stage, target)
