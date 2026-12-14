@@ -478,6 +478,15 @@ def rollout(args):
     plan = assignment.read(next(iter(rows.values()))[1]/'OFFLINE_PLAN.json')
     interpreter = plan['settings']['interpreter']
     sessions = {h:row[3]['token'] for h,row in rows.items()}
+    if update.get('keeper_handoff') == 1:
+        # In particular H8 retains its *already* retired second host. Do not
+        # let a live update remove a host from the selected assignment.
+        retired = assignment.retired_hosts(update, plan)
+        if (len(rows) != 1 or not plan['round'].get('hchain')
+                or retired != assignment.retired_hosts(marker.get('release_update'), plan)
+                or not assignment.check_session_hosts(plan, sessions, retired)
+                or retired.intersection(sessions)):
+            raise ValueError('Keeper handoff must retain the selected H-chain fleet')
     remote_plan = next(iter(rows.values()))[3]['profile']['pbs']['offline_plan']['path']
     alias = next(iter(rows.values()))[2]['ssh_alias']
     inventory_path = output.with_name(output.name+'-inventory.json')
@@ -616,7 +625,14 @@ def rollout(args):
             elif all(row.get('fresh_heartbeat') and row.get('state',{}).get('independent_active') is True
                     and (current := row.get('controller_rollover') or {})
                     and current.get('status') == 'ACTIVE' and current.get('update') == update
-                    and current.get('source') == update['worker_source'] for row in reports.values()):
+                    and current.get('source') == update['worker_source']
+                    and (not update.get('keeper_handoff') or (
+                        len(row.get('controller_rollover_lanes', ())) + 1 ==
+                        rows[host][3]['profile']['pbs'].get('offline_concurrent_packages', 1)
+                        and all(lane.get('status') == 'ACTIVE' and lane.get('update') == update
+                                and lane.get('source') == update['worker_source']
+                                for lane in row.get('controller_rollover_lanes', ()))))
+                    for host, row in reports.items()):
                 status = 'INDEPENDENT_ACTIVE'
             return dict(verify_starts(status,reports),sessions=reports,timings_seconds=timings,
                         **({'warmup': warmed} if warmed else {}),

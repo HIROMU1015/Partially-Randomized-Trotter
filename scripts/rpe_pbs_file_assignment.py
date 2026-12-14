@@ -1455,7 +1455,7 @@ def validate_release_update(update):
     if (not isinstance(update, dict)
             or set(update) - {'worker_source', 'worker_root', 'launcher', 'controller_supply', 'share_peer_costs',
                               'q3_drain_grace_seconds','compile_drain_grace_seconds','storage_limit',
-                              'keep_running_attempts', 'runtime_inputs', 'q3_storage_adapter',
+                              'keep_running_attempts', 'keeper_handoff', 'runtime_inputs', 'q3_storage_adapter',
                               'concurrent_packages', 'retired_hosts', 'use_common_preparation_adapter', 'shadow_determination',
                               'handoff_completed_q3', 'handoff_completed_preparations',
                               'keep_common_preparation_adapter', 'local_ledger'} - JOURNAL_OPTIONS.keys()
@@ -1465,9 +1465,14 @@ def validate_release_update(update):
     if 'local_ledger' in update and type(update['local_ledger']) is not bool:
         raise ValueError('Local ledger selection must be explicitly boolean')
     journal_options({key: update[key] for key in JOURNAL_OPTIONS.keys() & update.keys()})
+    live_keys = {'worker_source','worker_root','keep_running_attempts','runtime_inputs'}
+    if 'keeper_handoff' in update:
+        if (type(update['keeper_handoff']) is not int or update['keeper_handoff'] != 1
+                or update.get('keep_running_attempts') is not True):
+            raise ValueError('Keeper handoff requires the live receipt protocol v1')
+        live_keys.update(('keeper_handoff','retired_hosts'))
     if 'keep_running_attempts' in update and (
-            update['keep_running_attempts'] is not True
-            or set(update) - {'runtime_inputs'} != {'worker_source','worker_root','keep_running_attempts'}):
+            update['keep_running_attempts'] is not True or set(update) - live_keys):
         raise ValueError('A live controller update changes only the controller and its local poller')
     if 'handoff_completed_q3' in update and (
             update['handoff_completed_q3'] is not True or update.get('q3_storage_adapter')):
@@ -1667,6 +1672,37 @@ def release_launcher_staleness(target, rolling):
     return stale
 
 
+def check_keeper_handoff(plan, spec, directory, job, capability, *, selected=None):
+    """Check the retained owner without acquiring or moving a ledger."""
+    from trottertracks.rpe_pbs_ledger import resolve_ledger
+    from trottertracks.rpe_pbs_offline import lane_rollover_name, pbs_units
+    pbs = spec['profile']['pbs']
+    if (not plan['round'].get('hchain') or not pbs.get('offline_common_controller')
+            or pbs.get('offline_controller_overlay') or pbs.get('offline_fixed_controller')
+            or (pbs.get('use_common_preparation_adapter') and not pbs.get('preparation_common_release'))
+            or spec['token'] != directory.name or os.environ.get('PBS_JOBID') != job):
+        raise ValueError('Keeper handoff requires a fixed H-chain adapter and the active reservation')
+    units = pbs_units(plan)
+    lanes = min(len(units), pbs.get('offline_concurrent_packages', 1))
+    for i in range(lanes):
+        lane = read(directory/lane_rollover_name(i))
+        if (lane.get('protocol') != capability['protocol'] or lane.get('source') != capability['source']
+                or lane.get('worker_root') != capability['worker_root']
+                or (selected is None and lane.get('status') != 'READY')
+                or (selected is not None and (lane.get('status') != 'ACTIVE' or lane.get('update') != selected))):
+            raise ValueError('A previous controller generation has not settled on every lane')
+    for unit in units:
+        part = Path(pbs['independent_root'])/'parts'/unit['id']
+        _, location = resolve_ledger(part, write=False, retry=True)
+        # Unstarted and already ended packages have no live writers.
+        if location and location['state'] == 'ACTIVE':
+            if ((location['mode'] == 'LOCAL') != bool(pbs.get('local_ledger'))
+                    or location['mode'] == 'LOCAL' and location.get('session') != directory.name):
+                raise ValueError('Keeper handoff would change the active ledger owner')
+        elif pbs.get('local_ledger') and (part/'distributed'/'ENDPOINT.json').exists() and not location:
+            raise ValueError('Missing LOCAL ledger location for an existing controller')
+
+
 def request_release_drain(plan_path, sessions, update, *, retarget_from=None):
     """Drain only this fleet on its retained named reservations, on a compute node.
 
@@ -1689,7 +1725,10 @@ def request_release_drain(plan_path, sessions, update, *, retarget_from=None):
             or not check_session_hosts(plan, sessions, retired)
             or len(set(sessions.values())) != len(sessions)):
         raise ValueError('Release drain must identify the fixed PLAN and every selected host')
-    if rolling and retired:
+    keeper = update.get('keeper_handoff') == 1
+    if keeper and len(sessions) != 1:
+        raise ValueError('Keeper handoff retains one independent allocation')
+    if rolling and retired and (not keeper or retired.intersection(sessions)):
         raise ValueError('A live controller update cannot retire a host')
     if update.get('handoff_completed_q3') is True and retired.intersection(sessions):
         raise ValueError('Completed Q3 handoff cannot retire a currently selected host')
@@ -1708,7 +1747,7 @@ def request_release_drain(plan_path, sessions, update, *, retarget_from=None):
         physical = release_binding(root, host, binding, start)
         pool = pilot.session_pool(root, binding)
         before_local = spec['profile']['pbs'].get('local_ledger') is True
-        if rolling and before_local:
+        if rolling and before_local and not keeper:
             raise ValueError('A local ledger release requires the ordinary session drain')
         if update.get('local_ledger', before_local):
             require_ledger_keeper(pool/'allocations'/physical['token'], physical['job_id'])
@@ -1799,6 +1838,9 @@ def request_release_drain(plan_path, sessions, update, *, retarget_from=None):
                     raise ValueError('Live controller update requires a compatible running gateway: '+host)
                 if selected == update:
                     continue  # A retry observes the same already-published request.
+                if keeper:
+                    check_keeper_handoff(plan, spec, directory, physical['job_id'], capability,
+                                         selected=selected)
                 if verified_controllers[host] != dict(worker_source=capability.get('source'),
                                                       worker_root=capability.get('worker_root')):
                     raise ValueError('Controller changed during release preflight: '+host)
