@@ -3511,6 +3511,10 @@ class DistributedExecutor(ConcurrentExecutor):
                             or args[args.index('--controller')+1] != self.controller_url):
                         raise RuntimeError('Existing local worker profile has another controller endpoint')
                     self.local_worker_pid = pid
+                    # The first /proc read may have caught transient I/O
+                    # sleep. This exact second observation supersedes it.
+                    if str(self.worker_script) in args and previous.get('profile_sha256') == profile_digest:
+                        return
                     if getattr(self, '_local_rollover_pid', None) != pid:
                         os.kill(pid, signal.SIGTERM)
                         self._local_rollover_pid = pid
@@ -3557,7 +3561,7 @@ class DistributedExecutor(ConcurrentExecutor):
 
     def _check_local_process(self):
         profile = getattr(self, '_local_profile_path', None)
-        if profile is not None and not self._local_daemon_alive(self.local_worker_pid, profile):
+        if profile is not None and self._local_daemon_alive(self.local_worker_pid, profile) is False:
             self._start_local_worker(profile)
 
     def _restore_pbs_unstarted(self, row):

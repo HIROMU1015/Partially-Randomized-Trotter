@@ -1,4 +1,5 @@
 """Technical regression only: no scientific jobs or remote host calls."""
+import hashlib
 import json
 import signal
 from pathlib import Path
@@ -22,6 +23,34 @@ def test_hold_fingerprint_and_retry_classification():
     assert C.readiness_hold_signature(first) != C.readiness_hold_signature(second)
 
 
+def test_busy_local_worker_is_rechecked_without_drain(tmp_path):
+    profile = tmp_path/'LOCAL_WORKER.json'
+    profile.write_text('{}')
+    daemon = tmp_path/'LOCAL_DAEMON.json'
+    daemon.write_text(json.dumps(dict(pid=123,profile_sha256=hashlib.sha256(profile.read_bytes()).hexdigest())))
+    executor = C.DistributedExecutor.__new__(C.DistributedExecutor)
+    executor.worker_script = tmp_path/'scripts/run_rpe_q3_worker.py'
+    executor.controller_url = 'http://127.0.0.1:8763'
+    executor._local_profile_path = profile
+    executor.local_worker_pid = 123
+    args = ['python','-B',str(executor.worker_script),'--profile',str(profile),'--controller',executor.controller_url]
+    states = iter([b'123 (python) D ', b'123 (python) D ', b'123 (python) S '])
+    def read(path):
+        if str(path) == '/proc/123/stat':
+            return next(states)
+        if str(path) == '/proc/123/cmdline':
+            return '\0'.join(args).encode()
+        return path.read_text().encode()
+    with patch.object(Path,'read_bytes',autospec=True,side_effect=read), \
+            patch.object(C.os,'kill') as kill, patch.object(C.subprocess,'Popen') as start:
+        with patch.object(executor, '_start_local_worker') as restart:
+            executor._check_local_process()
+            restart.assert_not_called()
+        executor._start_local_worker(profile)
+        kill.assert_not_called()
+        start.assert_not_called()
+
+
 def test_local_transport_rollover_drains_only_matching_daemon(tmp_path):
     profile = tmp_path/'LOCAL_WORKER.json'
     profile.write_text('{}')
@@ -35,6 +64,7 @@ def test_local_transport_rollover_drains_only_matching_daemon(tmp_path):
     old_args = ['python','/old/scripts/run_rpe_q3_worker.py','--profile',str(profile),'--controller',executor.controller_url]
     with patch.object(Path,'read_bytes',autospec=True,side_effect=lambda p:
             ('\0'.join(old_args)+'\0').encode() if str(p)=='/proc/123/cmdline'
+            else b'123 (python) S ' if str(p)=='/proc/123/stat'
             else p.read_text().encode()), patch.object(C.os,'kill') as kill, \
             patch.object(C.subprocess,'Popen') as start:
         executor._start_local_worker(profile)
