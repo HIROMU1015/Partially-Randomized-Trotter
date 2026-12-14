@@ -1,5 +1,7 @@
 # scripts 索引
 
+独立試験用の [H-chain 最小実行系](rpe_minimal_runner.md) に、入力形式と同一予約での引き継ぎ案を記す。
+
 H-chain PR-DF の保存済み判断を再生するには、リポジトリのルートで
 `PYTHONPATH=src python scripts/replay_rpe_hchain_decisions.py snapshot.json.gz output.json` を実行する。
 入力には物理候補の保存済みショット・MSE 状態、登録時と更新後のラウンド別 X/Y 単価、

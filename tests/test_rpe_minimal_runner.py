@@ -504,3 +504,38 @@ def test_standby_at_limit(tmp_path):
     assert p.tick()['assigned']==1
     assert p.tick()['prefetch']==dict(issued=1,used=0,withdrawn=0)
     assert len(p.assigned)==1
+
+
+def test_local_code_immutable_and_versioned(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT/'scripts'))
+    try:
+        from rpe_minimal_keeper import local_code
+    finally:
+        sys.path.pop(0)
+    source = tmp_path/'shared'
+    (source/'scripts').mkdir(parents=True)
+    (source/'src').mkdir()
+    script = source/'scripts/entry.py'
+    monkeypatch.setenv('RPE_LITE_LOCAL', str(tmp_path/'job'))
+    cfg = dict(code=str(source),version=1)
+    script.write_text('old')
+    old = local_code(cfg, 'a')
+    script.write_text('new')
+    assert local_code(cfg, 'a') == old
+    new = local_code(dict(cfg,version=2), 'a')
+    assert (old/'scripts/entry.py').read_text() == 'old'
+    assert (new/'scripts/entry.py').read_text() == 'new'
+    assert local_code(dict(cfg,local_code=False),'a') == source
+    assert old.parent == new.parent and new.parent.is_relative_to(tmp_path/'job')
+
+
+def test_cache_evict_oldest(tmp_path, monkeypatch):
+    from collections import namedtuple
+    usage = namedtuple('usage','total free')
+    monkeypatch.setattr(shutil,'disk_usage',lambda path:usage(100,40))
+    for i in (1,2,3):
+        path = tmp_path/(str(i)*64)
+        path.write_bytes(b'1234567890')
+        os.utime(path,(i,i))
+    trim(tmp_path,.2,10)
+    assert {p.name for p in tmp_path.iterdir()}=={'2'*64, '3'*64}
