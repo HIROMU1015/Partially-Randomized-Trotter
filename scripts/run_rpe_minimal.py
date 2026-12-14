@@ -1,0 +1,36 @@
+"""Versioned node entry. Invoked by rpe_minimal_keeper.py on the allocated node."""
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
+from trottertracks.rpe_minimal_store import owner, read
+from trottertracks.rpe_minimal_worker import Worker
+from trottertracks.rpe_minimal_planner import Planner
+from trottertracks.rpe_minimal_selector import IncrementalSearch
+
+
+def main(role, control, node, root, version):
+    root, control, version = Path(root), Path(control), int(version)
+    worker = role == 'worker'
+    with owner(root/'nodes'/node if worker else root/'plan'):
+        service = Worker(root, node, version) if worker else Planner(root, selector=IncrementalSearch())
+        while True:
+            try:
+                cfg = read(control)
+                if worker:
+                    result = service.tick(cfg)
+                    if result is not None:
+                        return result
+                else:
+                    if (cfg['run'] != str(root) or cfg['state'] == 'stopped'
+                            or cfg['version'] != version or cfg.get('planner') != node):
+                        return 0
+                    service.tick(paused=cfg['state'] == 'paused')
+            except OSError as exc:
+                print(exc, file=sys.stderr, flush=True)
+            time.sleep(.25 if worker else 1)
+
+
+if __name__ == '__main__':
+    sys.exit(main(*sys.argv[1:]))

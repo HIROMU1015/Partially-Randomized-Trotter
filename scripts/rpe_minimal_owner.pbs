@@ -1,0 +1,5 @@
+#!/bin/bash
+#PBS -r n
+set -eu
+umask 077
+exec "${PYTHON:?}" -B "${KEEPER:?}" "${CONTROL:?}" "${NODE:?}"

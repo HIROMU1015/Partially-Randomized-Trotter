@@ -1,0 +1,330 @@
+"""Single-writer H-chain planner. Inbox replay reconstructs outstanding assignments."""
+import collections
+import math
+import time
+from pathlib import Path
+
+from .rpe_minimal_import import scientific_key
+from .rpe_minimal_store import Streams, append, interval, read, replace
+from .rpe_minimal_worker import ordering
+
+
+class Answers:
+    """Ingestion never adopts a point. The selector controls the order of adoption."""
+    def __init__(self):
+        self.rows = {}
+        self.dirty = set()
+        self.adopted = {}
+        self.pending = {}
+
+    def ingest(self, row):
+        key = row['key']
+        self.rows[key] = row
+        self.pending.pop(key, None)
+        self.dirty.add((row['kind'], row.get('configuration_id', key)))
+
+    def lookup(self, request, *, adopt=False, artifact=None):
+        key = scientific_key(request)
+        row = self.rows.get(key)
+        if row is None:
+            return None
+        try:
+            if artifact:
+                value = (Path(row['directory'])/'artifacts'/artifact).read_bytes()
+            elif 'configuration_id' in row:
+                lo, hi = interval(row)
+                value = dict(status=row['outcome_status'], MSE_lower=lo, MSE_upper=hi,
+                             source=key, calls=row['scientific_evaluation_calls'])
+            else:
+                value = row
+        except (KeyError, OSError, ValueError, EOFError):
+            del self.rows[key]
+            self.adopted.pop(key, None)
+            self.offer(request)
+            return None
+        if adopt:
+            self.adopted[key] = value
+        return value
+
+    def offer(self, request, priority=(0,), dependencies=(), **resources):
+        key = scientific_key(request)
+        if key not in self.rows:
+            kind = ('PREPARATION:'+request['preparation']['stage']
+                    if 'preparation' in request else request['method'])
+            self.pending[key] = dict(key=key, kind=kind, request=dict(request, request_id=key),
+                                     priority=list(priority), dependencies=list(dependencies), **resources)
+        return key
+
+    def method(self, make_request):
+        return MethodView(self, make_request)
+
+
+class MethodView:
+    def __init__(self, answers, make_request):
+        self.answers, self.make_request = answers, make_request
+
+    def answer_accepted(self, row):
+        return self.answers.lookup(self.make_request(row))
+
+    def answer(self, row):
+        request = self.make_request(row)
+        answer = self.answers.lookup(request, adopt=True)
+        if answer is None:
+            self.answers.offer(request)
+            return dict(status='DISPATCH_PENDING')
+        return answer
+
+    answer_now = answer
+
+    def prefetch(self, rows):
+        for i, row in enumerate(rows):
+            self.answers.offer(self.make_request(row), priority=(1, i))
+
+    def prefetch_standby(self, choice, proposals):
+        self.prefetch(proposals)
+
+    def withdraw(self, row):
+        self.answers.pending.pop(scientific_key(self.make_request(row)), None)
+
+
+def estimates(samples, margin):
+    groups = collections.defaultdict(list)
+    for kind, wall, cpu, memory in samples:
+        if wall and wall > 0:
+            groups[kind].append((wall, cpu, memory))
+    result = {}
+    for kind, values in groups.items():
+        def high(data):
+            return sorted(data)[int(.95*(len(data)-1))]
+        result[kind] = dict(seconds=high([s for s, _, _ in values])*margin)
+        if memory := [v for _, _, v in values if v]:
+            result[kind]['memory'] = math.ceil(max(memory)*margin)
+        if ratios := [c/s for s, c, _ in values if c]:
+            result[kind]['cpu'] = max(1, round(high(ratios)))
+    return result
+
+
+class Planner:
+    def __init__(self, root, *, clock=time.monotonic, selector=None):
+        self.root, self.clock = root, clock
+        self.run, self.ops = read(root/'RUN.json'), read(root/'OPS.json')
+        self.events = root/'plan/events.jsonl'
+        self.streams, self.answers = Streams(), Answers()
+        self.state, self.selector = {}, selector
+        self.beats, self.assigned, self.waiting = {}, {}, {}
+        self.count = collections.Counter()
+        self.differences, self.recent = [], collections.deque()
+        self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
+        self.samples = collections.deque(self.run.get('samples', ()), maxlen=4096)
+        self.limits = self.run['max_assignments']
+        for patch in self.streams.tail(self.events):
+            self.state.update(patch)
+        for path in sorted((root/'inherited').glob('*.jsonl')):
+            for row in self.streams.tail(path):
+                self.answers.ingest(row)
+                if hasattr(self.selector, 'changed'):
+                    self.selector.changed(row)
+        self.intake()
+        for box in (root/'nodes').glob('*/inbox.jsonl'):
+            node = box.parent.name
+            for msg in self.streams.tail(box):
+                for key in msg.get('withdraw', ()):
+                    if self.assigned.get(key, (None,))[0] == node:
+                        del self.assigned[key]
+                for task in msg.get('assign', ()):
+                    key = task['key']
+                    if task['number'] >= self.count[key]:
+                        self.count[key] = task['number']
+                        if key not in self.answers.rows:
+                            self.assigned[key] = node, task
+        for spec in self.run.get('tasks', ()):
+            self.answers.offer(**spec)
+
+    def record(self, **patch):
+        append(self.events, patch)
+        self.state.update(patch)
+
+    def intake(self):
+        for path in (self.root/'index').glob('*.jsonl'):
+            for row in self.streams.tail(path):
+                key = row['key']
+                if 'difference' in row:
+                    self.differences.append(dict(key=key, **row['difference']))
+                if key in self.answers.rows:
+                    continue
+                self.answers.ingest(row)
+                if hasattr(self.selector, 'changed'):
+                    self.selector.changed(row)
+                if 'ended' in row:
+                    if not row['kind'].startswith('PREPARATION:'):
+                        self.recent.append(row['ended'])
+                    if row['outcome_status'] != 'PREPARATION_FAILED':
+                        self.samples.append((row['kind'], row['ended']-row['started'],
+                                             row['cpu_seconds'], row['peak_bytes']))
+
+    def inbox(self, node):
+        return self.root/'nodes'/node/'inbox.jsonl'
+
+    def heartbeat(self, node):
+        now = self.clock()
+        try:
+            value = read(self.inbox(node).with_name('heartbeat.json'))
+        except OSError:
+            value = None
+        seq, changed, previous = self.beats.setdefault(node, (None, now, None))
+        if value and value['seq'] != seq:
+            self.beats[node] = value['seq'], now, value
+            return value
+        return previous if now-changed < 600 else None
+
+    def distribute(self):
+        pending, rows = self.answers.pending, self.answers.rows
+        nodes = self.ops['nodes']
+        beats = {n: self.heartbeat(n) for n in nodes}
+        withdrawals, batches = collections.defaultdict(list), collections.defaultdict(list)
+        load = collections.Counter()
+        skipped = set()
+        now = self.clock()
+        live = {n: b for n, b in beats.items() if b and b['state'] == 'running'}
+        free = {n: [b['cpu'], b['memory']] for n,b in live.items()}
+        learned = estimates(self.samples, self.ops.get('margin', 1.25))
+        effective = self.ops.get('effective_cores', True)
+        ahead = min(1800, max(900, self.ops.get('ahead_seconds', 1200)))
+
+        def sized(item):
+            kind = item['kind']
+            estimate = learned.get(kind, {}).copy()
+            if not effective:
+                estimate.pop('cpu', None)
+            return {**self.ops['default'], **estimate,
+                    **self.ops.get('resources', {}).get(kind, {}), **item}
+
+        def ready(item):
+            return all(d in rows and rows[d]['outcome_status'] != 'PREPARATION_FAILED'
+                       for d in item['dependencies'])
+
+        def seconds(task):
+            return task['cpu'] * task['seconds']
+
+        tasks = {k: sized(v) for k,v in pending.items()
+                 if self.count[k] < self.limits and ready(v)}
+        # The existing selector generates admissible standby rows. Never adopt on prefetch.
+        supply = sum(seconds(t) for t in tasks.values())
+        if (self.ops.get('prefetch', False) and supply < 1800*sum(nodes[n]['cpu'] for n in live)
+                and hasattr(self.selector, 'prefetch_standby')):
+            for item in self.selector.prefetch_standby(self):
+                k = item['key']
+                if k not in rows and k not in pending and ready(item) and self.count[k] < self.limits:
+                    tasks[k] = dict(sized(item), standby=True, priority=[math.inf])
+
+        for key, (node, task) in list(self.assigned.items()):
+            hb = beats.get(node)
+            failed = (hb or {}).get('errors', {}).get(key)
+            lost = node not in nodes or (not hb and now-self.beats[node][1] >= 600)
+            if failed and failed[0] == task['number']:
+                skipped.add((node, key))
+            standby = task.get('standby')
+            if standby and key in pending:
+                self.prefetch_counts['used'] += 1
+                task.pop('standby')
+            needed = key in pending or (standby and key in tasks)
+            if lost or (node, key) in skipped or not needed or key in rows:
+                if key not in rows or (hb and key in hb['running']):
+                    withdrawals[node].append(key)
+                    if standby:
+                        self.prefetch_counts['withdrawn'] += 1
+                del self.assigned[key]
+            elif node in live and key not in hb['running']:
+                load[node] += seconds(task)
+                for i, name in enumerate(('cpu','memory')):
+                    free[node][i] = max(0, free[node][i]-task[name])
+
+        def eligible(n, t):
+            return ((n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
+                    and t['memory'] <= nodes[n]['memory']
+                    and time.time()+t['seconds'] <= nodes[n].get('end', math.inf))
+
+        def fits(n, t):
+            return t['cpu'] <= free[n][0] and t['memory'] <= free[n][1]
+
+        tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
+        reserve = None
+        waited = 0
+        if tasks:
+            head = tasks[0]
+            candidates = [n for n in live if eligible(n, head)]
+            if candidates and not any(fits(n, head) for n in candidates):
+                waited = now - self.waiting.setdefault(head['key'], now)
+                if self.ops.get('reserve_large', False) and waited < 1800:
+                    def earliest(n):
+                        running = (self.assigned[k][1] for k in live[n]['running'] if k in self.assigned)
+                        return (sum(seconds(t) for t in running)/nodes[n]['cpu'], -free[n][0], n)
+                    reserve = min(candidates, key=earliest)
+                    for key in live[reserve]['queued']:
+                        if (key in self.assigned and self.assigned[key][0] == reserve
+                                and self.count[key] < self.limits):
+                            if self.assigned[key][1].get("standby"):
+                                self.prefetch_counts["withdrawn"] += 1
+                            withdrawals[reserve].append(key)
+                            del self.assigned[key]
+
+        for task in tasks:
+            if reserve is not None and task is head:
+                continue
+            key = task['key']
+            self.waiting.setdefault(key, now)
+            options = []
+            for node in live:
+                if node == reserve or not eligible(node, task):
+                    continue
+                immediate = fits(node, task)
+                delay = load[node]/nodes[node]['cpu']
+                if not immediate and (delay >= ahead or
+                        time.time()+delay+task['seconds'] > nodes[node].get('end', math.inf)):
+                    continue
+                options.append((not immediate, delay, -free[node][0], node))
+            if not options:
+                continue
+            queued, _, _, node = min(options)
+            self.count[key] += 1
+            task['number'] = self.count[key]
+            self.assigned[key] = node, task
+            if queued:
+                load[node] += seconds(task)
+            else:
+                free[node][0] -= task['cpu']
+                free[node][1] -= task['memory']
+            if task.get('standby'):
+                self.prefetch_counts['issued'] += 1
+                task['priority'] = [2**63-1]
+            batches[node].append(task)
+            self.waiting.pop(key, None)
+        for node, keys in withdrawals.items():
+            append(self.inbox(node), dict(withdraw=keys))
+        for node, batch in batches.items():
+            for i in range(0, len(batch), 64):
+                append(self.inbox(node), dict(assign=batch[i:i+64]))
+        cutoff = time.time()-3600
+        self.recent = collections.deque(t for t in self.recent if t >= cutoff)
+        self.waiting = {k:v for k,v in self.waiting.items() if k in pending}
+        status = dict(accepted=len(rows), assigned=len(self.assigned), pending=len(pending),
+                      idle_cpu={n:b['cpu'] for n,b in beats.items() if b},
+                      wait_seconds=max((self.clock()-t for t in self.waiting.values()), default=0),
+                      q3_last_hour=len(self.recent), reissued=sum(self.count.values())-len(self.count),
+                      exhausted=[k for k in pending if self.count[k]>=self.limits and k not in self.assigned],
+                      stalled=[n for n in nodes if not beats[n] and self.clock()-self.beats[n][1]>=600],
+                      differences=self.differences, prefetch=self.prefetch_counts.copy(),
+                      large_wait_seconds=waited, reserved_node=reserve,
+                      effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
+        replace(self.root/'status.json', status)
+        return status
+
+    def tick(self, *, paused=False):
+        self.ops = read(self.root/'OPS.json')
+        self.intake()
+        if paused:
+            return
+        if self.selector:
+            self.selector(self)
+        self.answers.dirty.clear()
+        return self.distribute()

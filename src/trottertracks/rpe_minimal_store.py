@@ -1,0 +1,171 @@
+"""Single-writer JSONL streams and immutable H-chain result directories."""
+import base64
+import fcntl
+import json
+import os
+import shutil
+import tempfile
+import zlib
+from contextlib import contextmanager
+from pathlib import Path
+
+from .rpe_minimal_import import summary
+from .rpe_preparation_artifacts import artifact_path, file_digest
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def replace(path, value):
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(value, separators=(',', ':')))
+    os.replace(temp, path)
+
+
+@contextmanager
+def owner(directory):
+    directory.mkdir(exist_ok=True, parents=True)
+    with (directory/'owner.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def append(path, row):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with path.open('a+b') as f:
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b'\n':
+                # Only the writer repairs its own unterminated last record.
+                pos = f.tell()
+                while pos:
+                    size = min(pos, 65536)
+                    pos -= size
+                    f.seek(pos)
+                    i = f.read(size).rfind(b'\n')
+                    if i >= 0:
+                        pos += i + 1
+                        break
+                f.truncate(pos)
+        f.write(json.dumps(row, separators=(',', ':')).encode() + b'\n')
+
+
+class Streams:
+    def __init__(self):
+        self.offsets = {}
+
+    def tail(self, path):
+        try:
+            stream = path.open('rb', buffering=1024*1024)
+        except FileNotFoundError:
+            return
+        with stream:
+            pos = self.offsets.get(path, 0)
+            stream.seek(pos)
+            while line := stream.readline():
+                if not line.endswith(b'\n'):
+                    return
+                # Large exact intervals are at the end of the line. Seek only on demand.
+                pivot = line.find(b',"interval_z":"', 0, 4096)
+                if pivot >= 0 and line.endswith(b'"}\n'):
+                    row = json.loads(line[:pivot] + b'}')
+                    row['_interval'] = (str(path), pos + pivot + 15, len(line)-pivot-18)
+                else:
+                    row = json.loads(line)
+                pos += len(line)
+                self.offsets[path] = pos
+                yield row
+
+
+def interval(row):
+    if '_interval' in row:
+        path, offset, length = row['_interval']
+        with open(path, 'rb') as f:
+            f.seek(offset)
+            encoded = f.read(length)
+    elif 'interval_z' in row:
+        encoded = row['interval_z']
+    else:
+        return row['MSE_lower'], row['MSE_upper']
+    return json.loads(zlib.decompress(base64.b64decode(encoded)))
+
+
+def compact(outcome):
+    row = summary(outcome)
+    if outcome.get('MSE_upper') is not None:
+        raw = json.dumps([row.pop('MSE_lower'), row.pop('MSE_upper')], separators=(',', ':'))
+        row['interval_z'] = base64.b64encode(zlib.compress(raw.encode(), 1)).decode()
+    return row
+
+
+def result_path(root, task):
+    key = task['key']
+    return root/'results'/task['kind']/key[:2]/key
+
+
+def commit_directory(stage, target):
+    """Link the relative directory pointer itself. link(2) fails on an existing target."""
+    link = stage.with_suffix('.pointer')
+    link.symlink_to(stage.name, target_is_directory=True)
+    try:
+        os.link(link, target, follow_symlinks=False)
+    finally:
+        link.unlink()
+
+
+def publish(root, task, work, metrics):
+    target = result_path(root, task)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='.data-', dir=target.parent))
+    try:
+        outcome = json.loads((work/'OUTCOME.json').read_bytes(), parse_int=str)
+        if outcome['status'] == 'UNKNOWN':
+            raise ValueError('UNKNOWN')
+        files = {'REQUEST.json': 'REQUEST.json', 'OUTCOME.json': 'OUTCOME.json'}
+        for name in outcome.get('artifacts', {}):
+            files['artifacts/' + name] = str(artifact_path(name))
+        for proof in work.glob('HCHAIN_RESULT*'):
+            files['artifacts/' + proof.name] = proof.name
+        (stage/'artifacts').mkdir()
+        hashes = {}
+        for name, source in files.items():
+            path = stage/name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            hashes[name] = file_digest(work/source)
+            shutil.copyfile(work/source, path)
+            if file_digest(path) != hashes[name]:
+                raise IOError(f'incomplete copy of {name}')
+        row = dict(key=task['key'], kind=task['kind'], directory=str(target), **metrics)
+        req = task['request']
+        if 'configuration_id' in req:
+            row.update({k: req[k] for k in ('configuration_id', 'N_X', 'N_Y')})
+        row.update(compact(outcome))
+        replace(stage/'RESULT.json', dict(row, files=hashes))
+        try:
+            commit_directory(stage, target)
+        except FileExistsError:
+            winner = recover(target)
+            shutil.rmtree(stage)
+            if decision(winner) != decision(row):
+                return dict(winner, difference=dict(first=decision(winner), later=decision(row),
+                                                     RESULT=metrics))
+            return winner
+        return row
+    except Exception:
+        if stage.exists() and not (target.is_symlink() and os.readlink(target) == stage.name):
+            shutil.rmtree(stage)
+        raise
+
+
+def decision(row):
+    values = summary(row)
+    if 'interval_z' in row or '_interval' in row:
+        values['MSE_lower'], values['MSE_upper'] = interval(row)
+    return values
+
+
+def recover(target):
+    row = read(target/'RESULT.json')
+    row.pop('files')
+    return row
