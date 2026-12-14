@@ -147,16 +147,25 @@ class Backend:
                 return original
         return local
 
+    def collect_prices(self, job, action, receipt):
+        if action['configuration_id'] not in self.cases:
+            return False
+        self.prices(action, receipt)
+        return True
+
     def prices(self, action, receipt):
         cell=next(c for c in self.cases[action['configuration_id']]['rounds'] if c['id']==action['physical_id'])
+        self.revisions.record(self.price_records(action, receipt, cell))
+
+    def price_records(self, action, receipt, cell):
         policy=self.revisions.policy.for_cell(cell)
         location = receipt['location']
         if not isinstance(location, str) or not location.strip():
             raise ValueError('Missing determination price worker hostname')
         for item in receipt['receipts']:
-            i=item['index']
-            price_counts(self.plan,cell,item,i)
-            path=self.path(cell,i)
+            price_counts(self.plan,cell,item,item['index'])
+        for item in receipt['receipts']:
+            path=self.path(cell,item['index'])
             path.parent.mkdir(exist_ok=True,parents=True)
             if path.exists():
                 if json.loads(path.read_bytes())!=item:
@@ -188,7 +197,7 @@ class Backend:
                 if row['hi'] is None or hi is None or not fraction(row['lo'])<=lo<=hi<=fraction(row['hi']):
                     row.update(state='UNRESOLVED',lo='0',hi=None,point=None)
             records.append(row)
-        self.revisions.record(records)
+        return records
 
     def collect(self):
         changed=False
@@ -212,10 +221,8 @@ class Backend:
         a=json.loads(serialized)
         if receipt.get('request_id')!=rid or a['allocation']!=receipt.get('allocation'):
             raise ValueError('Wrong phase-two worker result')
-        if a['kind']=='PRICE':
-            if a['configuration_id'] not in self.cases:
-                return False
-            self.prices(a,receipt)
+        if a['kind']=='PRICE' and not self.collect_prices(job,a,receipt):
+            return False
         self.accept(rid,job,a,receipt)
         return True
 

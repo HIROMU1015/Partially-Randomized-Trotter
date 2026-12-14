@@ -843,3 +843,102 @@ def test_missing_model_falls_back_and_preserves_direct(tmp_path):
     assert engine.model_error and engine.tick(1)
     assert engine.status['p4_mode']=='DEFER'
     engine.close()
+
+
+def test_resume_reconnects_diagnosed_pre_reservation_gap(tmp_path):
+    # A readiness probe can become a reservation after the submitter loses its reply.
+    start, queue, executor, _ = fixed_screen(tmp_path)
+    reserve = executor.submit_preparation
+    def lost_reply(*args, **kwargs):
+        reserve(*args, **kwargs)
+        raise RuntimeError('reply lost')
+    executor.submit_preparation = lost_reply
+    engine = start()
+    assert not engine.tick(1)
+    job, = queue
+    engine.close()
+    engine = start()
+    feed = ParallelTerminal(engine,cases('a').values(),lambda:False)
+    assert list(feed.jobs.values()) == [job]
+    assert not feed.held and not engine.backend.holds
+    assert engine.tick(1)
+    engine.close()
+
+
+def test_resume_terminal_after_selector_retired_input(tmp_path):
+    start, queue, executor, _ = fixed_screen(tmp_path)
+    engine = start()
+    assert engine.tick(1)
+    job, = queue
+    engine.close()
+    engine = AutoScreen(tmp_path, executor, engine.backend.settings, engine.plan, None)
+    engine.initialize({}, {}, {})
+    with engine.wave.connection() as db:
+        action = json.loads(db.execute("SELECT request FROM work").fetchone()[0])
+    executor.preparation_result = lambda *a, **kw: dict(status='PREPARATION_COMPLETE',
+                                                        artifacts={'DECISION_RESULT.json':'key'})
+    executor.artifact_cache.read_verified_bytes = lambda _: json.dumps(dict(request_id=action['id'],
+        allocation=action['allocation'], evaluator=action['evaluator'],
+        terminal_version=action['terminal_version'], lower=0)).encode()
+    adopted = []
+    executor.adopt_preparation = adopted.append
+    assert not engine.tick(1)
+    assert adopted == [job] and action['id'] in engine.accepted
+    engine.close()
+
+
+@pytest.mark.parametrize('fault', ['evaluator', 'indices', 'busy', 'retired'])
+def test_p4_validate_before_publication_and_retry_same_owner(tmp_path, fault):
+    import sqlite3
+    start, queue, executor, _ = fixed_screen(tmp_path)
+    engine = start()
+    engine.plan['compiler'] = 'compiler'
+    data = cases('a')
+    rows = [row('a',1,PASS)]
+    cohort, a = check(data, rows, {}, [resolved('a')])[0][0]
+    assert a['kind']=='PRICE'
+    job = engine.issue(cohort, a)
+    assert job in queue
+    if fault == 'retired':
+        engine.close()
+        engine = AutoScreen(tmp_path,executor,engine.backend.settings,engine.plan,None)
+        engine.initialize({}, {}, {})
+    items = [dict(owner='test', candidate=data['a']['rounds'][0], index=i, compiler='compiler',
+                  cohort='H6_SCOPE_test', preparation_hash='0'*64, axes={ax:dict(rz=10) for ax in 'XY'})
+             for i in range(8)]
+    if fault == 'indices':
+        items.append(dict(items[0],index=8))
+    receipt = dict(request_id=a['id'], allocation=a['allocation'], location='local', receipts=items,
+                   evaluator='wrong' if fault=='evaluator' else a['evaluator'])
+    raw = json.dumps(receipt).encode()
+    key = hashlib.sha256(raw).hexdigest()
+    executor.artifact_cache.put({key:base64.b64encode(raw)})
+    executor.preparation_result = lambda *args, **kw: dict(status='PREPARATION_COMPLETE',
+                                                            artifacts={'DECISION_RESULT.json':key})
+    adopted = []
+    def adopt(j):
+        if fault=='busy' and not adopted:
+            adopted.append('busy')
+            raise sqlite3.OperationalError('database is locked')
+        adopted.append(j)
+    executor.adopt_preparation = adopt
+    if fault in ('evaluator','indices'):
+        with pytest.raises(ValueError):
+            engine.collect()
+        assert not engine.prices.current and not adopted
+        assert not (engine.directory/'prices').exists()
+    else:
+        if fault=='busy':
+            assert engine.collect()==[a]
+            assert not engine.prices.current
+            with engine.wave.connection() as db:
+                assert db.execute('SELECT status FROM work').fetchone()==('SUBMITTED',)
+            engine.close()
+            engine = start()
+            engine.plan['compiler'] = 'compiler'
+        assert engine.collect()==[]
+        if fault == 'retired':
+            assert 'a' not in engine.cases and 'a' not in engine.backend.cases
+        assert adopted.count(job)==1 and len(queue)==1 and a['id'] in engine.accepted
+        assert engine.prices.current['a','X']['basis']['paths']==8
+    engine.close()

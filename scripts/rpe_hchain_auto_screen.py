@@ -18,7 +18,7 @@ from trottertracks.rpe_hchain_preparation_validation import price_counts
 from trottertracks.rpe_local0_search import write
 from trottertracks.rpe_phase1_screening import PRICE_WORKER, WORKER, plan_checks, worker_files
 from trottertracks.rpe_phase2_candidate_reduction import PASS
-from trottertracks.rpe_phase2_wave import DecisionWave
+from trottertracks.rpe_phase2_wave import DecisionWave, checked_closure
 from trottertracks.rpe_phase2_decision import allocation_id
 from trottertracks.rpe_large_shot_bounds import MAX_SHOTS_PER_AXIS
 from trottertracks.rpe_phase2_risk import VERSION
@@ -47,16 +47,48 @@ class ScreenBackend(Backend):
     worker = WORKER
     admission = None
 
-    def prices(self, action, receipt):
+    def collect_prices(self, job, action, receipt):
         import base64
         import hashlib
+        from trottertracks.rpe_method_optimizer import _outcome_metadata_int
+        from trottertracks.rpe_q3_store import digest as request_digest
+
+        # No private price file or ledger entry may precede receipt validation.
+        indices = [item['index'] for item in receipt['receipts']]
+        count = self.plan['scope']['price_paths']
+        if (action['stage'] != 'P4' or receipt.get('evaluator') != VERSION
+                or any(type(i) is not int or not 0 <= i < count for i in indices)
+                or indices != sorted(set(indices))):
+            raise ValueError('Wrong price evaluator or path indices')
+        cid = action['configuration_id']
+        if hasattr(self.executor, 'store'):
+            owner = self.executor.store.row(job)
+            request = owner['request']
+            spec = request['preparation']
+            if (request['request_id'] != job or request_digest(request) != owner['request_sha256']
+                    or request['original_contract'] != dict(scope_owner=self.plan['owner'],
+                        fixed_plan_sha256=self.settings['plan']['sha256'], phase2_policy=self.wave.policy_id)):
+                raise ValueError('Unmatched price reservation')
+            # A retired case can be absent after restart. Recover its fixed
+            # inputs for receipt checks only, never insert it into the selector.
+            sha = spec['inputs']['PHASE2_PACKET.json']
+            packet = json.loads(self.executor.artifact_cache.read_verified_bytes(sha), parse_int=_outcome_metadata_int)
+            case = packet['case']
+            if packet['action'] != action or case['id'] != cid or indices != packet['indices']:
+                raise ValueError('Different price packet or path cohort')
+        else:
+            case = self.cases[cid]
+        cell = next(c for c in case['rounds'] if c['id'] == action['physical_id'])
         for item in receipt['receipts']:
             archive = item.get('events')
             if isinstance(archive, dict) and 'inline_json_xz' in archive:
                 raw = base64.b64decode(archive['inline_json_xz'], validate=True)
                 if len(raw) != archive['size_bytes'] or hashlib.sha256(raw).hexdigest() != archive['sha256']:
                     raise ValueError('Changed phase-one event archive')
-        super().prices(action, receipt)
+        records = self.price_records(action, receipt, cell)
+        self.executor.adopt_preparation(job)
+        self.revisions.record(records)
+        return True
 
     def original_path(self, original, action):
         # Relative locators come from Executor.root or the RUN. A stale
@@ -114,29 +146,32 @@ class ScreenBackend(Backend):
 
     def collect_one(self, rid, job, serialized):
         action = json.loads(serialized)
-        if action['kind'] != 'TERMINAL':
-            return super().collect_one(rid, job, serialized, report_unowned=True)
         try:
             return super().collect_one(rid, job, serialized, report_unowned=True)
         except Exception as error:
             if temporary(error):
                 return False
+            if action['kind'] != 'TERMINAL':
+                raise
             self.holds[rid] = type(error).__name__
             with self.wave.connection() as db:
                 db.execute("UPDATE work SET status='TECHNICAL_HOLD' WHERE id=? AND status='SUBMITTED'", (rid,))
             return True
 
     def accept(self, rid, job, action, receipt):
+        if receipt.get('evaluator') != VERSION:
+            raise ValueError('Different screening evaluator')
         if action['kind'] == 'TERMINAL':
-            if (receipt['terminal_version'] != TERMINAL or receipt['evaluator'] != VERSION
+            if (receipt['terminal_version'] != TERMINAL
                     or not 0 <= fraction(receipt['lower']) <= self.upper[action['allocation']]):
                 raise ValueError('Invalid terminal bound')
-            # Adoption is idempotent. Keep SUBMITTED until it succeeds, so
-            # busy or EIO between the two stores never loses the owner.
+        elif action['kind'] == 'STRICT_CLOSURE':
+            checked_closure(action, receipt)
+        # Adoption is idempotent. Keep SUBMITTED until it succeeds, so
+        # busy or EIO between the two stores never loses the owner.
+        if action['kind'] != 'PRICE':  # P4 adopts before publishing either price axis.
             self.executor.adopt_preparation(job)
-            self.wave.accept(rid, receipt)
-        else:
-            super().accept(rid, job, action, receipt)
+        self.wave.accept(rid, receipt)
         self.accepted[rid] = (action, receipt)
 
     def required_files(self, kind):
@@ -262,7 +297,9 @@ class AutoScreen:
                 if not 0 <= fraction(prior['MSE_lower']) <= Fraction(EPSILON)**2 < bound:
                     raise ValueError('Invalid queued terminal interval')
                 cohort = case['method'] + '/' + str(len(a['N_X'])-1)
-                self.record_owner(cohort, a, job, json.dumps([hex(bound.numerator), hex(bound.denominator)]))
+                self.record_owner(cohort, a, job, json.dumps([hex(bound.numerator), hex(bound.denominator)]),
+                                  reconnect=True)
+                self.backend.holds.pop(a['id'], None)
             except (KeyError, ValueError, TypeError, ArithmeticError, OSError) as exc:
                 if temporary(exc):
                     raise
@@ -286,6 +323,14 @@ class AutoScreen:
                 if any(a['status'] in (PASS, 'INCONCLUSIVE') for a in row['allocations']):
                     chosen[cid] = cases[cid]
                     allocations.append(row)
+        # Restore original bounds even for final-only owners whose candidates
+        # disappeared before resume. Never use the current selector as proof.
+        with self.wave.connection() as db:
+            for aid, prior in db.execute("SELECT allocation,result FROM work WHERE status='SUBMITTED' "
+                                         "AND result IS NOT NULL AND json_extract(request,'$.kind')='TERMINAL'"):
+                if aid not in self.backend.upper:
+                    num, den = json.loads(prior)
+                    self.backend.upper[aid] = Fraction(int(num,16), int(den,16))
         # A parallel PRICE may still be returning for a retired configuration.
         # Preserve its input for receipt validation only, never for selection.
         owners = {}
@@ -301,7 +346,9 @@ class AutoScreen:
             for a in row['allocations']:
                 if a.get('job') and a['status'] == 'INCONCLUSIVE':
                     aid = allocation_id(dict(a, configuration_id=row['configuration_id']))
-                    self.backend.upper[aid] = fraction(a['MSE_upper'])
+                    upper = fraction(a['MSE_upper'])
+                    if self.backend.upper.setdefault(aid, upper) != upper:
+                        raise ValueError('Different original Q3 upper bound on resume')
         self.prices.register(self.provider, self.plan, [c for cid, c in chosen.items() if cid in rows],
                              rows, all_methods=True)
         self.cases, self.rows = chosen, allocations
@@ -337,18 +384,22 @@ class AutoScreen:
         self.record_owner(cohort, action, job, prior)
         return job
 
-    def record_owner(self, cohort, action, job, prior):
+    def record_owner(self, cohort, action, job, prior, *, reconnect=False):
         rid = action['id']
         with self.wave.connection() as db:
-            # Requalify only legacy pre-reservation holds, once, on normal
-            # selection. Never overwrite a bound attempt or diagnosed failure.
+            # A diagnosed hold can only reconnect to an existing verified
+            # unstarted reservation. It never authorizes a new submission.
+            if reconnect:
+                saved = db.execute('SELECT request FROM work WHERE id=?', (rid,)).fetchone()
+                if saved and json.loads(saved[0]) != action:
+                    raise ValueError('Different action for queued reservation')
             changed = db.execute("""INSERT INTO work(id,cohort,allocation,status,job,request,result)
                        VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                        status=excluded.status, job=excluded.job, result=excluded.result
-                       WHERE work.status='TECHNICAL_HOLD' AND work.job IS NULL AND work.result IS NULL
+                       WHERE work.status='TECHNICAL_HOLD' AND work.job IS NULL AND (work.result IS NULL OR ?)
                        AND work.allocation=excluded.allocation AND work.cohort=excluded.cohort""",
                        (rid, cohort, action['allocation'], 'SUBMITTED' if job else 'TECHNICAL_HOLD',
-                        job, json.dumps(action), prior))
+                        job, json.dumps(action), prior, reconnect))
             if not changed.rowcount:
                 raise ValueError('Another screening owner already exists')
 

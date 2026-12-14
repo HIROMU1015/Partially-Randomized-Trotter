@@ -7,6 +7,18 @@ from .rpe_hchain_determination import digest
 from .rpe_phase2_decision import decide, freeze, policy_for, allocation_id, boundary_return
 
 
+def checked_closure(request, receipt):
+    evidence = receipt['rounds']
+    if set(evidence)!=set(request['rounds']) or any(evidence[m].get('physical_id')!=pid
+            for m,pid in zip(request['rounds'],request['physical_rounds'],strict=True)):
+        raise ValueError('Missing or mismatched strict closure rounds')
+    from .rpe_df_closure_screening import recorded_closure
+    statuses=[recorded_closure(e)['status'] for e in evidence.values()]
+    if 'UNMEASURED' in statuses:
+        raise ValueError('Missing independently measured closure')
+    return dict(receipt,closure_status='PASS' if all(s=='WITHIN_STRICT_TOLERANCE' for s in statuses) else 'FAIL')
+
+
 class DecisionWave:
     def __init__(self,directory,price_policy,options):
         self.policy = policy_for(price_policy,options)
@@ -37,15 +49,7 @@ class DecisionWave:
                 from .rpe_phase2_risk import intersect
                 intersect([receipt['phase1_bounds'],(receipt['MSE_lower'],receipt['MSE_upper'])])
             if request['kind']=='STRICT_CLOSURE':
-                evidence = receipt['rounds']
-                if set(evidence)!=set(request['rounds']) or any(evidence[m].get('physical_id')!=pid
-                        for m,pid in zip(request['rounds'],request['physical_rounds'],strict=True)):
-                    raise ValueError('Missing or mismatched strict closure rounds')
-                from .rpe_df_closure_screening import recorded_closure
-                statuses=[recorded_closure(e)['status'] for e in evidence.values()]
-                if 'UNMEASURED' in statuses:
-                    raise ValueError('Missing independently measured closure')
-                receipt=dict(receipt,closure_status='PASS' if all(s=='WITHIN_STRICT_TOLERANCE' for s in statuses) else 'FAIL')
+                receipt=checked_closure(request, receipt)
             payload=json.dumps(receipt,sort_keys=True)
             if record[1]=='ACCEPTED' and record[2]!=payload:
                 raise ValueError('Conflicting accepted determination result')
