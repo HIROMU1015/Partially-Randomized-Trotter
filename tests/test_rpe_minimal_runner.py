@@ -1038,3 +1038,76 @@ def test_failed_wrapper_discards_private_inputs(tmp_path, monkeypatch):
     assert not (work/'input-cas').exists() and not (work/'input.json').exists()
     assert (work/'body.log').exists() and (work/'REQUEST.json').exists()
     assert 'exit 3' in read(marker)['error']
+
+
+def test_terminal_decimal_packets_replace_failed_keys(tmp_path):
+    from trottertracks.rpe_minimal_loop import Round, Inputs
+    from trottertracks.rpe_minimal_wave import completed_checks
+    from trottertracks.rpe_price_policy import fraction
+    from trottertracks.rpe_method_optimizer import _outcome_int
+    from rpe_hchain_auto_screen import ScreenBackend
+    import hashlib
+
+    fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    loop = Round.__new__(Round)
+    loop.planner, loop.answers = p, p.answers
+    loop.artifact_cache = Inputs(tmp_path)
+    loop.settings = dict(provider_source={}, assets={}, plan=dict(sha256='plan'))
+    loop.plan = dict(owner='mock',scope=dict(M=12))
+    loop.state = dict(plan=loop.plan, policy={})
+    p.run['screen_files'] = {'TERMINAL': {}}
+    loop.cases = {'c':dict(id='c',method='TRUNCATED_PF')}
+    for i, digits in enumerate((105002,57,174537,48,144956,49)):
+        source = str(i)
+        action = dict(configuration_id='c',allocation=source,kind='TERMINAL')
+        upper = dict(numerator='1'+'0'*(digits-1),denominator='3')
+        request = dict(method='TRUNCATED_PF',configuration_id='c',route={},N_X=[i],N_Y=[i],expected={},cost=1)
+        replace(tmp_path/'REQUEST.json',request)
+        p.answers.rows[source] = dict(directory=str(tmp_path),identity={},outcome_status='INCONCLUSIVE',
+                                     MSE_lower=0,MSE_upper=upper)
+        key = loop.decision(action,source,i)
+        spec = p.answers.pending.pop(key)['request']
+        inputs = spec['preparation']['inputs']
+        raw = (loop.artifact_cache.root/inputs['PHASE2_PACKET.json']).read_bytes()
+        packet = json.loads(raw,parse_int=_outcome_int)
+        assert fraction(packet['outcome']['MSE_upper'])*3 == 10**(digits-1)
+        packet['outcome']['MSE_upper'] = upper
+        inputs['PHASE2_PACKET.json'] = hashlib.sha256(ScreenBackend.serialize(None,packet)).hexdigest()
+        failed = scientific_key(spec)
+        assert failed != key
+        p.answers.ingest(dict(key=failed,kind='PREPARATION:determination',outcome_status='PREPARATION_FAILED'))
+        assert loop.decision(action,source,i) == key and key in p.answers.pending
+        assert failed in p.answers.rows and failed not in p.answers.pending
+        p.answers.ingest(dict(key=key,kind='PREPARATION:determination',outcome_status='PREPARATION_COMPLETE'))
+        assert loop.decision(action,source,i) == key and key not in p.answers.pending
+        check, = completed_checks([dict(terminal_version='mock',allocation=packet['action']['allocation'])])
+        assert check[0] == dict(kind='TERMINAL',allocation=source)
+
+
+def test_terminal_keeps_slot_on_price_reorder(tmp_path):
+    from trottertracks.rpe_minimal_loop import Round
+    fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    p.run['screen_files'] = {}
+    loop = Round.__new__(Round)
+    loop.planner, loop.answers = p,p.answers
+    loop.state,loop.matched_pending = dict(policy={}),set()
+    p.answers.pending['old'] = dict(dependencies=['q3'])
+    p.assigned['old'] = 'a',p.answers.pending['old']
+    loop.checks = {'old'}
+    loop.actions = [('other',dict(kind='PRICE')),('q3',dict(kind='TERMINAL'))]
+    loop.fill_checks()
+    assert loop.checks == {'old'} and 'old' in p.answers.pending
+    loop.actions = []
+    loop.fill_checks()
+    assert not loop.checks and not p.answers.pending
+
+
+def test_withdraw_does_not_interrupt_inherited_wrapper(tmp_path):
+    cfg = fixture(tmp_path, [])
+    w = Worker(tmp_path,'a',2)
+    w.active['old'] = dict(pid=12345,boot='old-boot',version=cfg['version'])
+    append(w.directory/'inbox.jsonl',dict(withdraw=['old']))
+    w.receive()
+    assert 'old' in w.active and not w.errors

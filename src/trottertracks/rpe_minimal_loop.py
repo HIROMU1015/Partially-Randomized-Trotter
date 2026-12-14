@@ -50,6 +50,17 @@ class Cases(AdaptiveCases):
             self.planner.record(new_waves=self.waves[len(snapshot['waves']):])
 
 
+def terminal_upper(row):
+    """Restore exact JSON integers at the packet boundary, leaving the index compact."""
+    from .rpe_kappa_schedule import exact_int
+    from .rpe_minimal_store import interval
+    upper = interval(row)[1]
+    if isinstance(upper, dict):
+        return dict(upper, numerator=exact_int(upper['numerator']),
+                    denominator=exact_int(upper['denominator']))
+    return upper
+
+
 class Round:
     def __init__(self, planner, search):
         self.planner, self.search = planner, search
@@ -654,7 +665,13 @@ class Round:
                          bool(self.matched_pending), self.state['policy'])
         if 'screen_files' not in self.planner.run:
             return
-        offered, exhausted = set(), set()
+        # A new P4 burst may move an unchanged terminal check below the slot
+        # limit. Keep its assignment while the same inconclusive Q3 needs it.
+        terminals = {source for source, a in self.actions if a.get('kind') == 'TERMINAL'}
+        offered = {key for key in self.checks if key in self.planner.assigned
+                   and key in self.answers.pending
+                   and terminals.intersection(self.answers.pending[key]['dependencies'])}
+        exhausted = set()
         for rank, (source, action) in enumerate(self.actions):
             if len(offered) >= slots:
                 break
@@ -684,7 +701,6 @@ class Round:
         from rpe_hchain_auto_screen import ScreenBackend
         from rpe_hchain_phase2_backend import decision_packet
         from .rpe_phase2_decision import digest
-        from .rpe_minimal_store import interval
         row = self.answers.rows[source]
         directory = Path(row['directory'])
         request = read(directory/'REQUEST.json')
@@ -711,7 +727,7 @@ class Round:
         route.pop('interpreter', None)
         prior = dict(request_id=source, identity=identity, status=row['outcome_status'])
         if action['kind'] == 'TERMINAL':
-            prior['MSE_upper'] = interval(row)[1]
+            prior['MSE_upper'] = terminal_upper(row)
         packet = decision_packet(self.state['plan'], self.cases[cid], action, request, prior, [])
         if action['kind'] == 'PRICE':
             packet['indices'] = [i for i in range(self.plan['scope']['price_paths'])

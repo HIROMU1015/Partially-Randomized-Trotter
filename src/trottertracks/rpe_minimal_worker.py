@@ -183,6 +183,10 @@ class Worker:
         info = self.active[key]
         if 'pid' not in info:
             return
+        # The successor can drop an obsolete packet from its queue, but a
+        # wrapper inherited at cutover must finish under its original key.
+        if reason == 'withdrawn' and info.get('version', self.version) != self.version:
+            return
         try:
             if info['boot'] == self.boot and identity(info['pid']) in (None, info['ticks']):
                 kill_group(info['pgid'])
