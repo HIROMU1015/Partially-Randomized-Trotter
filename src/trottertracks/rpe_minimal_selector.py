@@ -130,62 +130,73 @@ class IncrementalSearch:
             if method.startswith('PREPARATION:'):
                 continue
             key = method, cid
-            rows = self.series[key]
-            for k in list(rows):
-                if k not in answers.rows:
-                    del rows[k]
-            self.standby.pop(key, None)
-            template = state.get('routes', {}).get(cid)
-            if not rows and not template:
-                continue
-            prices = state.get('prices', {}).get(cid, {}).get('methods', {})
-            axes = next(iter(prices.values()))['axes'] if prices else []
-            horizon = (len(next(iter(rows.values()))['N_X'])-1 if rows else template['expected']['M'])
-            candidate = dict(configuration_id=cid, name=cid, method=method, key={}, ready=True,
-                             M=horizon, labels=[], needs=[],
-                             terminal_shot_minimum=state.get('terminal_minima', {}).get(cid, 1),
-                             prices=registered_prices([x['unit_price_RZ'] for x in axes]) if axes else None)
-            def ordinary(**options):
-                return select(method, [candidate], (a for a in rows.values()
-                              if not a.get('standby') or a['key'] in answers.adopted),
-                              state['problem']['search'], **options)
-            result = ordinary()
-            # A standby answer is adopted only when the ordinary selector asks for it.
-            while head := result['pending_request']:
-                saved = next((r for r in rows.values() if r.get('standby')
-                              and r['key'] not in answers.adopted
-                              and all(head[k] == r[k] for k in ('N_X', 'N_Y'))), None)
-                if saved is None:
-                    break
-                answers.adopted[saved['key']] = saved
+            try:
+                rows = self.series[key]
+                for k in list(rows):
+                    if k not in answers.rows:
+                        del rows[k]
+                self.standby.pop(key, None)
+                template = state.get('routes', {}).get(cid)
+                if not rows and not template:
+                    continue
+                prices = state.get('prices', {}).get(cid, {}).get('methods', {})
+                axes = next(iter(prices.values()))['axes'] if prices else []
+                horizon = (len(next(iter(rows.values()))['N_X'])-1 if rows else template['expected']['M'])
+                candidate = dict(configuration_id=cid, name=cid, method=method, key={}, ready=True,
+                                 M=horizon, labels=[], needs=[],
+                                 terminal_shot_minimum=state.get('terminal_minima', {}).get(cid, 1),
+                                 prices=registered_prices([x['unit_price_RZ'] for x in axes]) if axes else None)
+                def ordinary(**options):
+                    return select(method, [candidate], (a for a in rows.values()
+                                  if not a.get('standby') or a['key'] in answers.adopted),
+                                  state['problem']['search'], **options)
                 result = ordinary()
-            self.results[key] = result['scaled_shots']['all_M_best']
-            changed.add(method)
-            if state.get('cases'):
-                self.allocations[cid] = result['by_configuration'][0]
-            if not template and self.loop and rows and result['pending_request']:
-                # An inherited allocation may expose a new head after a price revision.
-                # Only open the accepted input when the selector actually asks for it.
-                self.loop.inherit_route(next(iter(rows.values())))
-                template = state['routes'][cid]
-            # Retain the unscreened rows for the next price revision.
-            if options := self.screening(planner, template):
-                result = ordinary(**options)
-                projected = result['by_configuration'][0]
-                self.deferred[cid] = projected.get('estimated_deferred', 0)
-                if self.deferred[cid]:
-                    self.screened[cid] = projected
-                else:
-                    self.screened.pop(cid, None)
-            self.ready.pop(key, None)
-            for previous in self.offered.pop(key, ()):
-                answers.pending.pop(previous, None)
-            if template and (head := result['pending_request']):
-                self.ready[key] = candidate, template
-                request = allocation_request(template, head)
-                self.offered[key].add(answers.offer(
-                    request, priority=state.get('priorities', {}).get(cid, [0]),
-                    dependencies=state.get('dependencies', {}).get(cid, ())))
+                # A standby answer is adopted only when the ordinary selector asks for it.
+                while head := result['pending_request']:
+                    saved = next((r for r in rows.values() if r.get('standby')
+                                  and r['key'] not in answers.adopted
+                                  and all(head[k] == r[k] for k in ('N_X', 'N_Y'))), None)
+                    if saved is None:
+                        break
+                    answers.adopted[saved['key']] = saved
+                    result = ordinary()
+                self.results[key] = result['scaled_shots']['all_M_best']
+                changed.add(method)
+                if state.get('cases'):
+                    self.allocations[cid] = result['by_configuration'][0]
+                if not template and self.loop and rows and result['pending_request']:
+                    # An inherited allocation may expose a new head after a price revision.
+                    # Only open the accepted input when the selector actually asks for it.
+                    self.loop.inherit_route(next(iter(rows.values())))
+                    template = state['routes'][cid]
+                # Retain the unscreened rows for the next price revision.
+                if options := self.screening(planner, template):
+                    result = ordinary(**options)
+                    projected = result['by_configuration'][0]
+                    self.deferred[cid] = projected.get('estimated_deferred', 0)
+                    if self.deferred[cid]:
+                        self.screened[cid] = projected
+                    else:
+                        self.screened.pop(cid, None)
+                self.ready.pop(key, None)
+                for previous in self.offered.pop(key, ()):
+                    answers.pending.pop(previous, None)
+                if template and (head := result['pending_request']):
+                    self.ready[key] = candidate, template
+                    request = allocation_request(template, head)
+                    self.offered[key].add(answers.offer(
+                        request, priority=state.get('priorities', {}).get(cid, [0]),
+                        dependencies=state.get('dependencies', {}).get(cid, ())))
+            except Exception as exc:
+                planner.issue('series', key, exc)
+                changed.add(method)
+                self.ready.pop(key, None)
+                self.results.pop(key, None)
+                self.allocations.pop(cid, None)
+                self.screened.pop(cid, None)
+                self.deferred.pop(cid, None)
+                for previous in self.offered.pop(key, ()):
+                    answers.pending.pop(previous, None)
         for method in changed:
             best = min((r for (m, _), r in self.results.items() if m == method and r),
                        key=lambda r: (r['cost'], r['M'], r['configuration_id']), default=None)
@@ -220,15 +231,18 @@ class IncrementalSearch:
             if key in self.standby:
                 yield from self.standby[key]
                 continue
-            offers = Answers()
-            def request(row):
-                return allocation_request(template, row)
-            view = offers.method(request)
-            select(key[0], [candidate], self.series[key].values(), planner.state['problem']['search'],
-                   submit_standby=view.prefetch_standby, **self.screening(planner, template))
-            deps = planner.state.get('dependencies', {}).get(key[1], ())
-            self.standby[key] = [dict(item, dependencies=list(deps)) for item in offers.pending.values()]
-            yield from self.standby[key]
+            try:
+                offers = Answers()
+                def request(row):
+                    return allocation_request(template, row)
+                view = offers.method(request)
+                select(key[0], [candidate], self.series[key].values(), planner.state['problem']['search'],
+                       submit_standby=view.prefetch_standby, **self.screening(planner, template))
+                deps = planner.state.get('dependencies', {}).get(key[1], ())
+                self.standby[key] = [dict(item, dependencies=list(deps)) for item in offers.pending.values()]
+                yield from self.standby[key]
+            except Exception as exc:
+                planner.issue('standby', key, exc)
 
 
 def allocation_request(template, row):

@@ -101,7 +101,7 @@ def estimates(samples, margin):
             return sorted(data)[int(.95*(len(data)-1))]
         result[kind] = dict(seconds=high([s for s, _, _ in values])*margin)
         if memory := [v for _, _, v in values if v]:
-            result[kind]['memory'] = math.ceil(max(memory)*margin)
+            result[kind]['memory'] = math.ceil(high(memory)*margin)
         if ratios := [c/s for s, c, _ in values if c]:
             result[kind]['cpu'] = max(1, math.ceil(10 * high(ratios)) / 10)
     return result
@@ -121,7 +121,9 @@ class Planner:
         self.streams, self.answers = Streams(), Answers()
         self.state, self.selector = {}, selector
         self.beats, self.assigned, self.waiting = {}, {}, {}
+        # Count failed executions, independently of the delivery sequence.
         self.count = collections.Counter()
+        self.issues = {}
         self.issued = collections.Counter()
         self.differences, self.recent = [], collections.deque()
         self.prefetched = set()
@@ -139,18 +141,22 @@ class Planner:
         for box in (root/'nodes').glob('*/inbox.jsonl'):
             node = box.parent.name
             for msg in self.streams.tail(box):
+                self.count.update(msg.get('failed', ()))
                 for key in msg.get('withdraw', ()):
                     if self.assigned.get(key, (None,))[0] == node:
                         del self.assigned[key]
                 for task in msg.get('assign', ()):
                     key = task['key']
                     self.issued[category(task)] += 1
-                    if task['number'] >= self.count[key]:
-                        self.count[key] = task['number']
-                        if key not in self.answers.rows:
-                            self.assigned[key] = node, task
+                    self.count.setdefault(key, 0)
+                    if key not in self.answers.rows and (key not in self.assigned or
+                            task['number'] > self.assigned[key][1]['number']):
+                        self.assigned[key] = node, task
         for spec in self.run.get('tasks', ()):
             self.answers.offer(**spec)
+
+    def issue(self, stage, key, error):
+        self.issues[stage, key] = f'{type(error).__name__}: {error}'[:240]
 
     def apply(self, patch):
         for name, value in patch.items():
@@ -217,6 +223,7 @@ class Planner:
         withdrawals, batches = collections.defaultdict(list), collections.defaultdict(list)
         load = collections.Counter()
         skipped = set()
+        failures = collections.defaultdict(list)
         now = self.clock()
         live = {n: b for n, b in beats.items() if b and b['state'] == 'running'}
         free = {n: [b['cpu'], b['memory']] for n,b in live.items()}
@@ -265,6 +272,13 @@ class Planner:
             lost = node not in nodes or (not hb and now-self.beats[node][1] >= 600)
             if failed and failed[0] == task['number']:
                 skipped.add((node, key))
+                reason = failed[1]
+                lost = reason not in ('disk', 'memory', 'reservation', 'withdrawn', 'stopped') and not reason.startswith('launch: ')
+            if lost and key not in rows:
+                self.count[key] += 1
+                failures[node].append(key)
+                if self.count[key] >= self.limits:
+                    tasks.pop(key, None)
             standby = task.get('standby')
             if standby and key in pending:
                 self.prefetch_counts['used'] += 1
@@ -315,8 +329,8 @@ class Planner:
             if self.issued[kind] >= self.run.get('limits', {}).get(kind, math.inf):
                 continue
             self.issued[kind] += 1
-            self.count[key] += 1
-            task['number'] = self.count[key]
+            self.count.setdefault(key, 0)
+            task['number'] = sum(self.issued.values())
             self.assigned[key] = node, task
             if queued:
                 load[node] += seconds(task)
@@ -329,7 +343,7 @@ class Planner:
             batches[node].append(task)
             self.waiting.pop(key, None)
         for node, keys in withdrawals.items():
-            append(self.inbox(node), dict(withdraw=keys))
+            append(self.inbox(node), dict(withdraw=keys, failed=failures[node]))
         for node, batch in batches.items():
             for i in range(0, len(batch), 64):
                 append(self.inbox(node), dict(assign=batch[i:i+64]))
@@ -339,7 +353,11 @@ class Planner:
         status = dict(accepted=len(rows), assigned=len(self.assigned), pending=len(pending),
                       idle_cpu={n:b['cpu'] for n,b in beats.items() if b},
                       wait_seconds=max((self.clock()-t for t in self.waiting.values()), default=0),
-                      q3_last_hour=len(self.recent), reissued=sum(self.count.values())-len(self.count),
+                      q3_last_hour=len(self.recent), reissued=sum(self.issued.values())-len(self.count),
+                      overdue={n:b['overdue'] for n,b in beats.items() if b and b.get('overdue')},
+                      issue_count=len(self.issues),
+                      issues=[dict(stage=stage, key=key, reason=why)
+                              for (stage,key),why in list(self.issues.items())[:10]],
                       exhausted=[k for k in pending if self.count[k]>=self.limits and k not in self.assigned],
                       stalled=[n for n in nodes if not beats[n] and self.clock()-self.beats[n][1]>=600],
                       differences=self.differences, prefetch=self.prefetch_counts.copy(),
@@ -362,6 +380,12 @@ class Planner:
             return
         if self.answers.dirty:
             self.price_rule_shadow = None
+            for stage, key in self.issues:
+                if stage in ('series', 'decision_result', 'standby'):
+                    self.answers.dirty.add(key)
+                elif stage in ('price', 'decision') and isinstance(key, str):
+                    self.answers.dirty.add(('PR_DF', key))
+            self.issues.clear()
         if self.selector:
             self.selector(self)
         used = self.prefetched.intersection(self.answers.adopted)

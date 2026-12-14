@@ -136,7 +136,7 @@ def test_loss_and_cap(tmp_path):
     assert len(result['exhausted'])==1 and not p.assigned
 
 
-def test_timeout_withdraw_dead_wrapper(tmp_path):
+def test_overdue_withdraw_dead_wrapper(tmp_path):
     root = tmp_path
     cfg = fixture(root, [90]*3)
     now = [0]
@@ -151,6 +151,11 @@ def test_timeout_withdraw_dead_wrapper(tmp_path):
         key = next(iter(w.active))
         if i==0:
             now[0] += 31
+            w.tick(cfg)
+            assert key in w.active and identity(pid) and identity(child)
+            assert beat(root)['overdue'] == {key:1}
+            assert p.tick()['overdue'] == {'a':{key:1}}
+            append(p.inbox('a'), dict(withdraw=[key]))
         elif i==1:
             append(p.inbox('a'), dict(withdraw=[key]))
         else:
@@ -714,3 +719,62 @@ def test_closed_family_requests_only_unmeasured_final_p4():
     counts, heads = report(screen, adaptive, [], {})
     assert heads[0]['required_p4'] == [axis]
     assert counts['pending_p4'] == counts['closed'] == 1
+
+
+def test_memory_outlier_keeps_concurrency(tmp_path):
+    cfg = fixture(tmp_path, [90]*7)
+    ops = read(tmp_path/'OPS.json')
+    ops['nodes']['a'].update(cpu=12, memory=10000)
+    replace(tmp_path/'OPS.json', ops)
+    p = Planner(tmp_path)
+    p.samples.extend([('TEST', 10, 16.8, 1024)]*20 + [('TEST', 10, 16.8, 20000)])
+    for task in p.answers.pending.values():
+        del task['memory'], task['cpu']
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    p.tick()
+    try:
+        w.tick(cfg)
+        assert len(w.active) == 7
+        assert all(t['memory'] == 1280 for t in w.active.values())
+    finally:
+        w.tick(dict(cfg, state='stopped'))
+
+
+def test_rejected_deliveries_survive_replay(tmp_path):
+    cfg = fixture(tmp_path)
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    for reason in ['memory','disk','reservation','memory','exit 1','wrapper died','exit 2']:
+        assert p.tick()['assigned'] == 1
+        key, (_, task) = next(iter(p.assigned.items()))
+        w.receive()
+        w.report(w.queue.pop(key), reason)
+        w.tick(cfg)
+        status = p.tick()
+        p = Planner(tmp_path)
+        if reason in ('memory','disk','reservation'):
+            assert not status['exhausted'] and p.count[key] == 0
+    assert p.tick()['exhausted'] == [key]
+
+
+def test_bad_series_retries_on_next_result(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_selector as selector
+    cfg = fixture(tmp_path, [])
+    Worker(tmp_path, 'a', 1).tick(cfg)
+    search = selector.IncrementalSearch()
+    p = Planner(tmp_path, selector=search)
+    routes = {k:dict(configuration_id=k,method='TEST',expected=dict(M=0),route={})
+              for k in ('bad','good')}
+    p.record(problem=dict(search={}), routes=routes, prices={'bad':dict(methods={'TEST':{}})})
+    monkeypatch.setattr(selector, 'select', lambda *a, **kw:dict(
+        pending_request=dict(N_X=[1], N_Y=[2], origin={}), scaled_shots=dict(all_M_best=None)))
+    status = p.tick()
+    assert status['issue_count'] == status['assigned'] == 1
+    assert 'axes' in status['issues'][0]['reason']
+    assert next(iter(p.assigned.values()))[1]['request']['configuration_id']=='good'
+    del p.state['prices']['bad']
+    p.answers.ingest(dict(key='unrelated',kind='PREPARATION:signal'))
+    status = p.tick()
+    assert status['issue_count'] == 0 and status['assigned'] == 2

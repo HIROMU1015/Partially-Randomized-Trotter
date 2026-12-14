@@ -92,12 +92,15 @@ class Round:
         self.proofs = {Path(path).stem: (path, model) for path, model in self.state['models'].items()
                        if Path(path).parent.name == 'price_models'}
         self.hashes = dict(self.state.get('model_hashes', {}))
-        for record in self.state.get('prices', {}).values():
-            for method in record['methods'].values():
-                for axis in method['axes']:
-                    proof = axis['price_evidence']
-                    if isinstance(proof, dict) and 'path' in proof:
-                        self.hashes[proof['path']] = proof['sha256']
+        for cid, record in self.state.get('prices', {}).items():
+            try:
+                for method in record['methods'].values():
+                    for axis in method['axes']:
+                        proof = axis['price_evidence']
+                        if isinstance(proof, dict) and 'path' in proof:
+                            self.hashes[proof['path']] = proof['sha256']
+            except Exception as exc:
+                self.planner.issue('price', cid, exc)
         for path, data in self.state['models'].items():
             if data.get('status') == 'VALIDATED' and data.get('prediction') in self.state['models']:
                 self.cache[Path(path).parent.name] = dict(data, path=path, sha256=self.hashes.get(path),
@@ -160,12 +163,7 @@ class Round:
             for i in range(cap):
                 if available(cell, i):
                     self.link_price(cell, i)
-        try:
-            result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
-        except (OSError, KeyError, ValueError, TypeError) as exc:
-            import logging
-            logging.warning('Price input %s: %s', q9['id'], exc)
-            raise
+        result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
         if result.get('path'):
             path = result['path']
             decision = read(Path(path))
@@ -244,64 +242,107 @@ class Round:
             return
         plan = dict(self.plan, cases=missing, designs=designs(missing, self.worker))
         for design in plan['designs']:
-            if all((self.worker.design_key(design),a) in self.models for a in 'XY'):
-                continue
-            for cell in [*design['anchors'], *design['adaptive_holdouts']]:
-                for i in range(self.provider.path_count(plan,cell)):
-                    if (cell['id'],i) in self.paid:
-                        self.link_price(cell, i)
-            subplan = progress(self.provider, dict(plan, designs=[design]), self.root,
-                               cache=self.calibration, wait_for_calibration=True)
-            active, = subplan['designs']
-            if active['adaptive_status'] in ('DIRECT', 'VALIDATED'):
-                fitted, _ = prices.fit_models(self.provider, subplan, self.root, require_holdout=True)
-                if fitted and all(m['direct'] for m in fitted.values()):
-                    records = {}
-                    for key,model in fitted.items():
-                        digest = self.provider.digest(str(key))
-                        path = str(self.root/'price_models'/(digest+'.json'))
-                        records[path] = model
-                        self.proofs[digest] = path, model
-                    self.planner.record(models=records)
-                    self.models.update(fitted)
+            try:
+                if all((self.worker.design_key(design),a) in self.models for a in 'XY'):
                     continue
-            self.dependencies = [self.outputs[f"prices/{cell['id']}-{i}.json"]['key']
-                                 for cell in active['anchors']
-                                 for i in range(self.provider.path_count(plan,cell))
-                                 if (cell['id'],i) in self.paid]
-            rnd.adaptive_price_audits(self, subplan, self.root, self.provider, self.settings,
-                self.budgets, seen, set(), {}, dynamic_ranks=ranks, worker=self.worker)
+                for cell in [*design['anchors'], *design['adaptive_holdouts']]:
+                    for i in range(self.provider.path_count(plan,cell)):
+                        if (cell['id'],i) in self.paid:
+                            self.link_price(cell, i)
+                subplan = progress(self.provider, dict(plan, designs=[design]), self.root,
+                                   cache=self.calibration, wait_for_calibration=True)
+                active, = subplan['designs']
+                if active['adaptive_status'] in ('DIRECT', 'VALIDATED'):
+                    fitted, _ = prices.fit_models(self.provider, subplan, self.root, require_holdout=True)
+                    if fitted and all(m['direct'] for m in fitted.values()):
+                        records = {}
+                        for key,model in fitted.items():
+                            digest = self.provider.digest(str(key))
+                            path = str(self.root/'price_models'/(digest+'.json'))
+                            records[path] = model
+                            self.proofs[digest] = path, model
+                        self.planner.record(models=records)
+                        self.models.update(fitted)
+                        continue
+                self.dependencies = [self.outputs[f"prices/{cell['id']}-{i}.json"]['key']
+                                     for cell in active['anchors']
+                                     for i in range(self.provider.path_count(plan,cell))
+                                     if (cell['id'],i) in self.paid]
+                rnd.adaptive_price_audits(self, subplan, self.root, self.provider, self.settings,
+                    self.budgets, seen, set(), {}, dynamic_ranks=ranks, worker=self.worker)
+            except Exception as exc:
+                self.planner.issue('calibration', str(design.get('holdout') or {})[:80], exc)
         for c in missing:
-            self.axes(c)
+            try:
+                self.axes(c)
+            except Exception as exc:
+                self.planner.issue('calibration', c['id'], exc)
+
+    def progress_or_hold(self, provider, plan, run, design, **options):
+        try:
+            return self.price_progress(provider, plan, run, design, **options)
+        except Exception as exc:
+            self.planner.issue('price_progress', design['holdout']['id'], exc)
+            # matched_price_wave treats ValueError as a per-probe HOLD without
+            # caching a decision or suppressing a subsequent retry.
+            raise ValueError(str(exc)) from exc
 
     def price_wave(self, results):
         eligible = rnd.exploratory_price_candidates(results,
             adaptive=self.state['problem']['search']['scaled_shots'].get('adaptive_bounds') is True)
         winners = {a['configuration_id'] for a in results['PR_DF']['scaled_shots']['estimated_order']}
         selected = [c for cid,c in self.cases.items() if cid in eligible or cid in winners]
+        usable = []
         for case in selected:
             cid = case['id']
-            if cid not in self.rows:
-                if cid in self.state['prices']:
-                    axes = next(iter(self.state['prices'][cid]['methods'].values()))['axes']
-                    self.rows[cid] = dict(M=len(case['rounds'])-1, price_axes=[dict(a) for a in axes], prices=True)
-                else:
-                    self.axes(case)
+            try:
+                if cid not in self.rows:
+                    if cid in self.state['prices']:
+                        axes = next(iter(self.state['prices'][cid]['methods'].values()))['axes']
+                        self.rows[cid] = dict(M=len(case['rounds'])-1, price_axes=[dict(a) for a in axes], prices=True)
+                    else:
+                        self.axes(case)
+                usable.append(case)
+            except Exception as exc:
+                self.planner.issue('price', cid, exc)
+        selected = usable
+        eligible = {c['id'] for c in selected if c['id'] in eligible}
         ranks = {}
         plan = dict(self.plan, cases=selected, exploratory_price_cases=eligible)
         seen = self.seen.copy()
-        self.calibrate(selected, seen, ranks)
+        try:
+            self.calibrate(selected, seen, ranks)
+        except Exception as exc:
+            self.planner.issue('calibration', 'designs', exc)
+
+        def match(batch):
+            return rnd.matched_price_wave(
+                self, batch, self.fixed, self.root, self.provider, self.worker,
+                self.settings, self.budgets, results, self.rows, seen, set(), {}, self.cache,
+                dynamic_ranks=ranks, nonpositive=self.nonpositive, matched_recovery=self.recovery,
+                price_progress=self.progress_or_hold)
+
         changed = False
         while True:
             before = len(self.observed), len(self.recovery)
-            changed |= rnd.matched_price_wave(self, plan, self.fixed, self.root, self.provider, self.worker,
-                self.settings, self.budgets, results, self.rows, seen, set(), {}, self.cache,
-                dynamic_ranks=ranks, nonpositive=self.nonpositive, matched_recovery=self.recovery,
-                price_progress=self.price_progress)
+            try:
+                changed |= match(plan)
+            except Exception:
+                # Retain the shared fixed-cell map on the normal path. Only
+                # isolate individual cases when constructing a campaign fails.
+                for case in selected:
+                    cid = case['id']
+                    try:
+                        changed |= match(dict(plan, cases=[case], exploratory_price_cases=eligible & {cid}))
+                    except Exception as exc:
+                        self.planner.issue('price', cid, exc)
             if before == (len(self.observed), len(self.recovery)):
                 break
             for cid in eligible:
-                self.axes(self.cases[cid])
+                try:
+                    self.axes(self.cases[cid])
+                except Exception as exc:
+                    self.planner.issue('price', cid, exc)
         for key, rank in ranks.items():
             if key in self.answers.pending:
                 item = self.answers.pending[key]
@@ -313,18 +354,24 @@ class Round:
         self.matched_pending = set(ranks)
         if changed:
             for case in selected:
-                if case['id'] in eligible:
-                    self.axes(case)
+                try:
+                    if case['id'] in eligible:
+                        self.axes(case)
+                except Exception as exc:
+                    self.planner.issue('price', case['id'], exc)
         self.eligible = eligible
         for case in selected:
             cid = case['id']
-            axes = self.rows[cid].get('price_axes')
-            if not axes:
-                continue
-            registered = self.state['prices'].get(cid)
-            if registered and next(iter(registered['methods'].values()))['axes'] == axes:
-                continue
-            self.register(case, axes)
+            try:
+                axes = self.rows[cid].get('price_axes')
+                if not axes:
+                    continue
+                registered = self.state['prices'].get(cid)
+                if registered and next(iter(registered['methods'].values()))['axes'] == axes:
+                    continue
+                self.register(case, axes)
+            except Exception as exc:
+                self.planner.issue('price', cid, exc)
 
     def advance(self, changed):
         updates = [self.answers.rows[k] for kind,k in changed
@@ -337,11 +384,14 @@ class Round:
         additions, direct = [], []
         for row in updates:
             if row.get('screen'):
-                decision = read(Path(row['directory'])/'artifacts/DECISION_RESULT.json')
-                if decision['request_id'] not in decisions:
-                    if 'receipts' in decision:
-                        direct.extend(self.revise_prices(row, decision))
-                    additions.append(decision)
+                try:
+                    decision = read(Path(row['directory'])/'artifacts/DECISION_RESULT.json')
+                    if decision['request_id'] not in decisions:
+                        if 'receipts' in decision:
+                            direct.extend(self.revise_prices(row, decision))
+                        additions.append(decision)
+                except Exception as exc:
+                    self.planner.issue('decision_result', (row['kind'],row['key']), exc)
         if additions:
             self.planner.record(new_decisions=additions, new_direct=direct)
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
@@ -576,10 +626,13 @@ class Round:
         for rank, (_, action) in enumerate(self.actions):
             if len(offered) >= slots:
                 break
-            source = result['details'][action['allocation']]['job']
-            key = self.decision(action, source, rank)
-            if key in self.answers.pending:
-                offered.add(key)
+            try:
+                source = result['details'][action['allocation']]['job']
+                key = self.decision(action, source, rank)
+                if key in self.answers.pending:
+                    offered.add(key)
+            except Exception as exc:
+                self.planner.issue('decision', action.get('configuration_id', rank), exc)
         for key in set(self.checks) - offered:
             self.answers.pending.pop(key, None)
         self.checks = offered

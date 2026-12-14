@@ -211,8 +211,6 @@ class Worker:
                 marker.unlink()
                 del self.active[key]
                 self.next_beat = 0
-            elif self.clock() >= old['deadline']:
-                self.cancel(key, 'timeout')
 
     def tick(self, control):
         state = control['state'] if Path(control['run']) == self.root else 'stopped'
@@ -253,7 +251,7 @@ class Worker:
                 try:
                     self.start(task, ops)
                 except (OSError, ValueError, KeyError) as exc:
-                    self.report(task, str(exc))
+                    self.report(task, 'launch: '+str(exc))
                     continue
                 reserved += disk
                 cpu = round(cpu - task['cpu'], 1)
@@ -262,7 +260,10 @@ class Worker:
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
-                running=list(self.active), queued=list(self.queue), errors=self.errors,
+                running=list(self.active),
+                overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()
+                         if self.clock() >= v['deadline']},
+                queued=list(self.queue), errors=self.errors,
                 version=self.version, state=state))
             self.next_beat = self.clock() + 30
             self.last_state = state
