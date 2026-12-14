@@ -86,6 +86,10 @@ def wrapper():
             info['difference'] = row['difference']
     except Exception as exc:
         info['error'] = f'{exc} in {work}'
+        # Keep the request, log and any partial outputs as failure evidence.
+        shutil.rmtree(work/'input-cas', ignore_errors=True)
+        with contextlib.suppress(OSError):
+            (work/'input.json').unlink(missing_ok=True)
     replace(Path(marker), info)
     if 'finished' in info:
         shutil.rmtree(work, ignore_errors=True)
@@ -123,23 +127,34 @@ class Worker:
         for key in done:
             self.queue.pop(key, None)
         for marker in self.markers.glob('*.json'):
-            info = read(marker)
-            key = info['key']
+            key = marker.stem
             if key in done:
-                marker.unlink()
+                self.remove_marker(key)
                 continue
-            self.active[key] = info
-            if key not in self.queue and not info.get('finished'):
-                self.cancel(key, 'withdrawn')
-            self.queue.pop(key, None)
+            # Reserve the queued work until collect can read its marker.
+            self.active[key] = self.queue.pop(key, dict(key=key, cpu=0, memory=0))
         self.collect()
         for key, task in list(self.queue.items()):
             try:
                 row = recover(result_path(root, task))
             except FileNotFoundError:
                 continue
-            append(self.index, row)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(key, exc, file=sys.stderr)
+                self.active[key] = task
+            else:
+                try:
+                    append(self.index, row)
+                except OSError as exc:
+                    print(key, exc, file=sys.stderr)
+                    self.active[key] = task
             del self.queue[key]
+
+    def remove_marker(self, key):
+        try:
+            (self.markers/(key+'.json')).unlink(missing_ok=True)
+        except OSError as exc:
+            print(key, exc, file=sys.stderr)
 
     def receive(self):
         for msg in self.streams.tail(self.directory/'inbox.jsonl'):
@@ -150,7 +165,10 @@ class Worker:
                     self.cancel(key, 'withdrawn')
             for task in msg.get('assign', ()):
                 key = task['key']
-                if key not in self.active:
+                if msg.get('priority_only'):
+                    if key in self.queue and self.queue[key]['number'] == task['number']:
+                        self.queue[key] = task
+                elif key not in self.active:
                     self.queue[key] = task
                     if self.errors.get(key, [0])[0] != task['number']:
                         self.errors.pop(key, None)
@@ -162,10 +180,17 @@ class Worker:
         self.next_beat = 0
 
     def cancel(self, key, reason):
-        info = self.active.pop(key)
-        if info['boot'] == self.boot and identity(info['pid']) in (None, info['ticks']):
-            kill_group(info['pgid'])
-        (self.markers/(key+'.json')).unlink(missing_ok=True)
+        info = self.active[key]
+        if 'pid' not in info:
+            return
+        try:
+            if info['boot'] == self.boot and identity(info['pid']) in (None, info['ticks']):
+                kill_group(info['pgid'])
+        except (OSError, KeyError, ValueError) as exc:
+            print(key, exc, file=sys.stderr)
+            return
+        del self.active[key]
+        self.remove_marker(key)
         self.report(info, reason)
 
     def start(self, task, ops):
@@ -195,22 +220,41 @@ class Worker:
     def collect(self):
         self.children = [p for p in self.children if p.poll() is None]
         for key, old in list(self.active.items()):
-            marker = self.markers/(key+'.json')
-            alive = old['boot'] == self.boot and identity(old['pid']) == old['ticks']
+            try:
+                self.collect_one(key, old)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                print(key, exc, file=sys.stderr)
+
+    def collect_one(self, key, old):
+        marker = self.markers/(key+'.json')
+        try:
             info = read(marker)
-            if info.get('finished') or not alive:
-                try:
-                    row = recover(result_path(self.root, info))
-                except FileNotFoundError:
-                    if not alive:
-                        self.cancel(key, info.get('error', 'wrapper died'))
-                    continue
-                if 'difference' in info:
-                    row['difference'] = info['difference']
-                append(self.index, row)
-                marker.unlink()
-                del self.active[key]
-                self.next_beat = 0
+        except FileNotFoundError:
+            if 'pid' in old:
+                return
+            info = old
+        if 'pid' not in old and 'pid' in info:
+            withdrawn = 'request' not in old
+            self.active[key] = old = info
+            if withdrawn and not info.get('finished'):
+                self.cancel(key, 'withdrawn')
+                return
+        alive = ('pid' in old and old['boot'] == self.boot
+                 and identity(old['pid']) == old['ticks'])
+        if alive and not info.get('finished'):
+            return
+        try:
+            row = recover(result_path(self.root, old))
+        except FileNotFoundError:
+            if not alive and 'pid' in old:
+                self.cancel(key, info.get('error', 'wrapper died'))
+            return
+        if 'difference' in info:
+            row['difference'] = info['difference']
+        append(self.index, row)
+        del self.active[key]
+        self.remove_marker(key)
+        self.next_beat = 0
 
     def tick(self, control):
         state = control['state'] if Path(control['run']) == self.root else 'stopped'
@@ -231,8 +275,11 @@ class Worker:
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task['cpu'] > cpu:
                     continue
+                try:
+                    free_disk = shutil.disk_usage(self.local).free
+                except OSError:
+                    free_disk = float('inf')
                 del self.queue[key]
-                free_disk = shutil.disk_usage(self.local).free
                 disk = task.get('disk', ops.get('disk_per_task', 1024**2))
                 need = required + reserved + disk
                 if free_disk < need:
@@ -262,12 +309,13 @@ class Worker:
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
                 running=list(self.active),
                 overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()
-                         if self.clock() >= v['deadline']},
+                         if 'deadline' in v and self.clock() >= v['deadline']},
                 queued=list(self.queue), errors=self.errors,
                 version=self.version, state=state))
             self.next_beat = self.clock() + 30
             self.last_state = state
-        return 0 if state == 'stopped' else None
+        if state == 'stopped':
+            return 1 if self.active else 0
 
 
 def ordering(task):

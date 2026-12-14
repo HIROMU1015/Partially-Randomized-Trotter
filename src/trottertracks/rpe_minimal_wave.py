@@ -79,9 +79,10 @@ def prepare(planner, plan, ordered_batches, *, cache=None, adapter_root=None):
                                       openblas_coretype=settings.get('openblas_coretype'))
         kind = 'signal' if stage == 'signal' else 'price'
         rank = dispatch_preparation_order(kind, batch[0][1], priority)
-        key = planner.answers.offer(request, priority=rank, dependencies=dependencies)
-        if cache is not None and key in planner.answers.pending:
+        if cache is not None:
             cache.put({checksum: base64.b64encode(raw).decode()})
+            cache.publish()
+        key = planner.answers.offer(request, priority=rank, dependencies=dependencies)
         for cell, index in targets:
             keys[cell, index].append(key)
     return keys

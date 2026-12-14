@@ -783,3 +783,258 @@ def test_bad_series_retries_on_next_result(tmp_path, monkeypatch):
     p.answers.ingest(dict(key='unrelated',kind='PREPARATION:signal'))
     status = p.tick()
     assert status['issue_count'] == 0 and status['assigned'] == 2
+
+
+def test_inbox_failure_commits_only_sent_chunks(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_planner as planner
+    cfg = fixture(tmp_path, [])
+    ops = read(tmp_path/'OPS.json')
+    ops['nodes']['a']['cpu'] = 96
+    replace(tmp_path/'OPS.json',dict(ops,ahead_seconds=1200))
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    for i in range(25335):
+        p.answers.offer(dict(case=i,method='TEST',route={}),seconds=300)
+    fail = [True]
+    def write(path, message):
+        if fail[0]:
+            fail[0] = False
+            raise OSError('NFS unavailable')
+        append(path, message)
+    monkeypatch.setattr(planner, 'append', write)
+    assert p.tick()['assigned'] == 0 and not p.issued and not p.count
+    assert not p.inbox('a').exists()
+    assert p.tick()['assigned'] == 480
+    w.receive()
+    assert len(w.queue) == p.issued['q3'] == 480
+    p.answers.pending.clear()
+    fail[0] = True
+    assert p.tick()['assigned'] == 480
+    assert p.tick()['assigned'] == 0
+    w.receive()
+    assert not w.queue
+
+
+def test_bad_marker_allows_stop_and_sibling_collection(tmp_path):
+    cfg = fixture(tmp_path, [90,.05])
+    ops = read(tmp_path/'OPS.json')
+    ops['nodes']['a']['cpu'] = 2
+    replace(tmp_path/'OPS.json',ops)
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    p.tick()
+    try:
+        w.tick(cfg)
+        wait_for(lambda:len(log(tmp_path))==2)
+        key = next(k for k,(_,t) in p.assigned.items() if t['request']['case']==0)
+        marker = w.markers/(key+'.json')
+        info = read(marker)
+        marker.write_text('{')
+        w = Worker(tmp_path,'a',1)
+        wait_for(lambda:(w.tick(cfg),entries(tmp_path))[1])
+        assert list(w.active)==[key] and key not in w.queue
+        replace(marker,info)
+        w.tick(cfg)
+        marker.unlink()
+        w.tick(cfg)
+        assert identity(info['pid']) and key in w.active
+        assert w.tick(dict(cfg,state='stopped')) == 0
+        assert beat(tmp_path)['state']=='stopped' and not w.active
+        wait_for(lambda:identity(info['pid']) is None)
+    finally:
+        w.tick(dict(cfg,state='stopped'))
+
+
+def test_advance_retries_signal_after_io_error(tmp_path):
+    from trottertracks.rpe_minimal_selector import IncrementalSearch
+    cfg = fixture(tmp_path)
+    Worker(tmp_path,'a',1).tick(cfg)
+    calls = []
+    class Loop:
+        started = True
+        def advance(self,changed):
+            calls.append(changed.copy())
+            if len(calls)==1:
+                raise OSError('temporary signal read failure')
+    selector = IncrementalSearch()
+    selector.loop = Loop()
+    p = Planner(tmp_path,selector=selector)
+    p.state['problem'] = {}
+    p.answers.ingest(dict(kind='PREPARATION:signal',key='s',outcome_status='PREPARATION_COMPLETE'))
+    assert p.tick()['assigned']==1 and p.answers.dirty
+    for _ in range(4):
+        p.tick()
+    assert calls == [{('PREPARATION:signal','s')}]*2 and not p.answers.dirty
+
+
+def test_disk_query_error_still_launches(tmp_path,monkeypatch):
+    cfg = fixture(tmp_path)
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    p.tick()
+    with monkeypatch.context() as mp:
+        def failed(_):
+            raise OSError('disk query')
+        mp.setattr(shutil,'disk_usage',failed)
+        w.tick(cfg)
+    assert len(w.active)==1 and not w.errors and not w.queue
+    wait_for(lambda:(w.tick(cfg),entries(tmp_path))[1])
+    assert p.issued['q3']==1 and len(log(tmp_path))==1
+
+
+def test_exhausted_decision_refills_without_a_new_result(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_minimal_wave as wave
+    from trottertracks.rpe_minimal_loop import Round
+    cfg = fixture(tmp_path,[])
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    p.run['screen_files'] = {}
+    loop = Round.__new__(Round)
+    loop.planner, loop.answers = p,p.answers
+    loop.plan,loop.state = dict(scope=dict(price_paths=1)),dict(policy={})
+    loop.cases, loop.checks, loop.finalists, loop.matched_pending = {},set(),{},set()
+    actions = [('group',dict(allocation=k)) for k in 'abc']
+    details = {k:dict(job=k) for k in 'abc'}
+    monkeypatch.setattr(wave,'screen',lambda *a:(actions,dict(details=details),{}))
+    def decision(action,source,rank):
+        p.answers.pending[source] = dict(key=source,request={},kind='PREPARATION:determination',
+                                        dependencies=[],priority=[rank])
+        return source
+    loop.decision = decision
+    p.selector = SimpleNamespace(loop=loop)
+    p.count.update(a=3,b=2)
+    loop.determinations([])
+    assert p.distribute()['exhausted']==['a'] and set(p.assigned)=={'b'}
+    w.receive()
+    w.report(w.queue.pop('b'),'exit 1')
+    w.tick(cfg)
+    assert set(p.distribute()['exhausted'])=={'a','b'}
+    assert set(p.assigned)==loop.checks=={'c'}
+
+
+def test_priority_only_preserves_number_and_active(tmp_path):
+    cfg = fixture(tmp_path)
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    p.run['limits'] = dict(q3=1)
+    p.tick()
+    w.receive()
+    key, = w.queue
+    replace(w.heartbeat,dict(beat(tmp_path),seq=43,queued=[key]))
+    for priority in (3,2,1,0):
+        p.answers.pending[key]['priority']=[priority]
+        p.tick()
+        w.receive()
+        assert w.queue[key]['priority']==[priority] and w.queue[key]['number']==1
+    restarted=Planner(tmp_path)
+    assert restarted.issued['q3']==1 and restarted.assigned[key][1]['priority']==[0]
+    w.active[key]=w.queue.pop(key)
+    replace(w.heartbeat,dict(beat(tmp_path),seq=44,queued=[key]))
+    p.answers.pending[key]['priority']=[42]
+    p.tick()
+    w.receive()
+    assert w.active[key]['number']==1 and not w.queue and p.issued['q3']==1
+
+
+def test_matched_hold_keeps_only_affected_requests(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_hchain_adaptive_price as price
+    from trottertracks.rpe_minimal_loop import Round, rnd
+    fixture(tmp_path,[])
+    p=Planner(tmp_path)
+    r=Round.__new__(Round)
+    r.planner,r.answers,r.root=p,p.answers,tmp_path
+    cell=dict(id='bad',R_outer=1,actual_step=1)
+    case=dict(id='cid',rounds=[cell])
+    r.plan,r.fixed,r.cases={},dict(cases=[case]),{'cid':case}
+    axes=[dict(m=0,kind='PREDICTED')]
+    r.rows={'cid':dict(M=0,price_axes=axes,prices=[1])}
+    r.state=dict(problem=dict(search=dict(scaled_shots={})),
+                 prices={'cid':dict(methods={'PR_DF':dict(axes=axes)})})
+    r.settings,r.budgets,r.cache,r.recovery={},{},{},{}
+    r.provider=SimpleNamespace()
+    r.worker=SimpleNamespace(group_key=lambda c:'group')
+    r.nonpositive,r.distributed={},{}
+    r.seen,r.observed=set(),set()
+    r.calibrate=lambda *a:None
+    def fail(*a,**kw):
+        raise OSError('unreadable receipt')
+    r.price_progress=fail
+    design=dict(anchors=[],holdout=cell,matched_R=1)
+    monkeypatch.setattr(price,'matched_designs',lambda *a,**kw:{('group',1):design})
+    monkeypatch.setattr(rnd,'exploratory_price_candidates',lambda *a,**kw:set())
+    for cid in ('bad','obsolete'):
+        spec=dict(stage='audit',inputs={'PLAN.json':cid},outputs=[f'prices/{cid}-0.json'])
+        r.answers.offer(dict(route={},preparation=spec))
+    bad,obsolete=r.answers.pending
+    r.matched_pending={bad,obsolete}
+    leader=dict(M=0,configuration_id='cid',leads_horizon=True)
+    r.price_wave(dict(PR_DF=dict(scaled_shots=dict(estimated_order=[leader]))))
+    assert r.matched_pending==set(r.answers.pending)=={bad}
+    assert 'unreadable receipt' in p.issues['price_progress','bad']
+
+
+def test_preparation_publish_before_offer_and_reuse(tmp_path,monkeypatch):
+    import base64,hashlib
+    import pytest
+    from trottertracks.rpe_minimal_loop import Round, Inputs, rnd
+    fixture(tmp_path,[])
+    p=Planner(tmp_path)
+    r=Round.__new__(Round)
+    r.planner,r.answers,r.dependencies=p,p.answers,()
+    r.artifact_cache=Inputs(tmp_path)
+    batch=[('compile',dict(id='x'),0)]
+    _,_,_,raw,sha=rnd.preparation_packet({},batch)
+    spec=dict(stage='compile',inputs={'PLAN.json':sha},outputs=['prices/x-0.json'])
+    req=dict(route={},preparation=spec,original_contract={})
+    payload={sha:base64.b64encode(raw).decode()}
+    r.artifact_cache.put(payload)
+    with monkeypatch.context() as mp:
+        def fail(*args):
+            raise OSError('no space')
+        mp.setattr(os,'replace',fail)
+        with pytest.raises(OSError):
+            r.submit_preparation(req)
+        assert not p.answers.pending
+    r.artifact_cache.put(payload)
+    key=r.submit_preparation(req)
+    task=p.answers.pending[key]
+    existing={('compile',sha,'prices/x-0.json'):task['request']}
+    with monkeypatch.context() as mp:
+        mp.setattr(os,'replace',fail)
+        r.artifact_cache.put(payload)
+        r.artifact_cache.publish()
+        r.dependencies=['prior']
+        reused=rnd.batch_definition(r,{},batch,{},dict(compile=1),pending_prices=existing)
+        assert r.submit_preparation(reused['request'])==key
+    assert p.answers.pending[key] is task and task['dependencies']==['prior']
+
+
+def test_failed_wrapper_discards_private_inputs(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from trottertracks import rpe_minimal_worker as worker
+    fixture(tmp_path,[])
+    marker=tmp_path/'running'/'demo.json'
+    marker.parent.mkdir()
+    data=json.dumps([str(tmp_path),str(marker),dict(request={}),dict(launch=0)]).encode()
+    def stage(request,shared,work,published):
+        (work/'input-cas').mkdir()
+        (work/'input-cas'/'copy').write_text('copy')
+        (work/'input.json').write_text('input')
+        (work/'REQUEST.json').write_text('{}')
+        return work/'input-cas'
+    monkeypatch.setattr(sys,'stdin',SimpleNamespace(buffer=io.BytesIO(data)))
+    monkeypatch.setattr(worker,'stage_inputs',stage)
+    monkeypatch.setattr(worker,'command',lambda *args:[sys.executable,'-c','raise SystemExit(3)'])
+    worker.wrapper()
+    work,=tmp_path.glob('rpe-*')
+    assert not (work/'input-cas').exists() and not (work/'input.json').exists()
+    assert (work/'body.log').exists() and (work/'REQUEST.json').exists()
+    assert 'exit 3' in read(marker)['error']

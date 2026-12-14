@@ -321,8 +321,16 @@ def preparation_packet(plan, batch):
     return packet, stage, targets, raw, checksum
 
 
-def batch_definition(executor, plan, batch, settings, budgets):
+def batch_definition(executor, plan, batch, settings, budgets, *, pending_prices=None):
     packet, stage, targets, raw, checksum = preparation_packet(plan, batch)
+    if pending_prices and len(targets) == 1:
+        cell, index = targets[0]
+        # Only the minimal driver supplies this wave-local view. The fixed
+        # RUN, packet digest, stage and target must all be the same.
+        previous = pending_prices.get((stage, checksum, f'prices/{cell}-{index}.json'))
+        if previous:
+            return dict(request=previous, contract=previous['original_contract'],
+                        approved=True, budget=budgets[stage])
     from trottertracks.rpe_preparation_worker import common_preparation_request_root
     distributed = getattr(executor, 'distributed', {})
     adapter_root = common_preparation_request_root(distributed.get('local_worker') or {}, stage,
@@ -432,7 +440,7 @@ def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
 
 
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *,
-                          dynamic_ranks=None, skip_cells=(), worker=None):
+                          dynamic_ranks=None, skip_cells=(), worker=None, pending_prices=None):
     """Reconcile missing direct anchors and the next independent validation.
 
     The initial graph normally owns all direct compiles. On a continuation,
@@ -484,7 +492,7 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
             for index, predecessors in missing[cell['id']][1]:
                 if executor._user_stop_requested():
                     return
-                task = batch_definition(executor, plan, [(stage, cell, index)], settings, budgets)
+                task = batch_definition(executor, plan, [(stage, cell, index)], settings, budgets, pending_prices=pending_prices)
                 request = task['request']
                 if reissues and not reissues.bind(task, (cell['id'],index), predecessors):
                     continue
@@ -501,7 +509,8 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
 
 def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settings, budgets,
                        results, rows, seen, pending, requests, cache, *, dynamic_ranks=None, prepare_only=False,
-                       nonpositive=None, matched_recovery=None, revisions=None, price_progress=None):
+                       nonpositive=None, matched_recovery=None, revisions=None, price_progress=None,
+                       pending_prices=None, on_price_hold=None):
     """Check matched PR prices for the evaluated leaders, independently of Q3."""
     from trottertracks import price_model_validation as linear
     from trottertracks import rpe_hchain_matched_price as matched
@@ -625,7 +634,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
                         work_packet = packet
                         if result.get('refinement'):
                             work_packet = dict(packet, price_refinement=dict(root=probe, trace=result['refinement']))
-                        task = batch_definition(executor, work_packet, [(stage, cell, index)], settings, budgets)
+                        task = batch_definition(executor, work_packet, [(stage, cell, index)], settings, budgets, pending_prices=pending_prices)
                         request = task['request']
                         if reissues and not reissues.bind(task, (cell['id'],index), predecessors):
                             continue
@@ -657,6 +666,8 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
             except (OSError, ValueError, KeyError, TypeError) as error:
                 if revisions is not None and revisions.mode=='SHADOW':
                     raise  # The optional stream is disabled, not the search.
+                if on_price_hold is not None:
+                    on_price_hold(design, error)
                 state = dict(status='MATCHED_PRICE_INPUT_HOLD', reason=str(error))
             matches.append(dict(state, R_outer=design['matched_R'],
                                 actual_step=design['holdout']['actual_step']))

@@ -51,7 +51,9 @@ class Answers:
 
     def offer(self, request, priority=(0,), dependencies=(), **resources):
         key = scientific_key(request)
-        if key not in self.rows:
+        if key in self.pending and 'preparation' in request:
+            self.pending[key].update(priority=list(priority), dependencies=list(dependencies))
+        elif key not in self.rows:
             kind = ('PREPARATION:'+request['preparation']['stage']
                     if 'preparation' in request else request['method'])
             self.pending[key] = dict(key=key, kind=kind, request=dict(request, request_id=key),
@@ -147,6 +149,11 @@ class Planner:
                         del self.assigned[key]
                 for task in msg.get('assign', ()):
                     key = task['key']
+                    if msg.get('priority_only'):
+                        before = self.assigned.get(key)
+                        if before and before[0] == node and before[1]['number'] == task['number']:
+                            self.assigned[key] = node, task
+                        continue
                     self.issued[category(task)] += 1
                     self.count.setdefault(key, 0)
                     if key not in self.answers.rows and (key not in self.assigned or
@@ -224,6 +231,16 @@ class Planner:
         load = collections.Counter()
         skipped = set()
         failures = collections.defaultdict(list)
+        updates = collections.defaultdict(list)
+
+        def send(node, message):
+            try:
+                append(self.inbox(node), message)
+            except OSError as exc:
+                self.issue('inbox', node, exc)
+                return False
+            self.issues.pop(('inbox', node), None)
+            return True
         now = self.clock()
         live = {n: b for n, b in beats.items() if b and b['state'] == 'running'}
         free = {n: [b['cpu'], b['memory']] for n,b in live.items()}
@@ -280,30 +297,60 @@ class Planner:
                 execution_failed = (reason not in ('disk', 'memory', 'reservation', 'withdrawn', 'stopped')
                                     and not reason.startswith('launch: '))
             if execution_failed and key not in rows:
-                self.count[key] += 1
                 failures[node].append(key)
-                if self.count[key] >= self.limits:
-                    tasks.pop(key, None)
             standby = task.get('standby')
             if standby and key in pending:
                 self.prefetch_counts['used'] += 1
                 task.pop('standby')
                 self.prefetched.discard(key)
-            # An ordinary queued job may change priority after a price arrives.
-            reorder = (hb and key in hb.get('queued', ()) and key in pending
-                       and not standby and task['priority'] != [2**63-1] and self.count[key] < self.limits
-                       and task['priority'] != pending[key]['priority'])
-            needed = (key in pending and not reorder and ready(pending[key])) or (standby and key in tasks)
+            needed = (key in pending and ready(pending[key])) or (standby and key in tasks)
             if lost or (node, key) in skipped or not needed or key in rows:
                 if key not in rows or (hb and key in hb['running']):
                     withdrawals[node].append(key)
-                    if standby:
-                        self.prefetch_counts['withdrawn'] += 1
-                del self.assigned[key]
-            elif node in live and key not in hb['running']:
+                else:
+                    del self.assigned[key]
+                continue
+            if (hb and key in hb.get('queued', ()) and key in pending and not standby
+                    and task['priority'] != [2**63-1] and task['priority'] != pending[key]['priority']):
+                # The worker ignores a same-number update if it has begun.
+                updates[node].append(dict(task, priority=pending[key]['priority']))
+            if node in live and key not in hb['running']:
                 load[node] += seconds(task)
                 for i, name in enumerate(('cpu','memory')):
                     free[node][i] = max(0, round(free[node][i]-task[name], 1))
+
+        # Commit withdrawals before reusing a key on another node.
+        refill = False
+        loop = getattr(self.selector, 'loop', None)
+        for node, keys in withdrawals.items():
+            message = dict(withdraw=keys)
+            if node in failures:
+                message['failed'] = failures[node]
+            if not send(node, message):
+                continue
+            for key in keys:
+                _, task = self.assigned.pop(key)
+                if task.get('standby'):
+                    self.prefetch_counts['withdrawn'] += 1
+            for key in failures[node]:
+                self.count[key] += 1
+                if self.count[key] >= self.limits:
+                    tasks.pop(key, None)
+                    if loop and key in getattr(loop, 'checks', ()):
+                        refill = True
+        if refill:
+            loop.fill_checks()
+            for key in loop.checks:
+                if key in pending and ready(pending[key]) and self.count[key] < self.limits:
+                    tasks[key] = sized(pending[key])
+        for node, batch in updates.items():
+            for i in range(0, len(batch), 64):
+                chunk = batch[i:i+64]
+                if not send(node, dict(assign=chunk, priority_only=True)):
+                    break
+                for task in chunk:
+                    key = task['key']
+                    self.assigned[key] = node, task
 
         def eligible(n, t):
             return ((n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
@@ -314,6 +361,7 @@ class Planner:
             return t['cpu'] <= free[n][0] and t['memory'] <= free[n][1]
 
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
+        planned = self.issued.copy()
         for task in tasks:
             key = task['key']
             self.waiting.setdefault(key, now)
@@ -331,30 +379,32 @@ class Planner:
                 continue
             queued, _, _, node = min(options)
             kind = category(task)
-            if self.issued[kind] >= self.run.get('limits', {}).get(kind, math.inf):
+            if planned[kind] >= self.run.get('limits', {}).get(kind, math.inf):
                 continue
-            self.issued[kind] += 1
-            self.count.setdefault(key, 0)
-            task['number'] = sum(self.issued.values())
-            self.assigned[key] = node, task
+            planned[kind] += 1
             if queued:
                 load[node] += seconds(task)
             else:
                 free[node][0] = round(free[node][0] - task['cpu'], 1)
                 free[node][1] -= task['memory']
             if task.get('standby'):
-                self.prefetch_counts['issued'] += 1
                 task['priority'] = [2**63-1]
             batches[node].append(task)
-            self.waiting.pop(key, None)
-        for node, keys in withdrawals.items():
-            message = dict(withdraw=keys)
-            if node in failures:
-                message['failed'] = failures[node]
-            append(self.inbox(node), message)
         for node, batch in batches.items():
             for i in range(0, len(batch), 64):
-                append(self.inbox(node), dict(assign=batch[i:i+64]))
+                chunk = batch[i:i+64]
+                for number, task in enumerate(chunk, sum(self.issued.values())+1):
+                    task['number'] = number
+                if not send(node, dict(assign=chunk)):
+                    break
+                for task in chunk:
+                    key = task['key']
+                    self.issued[category(task)] += 1
+                    self.count.setdefault(key, 0)
+                    self.assigned[key] = node, task
+                    if task.get('standby'):
+                        self.prefetch_counts['issued'] += 1
+                    self.waiting.pop(key, None)
         cutoff = time.time()-3600
         self.recent = collections.deque(t for t in self.recent if t >= cutoff)
         self.waiting = {k:v for k,v in self.waiting.items() if k in pending}
@@ -396,8 +446,9 @@ class Planner:
             self.issues.clear()
         if self.selector:
             self.selector(self)
+        else:
+            self.answers.dirty.clear()
         used = self.prefetched.intersection(self.answers.adopted)
         self.prefetch_counts['used'] += len(used)
         self.prefetched.difference_update(used)
-        self.answers.dirty.clear()
         return self.distribute()

@@ -29,11 +29,15 @@ class Inputs:
         self.data.update(values)
 
     def publish(self):
-        for digest, text in self.data.items():
+        # An interrupted write must not expose a pending request or poison
+        # another batch with the failed packet.
+        values, self.data = self.data, {}
+        for digest, text in values.items():
+            if (self.root/digest).is_file():
+                continue
             tmp = self.root/(digest+'.tmp')
             tmp.write_bytes(base64.b64decode(text))
             os.replace(tmp, self.root/digest)
-        self.data.clear()
 
 
 class Cases(AdaptiveCases):
@@ -130,12 +134,8 @@ class Round:
         spec = request['preparation']
         if spec['stage'] in ('compile', 'audit') and 'price_source' in self.planner.run:
             spec['source'] = self.planner.run['price_source']
-        key = self.answers.offer(request, dependencies=self.dependencies)
-        if key in self.answers.pending:
-            self.artifact_cache.publish()
-        else:
-            self.artifact_cache.data.clear()
-        return key
+        self.artifact_cache.publish()
+        return self.answers.offer(request, dependencies=self.dependencies)
 
     def price_progress(self, provider, plan, run, design, *, allow_extra):
         cap, first, calibration = matched.initial_look(provider, plan, design)
@@ -231,7 +231,7 @@ class Round:
                 separators=(',', ':')).encode()).hexdigest()
         return self.hashes[path]
 
-    def calibrate(self, selected, seen, ranks):
+    def calibrate(self, selected, seen, ranks, pending_prices, hold):
         from .rpe_hchain_adaptive_price import designs, progress
         # Only new physical groups need the original base calibration. All
         # registered groups and inherited models stay in memory.
@@ -269,9 +269,9 @@ class Round:
                                      for i in range(self.provider.path_count(plan,cell))
                                      if (cell['id'],i) in self.paid]
                 rnd.adaptive_price_audits(self, subplan, self.root, self.provider, self.settings,
-                    self.budgets, seen, set(), {}, dynamic_ranks=ranks, worker=self.worker)
+                    self.budgets, seen, set(), {}, dynamic_ranks=ranks, worker=self.worker, pending_prices=pending_prices)
             except Exception as exc:
-                self.planner.issue('calibration', str(design.get('holdout') or {})[:80], exc)
+                hold(design, exc)
         for c in missing:
             try:
                 self.axes(c)
@@ -292,6 +292,23 @@ class Round:
             adaptive=self.state['problem']['search']['scaled_shots'].get('adaptive_bounds') is True)
         winners = {a['configuration_id'] for a in results['PR_DF']['scaled_shots']['estimated_order']}
         selected = [c for cid,c in self.cases.items() if cid in eligible or cid in winners]
+        held = set()
+        pending_prices = {}
+        for key in self.matched_pending:
+            item = self.answers.pending.get(key)
+            if item:
+                request = item['request']
+                spec = request['preparation']
+                pending_prices[spec['stage'], spec['inputs']['PLAN.json'], spec['outputs'][0]] = request
+
+        def hold(design, exc):
+            cells = list(design.get('anchors', ())) + list(design.get('adaptive_holdouts', ()))
+            if design.get('holdout'):
+                cells.append(design['holdout'])
+            held.update(c['id'] for c in cells)
+            probe = (design.get('holdout') or (cells[0] if cells else {})).get('id', 'unknown')
+            self.planner.issue('price_progress', probe, exc)
+
         usable = []
         for case in selected:
             cid = case['id']
@@ -304,6 +321,7 @@ class Round:
                         self.axes(case)
                 usable.append(case)
             except Exception as exc:
+                held.update(c['id'] for c in case['rounds'])
                 self.planner.issue('price', cid, exc)
         selected = usable
         eligible = {c['id'] for c in selected if c['id'] in eligible}
@@ -311,16 +329,17 @@ class Round:
         plan = dict(self.plan, cases=selected, exploratory_price_cases=eligible)
         seen = self.seen.copy()
         try:
-            self.calibrate(selected, seen, ranks)
+            self.calibrate(selected, seen, ranks, pending_prices, hold)
         except Exception as exc:
             self.planner.issue('calibration', 'designs', exc)
+            held.update(Path(name).stem.rsplit('-', 1)[0] for _, _, name in pending_prices)
 
         def match(batch):
             return rnd.matched_price_wave(
                 self, batch, self.fixed, self.root, self.provider, self.worker,
                 self.settings, self.budgets, results, self.rows, seen, set(), {}, self.cache,
                 dynamic_ranks=ranks, nonpositive=self.nonpositive, matched_recovery=self.recovery,
-                price_progress=self.progress_or_hold)
+                price_progress=self.progress_or_hold, pending_prices=pending_prices, on_price_hold=hold)
 
         changed = False
         while True:
@@ -335,6 +354,7 @@ class Round:
                     try:
                         changed |= match(dict(plan, cases=[case], exploratory_price_cases=eligible & {cid}))
                     except Exception as exc:
+                        held.update(c['id'] for c in case['rounds'])
                         self.planner.issue('price', cid, exc)
             if before == (len(self.observed), len(self.recovery)):
                 break
@@ -349,9 +369,17 @@ class Round:
                 item['priority'] = list(rank)
                 if rank[1] == 2:
                     item['seconds'] = max(60, 15 + rank[3] * self.planner.ops.get('price_seconds_per_unit', .05))
+        # A HOLD has no new rank. Preserve the preceding requests of just
+        # that design, while reconciling the successful part of the wave.
+        retained = set(ranks)
         for key in self.matched_pending - ranks.keys():
-            self.answers.pending.pop(key, None)
-        self.matched_pending = set(ranks)
+            item = self.answers.pending.get(key)
+            if item and held and any(Path(name).stem.rsplit('-', 1)[0] in held
+                                     for name in item['request']['preparation']['outputs']):
+                retained.add(key)
+            else:
+                self.answers.pending.pop(key, None)
+        self.matched_pending = retained
         if changed:
             for case in selected:
                 try:
@@ -497,7 +525,6 @@ class Round:
             for batch in batches:
                 prepare(self.planner, plan, [((0, 1), batch, ())], cache=self.artifact_cache,
                         adapter_root=self.adapters.get("signal"))
-                self.artifact_cache.publish()
         ranks = {}
         rnd.submit_adaptive_signals(self, self.plan, self.adaptive, self.root, self.worker, self.settings,
                                     self.budgets, set(), set(), {}, dynamic_ranks=ranks, outputs=self.outputs)
@@ -605,7 +632,6 @@ class Round:
         from .rpe_minimal_wave import screen
         from .rpe_minimal_store import interval
         from .rpe_method_optimizer import frac
-        from .rpe_phase2_decision import capacity
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
                                          lambda key:frac(interval(self.answers.rows[key])[1]))
         if self.finalists:
@@ -618,22 +644,38 @@ class Round:
                     action = check_action(dict(winner, allocation=allocation_id(winner)), 'PRICE',
                                           stage='P4', physical_id=pid)
                     self.actions.append((f'PR_DF/{m}', action))
+        self.actions = [(result['details'].get(action.get('allocation'), {}).get('job'), action)
+                        for _, action in self.actions]
+        self.fill_checks()
+
+    def fill_checks(self):
+        from .rpe_phase2_decision import capacity
         slots = capacity(sum(n['cpu'] for n in self.planner.ops['nodes'].values()),
                          bool(self.matched_pending), self.state['policy'])
         if 'screen_files' not in self.planner.run:
             return
-        offered = set()
-        for rank, (_, action) in enumerate(self.actions):
+        offered, exhausted = set(), set()
+        for rank, (source, action) in enumerate(self.actions):
             if len(offered) >= slots:
                 break
             try:
-                source = result['details'][action['allocation']]['job']
+                if source is None:
+                    raise KeyError(action['allocation'])
                 key = self.decision(action, source, rank)
                 if key in self.answers.pending:
-                    offered.add(key)
+                    task = self.answers.pending[key]
+                    ready = all(dep in self.answers.rows and
+                                self.answers.rows[dep]['outcome_status'] != 'PREPARATION_FAILED'
+                                for dep in task['dependencies'])
+                    if key in self.planner.assigned or (ready and self.planner.count[key] < self.planner.limits):
+                        offered.add(key)
+                    elif self.planner.count[key] >= self.planner.limits:
+                        exhausted.add(key)
+                    else:
+                        self.answers.pending.pop(key, None)
             except Exception as exc:
                 self.planner.issue('decision', action.get('configuration_id', rank), exc)
-        for key in set(self.checks) - offered:
+        for key in set(self.checks) - offered - exhausted:
             self.answers.pending.pop(key, None)
         self.checks = offered
 
@@ -681,8 +723,6 @@ class Round:
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
         spec = backend.preparation(packet['plan'], action['kind'], sha)
-        key = self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])
-        if key in self.answers.pending:
-            self.artifact_cache.put({sha:base64.b64encode(raw).decode()})
-            self.artifact_cache.publish()
-        return key
+        self.artifact_cache.put({sha:base64.b64encode(raw).decode()})
+        self.artifact_cache.publish()
+        return self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])

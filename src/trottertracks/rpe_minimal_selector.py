@@ -75,6 +75,7 @@ class IncrementalSearch:
     def __call__(self, planner):
         state = planner.state
         if 'problem' not in state:
+            planner.answers.dirty.clear()
             return
         answers = planner.answers
         if not self.started:
@@ -93,10 +94,22 @@ class IncrementalSearch:
             while True:
                 changed = answers.dirty
                 answers.dirty = set()
-                self.loop.advance(changed)
+                try:
+                    self.loop.advance(changed)
+                except OSError as exc:
+                    # The index cursor already moved. Retry this delta and
+                    # any changes made before the error on the next tick.
+                    answers.dirty.update(changed)
+                    planner.issue('advance', 'retry', exc)
+                    return
+                except Exception:
+                    answers.dirty.update(changed)
+                    raise
                 if not answers.dirty:
                     break
                 self.refresh(planner)
+        else:
+            answers.dirty.clear()
 
     def screening(self, planner, template):
         if self.price_screen is None or template is None or template['method'] != 'PR_DF':
