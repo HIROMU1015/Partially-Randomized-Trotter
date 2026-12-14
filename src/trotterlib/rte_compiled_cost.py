@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import random
 import sqlite3
@@ -15,6 +16,7 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 import numpy as np
 import qiskit
 from qiskit import QuantumCircuit, transpile
+from qiskit.circuit import Measure
 
 from .df_rte_circuit import (
     DFRTEEventPreparation,
@@ -840,6 +842,53 @@ def _filtered_depth(circuit: QuantumCircuit, gate_name: str) -> int:
     return int(depth or 0)
 
 
+def _merged_depths_and_size(circuit: QuantumCircuit) -> tuple[int, int, int, int] | None:
+    """Measure the flat price basis, or defer the entire circuit to Qiskit."""
+    if circuit.num_vars:
+        return None
+    depths = dict.fromkeys(circuit.qubits + circuit.clbits, (0, 0, 0))
+    size = 0
+    for item in circuit.data:
+        name = item.name
+        if item.condition is not None:
+            return None
+        if name == "measure" and isinstance(item.operation, Measure):
+            other = item.clbits[0]
+        elif item.is_standard_gate() and name in ("rz", "sx", "x", "cx"):
+            other = item.qubits[1] if name == "cx" else None
+        else:
+            return None
+
+        first = item.qubits[0]
+        rz, cx, total = depths[first]
+        if other is None:
+            depths[first] = (rz + (name == "rz"), cx, total + 1)
+        else:
+            # Even filtered-out operations synchronize every participating wire.
+            r, c, t = depths[other]
+            depths[first] = depths[other] = (
+                max(rz, r), max(cx, c) + (name == "cx"), max(total, t) + 1
+            )
+        size += 1
+
+    rz, cx, total = map(max, zip(*depths.values())) if depths else (0, 0, 0)
+    return rz, cx, total, size
+
+
+def _depths_and_size(circuit: QuantumCircuit) -> tuple[int, int, int, int]:
+    merged = _merged_depths_and_size(circuit)
+    if merged is not None:
+        return merged
+    # One event per circuit, including in forked axis workers. Keep receipts unchanged.
+    logging.getLogger(__name__).warning("Qiskit depth/size fallback count=1")
+    return (
+        _filtered_depth(circuit, "rz"),
+        _filtered_depth(circuit, "cx"),
+        int(circuit.depth() or 0),
+        int(circuit.size()),
+    )
+
+
 def transpile_and_measure_cost(
     circuit: QuantumCircuit,
     compiler: CompilerSettings,
@@ -873,16 +922,17 @@ def transpile_and_measure_cost(
         kwargs["backend"] = backend
     transpiled_circuit = transpile(circuit, **kwargs)
     post_counts = dict(_gate_counts(transpiled_circuit))
+    rz_depth, cx_depth, total_depth, size = _depths_and_size(transpiled_circuit)
     fingerprint = circuit_fingerprint or actual_circuit_fingerprint or "uncacheable-circuit"
     return TranspiledCircuitCost(
         pretranspile_gate_counts=_gate_counts(circuit),
         posttranspile_gate_counts=tuple(sorted(post_counts.items())),
         rz_count=post_counts.get("rz", 0),
-        rz_depth=_filtered_depth(transpiled_circuit, "rz"),
+        rz_depth=rz_depth,
         cx_count=post_counts.get("cx", 0),
-        cx_depth=_filtered_depth(transpiled_circuit, "cx"),
-        total_depth=int(transpiled_circuit.depth() or 0),
-        circuit_size=int(transpiled_circuit.size()),
+        cx_depth=cx_depth,
+        total_depth=total_depth,
+        circuit_size=size,
         qubit_count=transpiled_circuit.num_qubits,
         global_phase=float(transpiled_circuit.global_phase),
         compiler=compiler,
