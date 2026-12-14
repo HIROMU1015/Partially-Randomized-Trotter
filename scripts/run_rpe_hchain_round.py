@@ -293,7 +293,8 @@ def batches(plan, run, worker, sizes, budgets, *, common_priority=False, finish_
         yield from split_preparation_batches(entries, sizes, *phase_policy)
 
 
-def batch_definition(executor, plan, batch, settings, budgets):
+def preparation_packet(plan, batch):
+    """Pure scoped PLAN subset, independent of the dispatch and storage backend."""
     metadata = {k: plan[k] for k in (
         "owner", "binding", "target", "compiler", "scope", "price_cohort", "verified_saved_preparations",
         "saved_preparation_export", "provider_contract", "signal_backend",
@@ -301,11 +302,6 @@ def batch_definition(executor, plan, batch, settings, budgets):
         "pr_df_price_lowering", "price_policy", "price_refinement",
         "preparation_validation", "price_input_sources", "startup_git_inputs") if k in plan}
     stage = batch[0][0]
-    from trottertracks.rpe_preparation_worker import common_preparation_request_root
-    distributed = getattr(executor, 'distributed', {})
-    adapter_root = common_preparation_request_root(distributed.get('local_worker') or {}, stage,
-                                                   legacy_spectral=settings.get('spectral_signals', False)
-                                                   and 'signal_backend' not in plan)
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])
     if stage == "signal":
@@ -321,8 +317,18 @@ def batch_definition(executor, plan, batch, settings, budgets):
         packet['adaptive_cases'] = plan['adaptive_case_definitions']
     raw = json.dumps(packet, separators=(",", ":"), sort_keys=True).encode()
     checksum = hashlib.sha256(raw).hexdigest()
-    executor.artifact_cache.put({checksum: base64.b64encode(raw).decode()})
     targets = [[cell["id"], index] for _, cell, index in batch]
+    return packet, stage, targets, raw, checksum
+
+
+def batch_definition(executor, plan, batch, settings, budgets):
+    packet, stage, targets, raw, checksum = preparation_packet(plan, batch)
+    from trottertracks.rpe_preparation_worker import common_preparation_request_root
+    distributed = getattr(executor, 'distributed', {})
+    adapter_root = common_preparation_request_root(distributed.get('local_worker') or {}, stage,
+                                                   legacy_spectral=settings.get('spectral_signals', False)
+                                                   and 'signal_backend' not in plan)
+    executor.artifact_cache.put({checksum: base64.b64encode(raw).decode()})
     request = preparation_request(packet, checksum, stage, targets, source=settings["provider_source"],
                                   assets=settings["assets"], spectral_signals=settings.get("spectral_signals", False),
                                   openblas_coretype=settings.get("openblas_coretype"),fixed_plan_sha256=settings["plan"]["sha256"],

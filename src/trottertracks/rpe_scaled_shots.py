@@ -666,7 +666,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_preparation_progress=None, on_terminal_candidate=None, on_cost_candidate=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
         prefetch_readiness=None, on_registration_front=None, kappa_updates=None,
-        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None,
+        classify_answer=_classification):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -760,7 +761,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             if prior_pass:
                 cutoff.invalidate()
             return
-        status = _classification(answer, threshold)
+        status = classify_answer(answer, threshold)
         if prior_pass or status == O.PASS:
             cutoff.invalidate()
         row.pop('method_cost_cutoff', None)
