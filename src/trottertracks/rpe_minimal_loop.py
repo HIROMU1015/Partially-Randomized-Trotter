@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
 import run_rpe_hchain_round as rnd
@@ -10,7 +11,7 @@ import run_rpe_hchain_round as rnd
 from . import rpe_hchain_matched_price as matched
 from . import rpe_hchain_prices as prices
 from .rpe_hchain_adaptive_scope import AdaptiveCases
-from .rpe_hchain_determination import phase1_wave
+from .rpe_minimal_wave import grid_exclusions, kappa_rows
 from .rpe_hchain_price_wave import decide_price_groups
 from .rpe_minimal_store import read
 
@@ -100,6 +101,9 @@ class Round:
         self.rebuild = True
         self.actions = []
         self.indexed = {k:dict(c, M=len(c['rounds'])-1) for k,c in self.cases.items()}
+        policy = self.state.get('problem', {}).get('search', {}).get('scaled_shots', {})
+        self.excluded = grid_exclusions(self.plan, policy,
+                                        self.adaptive.search_cases, self.state['terminal_minima'])
         self.outputs, self.paid, self.seen = {}, set(), set()
         self.calibration = {}
         self.cache, self.recovery, self.nonpositive = {}, {}, {}
@@ -450,9 +454,8 @@ class Round:
             rows.append(dict(row, signal_closure=evidence) if evidence else row)
         current = {(item['physical_id'],item['axis']):item for item in self.state['direct']}
         indexed = self.indexed
-        projected = rows
+        projected = kappa_rows(self.plan, indexed, rows, current, self.excluded)
         if self.state.get('policy') is not None:
-            _, projected = phase1_wave(indexed, rows, current)
             self.groups = decide_price_groups({k:c for k,c in indexed.items() if c['method']=='PR_DF'}, rows, current)
         leaders = {}
         for (method,cid), best in self.search.results.items():
@@ -500,6 +503,10 @@ class Round:
             self.signal_wave(signals)
         if self.state.get('policy') is not None and (scientific or additions):
             self.determinations(rows)
+        if options:
+            self.planner.screen_status['families'] = dict(Counter(
+                v[0] for v in getattr(self.adaptive, 'family_progress', {}).values()))
+            self.planner.screen_status['requests'] = dict(Counter(a['kind'] for _, a in self.actions))
         self.started = True
 
     def unstarted_seeds(self):

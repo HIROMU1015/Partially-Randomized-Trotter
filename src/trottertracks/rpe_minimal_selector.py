@@ -228,7 +228,7 @@ class IncrementalSearch:
         cases = state['cases']
         rows = list(self.allocations.values())
         current = {(r['physical_id'], r['axis']): r for r in state.get('direct', ())}
-        groups, prices, following = frontier(cases, rows, current, state['adaptive'], state['scope'])
+        groups, prices, following = frontier(cases, rows, current, state['adaptive'], state['scope'], state=state)
         actions, _, _ = screen({c['id']:c for c in cases}, rows, state, state['scope']['price_paths'],
                                lambda k: optimizer.frac(interval(planner.answers.rows[k])[1]))
         return groups, prices, following, actions

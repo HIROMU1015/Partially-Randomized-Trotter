@@ -1111,3 +1111,21 @@ def test_withdraw_does_not_interrupt_inherited_wrapper(tmp_path):
     append(w.directory/'inbox.jsonl',dict(withdraw=['old']))
     w.receive()
     assert 'old' in w.active and not w.errors
+
+
+def test_independent_screen_keeps_selection_and_only_closes_impossible_grid(monkeypatch):
+    from trottertracks import rpe_minimal_wave as wave
+    policy = dict(grid=dict(min_k=-12, max_k=16, divisor=4), compare_paper=False)
+    plan = dict(terminal_shot_floor=True, scope=dict(h=0.1))
+    cases = [dict(method='PR_DF', id=str(m), rounds=[{}] * (m+1)) for m in (7, 8, 11)]
+    rows = [dict(configuration_id='11', minimum_status='PROVISIONAL_GRID_MINIMUM')]
+    projected = [dict(configuration_id='11', determination_kappa=dict(status='PENDING'))]
+    monkeypatch.setattr(wave, 'phase1_wave', lambda *args: ({}, projected))
+    excluded = wave.grid_exclusions(plan, policy, cases, {})
+    assert list(excluded) == ['7']  # No result at M=8 is still pending.
+    assert wave.kappa_rows(plan, {}, rows, {}, excluded) == rows + [
+        dict(configuration_id='7', minimum_status='NO_GRID_POINT_MEETS_LIMIT')]
+    for mode, expected in [('SHADOW', rows), ('APPLY', projected)]:
+        active = dict(plan, phase2_policy=dict(mode=mode))
+        assert wave.kappa_rows(active, {}, rows, {}, {}) == expected
+    assert not wave.grid_exclusions(plan, dict(policy, adaptive_bounds=True), cases, {})

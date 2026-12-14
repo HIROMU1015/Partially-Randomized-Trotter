@@ -49,10 +49,56 @@ def screen(cases, rows, state, paths, upper):
                        threshold=Fraction(EPSILON)**2)
 
 
-def frontier(cases, rows, current, adaptive, scope):
+def grid_exclusions(plan, policy, cases, minima):
+    """Missing results remain pending unless the fixed terminal grid proves infeasibility."""
+    from .rpe_price_policy import fraction
+    from .rpe_q3_evaluation import terminal_shot_minimum
+    from .rpe_scaled_shots import fixed_grid_start
+
+    if (not policy.get('grid') or policy.get('compare_paper') or policy.get('adaptive_bounds')
+            or policy.get('adaptive_boundaries') or not plan.get('terminal_shot_floor')):
+        return {}
+    # The compact import retains individual floors only for series with Q3.
+    # For a physical signal |Re*Im| <= 1/2, the capped noise term is always
+    # 1/2. Evaluate this common bound once per horizon, without reading signals.
+    h = float(fraction(plan['scope']['h']))
+    by_m, excluded = {}, {}
+    for c in cases:
+        if c['method'] != 'PR_DF':
+            continue
+        m, cid = len(c['rounds']) - 1, c['id']
+        if m not in by_m:
+            minimum = terminal_shot_minimum(m, h, EPSILON, dict(real=0, imag=0))
+            by_m[m] = fixed_grid_start(dict(M=m, terminal_shot_minimum=minimum), policy)[0]
+        start = by_m[m]
+        if cid in minima:
+            start = fixed_grid_start(dict(M=m, terminal_shot_minimum=minima[cid]), policy)[0]
+        if start == float('inf'):
+            excluded[cid] = dict(configuration_id=cid, minimum_status='NO_GRID_POINT_MEETS_LIMIT')
+    return excluded
+
+
+def kappa_rows(plan, indexed, rows, current, excluded, *, projected=None):
+    """Independent screening supplies evidence to checks, not replacement selection rows."""
+    if (plan.get('phase2_policy') or {}).get('mode') == 'APPLY':
+        if projected is None:
+            _, projected = phase1_wave(indexed, rows, current)
+        rows = projected
+    if not excluded:
+        return rows
+    present = {r['configuration_id'] for r in rows}
+    return rows + [r for cid, r in excluded.items() if cid not in present]
+
+
+def frontier(cases, rows, current, adaptive, scope, *, state=None):
     """Use the ordinary comparison and κ policies, without publishing a new wave."""
     indexed = {c['id']: dict(c, M=c.get('M', len(c['rounds'])-1)) for c in cases}
     groups, projected = phase1_wave(indexed, rows, current)
+    state = state or {}
+    plan = state.get('plan', {})
+    policy = state.get('problem', {}).get('search', {}).get('scaled_shots', {})
+    excluded = grid_exclusions(plan, policy, cases, state.get('terminal_minima', {}))
+    projected = kappa_rows(plan, indexed, rows, current, excluded, projected=projected)
     prices = decide_price_groups({k:v for k,v in indexed.items() if v['method']=='PR_DF'}, rows, current)
     rule = adaptive.get('adaptive_kappa_rule') or {}
     maximum = scope.get('maximum_kappa')
