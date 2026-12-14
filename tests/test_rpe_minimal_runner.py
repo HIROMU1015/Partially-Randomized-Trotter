@@ -317,14 +317,15 @@ def test_prefetch_and_cores(tmp_path):
     head, *selector.offers = list(p.answers.pending.values())
     for item in selector.offers:
         del p.answers.pending[item['key']]
-    p.samples.append(('TEST',10,17,1024))
+    p.samples.append(('TEST',10,16.8,1024))
     del head['cpu']
     ops = read(tmp_path/'OPS.json')
+    ops['resources'] = {'TEST':dict(cpu=2)}
     ops['nodes']['a']['cpu']=2
     replace(tmp_path/'OPS.json',ops)
     default = p.tick()
-    assert default['assigned']==1 and default['effective_cores']=={'TEST':2}
-    assert p.assigned[head['key']][1]['cpu']==2
+    assert default['assigned']==1 and default['effective_cores']=={'TEST':1.7}
+    assert p.assigned[head['key']][1]['cpu']==1.7
     replace(tmp_path/'OPS.json',dict(ops,prefetch=True))
     assert p.tick()['prefetch']['issued']==2
     p.answers.pending[selector.offers[0]['key']] = selector.offers[0]

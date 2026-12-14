@@ -103,7 +103,7 @@ def estimates(samples, margin):
         if memory := [v for _, _, v in values if v]:
             result[kind]['memory'] = math.ceil(max(memory)*margin)
         if ratios := [c/s for s, c, _ in values if c]:
-            result[kind]['cpu'] = max(1, round(high(ratios)))
+            result[kind]['cpu'] = max(1, math.ceil(10 * high(ratios)) / 10)
     return result
 
 
@@ -227,10 +227,14 @@ class Planner:
         def sized(item):
             kind = item['kind']
             estimate = learned.get(kind, {}).copy()
-            if not effective:
+            resources = self.ops.get('resources', {}).get(kind, {})
+            # The configured core count bootstraps the estimate. Keep the
+            # actual thread count integral at launch, independently of packing.
+            if effective and 'cpu' in estimate:
+                resources = {k:v for k,v in resources.items() if k != 'cpu'}
+            else:
                 estimate.pop('cpu', None)
-            return {**self.ops['default'], **estimate,
-                    **self.ops.get('resources', {}).get(kind, {}), **item}
+            return {**self.ops['default'], **estimate, **resources, **item}
 
         def ready(item):
             return all(d in rows and rows[d]['outcome_status'] != 'PREPARATION_FAILED'
@@ -280,7 +284,7 @@ class Planner:
             elif node in live and key not in hb['running']:
                 load[node] += seconds(task)
                 for i, name in enumerate(('cpu','memory')):
-                    free[node][i] = max(0, free[node][i]-task[name])
+                    free[node][i] = max(0, round(free[node][i]-task[name], 1))
 
         def eligible(n, t):
             return ((n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
@@ -317,7 +321,7 @@ class Planner:
             if queued:
                 load[node] += seconds(task)
             else:
-                free[node][0] -= task['cpu']
+                free[node][0] = round(free[node][0] - task['cpu'], 1)
                 free[node][1] -= task['memory']
             if task.get('standby'):
                 self.prefetch_counts['issued'] += 1

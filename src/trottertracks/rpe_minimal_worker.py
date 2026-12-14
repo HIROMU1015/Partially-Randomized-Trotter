@@ -1,6 +1,7 @@
 """One polling worker per PBS node. All science runs in fresh process groups."""
 import sys
 import contextlib
+import math
 import resource
 import json
 import os
@@ -169,8 +170,9 @@ class Worker:
 
     def start(self, task, ops):
         key = task['key']
+        threads = math.ceil(task['cpu'])
         env = dict(os.environ, OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
-                   RAYON_NUM_THREADS=str(task['cpu']), QISKIT_NUM_PROCS=str(task['cpu']),
+                   RAYON_NUM_THREADS=str(threads), QISKIT_NUM_PROCS=str(threads),
                    PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONDONTWRITEBYTECODE='1')
         launch = time.monotonic()
         proc = subprocess.Popen([sys.executable, '-B', '-m', __name__], env=env,
@@ -184,7 +186,7 @@ class Worker:
         try:
             replace(marker, info)
             with proc.stdin:
-                proc.stdin.write(json.dumps([str(self.root), str(marker), task, info]).encode())
+                proc.stdin.write(json.dumps([str(self.root), str(marker), dict(task, cpu=threads), info]).encode())
         except Exception:
             kill_group(proc.pid)
             raise
@@ -223,7 +225,7 @@ class Worker:
             for key in list(self.active):
                 self.cancel(key, 'stopped')
         cap = ops['nodes'][self.node]
-        cpu = cap['cpu'] - sum(v['cpu'] for v in self.active.values())
+        cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
         mem = min(self.memory(), cap['memory'] - sum(v['memory'] for v in self.active.values()))
         if state == 'running':
             required = ops.get('disk_reserve', 0)
@@ -254,7 +256,7 @@ class Worker:
                     self.report(task, str(exc))
                     continue
                 reserved += disk
-                cpu -= task['cpu']
+                cpu = round(cpu - task['cpu'], 1)
                 mem -= task['memory']
                 self.next_beat = 0
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:

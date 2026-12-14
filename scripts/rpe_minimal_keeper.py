@@ -1,4 +1,4 @@
-"""Stable PBS reservation owner. Control changes never cause the owner to exit."""
+"""Supervise a standalone reservation or a child session of a retained PBS keeper."""
 import json
 import os
 import shutil
@@ -25,7 +25,7 @@ def local_code(control, node):
     return target
 
 
-def supervise(path, node, *, poll=2):
+def supervise(path, node, *, poll=2, session=None):
     children = {}
     cleanup = None
     while True:
@@ -33,6 +33,13 @@ def supervise(path, node, *, poll=2):
             control = json.loads(path.read_bytes())
             root = Path(control['run'])
             state = control['state']
+            if session is not None and state != 'stopped':
+                # A session STOP is permanent. Propagate it to both roles.
+                fence = session/'CONTROL.json'
+                if fence.exists() and json.loads(fence.read_bytes()).get('stop'):
+                    from trottertracks.rpe_minimal_store import replace
+                    replace(path, dict(control, state='stopped'))
+                    state = 'stopped'
             entry = local_code(control, node)/'scripts/run_rpe_minimal.py'
             roles = ['worker'] + (['planner'] if control.get('planner') == node else [])
             for role in roles:
@@ -50,6 +57,10 @@ def supervise(path, node, *, poll=2):
                     continue
                 children[role] = subprocess.Popen(
                     [sys.executable, '-B', str(entry), role, str(path), node, str(root), str(control['version'])])
+            if session is not None and state == 'stopped' and all(
+                    child.poll() is not None for child in children.values()):
+                # Only the outer keeper retains the node between sessions.
+                return children['worker'].returncode
         except (OSError, ValueError, KeyError) as exc:
             print(exc, file=sys.stderr, flush=True)
         time.sleep(poll)
