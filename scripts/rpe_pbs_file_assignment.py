@@ -1753,7 +1753,7 @@ def request_release_drain(plan_path, sessions, update, *, retarget_from=None):
     from trottertracks.rpe_pbs_pending_q3 import release_target
     validate_release_update(update)
     rolling = update.get('keep_running_attempts') is True
-    if retarget_from is not None and (rolling or update.get('retired_hosts')
+    if retarget_from is not None and (rolling or retired_hosts(update).intersection(sessions)
                                      or not re.fullmatch(r'[0-9a-f]{40}', retarget_from)):
         raise ValueError('Retarget only an existing drain on the same reservations')
     plan_path = Path(plan_path).resolve()

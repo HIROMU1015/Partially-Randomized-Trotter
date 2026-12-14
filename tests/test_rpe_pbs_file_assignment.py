@@ -3999,6 +3999,15 @@ def prepare_retired_host(tmp_path, monkeypatch, *, detached=False):
     pending = assignment.drain_and_inventory(path, previous, update, wait_seconds=0)
     assert pending == dict(status='RELEASE_DRAIN_PENDING', sessions=previous, pending=[HOSTS[0]])
     assert not controls[lost].exists()  # an ended retired session is left as it is
+    replacement = dict(update, worker_source='9'*40, worker_root='/next/release')
+    with pytest.raises(ValueError, match='Retarget only'):
+        assignment.request_release_drain(path, previous, replacement, retarget_from=update['worker_source'])
+    retained = {HOSTS[0]: previous[HOSTS[0]]}
+    assert assignment.request_release_drain(path, retained, replacement,
+                                           retarget_from=update['worker_source'])['retargeted']
+    assert assignment.read(controls[HOSTS[0]])['transport_release_update'] == update
+    assert assignment.request_release_drain(path, retained, update,
+                                           retarget_from=replacement['worker_source'])['retargeted']
     put(controls[HOSTS[0]].parent/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0, epoch=2))
     inventory = assignment.drain_and_inventory(path, previous, update, wait_seconds=0)
     assert inventory['status'] == 'PASS'

@@ -3163,3 +3163,46 @@ def test_handoff_publication_failure_keeps_other_receipts(tmp_path,monkeypatch):
     worker.close()
     assert published==['good']
     assert calls==[('Q3_PENDING_TRANSFER_HANDOFF_FAILED','bad'),('Q3_PENDING_TRANSFER_HANDOFF','good')]
+
+
+@pytest.mark.parametrize('case', ['keeper', 'scheduler', 'active', 'pid', 'token', 'local'])
+def test_shutdown_scans_only_local_unknown_owners(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+    control = W.PBSAttempt
+    old = tmp_path/'old'
+    old.mkdir()
+    path = tmp_path/'attempt'
+    path.mkdir()
+    row = dict(job_id='job', attempt_id='attempt', method='PR_DF', request_sha256='fixed')
+    owner = dict(row, allocation_dir=str(old), token='wrong' if case == 'token' else old.name,
+                 pbs_job_id='123.test', supervisor_pid=42,
+                 clock_id=W.stamp()['clock_id'] if case == 'local' else 'other:boot')
+    W.atomic(path/control.OWNER, owner)
+    W.atomic(path/'SUPERVISOR_STARTED.json', dict(pid=43 if case == 'pid' else 42))
+    W.atomic(old/'ALLOCATION.json', dict(job_id='123.test'))
+    W.atomic(old/'SESSION_START.json', dict(job_id='123.test', epoch=1))
+    if case == 'scheduler':
+        W.atomic(old/'ALLOCATION_END.json', dict(job_id='123.test', token='old', job_state='F'))
+    elif case != 'active':
+        W.atomic(old/'SESSION_END.json', dict(reason='WORKER_EXIT', returncode=0, epoch=2))
+    state = dict(state='UNKNOWN', detail=dict(resource_released=case != 'active'))
+    W.atomic(path/'WORKER_STATE.json', state)
+    profile = dict(pbs=dict(allocation_dir=str(tmp_path/'new')), host_id='local', work_dir=str(tmp_path))
+    worker = SimpleNamespace(profile=profile, records={path:row}, _terminal_resources={})
+    scans = []
+    monkeypatch.setattr(control, 'process_tags_remain', lambda tags: scans.append(list(tags)) or True)
+    monkeypatch.setattr(W, 'process_alive', lambda *_: False if case == 'local' else pytest.fail('foreign pid'))
+    assert W.Worker.pending(worker) is (case == 'local')
+    if case == 'local':
+        assert len(scans) == 1
+        return
+    assert not control.detached_children_remain([owner]) and not scans
+    cache = {}
+    assert W.capacity_owner(path, row, state['detail'], cache)[0]
+    with patch.object(control, 'read', side_effect=AssertionError('re-read owner')):
+        assert W.capacity_owner(path, row, state['detail'], cache)[0]
+    assert W.q3_resource_state(path, 'UNKNOWN', row) == 'EXITED'
+    assert not W.Worker.pending(worker)
+    assert W.read(path/'WORKER_STATE.json') == state
+    log = W.read(tmp_path/'WORKER_EVENTS.jsonl')
+    assert log['attempt_id'] == 'attempt' and log['confirmed'] == (case in ('keeper','scheduler'))

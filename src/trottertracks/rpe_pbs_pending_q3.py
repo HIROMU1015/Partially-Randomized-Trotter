@@ -161,6 +161,10 @@ def publish(attempt, assignment, release):
 
 
 def rollover_exit(part):
+    return poller_exit(part, 'CONTROLLER_ROLLOVER', 0)
+
+
+def poller_exit(part, reason, code):
     """Called under WORKER.lock on the original node. Old daemons lack start ticks."""
     directory = part/'distributed'
     daemon = read(directory/'LOCAL_DAEMON.json')
@@ -169,19 +173,22 @@ def rollover_exit(part):
     controller = ended['controller_pid']
     require(type(pid) is int and pid > 0 and type(daemon['pid']) is int and daemon['pid'] == pid
             and type(controller) is int and controller > 0 and read(directory/'ENDPOINT.json')['pid'] == controller
-            and ended['reason'] == 'CONTROLLER_ROLLOVER'
-            and type(ended['returncode']) is int and ended['returncode'] == 0,
+            and ended['reason'] == reason
+            and type(ended['returncode']) is int and ended['returncode'] == code,
             'Rollover poller exit differs')
+    require_process_gone(pid, daemon.get('start_ticks'), 'Rollover poller may still be alive')
+    return dict(pid=pid, controller_pid=controller)
+
+
+def require_process_gone(pid, ticks, message):
+    require(type(pid) is int and pid > 0, message)
     try:
         stat = Path(f'/proc/{pid}/stat').read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         pass
     else:
         fields = stat.rsplit(b')', 1)[-1].split()
-        ticks = daemon.get('start_ticks')
-        require(type(ticks) is int and ticks > 0 and len(fields) > 19 and int(fields[19]) != ticks,
-                'Rollover poller may still be alive')
-    return dict(pid=pid, controller_pid=controller)
+        require(type(ticks) is int and ticks > 0 and len(fields) > 19 and int(fields[19]) != ticks, message)
 
 
 def check_release_end(part, allocation, marker, preparation, sessions, update):
