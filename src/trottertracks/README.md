@@ -5,6 +5,11 @@
 [`rpe_phase2_terminal_bound.py`](rpe_phase2_terminal_bound.py) は最終ラウンドの全分枝から厳密MSE下限を計算し、全ラウンドの厳密評価が必要な配分を絞る。
 
 [`rpe_phase1_screening.py`](rpe_phase1_screening.py) は独立PBSで手法・M別に次の確認対象と引き継ぎ理由を選ぶ。[第1フェーズの自動絞り込み](../../scripts/README.md#第1フェーズの自動絞り込み)。
+
+[`rpe_kappa_price_screen.py`](rpe_kappa_price_screen.py) は PR-DF の探索用で既定は無効。波の始めに同じ PLAN の価格と元の結果から `KappaPriceScreen` を作り、`AdaptiveCases.frontier`、`advance` と固定格子の `rpe_scaled_shots.run` に `price_screen` として渡す。
+対象層では、直接価格でも推定価格でも、残る全配分の費用下限が同じ手法・M の首位上限を超える点を二分の起点から外す。点は区間端として残す。R 間の転用は許可した層だけで、直近の小さい R の元区間の下限に 0.99 を一度掛ける。モデルの転用には別に層を指定する。
+`CLOSED_BY_PRICE_RULE` は探索上の終了を示す。保留を確定除外に数えず、価格更新時は元の結果から再判定する。最終確認は `finalists()` が返す厳密 PASS の首位と不足 P4 に限り、首位が変われば選び直す。
+
 [`rpe_phase2_screen.py`](rpe_phase2_screen.py) は保存配分を手法・M別に比較し、終端下限、閉包、直接価格を確認する順序を返す。[オフライン入口](../../scripts/README.md#保存配分の絞り込みとh4の厳密閉包)。
 
 [PBS通常入口統合](../../docs/research/rpe_pbs_current_integration_20261118/HANDOFF.md)：`rpe_pbs`/`rpe_pbs_worker`と既存release部署・共通操作を接続し、SOURCE95で人工PBSと保存exact成果回収を検査。

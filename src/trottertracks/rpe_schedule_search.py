@@ -178,8 +178,9 @@ def adaptive_kappa_points(points, *, historical=False, relative_percent=None):
     It never changes the grid, midpoint, or endpoint expansion.
     Points belong to a single fixed width/formula/split and carry the
     completed shot search's cheapest feasible cost. Cost-limited points
-    carry a lower bound and may still lead to another κ. Other unresolved
-    points must settle before advancing the frontier.
+    carry a lower bound and may still lead to another κ. PRICE_RULE_DEFERRED
+    points delimit intervals but never initiate a new proposal. Such closure
+    is conditional on this price snapshot. Other unresolved points must settle.
     """
     if relative_percent is not None and (historical or relative_percent not in (5, 10, 20)):
         raise ValueError('Expected a relative κ tolerance of 5, 10 or 20 percent on the adaptive grid')
@@ -187,7 +188,8 @@ def adaptive_kappa_points(points, *, historical=False, relative_percent=None):
     missing = [k for k in INITIAL_ABSOLUTE_KAPPA if k not in by_kappa]
     if missing:
         return [(k, 'ADAPTIVE_INITIAL') for k in missing], 'OPEN'
-    if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND', 'COST_LIMITED', *PROVISIONAL_KAPPA_STATUSES)
+    if any(p['status'] not in ('FEASIBLE', 'NO_FEASIBLE_FOUND', 'COST_LIMITED', 'PRICE_RULE_DEFERRED',
+                               *PROVISIONAL_KAPPA_STATUSES)
            for p in points):
         return [], 'WAITING_FOR_POINT'
     ordered = sorted(by_kappa)
@@ -221,6 +223,10 @@ def adaptive_kappa_points(points, *, historical=False, relative_percent=None):
                   else 'ADAPTIVE_PROVISIONAL_REFINEMENT')
         for k, _ in neighbours(provisional[1]):
             choices.setdefault(k, reason)
+    if not choices and any(p['status'] == 'PRICE_RULE_DEFERRED' for p in points):
+        if known is not None or provisional is not None or not any(
+                p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'PROVISIONAL_FEASIBLE') for p in points):
+            return [], 'CLOSED_BY_PRICE_RULE'
     if known is None and provisional is None and not choices:
         if any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'PROVISIONAL_FEASIBLE') for p in points):
             return [], 'AWAITING_PROVISIONAL_PRICE'
@@ -229,7 +235,7 @@ def adaptive_kappa_points(points, *, historical=False, relative_percent=None):
     return list(choices.items()), 'OPEN' if choices else closed
 
 
-KAPPA_FAMILY_CLOSED = frozenset({'REFINED_TO_TENTHS', 'REFINED_TO_RELATIVE_TOLERANCE', 'NO_FEASIBLE_OBSERVED', 'KAPPA_LIMIT_REACHED'})
+KAPPA_FAMILY_CLOSED = frozenset({'CLOSED_BY_PRICE_RULE', 'REFINED_TO_TENTHS', 'REFINED_TO_RELATIVE_TOLERANCE', 'NO_FEASIBLE_OBSERVED', 'KAPPA_LIMIT_REACHED'})
 
 
 def kappa_remaining_estimate(points, status, *, relative_percent=None):

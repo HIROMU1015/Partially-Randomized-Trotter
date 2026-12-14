@@ -73,7 +73,7 @@ def unresolved_kappa_hold(row):
             or bool(_kappa_grid_blockers(row, ('INCONCLUSIVE', 'TECHNICAL_HOLD', 'UNKNOWN'))))
 
 
-def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None, relative_percent=None):
+def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None, relative_percent=None, filter_choices=None):
     """Next exact κ per physical family, with unresolved results kept separate.
 
     Never treats an incomplete shot search or cost/method hold as an evaluated
@@ -101,15 +101,24 @@ def kappa_frontier(cases, results, aliases=None, *, maximum=None, observe=None, 
             choices = [(kappa, reason) for kappa, reason in choices if kappa <= maximum]
             if not choices:
                 status = 'KAPPA_LIMIT_REACHED'
+        key = formula, prefix, width, order, horizon
+        if filter_choices and choices:
+            choices = filter_choices(key, choices)
+            if not choices:
+                status = 'CLOSED_BY_PRICE_RULE'
         if observe is not None:
-            observe((formula, prefix, width, order, horizon), points, status)
+            observe(key, points, status)
         frontier.append(dict(formula=formula, prefix=prefix, width_over_h=str(width), K=order,
                              status=status, next=[dict(kappa=str(kappa), reason=reason) for kappa, reason in choices]))
         if relative_percent is not None:
             frontier[-1]['relative_percent'] = relative_percent
         if horizon is not None:
             frontier[-1]['M'] = horizon
-        if any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'DOMINATED_KAPPA_POINT') for p in points):
+        deferred = sum(p['status'] == 'PRICE_RULE_DEFERRED' for p in points)
+        if deferred:
+            frontier[-1]['price_deferred_points'] = deferred
+        if (deferred or status == 'CLOSED_BY_PRICE_RULE'
+                or any(p['status'] in ('PROVISIONAL_INCONCLUSIVE', 'DOMINATED_KAPPA_POINT') for p in points)):
             frontier[-1]['provisional'] = True
         blocked = [p['blocker'] for p in points if p['blocker']]
         if blocked:
@@ -265,7 +274,24 @@ class AdaptiveCases:
         self.cases.append(case)
         self.ids.add(case['id'])
 
-    def frontier(self, results, *, families=None, relative_percent=None):
+    def frontier(self, results, *, families=None, relative_percent=None, price_screen=None, returned=None):
+        def screen_choices(key, choices):
+            ordered = sorted((c for c in self.cases_by_family[key] if c['id'] not in self.retired_ids),
+                             key=lambda c: _frac(c['kappa']))
+            protected = (returned or {}).get(key, ())
+            keep = []
+            for k, reason in choices:
+                case = mapped_case(self.plan, self.families[key][0], k, self.worker, self.mapping)
+                if (reason == 'ADAPTIVE_INITIAL' or k in protected
+                        or (key, physical_schedule(case)) in self.schedules
+                        or not price_screen.defer_span(case, ordered)):
+                    keep.append((k, reason))
+            return keep
+
+        if price_screen is not None:
+            price_screen.check_plan(self.plan)
+            price_screen.deferred.clear()
+            results = price_screen.exploratory_results(results)
         maximum = self.plan["scope"].get("maximum_kappa")
         if self.rule is not None:
             if relative_percent is not None and relative_percent != self.relative_percent:
@@ -277,7 +303,8 @@ class AdaptiveCases:
         if relative_percent is not None:
             observe = partial(observe, relative_percent=relative_percent)
         return kappa_frontier(cases, results, self.aliases, relative_percent=relative_percent,
-                              maximum=None if maximum is None else _frac(maximum), observe=observe)
+                              maximum=None if maximum is None else _frac(maximum), observe=observe,
+                              filter_choices=screen_choices if price_screen is not None else None)
 
     def _observe_family(self, key, points, status, *, relative_percent=None):
         # Advisory progress only: the latest frontier decision seen per family.
@@ -382,7 +409,14 @@ class AdaptiveCases:
             ranks.update(dict.fromkeys(pending, rank))
         return ranks
 
-    def advance(self, results, *, updated_ids=None, returned=None):
+    def advance(self, results, *, updated_ids=None, returned=None, price_screen=None):
+        """A supplied price snapshot can defer ordinary spans for this wave only.
+
+        Re-run with full outcomes after a price revision. A conditional
+        closure is never persisted as a new case or physical alias.
+        """
+        if returned:
+            returned = {key: {_frac(k) for k in values} for key, values in returned.items()}
         added = []
         families = None if updated_ids is None else {
             self.family_by_id[cid] for cid in updated_ids if cid in self.family_by_id}
@@ -390,7 +424,7 @@ class AdaptiveCases:
         # same common frontier. Actual new cases remain pending until Q3.
         while True:
             wave = []
-            for family in self.frontier(results, families=families):
+            for family in self.frontier(results, families=families, price_screen=price_screen, returned=returned):
                 key = family_key(family)
                 proposals = list(family['next'])
                 if returned and key in returned:
@@ -398,7 +432,7 @@ class AdaptiveCases:
                     sampled.update(_frac(p['kappa']) for p in proposals)
                     maximum = self.plan['scope'].get('maximum_kappa')
                     proposals.extend(dict(kappa=str(k),reason='PHASE2_GRID_EDGE')
-                                     for k in sorted({_frac(k) for k in returned[key]}-sampled)
+                                     for k in sorted(returned[key]-sampled)
                                      if maximum is None or k<=_frac(maximum))
                 for point in proposals:
                     case = mapped_case(self.plan, self.families[key][0], point['kappa'], self.worker, self.mapping)

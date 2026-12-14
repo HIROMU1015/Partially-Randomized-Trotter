@@ -12,7 +12,7 @@ from time import monotonic, time
 RULE = 'RPE_SCALED_SHOTS_V1'
 PROGRESSIVE_K_STRIDE = 2
 GRID_COMPLETE_STOPS = frozenset({
-    'SCALED_SHOT_GRID_COMPLETE', 'EXPLORATORY_GRID_COMPLETE',
+    'SCALED_SHOT_GRID_COMPLETE', 'EXPLORATORY_GRID_COMPLETE', 'EXPLORATORY_GRID_COMPLETE_WITH_PRICE_DEFERRALS',
     'SCALED_SHOT_GRID_COMPLETE_WITH_INCONCLUSIVE', 'EXPLORATORY_GRID_COMPLETE_WITH_INCONCLUSIVE',
 })
 EPSILON = '0.00159360010199040'
@@ -666,7 +666,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         on_preparation_progress=None, on_terminal_candidate=None, on_cost_candidate=None, defer_rollover_report=None, on_preparation_input_wait=None, on_input_registration=None,
         allocation_owners=None, allocation_owner_batch=None, empty_initial_history=(), reservation_free_many=None,
         prefetch_readiness=None, on_registration_front=None, kappa_updates=None,
-        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None):
+        kappa_priorities=None, enable_arrival_adoption=None, arrival_blocked=None, on_search_progress=None, on_frontier_diagnostic=None, selection_io=None,
+        price_screen=None):
     """Search the fixed allocation grid, with no assumed MSE monotonicity."""
     from decimal import DecimalException
     from . import rpe_method_optimizer as O
@@ -686,6 +687,14 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     adaptive = policy.get('adaptive_bounds') is True
     cutoff = MethodCostCutoff(name, search, adaptive or walking, external_incumbent, on_method_cost_limit)
     exploratory = search.get('exploratory_cost') is True
+    # Conditional estimates apply only to new exploratory grid work. An
+    # adaptive walk needs its actual edge results to define the next grid.
+    if price_screen is not None and (not exploratory or name != 'PR_DF' or adaptive or walking
+                                     or policy['grid'] != price_screen.shots['grid']
+                                     or policy['compare_paper'] != price_screen.shots['compare_paper']
+                                     or price_screen.shots.get('adaptive_bounds')
+                                     or price_screen.shots.get('adaptive_boundaries')):
+        price_screen = None
     balance_horizons = not walking and len(policy['M']) > 1 and search.get(
         'balance_horizon_q3', policy.get('balance_horizon_q3')) is True
     progressive = balance_horizons or search.get('progressive_scaled_q3') is True
@@ -764,6 +773,7 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         if prior_pass or status == O.PASS:
             cutoff.invalidate()
         row.pop('method_cost_cutoff', None)
+        row.pop('price_estimate', None)
         row.pop('minimum_terminal_shots', None)
         row.update(status=status, MSE_lower=answer.get('MSE_lower'), MSE_upper=answer.get('MSE_upper'),
                    evidence=answer.get('source'), job=answer.get('job'), reason=answer.get('reason'))
@@ -949,6 +959,19 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
         for vector, aliases in menu.items():
             register_allocation(group, vector, [dict(alias) for alias in aliases] if fixed_menus else aliases,
                                 below_floor_owners=below_floor_owners)
+        if price_screen is not None and group['ready'] and not c.get('technical_recovery_only'):
+            estimates = [(row, estimate) for row in group['rows']
+                         if row['status'] == 'PENDING' and row['smallest_grid_k'] is not None
+                         and not any(a['kind'] == 'PAPER_REFERENCE' for a in row['aliases'])
+                         and (cid, row['vector']) not in held_keys and (cid, row['vector']) not in known
+                         and (estimate := price_screen.allocation(cid, row['vector']))]
+            # Keep existing work even when the price has changed. Query
+            # owners only for proposed deferrals, once per configuration.
+            owned = (allocation_owners(cid, [r['vector'] for r, _ in estimates])
+                     if estimates and allocation_owners is not None else set())
+            for row, estimate in estimates:
+                if row['vector'] not in owned and not owns_allocation(row):
+                    row.update(status=estimate['status'], price_estimate=estimate)
         # A past interrupted allocation may predate the current k grid.
         # Revisit its exact vector without changing the grid or MSE rule.
         for (held_cid, vector), hold in held_keys.items():
@@ -2185,6 +2208,10 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                        comparison_delta_RZ=None if best is None or compare is None else compare['cost']-best['cost'],
                        paper_comparison_pending=group.get('paper_comparison_pending'),
                        allocations=group['rows'], promising=len(blockers), required_rounds=c.get('required_rounds'))
+            if price_screen is not None:
+                deferred_count = sum(r['status'] == 'ESTIMATED_PRICE_DEFERRED' for r in group['rows'])
+                if deferred_count:
+                    row.update(estimated_deferred=deferred_count, minimum_status='ESTIMATED_PRICE_DEFERRED')
             if limited_kappa:
                 row['adaptive_cost_lower_bound'] = shared_limit
             if c.get('technical_recovery_only'):
@@ -2250,6 +2277,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
                 MSE_lower=record['MSE_lower'], MSE_upper=record['MSE_upper'], evidence=record['source'],
                 aliases=None if row is None or row['best'] is None or row['best']['vector'] != vector else row['best']['aliases'])
         def scope_status(best, groups):
+            if price_screen is not None and any(g.get('estimated_deferred') for g in groups):
+                return 'ESTIMATED_PRICE_DEFERRED'
             if best is None:
                 return 'NO_CONFIRMED_GRID_POINT'
             if best['candidate'].get('technical_recovery_only'):
@@ -2293,6 +2322,9 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
             stop = 'EXPLORATORY_GRID_COMPLETE' if exploratory else 'SCALED_SHOT_GRID_COMPLETE'
             if dominated_inconclusive:
                 stop += '_WITH_INCONCLUSIVE'
+        if (price_screen is not None and stop in GRID_COMPLETE_STOPS
+                and any(g.get('estimated_deferred') for g in rows)):
+            stop = 'EXPLORATORY_GRID_COMPLETE_WITH_PRICE_DEFERRALS'
         horizon_requests = {}
         for row in rows:
             missing = row.get('required_rounds')
