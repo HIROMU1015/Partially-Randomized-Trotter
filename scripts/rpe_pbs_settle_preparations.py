@@ -280,9 +280,24 @@ def settle_owned(part, allocation, targets, *, execute, ended):
         active = ('STARTING','RUNNING') if ended else ('ASSIGNED','STARTING','RUNNING')
         marks = ','.join('?' for _ in active)
         named = {target[0] for target in targets} if ended else set()
-        require(not any(row[0] not in named for row in db.execute(
-                    f"SELECT job_id FROM jobs WHERE state IN ({marks})", active)),
-                'The old drain still has active attempts')
+        rollover = None
+        exit_path = part/'distributed/LOCAL_WORKER_EXIT.json'
+        if ended and exit_path.is_file() and read(exit_path).get('reason') == 'CONTROLLER_ROLLOVER':
+            from trottertracks.rpe_pbs_pending_q3 import rollover_exit, verify
+            rollover = rollover_exit(part)
+        db.row_factory = sqlite3.Row
+        for job, in db.execute(f"SELECT job_id FROM jobs WHERE state IN ({marks})", active):
+            if job in named:
+                continue
+            # Only an immutable, independently verifiable Q3 delivery may
+            # coexist with these named preparations. No running work is waived.
+            require(rollover is not None, 'The old drain still has active attempts')
+            row = JobStore._decoded(db.execute('SELECT * FROM jobs WHERE job_id=?', (job,)).fetchone())
+            require(not row['method'].startswith('PREPARATION:') and row['completion_sha256'] is None
+                    and row['adopted_epoch'] is None, 'Unexpected active preparation or completed owner')
+            marker = verify(part, row, successor=expected[2])
+            require(marker.get('rollover_exit') == rollover and marker['token'] == allocation.name,
+                    'Unresolved rollover Q3 owner')
     store = JobStore(part/'distributed/QUEUE.sqlite3') if execute else None
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.execute('PRAGMA query_only=ON')

@@ -1151,7 +1151,7 @@ def peer_cost_jobs(inventory, plan, root, update):
 
 
 def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), ownership_only=False,
-                    retired=()):
+                    retired=(), recover_rollover=False):
     """Explicit compute-node-only final inventory; never marks results imported.
 
     The parent RUN has no central queue. Inspect every durable package after
@@ -1344,7 +1344,7 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                                 record['unresolved'] = [r for r in record['unresolved']
                                     if (r['job_id'],r['attempt_id'],r['request_sha256']) not in keys]
                         if same_run_release and update.get('handoff_completed_q3') is True:
-                            from trottertracks.rpe_pbs_pending_q3 import verify
+                            from trottertracks.rpe_pbs_pending_q3 import MARKER, recover_rollover_q3, verify
                             db.row_factory = sqlite3.Row
                             for pending in list(record['unresolved']):
                                 if (pending['state'] not in ('RUNNING','COMPLETED_PENDING_TRANSFER')
@@ -1357,8 +1357,13 @@ def ended_inventory(plan_path, sessions, *, retry_stopped_preparation=(), owners
                                     row['request'] = json.loads(row['request'])
                                     if row['adopted_epoch'] is not None:
                                         raise ValueError('Pending Q3 already adopted')
-                                    proof = verify(part, row, sessions={token for host, token in sessions.items()
-                                                                       if host not in retired}, update=update)
+                                    tokens = {t for h,t in sessions.items() if h not in retired}
+                                    if recover_rollover and not pending['method'].startswith('PREPARATION:'):
+                                        from trottertracks.rpe_q3_worker import safe_id
+                                        path = part/'worker'/safe_id(row['job_id'])/safe_id(row['attempt_id'])
+                                        if not (path/MARKER).exists():
+                                            recover_rollover_q3(part, row, tokens, update)
+                                    proof = verify(part, row, sessions=tokens, update=update)
                                 except (OSError, ValueError, TypeError, KeyError) as error:
                                     record.setdefault('pending_q3_handoff_holds', []).append(
                                         dict(pending, reason=str(error), missing_receipt=isinstance(error, FileNotFoundError)))
@@ -1945,6 +1950,8 @@ def drain_and_inventory(plan_path, sessions, update, *, wait_seconds=600, retarg
             pending.remove(host)
         if not pending:
             options=dict(retired=retired) if retired else {}
+            if update.get('handoff_completed_q3') is True:
+                options['recover_rollover'] = True
             inventory=ended_inventory(plan_path,sessions,**options)
             if reconciliation_needed(inventory):
                 if original == update:

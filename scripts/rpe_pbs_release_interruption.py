@@ -631,7 +631,13 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
             store=JobStore(part/'distributed/QUEUE.sqlite3')
             round_spec=read(part/'ROUND.json')
             failed_handoffs = {item['job_id']:item for item in record.get('pending_q3_handoff_holds', ())}
+            poller = optional(part/'distributed/LOCAL_WORKER_EXIT.json') if failed_handoffs else None
+            rollover = (poller or {}).get('reason') == 'CONTROLLER_ROLLOVER'
             for entry in unresolved:
+                if rollover and entry['job_id'] in failed_handoffs:
+                    # No poller remained to write the release receipt. Only
+                    # ended settlement or a verified delivery can resolve it.
+                    continue
                 row=store.row(entry['job_id'])
                 if row is None or any(row[k]!=entry[k] for k in ('method','state',*attempt_control.IDENTITY)):
                     continue
@@ -642,6 +648,11 @@ def reconcile_owned_interruptions(root,plan,sessions,update,inventory,*,user_res
                     if ended_sessions and reconcile_scheduler_q3(store,part,row,root,sessions,ended_sessions):
                         restored.append(dict(package=package['id'],**{k:row[k] for k in attempt_control.IDENTITY}))
                         continue
+                    if (failed_handoffs.get(row['job_id']) or {}).get('missing_receipt'):
+                        from trottertracks.rpe_q3_worker import safe_id
+                        worker = part/'worker'/safe_id(row['job_id'])/safe_id(row['attempt_id'])
+                        if (optional(worker/'WORKER_STATE.json') or {}).get('state') == 'COMPLETED_PENDING_TRANSFER':
+                            continue  # A missing marker alone does not justify a retry.
                     if update and update.get('handoff_completed_preparations') is True:
                         try:
                             retried = retry_resultless_release(store,part,row,root,sessions,round_spec,

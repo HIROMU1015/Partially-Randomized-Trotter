@@ -684,3 +684,93 @@ def test_live_releases_all_preparation_stages_without_a_keeper_handoff(tmp_path,
     assert count_events(queue,job_id,'ACCEPT') == count_events(queue,job_id,'ADOPT') == 1
     assert not (allocation/'SESSION_END.json').exists()
     assert worker.read(spool/'PROCESS_RETURN.json')[pressure.ENDED] == proof
+
+
+@pytest.mark.parametrize('fault', ['none', 'pid', 'controller', 'reason', 'code', 'alive', 'lock', 'hash',
+                                   'owner', 'missing'])
+def test_release_after_failed_rollover_keeps_mixed_attempts(draining_compile, monkeypatch, fault):
+    import fcntl
+    import os
+    import rpe_pbs_pilot as pilot
+    import rpe_pbs_settle_preparations as settlement
+
+    f = draining_compile
+    f.completed()
+    # The detached supervisors finished after their poller exited. No RPC
+    # could advance either ledger row beyond RUNNING.
+    with f.store._connection(write=True) as db:
+        db.execute("UPDATE jobs SET state='RUNNING' WHERE job_id=?", (f.job,))
+    dist = f.part/'distributed'
+    profile = dict(host_id='local', work_dir=str(f.part/'worker'),
+                   central_artifact_cache_directory=str(dist/'artifacts'))
+    f.put(dist/'LOCAL_WORKER.json', profile)
+    spec = worker.read(f.part/'ROUND.json')
+    spec['executor']['distributed']['local_worker'] = profile
+    f.put(f.part/'ROUND.json', spec)
+    f.put(f.first/'CONTROL.json', dict(stop=True, release_when_idle=True, transport_release_update=f.update))
+    f.put(f.first/'CONTROLLER_ROLLOVER.json', dict(status='HOLD', reason='SUCCESSOR_CONTROLLER_EXITED'))
+    binding = worker.read(f.first/'PILOT.json')
+    pool = pilot.session_pool(f.root, binding)
+    f.put(pool/'OWNER.json', dict(namespace=f.root.name, session=f.first.name))
+    f.put(pool/'CURRENT.json', dict(token=binding['token']))
+    monkeypatch.setattr(pilot, 'named_reservation_pool', lambda path: path == pool)
+    monkeypatch.setattr('trottertracks.rpe_q3_timing.stamp', lambda: dict(clock_id='clock', epoch=2))
+    monkeypatch.setattr(settlement.pbs, 'stamp', lambda: dict(clock_id='clock', epoch=2))
+    monkeypatch.setattr(settlement, 'supervisor_session_ended', lambda _: True)
+    pid = os.getpid() if fault == 'alive' else 99999999
+    f.put(dist/'LOCAL_DAEMON.json', dict(pid=pid))
+    f.put(dist/'LOCAL_WORKER_EXIT.json', dict(pid=pid+int(fault == 'pid'), returncode=int(fault == 'code'),
+          reason='GRACEFUL' if fault == 'reason' else 'CONTROLLER_ROLLOVER',
+          controller_pid=124 if fault == 'controller' else 123))
+    req = dict(request_id='q3', method='PR_DF', route=dict(kind='artificial'),
+               configuration_id='fixture', N_X=[1], N_Y=[1])
+    assert f.store.reserve('PR_DF', 'q3', req, 1, True)
+    row, = f.store.claim('local', 1)
+    identity = {key:row[key] for key in ('job_id', 'attempt_id', 'request_sha256')}
+    f.store.update('local', 'q3', row['attempt_id'], 'RUNNING')
+    leaf = f.part/'worker/q3'/row['attempt_id']
+    f.put(f.part/'jobs/PR_DF/q3/REQUEST.json', req)
+    f.put(leaf/'ASSIGNMENT.json', dict(identity, request=req))
+    f.put(leaf/'WORKER_PROFILE.json', dict(profile, local_result_manifest=True))
+    owner = dict(worker.read(f.leaf/'PBS_ATTEMPT_OWNER.json'), **identity)
+    if fault == 'owner':
+        owner['token'] = 'f'*32
+    f.put(leaf/'PBS_ATTEMPT_OWNER.json', owner)
+    f.put(leaf/'PROCESS_RETURN.json', dict(returncode=0, signal=None))
+    f.put(leaf/'WORKER_STATE.json', dict(state='COMPLETED_PENDING_TRANSFER', detail={}))
+    if fault != 'missing':
+        f.put(leaf/'OUTCOME.json', dict(status='INCONCLUSIVE', request_id='q3', route='artificial'))
+    (leaf/'WORKER_PROCESS.lock').touch()
+    with (f.part/'worker/WORKER.lock').open('rb') as lock:
+        if fault == 'lock':
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        report = f.inventory()
+    if fault == 'hash':
+        assert report['status'] == 'PASS', report
+        outcome = leaf/'OUTCOME.json'
+        outcome.chmod(0o600)
+        f.put(outcome, dict(worker.read(outcome), changed=True))
+        outcome.chmod(0o400)
+        original = (leaf/handoff.MARKER).read_bytes()
+        report = f.inventory()
+        assert (leaf/handoff.MARKER).read_bytes() == original
+    if fault == 'none':
+        assert report['status'] == 'PASS', report
+        assert report['ended_preparation_settlement'][0]['status'] == 'ACCEPTED'
+        proof, = assignment.pending_q3_deliveries(report)[f.part.name]
+        assert f.inventory()['status'] == 'PASS'
+        for duplicate in (False, True):
+            marker = handoff.verify(f.part, f.store.row('q3'), successor=f.update['worker_source'])
+            assert all(marker[k] == v for k,v in proof.items())
+            _, repeated = f.store.complete_hashed('local', 'q3', row['attempt_id'], row['request_sha256'],
+                                                  proof['completion_sha256'], outcome_status='INCONCLUSIVE')
+            assert repeated == duplicate
+    else:
+        assert report['status'] == 'HOLD'
+        assert not assignment.pending_q3_deliveries(report)
+        if fault != 'hash':
+            assert not (leaf/handoff.MARKER).exists()
+    for job, attempt in ((f.job, f.token), ('q3', row['attempt_id'])):
+        assert f.store.row(job)['attempt_id'] == attempt
+        assert count_events(f.store, job, 'ASSIGN') == 1 and not count_events(f.store, job, 'UNKNOWN')
+        assert count_events(f.store, job, 'ACCEPT') == int(fault == 'none' or (fault == 'hash' and job == f.job))
