@@ -1706,6 +1706,11 @@ class ControllerFailures(unittest.TestCase):
     def close_all(self):
         for executor in self.executors:
             self.close_one(executor)
+            # A final asynchronous queue snapshot may still publish status.
+            # Wait here only, before TemporaryDirectory removes the fixture.
+            with executor.state.cv:
+                self.assertTrue(executor.state.cv.wait_for(
+                    lambda: not getattr(executor.state, 'queue_observation_active', False), timeout=5))
 
     def proposal(self, name):
         return dict(configuration_id=name, vector=(1, 1, 1, 1), cost=Fraction(4), origin=dict(kind='ARTIFICIAL'))
