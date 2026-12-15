@@ -5,8 +5,34 @@ import math
 from pathlib import Path
 import time
 
+import run_rpe_hchain_round as rnd
+
 from .rpe_h4_q_extrapolation import NonpositivePrice, load_rule, quote
+from .rpe_hchain_mapper import family_key
+from .rpe_hchain_price_wave import PASS
 from .rpe_price_policy import fraction
+
+
+def historical_costs(loop, prices):
+    """Only the imported PASS rows predate the same-R price change on this RUN."""
+    series = loop.search.series
+    costs = {}
+    for cid, record in prices.items():
+        if loop.cases[cid]['method'] != 'PR_DF':
+            continue
+        for row in series.get(('PR_DF', cid), {}).values():
+            if 'ended' in row or row.get('outcome_status') != PASS:
+                continue
+            try:
+                axes = record['methods']['PR-DF']['axes']
+                if len(axes) != 2 * len(loop.cases[cid]['rounds']):
+                    continue
+                value = sum(fraction(a['unit_price_RZ']) * row['N_'+a['axis']][a['m']] for a in axes)
+            except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+                continue
+            if value > 0:
+                costs[cid] = min(costs.get(cid, value), value)
+    return costs
 
 
 class SameR:
@@ -37,10 +63,36 @@ class SameR:
         self.seed = {c['id'] for c in loop.fixed['cases']}
         self.active = set()
         prices = loop.state['prices']
+        self.costs = historical_costs(loop, prices)
+        self.families = {}
+        for cid in sorted(self.costs, key=lambda k: (self.costs[k], k)):
+            self.families.setdefault(family_key(loop.cases[cid]), []).append(cid)
+        self.promoted = {}
         for cid in list(prices):
             if loop.cases[cid]['method'] == 'PR_DF':
                 self.active.add(cid)
                 del prices[cid]
+
+    def priorities(self, missing):
+        # Keep a family's original position even after its cheapest member finishes.
+        promoted = {}
+        rank = 0
+        for members in self.families.values():
+            paths = {cid: {pair for cell in self.loop.cases[cid]['rounds']
+                           for pair in missing.get(cell['id'], ())} for cid in members}
+            for cid in sorted(members, key=lambda k: (self.costs[k], len(paths[k]), k)):
+                for pair in paths[cid]:
+                    promoted.setdefault(pair, rank)
+                rank += 1
+        return promoted
+
+    def priority(self, case, probe, index, size=None):
+        pair = probe['id'], index
+        size = size or rnd.dispatch_preparation_order('price', probe, (0, 1))
+        # Use the front of the existing price band, after signals and Q3.
+        rank = self.promoted.get(pair)
+        prefix = [self.first_m, 0, rank] if rank is not None else [len(case['rounds'])-1]
+        return [*prefix, *size, *pair]
 
     def sample(self, pid, index):
         key = pid, index
@@ -92,7 +144,6 @@ class SameR:
                 loop.planner.issue('price', args[0]['id'], exc)
 
     def offer(self, case, target, probe, index):
-        import run_rpe_hchain_round as rnd
         loop = self.loop
         packet = dict(loop.plan, matched_pr_price=True, adaptive_price_calibration=True,
                       samer_calibration=target, adaptive_case_definitions=[] if case['id'] in self.seed else [case])
@@ -102,14 +153,15 @@ class SameR:
             stage_adapter_roots=dict(compile=Path(__file__).resolve().parents[2])))
         task = rnd.batch_definition(executor, packet, [('compile', probe, index)], loop.settings, loop.budgets)
         req = task['request']
-        priority = [len(case['rounds'])-1, *rnd.dispatch_preparation_order('price', probe, (0, 1))]
+        size = rnd.dispatch_preparation_order('price', probe, (0, 1))
+        priority = self.priority(case, probe, index, size)
         loop.dependencies = ()
         key = loop.submit_preparation(req)
         item = loop.answers.pending.get(key)
         if item is not None:
             item.update(priority=priority, samer_adapter=adapter)
-            if priority[1] == 2:
-                item['seconds'] = max(60, 15 + priority[3]*loop.planner.ops.get('price_seconds_per_unit', .05))
+            if size[0] == 2:
+                item['seconds'] = max(60, 15 + size[2]*loop.planner.ops.get('price_seconds_per_unit', .05))
         return key
 
     def update(self, candidates):
@@ -123,7 +175,7 @@ class SameR:
                          if axis == 'X' and rec['basis']['paths'] >= 8
                          for i,e in enumerate(rec.get('evidence', ()))}
         available = loop.paid | self.p4_paths.keys()
-        current, missing, invalid, failed = {}, set(), set(), set()
+        current, missing, invalid, failed = {}, {}, set(), set()
         needed = {}
         holds = Counter()
         waiting = 0
@@ -151,10 +203,12 @@ class SameR:
                             records, jobs = quote(self.data, self.spec['sha256'], cell, self.sample, n,
                                                   production=True, available=available)
                             if jobs:
-                                missing.add(pid)
+                                missing[pid] = []
                                 wait = True
                                 for _, probe, i in jobs:
-                                    needed.setdefault((probe['id'], i), (case, pid, probe, i))
+                                    pair = probe['id'], i
+                                    needed.setdefault(pair, (case, pid, probe, i))
+                                    missing[pid].append(pair)
                                 continue
                             current.update(records)
                     except NonpositivePrice:
@@ -193,11 +247,17 @@ class SameR:
         elapsed = time.monotonic()-start
         for pair in self.jobs.keys() - needed.keys():
             loop.answers.pending.pop(self.jobs.pop(pair), None)
-        if self.needed.keys() != needed.keys():
-            from run_rpe_hchain_round import dispatch_preparation_order
+        promoted = self.priorities(missing)
+        if self.needed.keys() != needed.keys() or self.promoted != promoted:
+            self.promoted = promoted
+            self.first_m = min((len(loop.cases[k]['rounds'])-1 for k in self.active), default=0)
+            for pair, key in self.jobs.items():
+                if key not in loop.planner.assigned and key in loop.answers.pending:
+                    case, _, probe, i = needed[pair]
+                    loop.answers.pending[key]['priority'] = self.priority(case, probe, i)
             def order(pair):
                 case, _, probe, i = needed[pair]
-                return len(case['rounds']), dispatch_preparation_order('price', probe, (0, 1)), pair
+                return self.priority(case, probe, i)
             self.backlog = sorted((pair for pair in needed if pair not in self.jobs
                                   and not any((stage, *pair) in loop.seen for stage in ('compile', 'audit'))),
                                   key=order, reverse=True)

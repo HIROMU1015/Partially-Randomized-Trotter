@@ -184,7 +184,8 @@ def test_samer_wave_uses_admitted_paths_and_does_not_publish(tmp_path):
     planner = SimpleNamespace(run=run, assigned={})
     case = dict(method='PR_DF', id='case', rounds=[c])
     state = dict(prices={'case':'old', 'pf':'preserved'}, direct=[])
-    loop = SimpleNamespace(planner=planner, answers=Answers(), fixed=dict(cases=[case]), state=state,
+    loop = SimpleNamespace(planner=planner, answers=Answers(), search=SimpleNamespace(series={}),
+        fixed=dict(cases=[case]), state=state,
         rows={}, cases={'case':case,'pf':dict(method='FULL_PF')}, plan=dict(scope=dict(price_paths=8)),
         paid=set(), seen=set(), outputs={}, rebuild=False)
     market = SameR(loop)
@@ -209,3 +210,85 @@ def test_samer_wave_uses_admitted_paths_and_does_not_publish(tmp_path):
     market.update([])
     assert all(x['unit_price_RZ']==45 for x in state['prices']['case']['methods']['PR-DF']['axes'])
     assert state['prices']['pf'] == 'preserved' and not loop.answers.pending
+
+
+def test_samer_family_order_across_windows(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_samer as sm
+    from trottertracks.rpe_minimal_planner import Answers
+    from trottertracks.rpe_minimal_worker import ordering
+    c, _, run = fixture(tmp_path)
+    run.update(samer_price=dict(run.pop('price_rule'), adapter={'test': True}),
+               kappa_price_screen=dict(layers=[]))
+    planner = SimpleNamespace(run=run, assigned={}, ops={})
+    answers = Answers()
+    cases, series, prices = {}, {}, {}
+    # z wins the family but already has a direct price. The representative
+    # of shared is a, whose own historical price is unavailable.
+    for cid, family, cells, unit in [
+            ('a', 3, [('shared', 1000)], None),
+            ('tail', 3, [('tail', 6)], None),
+            ('b', 2, [('b', 7)], 2),
+            ('c', 1, [('c', 8), ('d', 9)], 3),
+            ('y', 1, [('shared', 1000)], 6),
+            ('z', 1, [('ready', 10)], '1/3'),
+            ('late', 4, [('late', 5)], '1/4')]:
+        cases[cid] = dict(id=cid, method='PR_DF', formula='2nd', prefix=4, K=2, width_over_h=family,
+                          rounds=[dict(c, id=pid, R_outer=r) for pid, r in cells])
+        prices[cid] = {'methods': {'PR-DF': {'axes': [
+            dict(m=m, axis=a, unit_price_RZ=unit, kind='CONDITIONAL_COMPILED_PRICE_MODEL')
+            for m in range(len(cells)) for a in 'XY']}}}
+        row = dict(outcome_status=sm.PASS, N_X=[1]*len(cells), N_Y=[1]*len(cells))
+        if cid == 'late':
+            row['ended'] = 1
+        series['PR_DF', cid] = {cid: row}
+    state = dict(prices=prices, direct=[dict(physical_id='ready', axis=a, stage='P4',
+                 basis=dict(paths=1), point=45) for a in 'XY'])
+    def submit(req):
+        key = req['key']
+        answers.pending[key] = dict(key=key, seconds=7)
+        return key
+    def batch(executor, packet, jobs, settings, budgets):
+        ((_, probe, i),) = jobs
+        return dict(request=dict(key=(probe['id'], i)))
+    monkeypatch.setattr(sm.rnd, 'batch_definition', batch)
+    loop = SimpleNamespace(planner=planner, answers=answers, search=SimpleNamespace(series=series),
+        fixed=dict(cases=list(cases.values())), cases=cases, state=state, rows={}, paid=set(), seen=set(),
+        outputs={}, rebuild=False, plan=dict(scope=dict(price_paths=8)), settings={}, budgets={},
+        artifact_cache=None, submit_preparation=submit)
+    market = sm.SameR(loop)
+    market.update([])
+    assert market.costs == {'z': Fraction(2,3), 'y': 12, 'c': 12, 'b': 4}
+    assert list(prices) == ['z'] and market.status['preparation_hold'] == {}
+    assert all(r['point']==45 for r in market.current.values())
+    expected = list(reversed(market.backlog))
+    assert len(set(expected)) == len(expected) == 240
+    assert [market.needed[p][1] for p in expected] == (
+        ['shared']*40 + ['c']*8 + ['d']*8 + ['c']*8 + ['d']*8 +
+        ['c']*24 + ['d']*24 + ['b']*40 + ['late']*8 + ['tail']*8 +
+        ['late']*8 + ['tail']*8 + ['late']*24 + ['tail']*24)
+    assert all(market.needed[p][0]['id']=='a' for p in expected[:40])
+    for start in (0, 60, 120, 180):
+        market.fill(lambda _: dict(cpu=1, seconds=1), 59, {'node':dict(cpu=1)}, {})
+        batch = sorted((t for k,t in answers.pending.items() if k not in planner.assigned), key=ordering)
+        assert [t['key'] for t in batch] == expected[start:start+60]
+        for t in batch:
+            planner.assigned[t['key']] = 'node', t
+        if not start:
+            assert batch[0]['seconds'] == 15 + 1005*.05
+    assert not market.backlog
+
+
+def test_large_m5_table_boundaries():
+    from pathlib import Path
+    data = read(Path(__file__).parents[1]/'scripts/rpe_minimal_h4_samer_layers.json')
+    assert data['validation_version'] == 'H4-same-R-20261215-2'
+    cell = dict(system='H4', method='PR', K=2, formula='4th(m5_best)', prefix=1,
+                R_outer=614, q=5, actual_step=Fraction(0.2))
+    high = Fraction(3602879701896397, 1811995162574848)
+    for c in (cell, dict(cell, prefix=3, R_outer=1387, q=16, actual_step=high)):
+        assert price.applicable(data, c)['delta'] == '1/25'
+    for field, values in dict(prefix=[0,4], R_outer=[613,1388], q=[4,17],
+                              actual_step=[Fraction(1,5),high+Fraction(1,10**20)],
+                              formula=['2nd','4th']).items():
+        for x in values:
+            assert price.applicable(data, dict(cell, **{field:x})) is None
