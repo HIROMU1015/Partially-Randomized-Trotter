@@ -77,6 +77,15 @@ def leaves(plan, stage, targets):
             raise ValueError("Preparation target is outside the specified plan and stage")
         cell = inputs[physical_id]
         paths = plan["scope"]["price_paths"] if stage != "signal" and cell["method"] == "PR" else 1
+        if (plan.get('leader_direct') and cell['system'] in ('H6','H8') and cell['method']=='PR'
+                and (not cell['prefix'] or paths != 8 or cell['K'] != 2)):
+            raise ValueError('Expected a non-RTE eight-path PR leader')
+        if plan.get('samer_calibration'):
+            if ((stage, cell['method'], cell['K']) != ('compile', 'PR', 2)
+                    or cell['system'] not in ('H4','H6','H8')
+                    or (cell['system'] != 'H4' and (not cell['prefix'] or cell['system'] != plan['binding']['system']))):
+                raise ValueError('Expected a same-R probe')
+            paths = {1: 8, 2: 8, 4: 24}[cell['q']]
         if type(index) is not int or not 0 <= index < paths:
             raise ValueError("Preparation path index is outside the fixed plan")
         name = f"signals/{physical_id}.json" if stage == "signal" else f"prices/{physical_id}-{index}.json"
@@ -996,8 +1005,20 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     if stage != "signal":
         if plan.get('adaptive_price_calibration') is True:
             pricing = transport_module('rpe_hchain_adaptive_price')
-            restored_plan["designs"] = pricing.allowed_designs(state.cases, provider)
-            if plan.get('matched_pr_price') is True:
+            if plan.get('leader_direct'):
+                if stage != 'compile' or plan['binding']['system'] not in ('H4','H6','H8') or plan.get('samer_calibration'):
+                    raise ValueError('Expected a direct leader compile')
+                # Only exact cells of independently restored schedules can match.
+                ids = {cell['id'] for cell,_,_ in selected}
+                restored_plan['designs'] = [dict(anchors=[c for case in restored_plan['cases']
+                    for c in case['rounds'] if c['id'] in ids], holdout=None)]
+            elif plan.get('samer_calibration'):
+                # Restore from the same verified case, including minimum R.
+                restored_plan['designs'] = pricing.samer_designs(restored_plan['cases'],
+                                                                  plan['samer_calibration'], provider)
+            else:
+                restored_plan["designs"] = pricing.allowed_designs(state.cases, provider)
+            if plan.get('matched_pr_price') is True and not plan.get('samer_calibration') and not plan.get('leader_direct'):
                 policy = (transport_package_module('rpe_price_policy').PricePolicy(**plan['price_policy'])
                           if plan.get('price_policy') else None)
                 for design in pricing.matched_designs(restored_plan['cases'], provider,

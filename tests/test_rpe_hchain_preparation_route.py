@@ -2130,3 +2130,29 @@ def test_cross_version_sample_disables_only_its_stage(tmp_path):
     assert all(store.row(job)['completion_sha256'] == 'a'*64 for job in stage_by_job)
     ScienceSamples(executor,tmp_path,dict(signal='UNLIMITED', audit='UNLIMITED'))
     assert store.preparation_exact_stages == {'signal'}
+
+
+@pytest.mark.parametrize('system', ['H6','H8'])
+def test_same_r_and_direct_paths(system):
+    from trottertracks.rpe_hchain_adaptive_price import samer_designs
+
+    cell = dict(id='target', method='PR', K=2, prefix=3, R_outer=7, system=system,
+                actual_step=dict(numerator=1, denominator=4), q=16)
+    case = dict(method='PR_DF',rounds=[cell])
+    mapper = SimpleNamespace(physical_id=lambda c: str((c['q'],c['R_outer'],c['T'])))
+    from unittest.mock import patch
+    with patch('trottertracks.rpe_hchain_adaptive_price.import_module',return_value=mapper):
+        designs = samer_designs([case],'target',SimpleNamespace(calibration_design=lambda: None))
+    plan = dict(binding=dict(system=system),scope=dict(price_paths=8),designs=designs,
+                samer_calibration='target')
+    for probe,n in zip(designs[0]['anchors'],(8,8,24),strict=True):
+        assert (probe['R_outer'],probe['T']/probe['q']) == (7,.25)
+        assert next(hchain.leaves(plan,'compile',[(probe['id'],n-1)]))[1] == n-1
+        with pytest.raises(ValueError):
+            list(hchain.leaves(plan,'compile',[(probe['id'],n)]))
+    del plan['samer_calibration']
+    plan.update(leader_direct=True, designs=[dict(anchors=[cell])])
+    assert next(hchain.leaves(plan,'compile',[('target',7)]))[1] == 7
+    cell['prefix'] = 0
+    with pytest.raises(ValueError):
+        list(hchain.leaves(plan,'compile',[('target',0)]))
