@@ -362,3 +362,41 @@ def test_order_only_exchanges_slots_within_family():
     order = sorted((market.priority(c, x, i), cid) for c, cid, x, i in market.needed.values())
     assert [k for _,k in order] == ['small','middle','big']
     assert [p[2] for p,k in order] == [0,1,2] and original == market.needed
+
+
+def test_passed_grid_promotes_shared_path_on_late_pass_only(tmp_path):
+    from trottertracks.rpe_minimal_samer import SameR, PASS
+    from trottertracks.rpe_minimal_planner import Answers
+    cell, _, run = fixture(tmp_path)
+    run.update(samer_price=run.pop('price_rule'), kappa_price_screen=dict(layers=[]))
+    cases = {cid:dict(id=cid, method='PR_DF', rounds=[dict(cell, id=name, R_outer=100 if name=='shared' else 101)]*(m+1))
+             for cid, name, m in [('owner','shared',8), ('later','shared',12),
+                                  ('early','shared',11), ('other','single',10)]}
+    rows = {}
+    loop = SimpleNamespace(planner=SimpleNamespace(run=run, assigned={}), answers=Answers(),
+        search=SimpleNamespace(series={}, allocations=rows), cases=cases,
+        fixed=dict(cases=list(cases.values())), state=dict(prices=dict.fromkeys(cases,'old'), direct=[]),
+        rows={}, plan=dict(scope=dict(price_paths=8)), paid=set(), seen=set(), outputs={}, rebuild=False)
+    market = SameR(loop)
+    def ranks():
+        market.update([])
+        return {p:market.priority(c,x,i) for p,(c,_,x,i) in market.needed.items()}
+    rows['owner'] = dict(allocations=[dict(status=PASS, smallest_grid_k=None),
+                                      dict(status='INCONCLUSIVE', smallest_grid_k=0)])
+    old = ranks()
+    assert not market.passed_m
+    for cid in ('later', 'other'):
+        rows[cid] = dict(allocations=[dict(status=PASS, smallest_grid_k=0)])
+    ranked = ranks()
+    assert {r[1] for r in ranked.values()} == {10, 12}
+    rows['early'] = rows['later']
+    now = ranks()
+    assert set(now) == set(old)
+    for p, (owner, target, _, _) in market.needed.items():
+        assert now[p] == [1, 11 if target=='shared' else 10, *old[p]]
+        if target == 'shared':
+            assert owner['id'] == 'owner'
+    assert sorted((pr,p) for group in market.backlog.values() for pr,p in group) == sorted(
+        (pr,p) for p,pr in now.items())
+    rows.clear()
+    assert ranks() == old

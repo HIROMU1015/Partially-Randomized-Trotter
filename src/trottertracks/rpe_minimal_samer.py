@@ -97,6 +97,7 @@ class SameR:
         for cid in sorted(self.costs, key=lambda k: (self.costs[k], k)):
             self.families.setdefault(family_key(loop.cases[cid]), []).append(cid)
         self.promoted = {}
+        self.passed_m = {}
         self.slots = {}
         self.deferred = set()
         self.missing = {}
@@ -108,6 +109,23 @@ class SameR:
             if loop.cases[cid]['method'] == 'PR_DF':
                 self.active.add(cid)
                 del prices[cid]
+
+    def passed_paths(self, missing):
+        """Earliest passing consumer, independent of the physical representative."""
+        rows = getattr(self.loop.search, 'allocations', {})
+        passed = {}
+        for cid in self.active:
+            # Same feasible grid as scaled_shots.summarize, before it has a cost.
+            if not any(a['status'] == PASS and a.get('smallest_grid_k') is not None
+                       for a in rows.get(cid, {}).get('allocations', ())):
+                continue
+            rounds = self.loop.cases[cid]['rounds']
+            m = len(rounds) - 1
+            for cell in rounds:
+                for pair in missing.get(cell['id'], ()):
+                    if pair not in passed or m < passed[pair]:
+                        passed[pair] = m
+        return passed
 
     def priorities(self, missing):
         # Keep a family's original position even after its cheapest member finishes.
@@ -463,12 +481,23 @@ class SameR:
         self.unreadable = failed | invalid
         self.missing = missing
         promoted = self.priorities(missing)
+        begin_pass = time.monotonic()
+        passed_m = self.passed_paths(missing)
+        pass_seconds = time.monotonic() - begin_pass
         if (self.needed.keys() != needed.keys() or self.promoted != promoted
-                or len(self.active) != previous_count):
+                or len(self.active) != previous_count or self.passed_m != passed_m):
             self.reprice = True
             self.promoted = promoted
             self.needed = needed
             self.order_family_slots(missing)
+            # H4 signal/Q3 heads use 0, ordinary calibration starts at M=8.
+            # Preserve the full previous order (including the size suffix).
+            begin_pass = time.monotonic()
+            self.passed_m = passed_m
+            for pair, m in passed_m.items():
+                case, _, probe, i = needed[pair]
+                self.slots[pair] = [1, m, *self.priority(case, probe, i)]
+            pass_seconds += time.monotonic() - begin_pass
             for pair, key in self.jobs.items():
                 if key not in loop.planner.assigned and key in loop.answers.pending:
                     case, _, probe, i = needed[pair]
@@ -483,6 +512,7 @@ class SameR:
         failed_paths = sum(pair in needed and pair not in available
                            for stage, pid, i in loop.seen for pair in [(pid, i)])
         self.status = dict(version=self.data['validation_version'], sha256=self.spec['sha256'],
+            passed_paths=len(passed_m), passed_order_seconds=round(pass_seconds, 6),
             configurations=len(self.active), waiting=waiting, preparation_hold=dict(holds),
             nonpositive_cells=len(invalid), missing_paths=len(needed), failed_paths=failed_paths, price_seconds=round(elapsed, 3),
             wave_seconds=round(time.monotonic()-start, 3),

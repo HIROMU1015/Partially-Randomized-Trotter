@@ -1,10 +1,10 @@
 # H-chain RPE 最適化の実装と本番設定
 
 **2026-12-15 16:13:38〜16:13:40 JST** に H4・H6・H8 の各配置から設定と status を読み取った。
-基準は `codex/rpe-minimal-runner-20261214` の本表と同じ commit（親 `e6acdf46309`、以下「方式・公式別版」）。H4 は方式・公式別版、H6・H8 は
+基準は `codex/rpe-minimal-runner-20261214` の本表と同じ commit（親 `f9d2a8a0f5e`、以下「合格先行版」）。H4 は合格先行版、H6・H8 は
 `d5978797992`。公開共通版は `0cceeaa9d212`。配置先と版番号は [§5](#5-分子ごとの本番の版) に示す。
 同日 16:34 JST に H8 へ実行係を 1 台追加した。行 23・24・34・42・44 と §3・§5 は追加後の構成を示す。
-同日夜の方式・公式別版は H4 の行 09・10・12・15・16・19・20・22・23・35 と §5 に反映。
+合格先行版は行 15・23 と §5 に反映。方式・公式別版（f9d2a8a0f5e）は H4 の行 09・10・12・15・16・19・20・22・23・35 と §5 に反映。
 同日夜の H4 の κ 較正版（3f0771bf5bf）は行 15・16・26・29、§3〜5 に反映。通常順への復帰は行 23・24・26・29 と §5 に反映。夕方の充填版（292c548fa06）は行 16・21・23・24・26・28〜31・39 と §5 に反映。status の値は冒頭の取得時点（H4 は 5f86c8c0cfa）のもの。
 
 3 分子とも固定グリッドと相対 5% の適応 κ を使う。**同じ R の較正、独立判定、絞り込み後の P4 は H4 だけ**。
@@ -19,7 +19,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 
 |ブランチ・作業ツリー|先端または固定 commit|役割|今の扱い・根拠|
 |---|---|---|---|
-|rpe-minimal-runner-20261214|方式・公式別版|計画係、実行係、keeper、選択器の接続と同じ R の較正|3 分子の本番系列。配備差は §5|
+|rpe-minimal-runner-20261214|合格先行版|計画係、実行係、keeper、選択器の接続と同じ R の較正|3 分子の本番系列。配備差は §5|
 |rpe-minimal-baseline-20261214（detached）|7965e69443b|最小構成の分岐元|比較用|
 |rpe-common-hchain-fleet-20261126|公開 0cceeaa9d212、手元 770d514bfb8|旧 PBS fleet、準備・価格・Q3 の固定版の系譜|旧 runner はこの 3 RUN で引退。公開版は参照用。手元の値は整理記録|
 |compile-count-common-20261214（detached）|0cceeaa9d212|共通先端の計数統合を確認する作業ツリー|参照用|
@@ -66,7 +66,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 |略記|ファイル・値|
 |---|---|
 |R、O、C、S|各配置の `run/RUN.json`、`run/OPS.json`、`control/standalone.json`、`run/status.json`|
-|A、B|C.code の版 A＝方式・公式別版、B＝d5978797992。独立の設定鍵がない処理はこの値で区別|
+|A、B|C.code の版 A＝合格先行版、B＝d5978797992。独立の設定鍵がない処理はこの値で区別|
 |K、T、J|R.kappa_price_screen、S.kappa_price_screen、C.samer_price。C に J がない場合は R の samer_price も確認|
 |実装欄|短名 `planner` 等は `src/trottertracks/rpe_minimal_<短名>.py`。ほかの Python ファイルは同じディレクトリ、または明記した scripts 配下。commit は導入・接続・該当修正の版|
 
@@ -93,7 +93,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 |12 探索用の価格|loop.price_wave 0e6435fffae、c4b4a8cef70|有|PR_DF は J.name=h4_q_extrapolation_v1|通常経路 B、J なし|通常経路 B、J なし|12/14〜15 利用できる価格から先に進む|H4 は推定上位・比較相手を方式・公式で選ぶ。H6・H8 は従来の探索用コスト。独立 P4 の代用にはしない|
 |13 同じ R の q 外挿|samer・rpe_h4_q_extrapolation.py c4b4a8cef70|有|有 J、S.samer_price.cells は点1370、区間630|無 J なし|無 J なし|12/15 基本モデルによる代用を終了|独立 P4・直接価格を優先。公式・L_D・実刻み・R を合わせ、q=1,2,4 に 8,8,24 経路。非正は保留|
 |14 幅の表 v2|scripts/rpe_minimal_h4_samer_layers.json 5a502e127ba|有|有 J.validation_version と S.samer_price.version が §5 で一致|無 J なし|無 J なし|12/15 検証済みの大 R を追加|m5_best、L_D=1〜3、R=614〜1387、q=5〜16、表の実刻み内に ±4%。幅なしは順位用の点だけ〔順序〕|
-|15 小さい M を優先し同じ M で旧446構成を先行|samer.historical_costs・priority 5a502e127ba、κ 較正版|有|有 A＋J、S.samer_price.waiting=2350|無 J なし|無 J なし|12/15 旧上位の再比較を早める|代表の M が先頭。帯内は引継ぎ PASS の旧最安で系列順を固定。系列内は小さい κ を先にして同じ κ なら従来順。共有経路の代表と系列間の順位枠を維持。446 は旧対象数|
+|15 合格済みを先行し、次に小さい M を優先|samer.historical_costs・priority 5a502e127ba、κ 較正版|有|有 A＋J、S.samer_price.waiting=2350|無 J なし|無 J なし|12/15 旧上位の再比較を早める|合格済みの不足経路は合格の利用先の最小 M、次に通常の順位。通常は代表の M が先頭。帯内は引継ぎ PASS の旧最安で系列順を固定。系列内は小さい κ を先にして同じ κ なら従来順。共有経路の代表と系列間の順位枠を維持。446 は旧対象数|
 |16 較正の要求作成と再訪|samer.fill・update・reconsider d5978797992、κ 較正版|有|有 J、S.samer_price.missing_paths=108189|無 J なし|無 J なし|12/15 例外で必要な組を失わない|offer 例外は次周に同順位で再訪。入力を読めなければ旧要求を保ち価格判定から外す〔メモリ〕|
 |17 計数の一括走査|§1 の price_source と各固定 provider 4d5a78332cc、71a13a3471d|固定入口|有 R.price_source.commit=4d5a78332cc|有 71a13a3471d|有 71a13a3471d|12/14 compile・audit の重複走査を削減|固定入口への接続を確認。プロセス内の実行は未確認〔接続〕|
 |18 TERMINAL|wave.screen・loop 0e6435fffae、ce0d696be7b|有|有 R.screen_files.TERMINAL、T.requests.TERMINAL=1403|無 R.screen_files=null|無 同 null|12/14 未確定の終端を判定|要求候補数。実行中の件数とは異なる|
@@ -106,7 +106,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 
 |機能|実装・commit|収録|H4|H6|H8|決定日・理由|備考|
 |---|---|---|---|---|---|---|---|
-|23 優先順と空きへの割当|planner・worker 55cd9b689a7、loop 5a06643de5f|有|有 A、O.nodes.cpucluster017.cpu=96|有 B、006 は96|有 B、019・041 各96。019 の計画係が両方へ割当|12/14〜15 小さい順位を先にする|priority 辞書順、同順位は見積秒の長い順、次にキー。同じ R は M 昇順で大きい M も空きに割当。Q3 は保存順位、未設定は 0。判定は M 上限+1、先読みは最後。H4 の追加信号は行05|
+|23 優先順と空きへの割当|planner・worker 55cd9b689a7、loop 5a06643de5f|有|有 A、O.nodes.cpucluster017.cpu=96|有 B、006 は96|有 B、019・041 各96。019 の計画係が両方へ割当|12/14〜15 小さい順位を先にする|priority 辞書順、同順位は見積秒の長い順、次にキー。同じ R は行15の先行分の後に M 昇順で大きい M も空きに割当。Q3 は保存順位、未設定は 0。判定は M 上限+1、先読みは最後。H4 の追加信号は行05|
 |24 受け箱への先積み|planner 55cd9b689a7、6392f058cc5|有|有 O.ahead_seconds=900|有 1800|有 各ノード 1800 秒。受け箱と受信通番はノード別|12/14〜15 計画係が止まる間も供給|CPU 秒換算。起動時刻の保証なし。受信済み通番で二重計上を抑える。H4 は下記の修正を適用|
 |25 候補の先読み|selector・planner e8a885ea8f5、55cd9b689a7|有|有 O.prefetch=true、S.prefetch.issued=0|有 true、0|有 true、0|12/14 通常要求で埋まらない空きを使う|不足判定は1800秒。通常順で採用、不要なら撤回。used は昇格・採用の両方で増え得る|
 |26 同じ R の要求作成の窓|samer.fill・fill_gaps c4b4a8cef70、κ 較正版|有|有 J、O.ahead_seconds=900|無 J なし|無 J なし|12/15 必要分だけ組み立てる|各項を切上げ、96/予約CPU ＋ 96×900/(種類別秒×予約CPU)。窓の外から残りに収まる分だけ追加。全ノードの上限を超える分は窓に入れず S.samer_price.memory_held、memory_hold_reason に記録し毎周再判定|
@@ -124,6 +124,8 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 行23の準備順は `scripts/run_rpe_hchain_round.py` の `dispatch_preparation_order` に従う。
 同じ帯では信号の種別値が0、64単位以下の価格が1、それより大きい価格が2。
 同じ R の昇格分には行15の順位が先に付く。Q3 は保存した構成別順位を使い、走行中の仕事は取り上げない。
+
+**行 15**　同じ R の不足経路を使う構成に Q3 格子の合格があれば、通常の priority の前に 1 と合格先の最小 M を付ける。S.samer_price.passed_paths と passed_order_seconds に件数と時間を表示。共有代表、予約、先積み、空き埋め、保留、信号と Q3 の順位を維持〔合格先行〕。
 
 **行 15・16・26**　H4 は同じ R の全依存構成がそれぞれの方式・公式で推定 L > U のときだけ要求を後回しにする。
 格子上の合格・未確定配分を残し、価格か首位の変化で再判定。U 不在、例外、比較不能時は残す。
@@ -235,12 +237,12 @@ code は同じ親の `rev-<commit>/transport`。ノードは OPS.nodes と一致
 
 |分子|ノード・job（記録）|RUN|C.code の commit|C.version|同じ R の表|最後の切替 JST・根拠|
 |---|---|---|---|---|---|---|
-|H4|cpucluster017・270474|`minimal-H4-1797251678/run`|方式・公式別版（本表と同じ commit）|1797335127|H4-same-R-20261215-2|12/15 夜〔方式・公式〕|
+|H4|cpucluster017・270474|`minimal-H4-1797251678/run`|合格先行版（本表と同じ commit）|1797337793|H4-same-R-20261215-2|12/15 夜〔合格先行〕|
 |H6|cpucluster006・270453|`minimal-H6-1797252807/run`|d5978797992|1797307996|指定なし|12/15 13:18:45〔メモリ〕|
 |H8|cpucluster019・270465（計画係兼任）、cpucluster041・270545（実行係のみ）|`.rpe-central/deployment/h8-minimal-inherit-20261215/run`|d5978797992|1797307996|指定なし|12/15 13:18:56〔メモリ〕、16:34 に 041 追加、版は維持〔2台目〕|
 |H2（記録のみ）|旧 cpucluster008・269789、12/13 解放|`runs/molecules/H2/88f428564d6533a02e4d/independent-search/parts/dbd92efdcef500473d95`|旧 controller 5ea59af5e8、Q3 cbc471c913、provider c5d99dcb4f|未確認|未確認|12/11 17:11 SHADOW の記録〔H2〕。以後の配置・現況は未確認|
 
-H4 は 12/15 13:15:39 に d5978797992、14:42:39 に 5a06643de5f、15:12:27 に 5f86c8c0cfa（版 1797315133）、18:29:53 に充填版 292c548fa06（版 1797326812）、19:49:18 に κ 較正版 3f0771bf5bf（版 1797331662）、20:11:22 に通常順復帰版 e6acdf46309（版 1797332889）、その後方式・公式別版へ切替。時刻と SHA は〔方式・公式〕参照。
+H4 は 12/15 13:15:39 に d5978797992、14:42:39 に 5a06643de5f、15:12:27 に 5f86c8c0cfa（版 1797315133）、18:29:53 に充填版 292c548fa06（版 1797326812）、19:49:18 に κ 較正版 3f0771bf5bf（版 1797331662）、20:11:22 に通常順復帰版 e6acdf46309（版 1797332889）、20:46:51 に方式・公式別版 f9d2a8a0f5e（版 1797335127）、その後合格先行版へ切替。時刻と SHA は〔合格先行〕参照。
 表は 10:47:53 の切替から維持。J.artifact は `rev-5a502e127ba/transport/scripts/rpe_minimal_h4_samer_layers.json`、
 J.adapter.preparation_adapter_root は `rev-c4b4a8cef70/transport`。
 J.sha256 と S.samer_price.sha256 はともに `0adb5284d2ab273876fbda547f7d554b30e220b6debf0b1c94ad59ae74673611`。
@@ -259,6 +261,7 @@ J.sha256 と S.samer_price.sha256 はともに `0adb5284d2ab273876fbda547f7d554b
 |モデル・同R|`codex-h4-model-exclusion-result-20261215.md`、`codex-h4-samer-recal-shadow-result-20261214.md`、`codex-minimal-h4-samer-price-result-20261215.md`|
 |順序|`codex-minimal-h4-calibration-order-review-result-20261215.md`、`codex-minimal-h4-calibration-order-result-20261215.md`|
 |P4・周回|`codex-minimal-p4-after-narrowing-result-20261215.md`、`codex-minimal-planner-cycle-result-20261215.md`|
+|合格先行|`codex-minimal-h4-passed-first-u-gaps-result-20261215.md`|
 |方式・公式|`codex-minimal-h4-group-unit-small-m-result-20261215.md`|
 |通常順|`codex-minimal-h4-probe-stop-reorder-result-20261215.md`|
 |κ 較正|`codex-minimal-h4-kappa-calibration-need-result-20261215.md`|
