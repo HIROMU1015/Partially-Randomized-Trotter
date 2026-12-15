@@ -43,6 +43,7 @@ class LeaderPrices:
         self.loop, self.adapter = loop, adapter
         self.pending, self.values, self.status, self.owners = {}, {}, {}, defaultdict(set)
         self.closed, self.previous, self.changes = {}, {}, Counter()
+        self.unread = set()
         self.observed = 0
         self.requested = defaultdict(set)
         self.seconds = 0.
@@ -64,12 +65,15 @@ class LeaderPrices:
                 continue
             pid = row['leader_price'][0]
             if pid in self.owners and pid not in self.values:
-                try:
-                    self.values[pid] = l.samer.sample(pid,0)
-                    l.answers.dirty.update(self.owners[pid])
-                except (OSError, KeyError, ValueError, TypeError) as exc:
-                    l.planner.issue('leader_input',pid,exc)
-                    l.answers.dirty.add((row['kind'],row['key']))
+                self.unread.add(pid)
+        for pid in tuple(self.unread):
+            try:
+                self.values[pid] = l.samer.sample(pid,0)
+                l.answers.dirty.update(self.owners[pid])
+                self.unread.remove(pid)
+                l.planner.issues.pop(('leader_input',pid),None)
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                l.planner.issue('leader_input',pid,exc)
 
     def ready(self, case):
         entries = self.loop.state.get('entries',{}).get(case['id'],{}).get('signal_closure',{})

@@ -34,7 +34,7 @@ def verdict(bounds):
     return lo, hi, PASS if hi <= LIMIT else FAIL if lo > LIMIT else 'INCONCLUSIVE'
 
 
-def execute(packet, view):
+def execute(packet, view, output):
     """Restore the fixed Q3 view. Pilot results follow the same intersection and checks."""
     import rpe_hchain_q3 as q3
     import run_rpe_phase2_resolution as res
@@ -73,9 +73,13 @@ def execute(packet, view):
     lower, upper, status = verdict([*previous, cert['raw_bounds']])
     if (lower,upper,status) != (fraction(z['MSE_lower']),fraction(z['MSE_upper']),z['status']):
         raise ValueError('Different precision intersection')
+    # A certificate can contain hundreds of thousands of states. Keep the full
+    # proof in the existing artifact store, outside the hot acceptance path.
+    output.mkdir(parents=True, exist_ok=True)
+    res.write(output/'MSE_PROOF.json.gz',dict(binding=b,result=z))
     return dict(request_id=a['id'], allocation=b['allocation'], evaluator=VERSION, precision=b,
                 MSE_lower=z['MSE_lower'], MSE_upper=z['MSE_upper'], status=status,
-                pilot=bool(a.get('pilot')), certificate=cert)
+                pilot=bool(a.get('pilot')))
 
 
 class Precision:

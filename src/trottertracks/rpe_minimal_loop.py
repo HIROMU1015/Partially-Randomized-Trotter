@@ -532,7 +532,6 @@ class Round:
                         if row.get('precision') or 'precision' in decision:
                             if not self.precision or row.get('precision') != decision['precision']['job']:
                                 raise ValueError('Different precision source')
-                            decision.pop('certificate', None)
                             self.precision.accept(decision)
                         if 'receipts' in decision:
                             direct.extend(self.revise_prices(row, decision))
@@ -1015,6 +1014,8 @@ class Round:
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
         spec = backend.preparation(packet['plan'], action['kind'], sha)
+        if action['kind'] == 'MSE':
+            spec['preparation']['outputs'].append('MSE_PROOF.json.gz')
         self.artifact_cache.put({sha:base64.b64encode(raw).decode()})
         self.artifact_cache.publish()
         if action['kind'] == 'MSE':
