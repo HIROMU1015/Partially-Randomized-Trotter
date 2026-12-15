@@ -87,7 +87,10 @@ class TerminalAllFail:
                         and a.get('minimum_terminal_shots') == floor and a['vector'][-1] < floor):
                     continue
                 job = loop.answers.rows.get(a.get('job'), {})
-                if (job.get('outcome_status') != FAIL or job.get('configuration_id') != cid
+                status = job.get('outcome_status')
+                if precision and status == 'INCONCLUSIVE':
+                    status = precision.overrides.get(a['job'], status)
+                if (status != FAIL or job.get('configuration_id') != cid
                         or job.get('kind') != case['method'] or job['N_X'] != a['N_X'] or job['N_Y'] != a['N_Y']):
                     return False
             if a['status'] == FAIL:

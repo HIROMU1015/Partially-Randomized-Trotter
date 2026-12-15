@@ -2297,7 +2297,7 @@ def test_matched_price_work_can_queue_before_selector_finishes(tmp_path, monkeyp
     monkeypatch.setattr(matched, 'progress', lambda *a, **k: (
         dict(status='WAITING_FOR_VALIDATION'), [('compile', compile_cell, 0), ('audit', audit_cell, 0)]))
     import run_rpe_hchain_round as round_runner
-    monkeypatch.setattr(round_runner, 'batch_definition', lambda _ex, _plan, batch, _settings, budget:
+    monkeypatch.setattr(round_runner, 'batch_definition', lambda _ex, _plan, batch, _settings, budget, *, pending_prices=None:
                         dict(request={'stage': batch[0][0]}, budget=budget[batch[0][0]], contract={}))
     executor = SimpleNamespace(_user_stop_requested=lambda: False,
                                submit_preparation=lambda request, **_: request['stage'])
@@ -2337,7 +2337,7 @@ def test_price_hold_enters_matched_validation(tmp_path, monkeypatch, domain_hold
         path='matched.json', sha256='checked')
     decisions = iter([(dict(status='WAITING_FOR_VALIDATION'), [('audit', audit, 0)]), (proof, [])])
     monkeypatch.setattr(matched, 'progress', lambda *a, **k: next(decisions))
-    monkeypatch.setattr(runner, 'batch_definition', lambda _ex, _plan, batch, _settings, budget:
+    monkeypatch.setattr(runner, 'batch_definition', lambda _ex, _plan, batch, _settings, budget, *, pending_prices=None:
                         dict(request={'stage': batch[0][0]}, budget=budget[batch[0][0]], contract={}))
     executor = SimpleNamespace(_user_stop_requested=lambda: False,
                                submit_preparation=lambda request, **_: request['stage'])

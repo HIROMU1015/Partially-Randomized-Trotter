@@ -423,8 +423,21 @@ class Planner:
                 loop.fill_checks(cpu_wait=waiting, beats=beats)
             self.screen_status.update(check_slots=loop.check_slots, phase1_cpu_wait=waiting)
 
+        stage = getattr(loop, 'stage1', None)
+        if stage and loop.precision:
+            try:
+                loop.precision.dispatch(sum(n['cpu'] for n in nodes.values()))
+                self.issues.pop(('precision_queue','retry'),None)
+            except Exception as exc:
+                self.issue('precision_queue','retry',exc)
         tasks = {k: sized(v) for k,v in pending.items()
                  if not v.get('price_deferred') and not self.exhausted(k) and ready(v)}
+        if stage and self.run.get('h68_hold'):
+            try:
+                stage.defer(tasks, self.assigned)
+                self.issues.pop(('price_defer','retry'),None)
+            except Exception as exc:
+                self.issue('price_defer','retry',exc)
         # The existing selector generates admissible standby rows. Never adopt on prefetch.
         supply = sum(seconds(t) for k, t in tasks.items() if k not in self.assigned)
         # Count only capacity not already committed in this window.

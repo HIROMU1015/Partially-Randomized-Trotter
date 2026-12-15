@@ -18,15 +18,31 @@ def include_mapper(profile, spec):
         dst['files'].setdefault(name,expected)
 
 
+def precision_profile(run, profile, adapter):
+    # The H6/H8 RUNs predate the determination queue. Reuse the same
+    # frozen provider, assets and Q3 view, with one thread for V2.
+    rules = profile['preparation_profiles']
+    base = next(item['profile'] for item in rules if item['stage'] == 'signal')
+    selected = dict(base, **adapter)
+    selected.update(task_cpu_count=1, preparation_sources={**base['preparation_sources'], **run['views']})
+    rules.append(dict(stage='determination', provider='HCHAIN_DETERMINATION', profile=selected))
+
+
 def main(work, config, adapter=None):
     run = json.loads(config.read_bytes())
-    sys.path.insert(0, str(Path(run['preparation_root'])/'src'))
-    from trottertracks.rpe_preparation_worker import execute, digest
     req = json.loads((work/'REQUEST.json').read_bytes())
+    stage = req['preparation']['stage']
+    precision = adapter and stage == 'determination' and run['molecule'] in ('H6','H8')
+    # The installed H6/H8 preparation runner only knows signal, compile
+    # and audit. Use this release's determination runner for V2 alone.
+    transport = Path(__file__).resolve().parents[1] if precision else Path(run['preparation_root'])
+    sys.path.insert(0, str(transport/'src'))
+    from trottertracks.rpe_preparation_worker import execute, digest
     profile = dict(run['preparation_profile'], work_dir=str(work),
                    artifact_cache_directory=str(work/'cache'),
                    prior_artifact_cache_directories=[str(work/'input-cas')])
-    stage = req['preparation']['stage']
+    if precision:
+        precision_profile(run, profile, adapter)
     if stage == 'signal' and run['molecule'] == 'H6':
         include_mapper(profile, req['preparation'])
     if adapter and ((stage in ('compile','determination') and run['molecule'] == 'H4')

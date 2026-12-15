@@ -17,15 +17,17 @@ FRONTIER = 8192
 def binding(run, plan, key, case, row, proof, target):
     aid = allocation_id(row)
     cells = [min((x+1)*(y+1), 16384) for x,y in zip(row['N_X'], row['N_Y'], strict=True)]
-    check = check_action(dict(row, allocation=aid), 'TERMINAL', terminal_version=TERMINAL)
-    if (proof['allocation'] != aid or proof['request_id'] != check['id']
+    if proof is not None and (proof['allocation'] != aid
+            or proof['request_id'] != check_action(dict(row, allocation=aid), 'TERMINAL',
+                                                   terminal_version=TERMINAL)['id']
             or proof['evaluator'] != SCREEN or proof['terminal_version'] != TERMINAL
             or proof['source']['configuration_id'] != case['id']
             or not 0 <= fraction(proof['lower']) <= LIMIT):
         raise ValueError('Not a matching unresolved terminal check')
     return dict(run=str(run), plan=plan, job=key, allocation=aid,
-                rounds=[x['id'] for x in case['rounds']], source=proof['source'],
-                terminal=proof['request_id'], threshold=str(LIMIT), target=target,
+                rounds=[x['id'] for x in case['rounds']],
+                source=proof['source'] if proof else dict(configuration_id=case['id']),
+                terminal=proof['request_id'] if proof else None, threshold=str(LIMIT), target=target,
                 version=VERSION, frontier=FRONTIER, pairs=cells[0]+FRONTIER*sum(cells[1:]))
 
 
@@ -34,13 +36,47 @@ def verdict(bounds):
     return lo, hi, PASS if hi <= LIMIT else FAIL if lo > LIMIT else 'INCONCLUSIVE'
 
 
+def original(packet):
+    # Read the accepted files on the worker. No large interval or signal
+    # packet is reconstructed in the planner's dispatch loop.
+    import json
+    from .rpe_minimal_import import scientific_key
+    from .rpe_minimal_store import read
+    b = packet['action']['binding']
+    directory = Path(packet['original'])
+    req = read(directory/'REQUEST.json')
+    prior = json.loads((directory/'OUTCOME.json').read_bytes(), parse_int=str)
+    if req['request_id'] != prior['request_id'] or scientific_key(req) != b['job']:
+        raise ValueError('Different original Q3 job')
+    identity = prior['identity']
+    identity['M'] = int(identity['M'])
+    identity['allocation'] = [{k:int(v) for k,v in a.items()} for a in identity['allocation']]
+    req['request_id'] = prior['request_id'] = b['job']
+    route = req['route']
+    if route.get('input_storage') == 'HCHAIN_Q3_CAS_V1':
+        del route['input_storage']
+        for item in route['configurations'][req['configuration_id']].values():
+            sha = item['sha256']
+            try:
+                item['json'] = (Path(packet['inputs'])/sha[:2]/sha).read_text()
+            except FileNotFoundError:
+                item['json'] = (Path(b['run'])/'results/inputs'/sha).read_text()
+    return req, prior
+
+
 def execute(packet, view, output):
     """Restore the fixed Q3 view. Pilot results follow the same intersection and checks."""
     import rpe_hchain_q3 as q3
     import run_rpe_phase2_resolution as res
     from .rpe_method_optimizer import frac
-    a, req, plan, case = (packet[k] for k in ('action','request','plan','case'))
-    prior, proof = packet['outcome'], a['terminal']
+    a, plan, case = (packet[k] for k in ('action','plan','case'))
+    proof = a['terminal']
+    if proof is None:
+        if plan['binding']['system'] not in ('H6','H8'):
+            raise ValueError('Expected a terminal check')
+        req, prior = original(packet)
+    else:
+        req, prior = packet['request'], packet['outcome']
     req['route']['view'] = str(view)
     name, rows, shots, h, target, source, identity = q3.request_inputs(req, expected_compiler=plan['compiler'])
     b = a['binding']
@@ -49,14 +85,17 @@ def execute(packet, view, output):
             or a['evaluator'] != VERSION or prior['request_id'] != req['request_id']
             or req['configuration_id'] != case['id'] or req['method'] != case['method']
             or prior['status'] != 'INCONCLUSIVE' or prior['identity'] != identity
-            or source != b['source'] or source['source_job'] != plan['owner']
+            or (proof is not None and source != b['source']) or source['source_job'] != plan['owner']
+            or source['configuration_id'] != case['id']
             or target != plan['target'] or req['route']['binding'] != plan['binding']
             or [x['candidate'] for x in rows] != case['rounds']):
         raise ValueError('Mismatched precision inputs')
     lo, hi = map(frac, (prior['MSE_lower'], prior['MSE_upper']))
     if not 0 <= lo <= LIMIT < hi:
         raise ValueError('Not an inconclusive Q3 interval')
-    previous = [(lo,hi), (fraction(proof['lower']),hi)]
+    previous = [(lo,hi)]
+    if proof is not None:
+        previous.append((fraction(proof['lower']),hi))
     if a.get('pilot'):
         saved = res.read(Path(a['pilot'])/(b['allocation']+'.json.gz'))
         if saved['binding'] != expected:
@@ -91,6 +130,9 @@ class Precision:
         self.available = False
         self.counts = Counter()
         self.initial = True
+        self.grid_only = bool(getattr(loop, 'stage1', None))
+        self.bands = Counter()
+        self.pilot_jobs = set()
         self.returned = set()
         self.seconds = 0.
 
@@ -110,7 +152,7 @@ class Precision:
         l = self.loop
         b = d['precision']
         key, aid = b['job'], b['allocation']
-        proof = l.terminal_allfail.proofs[aid]
+        proof = None if self.grid_only else l.terminal_allfail.proofs[aid]
         action = self.action(key, proof)
         if (d['evaluator'] != VERSION or d['request_id'] != action['id']
                 or d['allocation'] != aid or b != action['binding']):
@@ -121,7 +163,9 @@ class Precision:
             lo = frac(interval(l.answers.rows[key])[0])
             hi = l.upper(key)
             lower, upper = fraction(d['MSE_lower']), fraction(d['MSE_upper'])
-            if verdict([(max(lo,fraction(proof['lower'])),hi),(lower,upper)]) != (lower,upper,d['status']):
+            if proof is not None:
+                lo = max(lo, fraction(proof['lower']))
+            if verdict([(lo,hi),(lower,upper)]) != (lower,upper,d['status']):
                 raise ValueError('Inconsistent precision receipt')
         if key in self.done:
             return
@@ -138,12 +182,15 @@ class Precision:
         if d['status'] in (PASS,FAIL):
             self.overrides[key] = d['status']
             l.answers.dirty.add((l.cases[cid]['method'],cid))
-            if d['status'] == PASS and cid in l.samer.active and cid not in l.state['prices']:
+            if d['status'] == PASS and (self.grid_only or cid in l.samer.active) and cid not in l.state['prices']:
                 self.returned.add(cid)
-            l.samer.reprice = True
+            if not self.grid_only:
+                l.samer.reprice = True
 
     def head(self, cid, row):
         self.heads.pop(cid, None)
+        if self.grid_only and cid in self.loop.adaptive.aliases:
+            return
         if row.get('execution_hold') or row.get('technical_recovery_only'):
             return
         for a in sorted(row.get('allocations',()),key=lambda a:(
@@ -153,6 +200,12 @@ class Precision:
             if a['status'] != 'INCONCLUSIVE':
                 continue
             if a.get('conflicting_results') or a.get('smallest_grid_k') is None:
+                return
+            if self.grid_only:
+                if a['job'] not in self.done:
+                    if allocation_id(dict(a,configuration_id=cid)) in self.config['allocations']:
+                        self.pilot_jobs.add(a['job'])
+                    self.heads[cid] = a, None
                 return
             aid = allocation_id(dict(a,configuration_id=cid))
             proof = self.loop.terminal_allfail.proofs.get(aid)
@@ -191,6 +244,7 @@ class Precision:
                     families.add(family_key(case))
         screen = l.search.price_screen
         todo = []
+        bands = Counter()
         for cid,(a,proof) in self.heads.items():
             if cid in l.all_failed or a['job'] in self.holds:
                 continue
@@ -207,7 +261,7 @@ class Precision:
                             for axis,n in (('X',x),('Y',y))]
                 near = (any(rec for rec,n in evidence)
                         and sum(rec[0]*n for rec,n in evidence if rec) < screen.leaders[group][0])
-            if proof['allocation'] in self.config['allocations']:
+            if not self.grid_only and proof['allocation'] in self.config['allocations']:
                 band = -1  # Restore existing evidence before spending CPU on more heads.
             elif near:
                 band = 0
@@ -215,8 +269,15 @@ class Precision:
                 band = 1
             else:
                 band = 2 if pr else 3
-            gaps = sum(len(l.samer.missing.get(pid,())) for pid in rounds)
+            bands[band] += 1
+            if self.grid_only:
+                if a['job'] in self.pilot_jobs:
+                    band = -1  # Already computed. Restore the proof without running V2 again.
+                gaps = sum((pid,0) not in l.paid for pid in rounds)
+            else:
+                gaps = sum(len(l.samer.missing.get(pid,())) for pid in rounds)
             todo.append(((band, family not in families,cost is None,cost or 0,gaps,cid), a,proof,rounds))
+        self.bands = bands
         used, deferred = set(), []
         for rank,a,proof,rounds in sorted(todo):
             item = a['job'], proof
@@ -233,8 +294,9 @@ class Precision:
 
     def restore(self):
         l = self.loop
-        l.terminal_allfail.proofs.update((d['allocation'],d) for d in l.state['decisions']
-                                         if 'terminal_version' in d)
+        if not self.grid_only:
+            l.terminal_allfail.proofs.update((d['allocation'],d) for d in l.state['decisions']
+                                             if 'terminal_version' in d)
         for d in l.state['decisions']:
             if 'precision' in d:
                 try:
@@ -257,15 +319,33 @@ class Precision:
                 if task not in l.answers.pending:
                     del self.cached[key]
                     task = self.cached[key] = l.decision(self.action(key,proof), key, rank)
-                l.answers.pending[task]['priority'] = [2, rank]
+                l.answers.pending[task]['priority'] = [-0.5 if self.grid_only else 2, rank]
                 offered.add(task)
                 if len(offered) >= slots:
                     return
             except (ValueError,KeyError,TypeError,OSError,ArithmeticError) as e:
                 self.holds[key] = str(e)
 
+    def dispatch(self, slots):
+        # Materialize only the front of the queue. Never revoke an issued job.
+        import time
+        l = self.loop
+        if not self.available:
+            return
+        begin = time.monotonic()
+        assigned = {k for k, (_,t) in l.planner.assigned.items()
+                    if t.get('precision_adapter') and k not in l.answers.rows}
+        for k in assigned:
+            l.answers.pending.setdefault(k, l.planner.assigned[k][1].copy())
+        offered = set()
+        self.offer(slots, offered)
+        for key in set(l.checks) - offered - assigned:
+            l.answers.pending.pop(key, None)
+        l.checks = offered | assigned
+        self.seconds += time.monotonic() - begin
+
     def report(self):
-        return dict(heads=len(self.heads),accepted=len(self.done),
+        return dict(heads=len(self.heads),accepted=len(self.done),bands=dict(self.bands),
                     passed=self.counts[PASS],failed=self.counts[FAIL],undecided=self.counts['INCONCLUSIVE'],
                     pilot=self.counts['pilot'],holds=len(self.holds),price_returns=len(self.returned),
                     seconds=round(self.seconds,6))

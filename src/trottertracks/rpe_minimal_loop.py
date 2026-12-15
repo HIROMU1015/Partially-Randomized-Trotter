@@ -156,6 +156,10 @@ class Round:
                     and not policy.get('adaptive_boundaries') and not policy.get('compare_paper')
                     and (self.plan.get('phase2_policy') or {}).get('mode') != 'APPLY'):
                 self.stage1 = StageOne(self, planner.run['h68_stage1'])
+                if planner.run.get('precision'):
+                    from .rpe_minimal_precision import Precision
+                    self.precision = Precision(self, planner.run['precision'])
+                    self.precision.restore()
         if planner.run.get('samer_price') and planner.run['molecule'] == 'H4':
             from .rpe_minimal_samer import SameR
             from .rpe_scaled_shots import EPSILON
@@ -484,6 +488,8 @@ class Round:
                     self.axes(self.cases[cid])
                 except Exception as exc:
                     self.planner.issue('price', cid, exc)
+        if self.stage1 and held:
+            self.stage1.classified = False
         for key, rank in ranks.items():
             if key in self.answers.pending:
                 item = self.answers.pending[key]
@@ -603,7 +609,7 @@ class Round:
             self.stage1.observe(updates)
         revised = self.stage1.refresh(changed) if self.stage1 else set()
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
-        refined_only = (self.precision and self.started and not self.rebuild and updates
+        refined_only = (self.precision and self.samer and self.started and not self.rebuild and updates
                         and all(r.get('precision') for r in updates)
                         and all(kind.startswith('PREPARATION:') or cid in {
                             d['precision']['source']['configuration_id'] for d in additions} for kind,cid in changed))
@@ -999,10 +1005,14 @@ class Round:
         self.checks = offered
 
     def decision(self, action, source, rank):
-        from types import SimpleNamespace
-        from rpe_hchain_auto_screen import ScreenBackend
         from rpe_hchain_phase2_backend import decision_packet
-        from .rpe_phase2_decision import digest
+        if self.stage1 and action['kind'] == 'MSE':
+            row = self.answers.rows[source]
+            run = self.planner.run
+            plan = {k:self.plan[k] for k in ('binding','compiler','owner','target','provider_contract')}
+            packet = dict(plan=plan, case=self.cases[row['configuration_id']], action=action,
+                          original=row['directory'], inputs=run['inputs'] if 'ended' in row else run['inherited_inputs'])
+            return self.dispatch_check(packet, source, rank)
         row = self.answers.rows[source]
         directory = Path(row['directory'])
         request = read(directory/'REQUEST.json')
@@ -1044,14 +1054,21 @@ class Round:
         if action['kind'] == 'PRICE':
             packet['indices'] = [i for i in range(self.plan['scope']['price_paths'])
                                  if (action['physical_id'], i) not in self.paid]
+        return self.dispatch_check(packet, source, rank)
+
+    def dispatch_check(self, packet, source, rank):
+        from types import SimpleNamespace
+        from rpe_hchain_auto_screen import ScreenBackend
+        from .rpe_phase2_decision import digest
+        action = packet['action']
         backend = ScreenBackend.__new__(ScreenBackend)
         backend.settings = self.settings
-        backend.wave = SimpleNamespace(policy_id=digest(self.state['policy']))
+        backend.wave = SimpleNamespace(policy_id=digest(self.state.get('policy')))
         backend.screen_files = self.planner.run['screen_files']
         if action['kind'] == 'MSE':
             config = self.precision.config
             adapter = config['adapter']
-            backend.screen_files = dict(backend.screen_files, MSE=adapter['preparation_adapter_manifest']['files'])
+            backend.screen_files = dict(backend.screen_files or {}, MSE=adapter['preparation_adapter_manifest']['files'])
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
         spec = backend.preparation(packet['plan'], action['kind'], sha)

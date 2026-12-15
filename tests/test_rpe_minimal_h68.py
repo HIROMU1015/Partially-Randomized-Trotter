@@ -142,3 +142,146 @@ def test_signal_mapper_keeps_exact_same_source():
     assert not dst
     include_mapper(profile,dict(required_adapter_files={name:'fixed-mapper'}))
     assert dst == {name:'fixed-mapper'}
+
+
+def test_old_compile_and_audit_hold_on_actual_admission_and_release():
+    stage = setup(case('x',1))
+    stage.classified = True
+    stage.unresolved = {'edge','large','audit','owned'}
+    def item(n,kind='compile',level=8):
+        return dict(kind='PREPARATION:'+kind, priority=[level], memory=n, seconds=360, cpu=2)
+    edge = 16 * 2**30
+    pending = dict(edge=item(edge), large=item(edge+1), audit=item(edge+2,'audit'),
+                   owned=item(edge+1), direct=item(edge+1,level=-3), shared=item(edge+1,level=-1))
+    tasks = pending.copy()
+    stage.defer(tasks, {'owned'})
+    assert set(pending)-tasks.keys() == {'large','audit'}
+    assert stage.status['hold']['cpu_hours'] == .4 and stage.status['hold']['small'] == 1
+    stage.pass_cells.add('cell')
+    pending['audit']['request'] = dict(preparation=dict(outputs=['prices/cell-0.json']))
+    stage.rank('audit',pending['audit'])
+    tasks = pending.copy()
+    stage.defer(tasks, {'owned'})
+    assert 'audit' in tasks and stage.status['hold']['returned'] == 1
+    stage.classified = False
+    tasks = pending.copy()
+    stage.defer(tasks, {'owned'})
+    assert tasks == pending and not stage.status['hold']['available']
+
+
+def test_v2_only_next_allocation_all_failed_and_restore():
+    from trottertracks import rpe_minimal_precision as m
+    stage = setup(case('x',1))
+    loop = stage.loop
+    loop.root,loop.plan,loop.stage1,loop.adaptive = 'run',dict(target=0),stage,NS(aliases=set())
+    loop.upper = lambda k: Fraction(1)
+    loop.answers.dirty = set()
+    loop.planner.run.update(fixed_plan_sha256='plan')
+    row = dict(configuration_id='x',allocations=[],minimum_status='NO_CONFIRMED_GRID_POINT')
+    loop.search.allocations['x'] = row
+    for i,v in enumerate(allocation_menu(0,stage.shots)):
+        shots = dict(N_X=list(v[::2]),N_Y=list(v[1::2]))
+        loop.answers.rows[i] = dict(shots,configuration_id='x',kind='PR_DF',outcome_status='INCONCLUSIVE',
+                                    MSE_lower=0,MSE_upper=1)
+        row['allocations'].append(dict(shots,job=i,smallest_grid_k=i,vector=v,status='INCONCLUSIVE'))
+    config = dict(allocations=[])
+    p = loop.precision = m.Precision(loop,config)
+    loop.state['decisions'] = []
+    for i,x in enumerate(row['allocations']):
+        p.refresh({('PR_DF','x')},[])
+        a,proof = p.heads['x']
+        assert a['job']==i and proof is None
+        action = p.action(i,proof)
+        b = action['binding']
+        assert b['terminal'] is None and b['frontier']==8192 and b['version']==m.VERSION
+        d = dict(precision=b,evaluator=m.VERSION,request_id=action['id'],allocation=b['allocation'],
+                 status=m.FAIL,MSE_lower='1',MSE_upper='1',pilot=False)
+        with pytest.raises(ValueError):
+            p.accept(dict(d,precision=dict(b,frontier=65536)))
+        p.accept(d)
+        loop.state['decisions'].append(d)
+        x['status'] = FAIL
+    row['minimum_status'] = 'NO_GRID_POINT_MEETS_LIMIT'
+    stage.classify({'x'})
+    assert loop.all_failed == {'x'}
+    restored = m.Precision(loop,config)
+    restored.restore()
+    assert restored.overrides == p.overrides
+    assert all(x['outcome_status']=='INCONCLUSIVE' for x in loop.answers.rows.values())
+
+
+def test_cached_v2_uses_original_q3_and_shared_or_published_cas(tmp_path, monkeypatch):
+    import json
+    import rpe_hchain_q3 as q3
+    import run_rpe_phase2_resolution as res
+    from trottertracks import rpe_minimal_precision as m
+    from trottertracks.rpe_minimal_import import scientific_key
+    c = case('x', 1)
+    binding = dict(system='H8')
+    plan = dict(binding=binding, target=0, compiler='compiler',owner='owner')
+    cache = tmp_path/'inputs'
+    (cache/'aa').mkdir(parents=True)
+    (cache/'aa'/'aa').write_text('shared')
+    published = tmp_path/'results/inputs'
+    published.mkdir(parents=True)
+    (published/'bb').write_text('new')
+    req = dict(request_id='original',configuration_id='x',method=c['method'],N_X=[1],N_Y=[1],
+               route=dict(binding=binding,input_storage='HCHAIN_Q3_CAS_V1',
+                          configurations=dict(x=dict(configuration=dict(sha256='aa'),
+                                                     signal_packet=dict(sha256='bb')))))
+    (tmp_path/'REQUEST.json').write_text(json.dumps(req))
+    ident = dict(M=0,allocation=[dict(m=0,N_X=1,N_Y=1)])
+    prior = dict(request_id='original',identity=ident,status='INCONCLUSIVE',MSE_lower=0,MSE_upper=1)
+    (tmp_path/'OUTCOME.json').write_text(json.dumps(prior))
+    b = m.binding(tmp_path,'plan',scientific_key(req),c,req,None,0)
+    action = dict(terminal=None,allocation=b['allocation'],binding=b,evaluator=m.VERSION,
+                  id=m.digest(b),pilot=str(tmp_path))
+    packet = dict(plan=plan,case=c,action=action,original=str(tmp_path),inputs=str(cache))
+    source = dict(source_job='owner',configuration_id='x')
+    def restore(request,expected_compiler):
+        assert expected_compiler == 'compiler'
+        data = request['route']['configurations']['x']
+        assert [data[k]['json'] for k in ('configuration','signal_packet')] == ['shared','new']
+        return 'pr',[dict(candidate=c['rounds'][0])],[1],.1,0,source,ident
+    monkeypatch.setattr(q3,'request_inputs',restore)
+    cert = dict(source=source,horizon=0,raw_bounds=['0',str(m.LIMIT)])
+    z = dict(certificate=cert,version=m.VERSION,frontier=8192,pairs=1,MSE_lower='0',
+             MSE_upper=str(m.LIMIT),status=m.PASS)
+    pilot = tmp_path/(b['allocation']+'.json.gz')
+    res.write(pilot,dict(binding=b,result=z))
+    receipt = m.execute(packet,tmp_path,tmp_path/'out')
+    assert receipt['pilot'] and receipt['status']==m.PASS
+    cert.update(raw_bounds=['2','3'])
+    res.write(pilot,dict(binding=b,result=z))
+    with pytest.raises(ValueError,match='Disagreeing'):
+        m.execute(packet,tmp_path,tmp_path/'other')
+    req['N_Y']=[2]
+    (tmp_path/'REQUEST.json').write_text(json.dumps(req))
+    with pytest.raises(ValueError,match='original Q3'):
+        m.execute(packet,tmp_path,tmp_path/'other')
+
+
+def test_frozen_three_stage_runner_is_preserved_except_for_v2(monkeypatch,tmp_path):
+    import json
+    import rpe_minimal_preparation as entry
+    from trottertracks import rpe_preparation_worker as worker
+    seen = []
+    def inspect(assignment,profile,work):
+        seen.append((sys.path[0],profile['preparation_profiles'][-1]))
+    monkeypatch.setattr(worker,'execute',inspect)
+    monkeypatch.setattr(sys,'path',sys.path.copy())
+    run = dict(molecule='H6',preparation_root='legacy',views={'Q3':'view'},
+               preparation_profile=dict(preparation_profiles=[
+                   dict(stage='signal',profile=dict(preparation_sources={'source':'provider'})),
+                   dict(stage='compile',profile={})]))
+    config = tmp_path/'RUN.json'
+    config.write_text(json.dumps(run))
+    for stage in ('determination','compile'):
+        req = dict(request_id=stage,preparation=dict(stage=stage,source={}))
+        (tmp_path/'REQUEST.json').write_text(json.dumps(req))
+        entry.main(tmp_path,config,dict(preparation_adapter_root='new'))
+    root,rule = seen[0]
+    assert root==str(ROOT/'src') and rule['stage']=='determination'
+    assert rule['profile']['task_cpu_count']==1
+    assert rule['profile']['preparation_sources']=={'Q3':'view','source':'provider'}
+    assert seen[1][0]=='legacy/src' and seen[1][1]['stage']=='compile'

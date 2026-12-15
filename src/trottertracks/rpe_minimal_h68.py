@@ -11,7 +11,7 @@ from .rpe_hchain_mapper import family_key
 from .rpe_hchain_determination import FAIL
 from .rpe_hchain_matched_price import prediction_weights
 from .rpe_hchain_price_wave import PASS, shot_weights
-from .rpe_minimal_samer import PricePaths
+from .rpe_minimal_samer import PREFETCH_BYTES, PricePaths
 from .rpe_minimal_screen import comparison_group
 from .rpe_minimal_wave import TerminalAllFail
 from .rpe_price_policy import direct_interval, fraction
@@ -66,6 +66,11 @@ class StageOne(PricePaths):
         self.status = {}
         self.stopped = 0
         self.retiring = set()
+        self.waiting = set()
+        self.returned = 0
+        self.pass_consumers = set()
+        self.shared = set()
+        self.classified = False
         self.retry = True
         self.started = False
 
@@ -110,13 +115,76 @@ class StageOne(PricePaths):
                              if name.endswith('.json') and name[7:].rsplit('-',1)[0] in retired
                              and key not in loop.planner.assigned and key not in loop.answers.rows}
         self.ordinary.clear()
+        self.unresolved = set()
         self.pass_cells = {r['id'] for cid in ids & self.passed for r in self.loop.cases[cid]['rounds']}
+
+        if loop.planner.run.get('h68_hold'):
+            self.classified = False
+            try:
+                self.shared_prices()
+                self.classified = self.started
+                loop.planner.issues.pop(('price_consumers','retry'), None)
+            except Exception as exc:
+                loop.planner.issue('price_consumers','retry',exc)
+
+    def shared_prices(self):
+        # Older matched-R audits may be shared with a configuration whose
+        # ordinary price is already registered and absent from this wave.
+        from .rpe_hchain_adaptive_price import designs, matched_designs
+        if self.pass_consumers - self.passed:
+            self.pass_consumers.clear()
+            self.shared.clear()
+        added = self.passed - self.pass_consumers
+        if added:
+            cases = [self.loop.cases[cid] for cid in added]
+            cells = {x['id'] for case in cases for x in case['rounds']}
+            for group in (designs(cases, self.loop.worker),
+                          matched_designs(cases, self.loop.worker, all_formulas=True).values()):
+                for d in group:
+                    cells.update(x['id'] for x in d['anchors'] + d['adaptive_holdouts'])
+            self.shared.update(cells)
+            self.pass_consumers.update(added)
+        self.pass_cells.update(self.shared)
+
+    def defer(self, tasks, assigned):
+        # Work on the dispatch snapshot only. Pending keys and their
+        # dependencies remain intact, including all old-model requests.
+        if not self.classified:
+            self.status['hold'] = dict(available=False, returned=self.returned)
+            return
+        waiting = set()
+        large = small = 0.
+        released = 0
+        count = 0
+        for key, task in tasks.items():
+            if key in assigned or task['kind'] not in ('PREPARATION:compile','PREPARATION:audit'):
+                continue
+            if task['priority'][0] < 0:
+                released += key in self.waiting
+                continue
+            if key not in self.unresolved:
+                continue
+            cost = task['seconds'] * task['cpu']
+            if task['memory'] > PREFETCH_BYTES:
+                waiting.add(key)
+                large += cost
+            else:
+                count += 1
+                small += cost
+        self.returned += released
+        self.waiting = waiting
+        self.status['hold'] = dict(available=True, waiting=len(waiting), cpu_hours=large/3600,
+                                   returned=self.returned, small=count, small_cpu_hours=small/3600)
+        for key in waiting:
+            del tasks[key]
 
     def rank(self, key, item):
         for name in item['request']['preparation']['outputs']:
             self.ordinary[name] = key
             if name[7:].rsplit('-', 1)[0] in self.pass_cells and item['priority'][0] >= 0:
                 item['priority'].insert(0, -1)
+        if item['priority'][0] >= 0:
+            self.unresolved.add(key)
 
     def classify(self, touched):
         loop = self.loop
@@ -354,6 +422,7 @@ class StageOne(PricePaths):
             self.started = True
             loop.planner.issues.pop(('h68','selection'),None)
         except Exception as exc:
+            self.classified = False
             loop.planner.issue('h68','selection',exc)
             self.retry = True
             self.started = False
