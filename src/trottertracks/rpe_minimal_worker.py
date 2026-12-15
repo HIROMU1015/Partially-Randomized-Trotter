@@ -113,6 +113,7 @@ class Worker:
         self.active, self.queue, self.errors = {}, {}, {}
         self.streams = Streams()
         self.heartbeat = self.directory/'heartbeat.json'
+        self.received = 0
         self.seq = 0
         with contextlib.suppress(FileNotFoundError):
             previous = read(self.heartbeat)
@@ -169,6 +170,7 @@ class Worker:
                     self.cancel(key, 'withdrawn')
             for task in msg.get('assign', ()):
                 key = task['key']
+                self.received = max(self.received, task['number'])
                 if msg.get('priority_only'):
                     if key in self.queue and self.queue[key]['number'] == task['number']:
                         self.queue[key] = task
@@ -315,7 +317,7 @@ class Worker:
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
-                running=list(self.active),
+                running=list(self.active), received=self.received,
                 overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()
                          if 'deadline' in v and self.clock() >= v['deadline']},
                 queued=list(self.queue), errors=self.errors,

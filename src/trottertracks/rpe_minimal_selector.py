@@ -127,10 +127,10 @@ class IncrementalSearch:
             return owned
         return dict(price_screen=self.price_screen, allocation_owners=owners)
 
-    def refresh_routes(self, planner):
+    def refresh_routes(self, planner, ids=None):
         dirty = planner.answers.dirty
-        planner.answers.dirty = {(r['method'],cid) for cid,r in planner.state['routes'].items()
-                                 if r['method'] == 'PR_DF'}
+        planner.answers.dirty = {(r['method'],cid) for cid,r in planner.state.get('routes', {}).items()
+                                 if r['method'] == 'PR_DF' and (ids is None or cid in ids)}
         try:
             self.refresh(planner)
         finally:

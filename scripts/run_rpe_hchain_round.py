@@ -440,7 +440,7 @@ def ordered_hchain_price_cells(executor, plan, cells, stage, settings):
 
 
 def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen, pending, requests, *,
-                          dynamic_ranks=None, skip_cells=(), worker=None, pending_prices=None):
+                          dynamic_ranks=None, skip_cells=(), worker=None, pending_prices=None, horizons=None):
     """Reconcile missing direct anchors and the next independent validation.
 
     The initial graph normally owns all direct compiles. On a continuation,
@@ -451,7 +451,8 @@ def adaptive_price_audits(executor, plan, run, provider, settings, budgets, seen
     if executor._user_stop_requested():
         return
     finish_small = getattr(executor, 'distributed', {}).get('finish_small_scaled_points') is True
-    horizons = preparation_horizons(plan, worker or provider) if finish_small else {}
+    if horizons is None:
+        horizons = preparation_horizons(plan, worker or provider) if finish_small else {}
     default_M = plan['scope']['M'] + 1 if finish_small else 0
     skip_cells = set(skip_cells)
     required = {

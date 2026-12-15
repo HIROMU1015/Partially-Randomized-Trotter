@@ -1195,3 +1195,109 @@ def test_check_slots_follow_cpu_wait_and_retain_running_price(tmp_path):
     assert run(1, 1, True) == 28
     assert run(2, 2, True) == 96  # A memory-only queue is not CPU pressure.
     assert run(3, 0, False) == 96
+
+
+def test_completed_unaccepted_does_not_fill_ahead(tmp_path):
+    fixture(tmp_path, [.1]*5)
+    cfg = read(tmp_path/'RUN.json')
+    for task in cfg['tasks']:
+        task['seconds'] = 900
+    replace(tmp_path/'RUN.json', cfg)
+    p = Planner(tmp_path)
+    path = p.inbox('a').with_name('heartbeat.json')
+    path.parent.mkdir(parents=True)
+    h = dict(state='running', cpu=1, memory=2**30, running=[], queued=[])
+    replace(path, dict(h, seq=1))
+    p.tick()
+    first, second = p.assigned
+    # A beat after send can still precede the worker's read.
+    replace(path, dict(h, seq=2, received=0))
+    p.tick()
+    assert list(p.assigned) == [first, second]
+    replace(path, dict(h, seq=3, received=2, cpu=0, running=[first], queued=[second]))
+    p.tick()
+    assert len(p.assigned) == 2
+    # The worker has finished both, but intake hasn't seen their rows yet.
+    replace(path, dict(h, seq=4, received=2))
+    p.tick()
+    assert len(p.assigned) == 4 and not p.answers.rows
+    assert list(p.assigned)[:2] == [first, second]
+    assert Worker(tmp_path, 'a', 1).received == 4
+
+
+def test_incremental_families_and_price_groups_match_full_updates(tmp_path, monkeypatch):
+    import random
+    from test_rpe_adaptive_common_driver import fixture as family
+    from trottertracks.rpe_hchain_mapper import mapped_case, encode
+    from trottertracks.rpe_minimal_loop import Round, rnd
+    from trottertracks.rpe_minimal_selector import IncrementalSearch
+    from trottertracks.rpe_minimal_screen import configured_layers
+    plan, worker = family('H6')
+    worker.group_key = lambda cell: cell['prefix']
+    worker.design_key = lambda d: d['anchors'][0]['prefix']
+    monkeypatch.setattr(rnd, 'load_provider', lambda *_: (worker,worker))
+    mapping = plan['adaptive_kappa_mapper']
+    mapping['2'] = encode(1)
+    plan['scope']['horizons'] = [0,1]
+    cases = [mapped_case(plan, dict(plan['cases'][0], M=m, prefix=i), k, worker, mapping)
+             for m in (0,1) for i in (1,2) for k in (1,2,4)]
+    layers = configured_layers(dict(cases=cases))
+    plan.pop('cases')
+    rounds = []
+    for mode in (False,True):
+        root = tmp_path/str(mode)
+        fixture(root, [])
+        p = Planner(root)
+        p.run.update(molecule='H6', price_root=str(root), kappa_price_screen=dict(layers=layers))
+        p.record(plan=plan, cases=cases, direct=[], decisions=[], models={}, terminal_minima={},
+                 problem=dict(search=dict(scaled_shots={})),
+                 round=dict(hchain=dict(provider_directory='fixture',batch_sizes={})),
+                 adaptive=dict(seed_ids=sorted(c["id"] for c in cases),fixed_plan_sha256='fixed',waves=[]))
+        r = Round(p, IncrementalSearch())
+        r.incremental = mode
+        r.signal_wave = lambda *_: None
+        r.price_wave = lambda *_: None
+        rounds.append(r)
+    full, delta = rounds
+    rng = random.Random(1789)
+    sequence = rng.sample(cases,len(cases)) + rng.choices(cases,k=24)
+    for case in sequence:
+        cid = case['id']
+        best = dict(configuration_id=cid, cost=rng.randrange(1,50), M=case['M'])
+        for r in rounds:
+            r.search.results['PR_DF',cid] = best
+            r.search.allocations[cid] = dict(configuration_id=cid,best=best,
+                                              minimum_status='GRID_MINIMUM_CONFIRMED')
+            r.advance({('PR_DF',cid)})
+        assert full.adaptive.family_progress == delta.adaptive.family_progress
+        assert full.adaptive.waves == delta.adaptive.waves
+        assert full.planner.screen_status == delta.planner.screen_status
+        selected = rng.sample(cases, rng.randrange(len(cases)+1))
+        group = case['prefix']
+        d = dict(mode=rng.choice(['DIRECT','AFFINE_QR']), anchors=case['rounds'],holdout=None)
+        sub = dict(plan, cases=selected, designs=[d])
+        groups = {group:[c for c in selected if c['prefix']==group]}
+        cached = delta.audit_horizons(sub,groups)
+        expected = rnd.preparation_horizons(sub,worker)
+        assert {k:v for k,v in expected.items() if k[0]=='price'} == {
+            k:v for k,v in cached.items() if k[0]=='price'}
+
+
+def test_waiting_price_look_keeps_dependencies_until_update():
+    from trottertracks.rpe_minimal_loop import Round
+    r = Round.__new__(Round)
+    r.incremental, r.waiting_prices, r.paid = True, {}, set()
+    calls = []
+    def progress(provider, plan, run, design, *, allow_extra):
+        calls.append(design)
+        r.dependencies = ['anchor']
+        return {}, [('audit', design['holdout'], 0)] if not r.paid else []
+    r.price_progress = progress
+    def look(m):
+        return r.progress_or_hold(None, {}, None, dict(holdout=dict(id='probe', m=m)), allow_extra=True)
+    expected = look(0)
+    r.dependencies = ()
+    assert look(0) == expected and r.dependencies == ['anchor'] and len(calls) == 1
+    assert look(1)[1][0][1]['m'] == 1
+    r.paid.add(('probe', 0))
+    assert look(1) == ({}, []) and not r.waiting_prices and len(calls) == 3

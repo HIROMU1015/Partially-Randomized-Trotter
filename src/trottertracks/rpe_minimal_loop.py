@@ -3,7 +3,7 @@ import base64
 import hashlib
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import run_rpe_hchain_round as rnd
@@ -63,6 +63,7 @@ def terminal_upper(row):
 
 
 class Round:
+    incremental = False
     samer = None
 
     def __init__(self, planner, search):
@@ -109,6 +110,13 @@ class Round:
                                         self.adaptive.search_cases, self.state['terminal_minima'])
         self.outputs, self.paid, self.seen = {}, set(), set()
         self.calibration = {}
+        # The phase-1 runs have no direct price intervals or determination
+        # revisions. No other horizon can change their allocation bounds.
+        self.incremental = (planner.run.get('molecule') in ('H6', 'H8')
+                            and self.state.get('policy') is None and not self.state['direct'])
+        self.price_groups, self.horizons = {}, {}
+        self.linked, self.waiting_prices = set(), {}
+        self.previous_leaders = {}
         self.cache, self.recovery, self.nonpositive = {}, {}, {}
         self.models = prices.PriceModels({}, None)
         self.proofs = {Path(path).stem: (path, model) for path, model in self.state['models'].items()
@@ -203,12 +211,16 @@ class Round:
             self.link(events)
 
     def link(self, name):
+        if self.incremental and name in self.linked:
+            return
         target = self.root/name
         target.parent.mkdir(exist_ok=True, parents=True)
         try:
             target.symlink_to(Path(self.outputs[name]['directory'])/'artifacts'/name)
         except FileExistsError:
             pass
+        if self.incremental:
+            self.linked.add(name)
 
     def axes(self, case):
         provider = self.provider
@@ -253,6 +265,21 @@ class Round:
                 separators=(',', ':')).encode()).hexdigest()
         return self.hashes[path]
 
+    def audit_horizons(self, plan, groups):
+        # price_dependencies visits only cells of this design's physical
+        # group. Preserve the DIRECT identity test and the shared minimum M.
+        design, = plan['designs']
+        key = self.worker.design_key(design)
+        cases = groups[key]
+        signature = (tuple(c['id'] for c in cases), design['mode'],
+                     tuple(c['id'] for c in design['anchors']),
+                     (design.get('holdout') or {}).get('id'))
+        previous = self.horizons.get(key)
+        if not previous or previous[0] != signature:
+            value = rnd.preparation_horizons(dict(plan, cases=cases), self.worker)
+            self.horizons[key] = signature, value
+        return self.horizons[key][1]
+
     def calibrate(self, selected, seen, ranks, pending_prices, hold):
         from .rpe_hchain_adaptive_price import designs, progress
         # Only new physical groups need the original base calibration. All
@@ -263,6 +290,14 @@ class Round:
         if not missing:
             return
         plan = dict(self.plan, cases=missing, designs=designs(missing, self.worker))
+        groups = defaultdict(list)
+        if self.incremental:
+            for case in missing:
+                cid = case['id']
+                if cid not in self.price_groups:
+                    self.price_groups[cid] = {self.worker.group_key(c) for c in case['rounds']}
+                for key in self.price_groups[cid]:
+                    groups[key].append(case)
         for design in plan['designs']:
             try:
                 if all((self.worker.design_key(design),a) in self.models for a in 'XY'):
@@ -291,7 +326,9 @@ class Round:
                                      for i in range(self.provider.path_count(plan,cell))
                                      if (cell['id'],i) in self.paid]
                 rnd.adaptive_price_audits(self, subplan, self.root, self.provider, self.settings,
-                    self.budgets, seen, set(), {}, dynamic_ranks=ranks, worker=self.worker, pending_prices=pending_prices)
+                    self.budgets, seen, set(), {}, dynamic_ranks=ranks, worker=self.worker,
+                    pending_prices=pending_prices,
+                    horizons=self.audit_horizons(subplan, groups) if self.incremental else None)
             except Exception as exc:
                 hold(design, exc)
         for c in missing:
@@ -302,7 +339,22 @@ class Round:
 
     def progress_or_hold(self, provider, plan, run, design, **options):
         try:
-            return self.price_progress(provider, plan, run, design, **options)
+            if not self.incremental:
+                return self.price_progress(provider, plan, run, design, **options)
+            # Only a newly paid path can advance an outstanding matched look.
+            # Keep its dependencies with the work, never cache a failed read.
+            key = design['holdout']['id'], options['allow_extra']
+            waiting = self.waiting_prices.get(key)
+            if waiting:
+                previous, result, work, deps = waiting
+                if previous == design and not any((c['id'], i) in self.paid for _, c, i in work):
+                    self.dependencies = deps
+                    return result, work
+                del self.waiting_prices[key]
+            result, work = self.price_progress(provider, plan, run, design, **options)
+            if work:
+                self.waiting_prices[key] = design, result, work, self.dependencies
+            return result, work
         except Exception as exc:
             self.planner.issue('price_progress', design['holdout']['id'], exc)
             # matched_price_wave treats ValueError as a per-probe HOLD without
@@ -464,7 +516,7 @@ class Round:
             rows.append(dict(row, signal_closure=evidence) if evidence else row)
         current = {(item['physical_id'],item['axis']):item for item in self.state['direct']}
         indexed = self.indexed
-        projected = kappa_rows(self.plan, indexed, rows, current, self.excluded)
+        projected = rows if self.incremental else kappa_rows(self.plan, indexed, rows, current, self.excluded)
         if self.state.get('policy') is not None:
             self.groups = decide_price_groups({k:c for k,c in indexed.items() if c['method']=='PR_DF'}, rows, current)
         leaders = {}
@@ -484,13 +536,27 @@ class Round:
         from .rpe_minimal_screen import build_screen, report
         boundary = dict(PR_DF=dict(by_configuration=projected))
         options = {}
+        updated_ids = None
+        if self.incremental and self.started and not self.rebuild and not additions:
+            updated_ids = {cid for method, cid in changed if not method.startswith('PREPARATION:')}
         if self.planner.run.get('kappa_price_screen', {}).get('layers'):
             # Rebuild only at an actual frontier, after a price change or a new leader.
-            if self.rebuild or additions or any(
+            if self.incremental:
+                # No intervals means no price-based deferrals. Refresh ordinary
+                # series in __call__, plus competitors of revised PR_DF leaders.
+                affected = {m for m in leaders.keys() | self.previous_leaders.keys()
+                            if leaders.get(m) != self.previous_leaders.get(m)}
+                if affected and updated_ids is not None:
+                    competitors = {cid for cid, case in indexed.items()
+                                   if case['method'] == 'PR_DF' and case['M'] in affected}
+                    updated_ids.update(competitors)
+                    self.search.refresh_routes(self.planner, competitors)
+                self.previous_leaders = leaders
+            if self.rebuild or additions or (not self.incremental and any(
                     method == 'PR_DF' and ((method, cid) not in self.search.ready or
                         any(a['status'] == rnd.optimizer.PASS for a in
                             self.search.allocations.get(cid, {}).get('allocations', ())))
-                    for method, cid in changed):
+                    for method, cid in changed)):
                 self.search.price_screen = build_screen(self.planner.run, self.plan, self.adaptive.search_cases,
                                                         rows, {**current, **self.samer.current}
                                                         if self.samer else current)
@@ -503,7 +569,7 @@ class Round:
             if self.search.screened:
                 boundary = dict(PR_DF=dict(by_configuration=[
                     self.search.screened.get(r['configuration_id'], r) for r in projected]))
-        added = self.adaptive.advance(boundary, **options)
+        added = self.adaptive.advance(boundary, updated_ids=updated_ids, **options)
         if options:
             screen = self.search.price_screen
             temporary = screen.exploratory_results(boundary)['PR_DF']['by_configuration']
@@ -517,7 +583,7 @@ class Round:
             self.signal_wave(signals)
         if self.state.get('policy') is not None and (scientific or additions):
             self.determinations(rows)
-        if options:
+        if options and self.planner.run.get('molecule') == 'H4':
             self.planner.screen_status['families'] = dict(Counter(
                 v[0] for v in getattr(self.adaptive, 'family_progress', {}).values()))
             self.planner.screen_status['requests'] = dict(Counter(a['kind'] for _, a in self.actions))
@@ -636,7 +702,10 @@ class Round:
         prices.register_prices(SimpleNamespace(retain=lambda path, data:record.update(data)),
                                self.plan, METHOD_LABELS[case['method']], entry, axes)
         self.planner.record(prices={cid:record})
-        self.rebuild = True
+        # Local price registrations already mark their series dirty. There
+        # are no interval estimates to revoke on the phase-1 runs.
+        if not self.incremental:
+            self.rebuild = True
 
     def revise_prices(self, row, decision):
         from types import SimpleNamespace

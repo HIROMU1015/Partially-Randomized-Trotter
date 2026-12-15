@@ -308,8 +308,15 @@ class Planner:
         # Count only capacity not already committed in this window.
         demand = sum(max(0, min(1800, nodes[n].get('end', math.inf)-time.time()))
                      * nodes[n]['cpu'] for n in live)
+        # The inbox is append-only and assignment numbers are monotone.
+        # A newer heartbeat alone does not prove the worker read the batch.
+        active = {n: set(b['running']) | set(b.get('queued', ())) for n,b in live.items()}
+
+        def committed(n, task):
+            return task['number'] > live[n].get('received', 0) or task['key'] in active[n]
+
         occupied = sum(min(1800, t['seconds'])*t['cpu'] for n,t in self.assigned.values()
-                       if n in live and not t.get('standby'))
+                       if n in live and not t.get('standby') and committed(n, t))
         if (self.ops.get('prefetch', False) and supply < demand-occupied
                 and hasattr(self.selector, 'prefetch_standby')):
             for item in self.selector.prefetch_standby(self):
@@ -348,7 +355,7 @@ class Planner:
                     and task['priority'] != [2**63-1] and task['priority'] != pending[key]['priority']):
                 # The worker ignores a same-number update if it has begun.
                 updates[node].append(dict(task, priority=pending[key]['priority']))
-            if node in live and key not in hb['running']:
+            if node in live and key not in hb['running'] and committed(node, task):
                 load[node] += seconds(task)
                 for i, name in enumerate(('cpu','memory')):
                     free[node][i] = max(0, round(free[node][i]-task[name], 1))
