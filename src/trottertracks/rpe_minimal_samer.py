@@ -18,6 +18,7 @@ from .rpe_scaled_shots import TERMINAL_MSE_PRUNED
 
 # One waiting H4 physical path, never a new calibration or a replacement key.
 SERIAL_PATH = ('7be3503557b32eb708f6', 0)
+PREFETCH_BYTES = 16 * 2**30
 
 
 def above_leader(screen, row):
@@ -75,8 +76,11 @@ class SameR:
             a['formula'] == k[1] and k[2] in a['LD'] and a.get('delta') is not None
             for a in self.data['layers'])]
         self.samples = {}
+        self.p4_paths = {}
         self.current = {}
         self.jobs = {}
+        self.released = set()
+        self.wait_shapes = set()
         self.needed = {}
         self.backlog = defaultdict(list)
         # Keep in-flight physical paths across a restart, even if the price
@@ -143,6 +147,35 @@ class SameR:
                     promoted.setdefault(pair, rank)
                 rank += 1
         return promoted
+
+    def promote(self, cids):
+        """Only the groups containing a newly passing owner's paths change."""
+        moves = defaultdict(set)
+        for cid in cids:
+            rounds = self.loop.cases[cid]['rounds']
+            m = len(rounds)-1
+            for cell in rounds:
+                for pair in self.missing.get(cell['id'], ()):
+                    old = self.passed_m.get(pair)
+                    if old is not None and old <= m:
+                        continue
+                    case, _, probe, i = self.needed[pair]
+                    slot = self.priority(case,probe,i)
+                    self.slots[pair] = [1, m, *(slot if old is None else slot[2:])]
+                    self.passed_m[pair] = m
+                    group = shape(probe), rnd.circuit_size(probe)[0], pair == SERIAL_PATH
+                    if group in self.wait_shapes:
+                        self.released.add(pair)
+                    if pair not in self.jobs and pair not in self.deferred:
+                        moves[(*group,old is not None)].add(pair)
+        for group,pairs in moves.items():
+            heap = self.backlog[group]
+            removed = [p for _,p in heap if p in pairs]
+            heap[:] = [entry for entry in heap if entry[1] not in pairs]
+            heapq.heapify(heap)
+            for pair in removed:
+                self.enqueue(pair)
+        self.status['passed_paths'] = len(self.passed_m)
 
     def order_family_slots(self, missing):
         # Retain exactly the v2 slots of each family. Shared paths use the
@@ -258,9 +291,21 @@ class SameR:
         case, _, probe, index = self.needed[pair]
         priority = self.priority(case, probe, index)
         units = rnd.circuit_size(probe)[0]
-        heapq.heappush(self.backlog[shape(probe), units, pair == SERIAL_PATH], (priority, pair))
+        passed = pair in getattr(self, 'passed_m', {})
+        heapq.heappush(self.backlog[shape(probe), units, pair == SERIAL_PATH, passed], (priority, pair))
 
     def fill(self, sized, ahead, nodes, beats):
+        gated = bool(getattr(self.loop, 'precision', None))
+        try:
+            return self._fill(sized, ahead, nodes, beats, gated)
+        except (KeyError, ValueError, TypeError, ArithmeticError, OSError) as exc:
+            if not gated:
+                raise
+            self.loop.planner.issue('memory_classification','retry',exc)
+            self.status.pop('precision_wait',None)
+            return self._fill(sized, ahead, nodes, beats, False)
+
+    def _fill(self, sized, ahead, nodes, beats, gated):
         loop = self.loop
         deferred = getattr(self, 'deferred', set())
         if SERIAL_PATH in self.needed:
@@ -279,6 +324,17 @@ class SameR:
         window = parallel + math.ceil(capacity*ahead/(task['seconds']*task['cpu']))
         pending = loop.answers.pending
         count = held = 0
+        blocked = blocked_fit = 0
+        wait_shapes = set()
+        gate_start = time.monotonic()
+        def postpone(item, passed, number):
+            nonlocal blocked, blocked_fit
+            if not gated or passed or item['memory'] <= PREFETCH_BYTES:
+                return False
+            blocked += number
+            if item['memory'] <= limit:
+                blocked_fit += number
+            return True
         running = {k for b in beats.values() if b for k in b.get('running', ())}
         waiting = getattr(self, 'bands', Counter()).copy()
         for pair, key in list(self.jobs.items()):
@@ -305,6 +361,11 @@ class SameR:
                         item['price_deferred'] = True
                         continue
                     item.pop('price_deferred', None)
+                    if gated and pair not in deferred and postpone(sized(item), pair in self.passed_m, 1):
+                        item['price_deferred'] = True
+                        if 'compile_shape' in item:
+                            wait_shapes.add((tuple(item['compile_shape']), item['price_units'], pair == SERIAL_PATH))
+                        continue
                 if key not in running and sized(item)['memory'] > limit:
                     held += 1
                 elif key not in loop.planner.assigned:
@@ -319,16 +380,23 @@ class SameR:
         self.minimum = task['memory']
         self.heads = []
         self.retry = []
-        for (family, units, serial_path), group in self.backlog.items():
+        for (family, units, serial_path, passed), group in self.backlog.items():
             if not group:
                 continue
             item = sized(dict(kind='PREPARATION:compile', compile_shape=family, price_units=units,
                               serial_probe=serial_path))
-            if item['memory'] > limit:
+            if postpone(item, passed, len(group)):
+                wait_shapes.add((family, units, serial_path))
+            elif item['memory'] > limit:
                 held += len(group)
             else:
                 self.heads.append((group[0], item['cpu'], item['memory'], group))
         heapq.heapify(self.heads)
+        if gated:
+            self.wait_shapes = wait_shapes
+            self.status.update(precision_wait=blocked, precision_wait_fit=blocked_fit,
+                               precision_released=len(self.released),
+                               fill_prepare_seconds=round(time.monotonic()-gate_start,6))
         self.status['memory_held'] = held
         self.status['memory_hold_reason'] = 'compile reservation exceeds node memory' if held else None
         while self.heads and count < window:
@@ -367,14 +435,24 @@ class SameR:
         for pair in self.retry:
             self.enqueue(pair)
 
-    def offer(self, case, target, probe, index):
+    def offer(self, case, target, probe, index, *, leader=None):
         loop = self.loop
         packet = dict(loop.plan, matched_pr_price=True, adaptive_price_calibration=True,
                       samer_calibration=target, adaptive_case_definitions=[] if case['id'] in self.seed else [case])
         adapter = self.spec['adapter']
+        root = Path(__file__).resolve().parents[2]
+        if leader:
+            packet.pop('samer_calibration')
+            packet['leader_direct'] = True
+            if case['method'] != 'PR_DF':
+                packet.pop('matched_pr_price')
+                packet.pop('adaptive_case_definitions')
+            adapter = leader
+        elif getattr(loop, 'leader_prices', None):
+            root = Path(adapter['preparation_adapter_root'])
         from types import SimpleNamespace
         executor = SimpleNamespace(artifact_cache=loop.artifact_cache, distributed=dict(
-            stage_adapter_roots=dict(compile=Path(__file__).resolve().parents[2])))
+            stage_adapter_roots=dict(compile=root)))
         task = rnd.batch_definition(executor, packet, [('compile', probe, index)], loop.settings, loop.budgets)
         req = task['request']
         size = rnd.dispatch_preparation_order('price', probe, (0, 1))
@@ -384,6 +462,8 @@ class SameR:
         item = loop.answers.pending.get(key)
         if item is not None:
             item.update(priority=priority, samer_adapter=adapter, compile_shape=shape(probe))
+            if leader:
+                item.update(priority=[0, -1, *size, probe['id'], index], leader_price=[probe['id'],index])
             if (probe['id'], index) == SERIAL_PATH:
                 item['serial_probe'] = True  # sizing only, after ordinary selection
             item['price_units'] = size[2] if size[0] == 2 else size[1]
@@ -507,6 +587,11 @@ class SameR:
             # H4 signal/Q3 heads use 0, ordinary calibration starts at M=8.
             # Preserve the full previous order (including the size suffix).
             begin_pass = time.monotonic()
+            if getattr(loop, 'precision', None):
+                for pair in passed_m.keys() - self.passed_m.keys():
+                    probe = needed[pair][2]
+                    if (shape(probe), rnd.circuit_size(probe)[0], pair == SERIAL_PATH) in self.wait_shapes:
+                        self.released.add(pair)
             self.passed_m = passed_m
             for pair, m in passed_m.items():
                 case, _, probe, i = needed[pair]

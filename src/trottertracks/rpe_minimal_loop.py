@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -67,6 +68,8 @@ class Round:
     incremental = False
     samer = None
     terminal_allfail = None
+    precision = None
+    leader_prices = None
     all_failed = frozenset()
 
     def __init__(self, planner, search):
@@ -157,6 +160,13 @@ class Round:
                     and (self.plan.get('phase2_policy') or {}).get('mode') != 'APPLY'):
                 self.terminal_allfail = TerminalAllFail(self)
             self.samer = SameR(self)
+            if planner.run.get('leader_price'):
+                from .rpe_minimal_leaders import LeaderPrices
+                self.leader_prices = LeaderPrices(self, planner.run['leader_price'])
+            if self.terminal_allfail and planner.run.get('precision'):
+                from .rpe_minimal_precision import Precision
+                self.precision = Precision(self, planner.run['precision'])
+                self.precision.restore()
 
     def index(self, rows):
         for row in rows:
@@ -500,12 +510,18 @@ class Round:
                 self.planner.issue('price', cid, exc)
 
     def advance(self, changed):
+        start = time.monotonic()
         updates = [self.answers.rows[k] for kind,k in changed
                    if kind.startswith('PREPARATION:') and k in self.answers.rows]
         if self.started:
             self.index(updates)
         else:
             updates = [r for r in updates if 'ended' in r]
+        if self.leader_prices:
+            try:
+                self.leader_prices.collect(updates)
+            except (KeyError,TypeError,OSError,ValueError) as exc:
+                self.planner.issue('leader_collect','retry',exc)
         decisions = {r['request_id'] for r in self.state['decisions']}
         additions, direct = [], []
         for row in updates:
@@ -513,12 +529,30 @@ class Round:
                 try:
                     decision = read(Path(row['directory'])/'artifacts/DECISION_RESULT.json')
                     if decision['request_id'] not in decisions:
+                        if row.get('precision') or 'precision' in decision:
+                            if not self.precision or row.get('precision') != decision['precision']['job']:
+                                raise ValueError('Different precision source')
+                            decision.pop('certificate', None)
+                            self.precision.accept(decision)
                         if 'receipts' in decision:
                             direct.extend(self.revise_prices(row, decision))
                         additions.append(decision)
                     self.planner.issues.pop(('decision_result', (row['kind'], row['key'])), None)
                 except Exception as exc:
+                    if self.precision and row.get('precision'):
+                        self.precision.holds[row['precision']] = str(exc)
                     self.planner.issue('decision_result', (row['kind'],row['key']), exc)
+            elif self.precision and row.get('precision'):
+                self.precision.holds[row['precision']] = 'Failed precision task'
+        if self.precision:
+            self.precision.seconds = time.monotonic()-start
+            if any(row.get('precision') for row in updates):
+                self.check_slots = None
+        if self.precision or self.leader_prices:
+            if self.answers.dirty:
+                changed = changed | self.answers.dirty
+                self.search.refresh(self.planner)
+                self.answers.dirty = set()
         if additions:
             self.planner.record(new_decisions=additions, new_direct=direct)
         affected = set()
@@ -536,7 +570,31 @@ class Round:
                 self.planner.issue('terminal_projection', 'retry', exc)
             if affected:
                 self.samer.reprice = True
+        if self.precision:
+            begin = time.monotonic()
+            try:
+                self.precision.refresh(changed, additions)
+                self.precision.available = True
+            except Exception as exc:
+                self.precision.available = False
+                self.precision.initial = True
+                self.planner.issue('precision_heads','retry',exc)
+            self.precision.seconds += time.monotonic()-begin
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
+        refined_only = (self.precision and self.started and not self.rebuild and updates
+                        and all(r.get('precision') for r in updates)
+                        and all(kind.startswith('PREPARATION:') or cid in {
+                            d['precision']['source']['configuration_id'] for d in additions} for kind,cid in changed))
+        if refined_only:
+            winners = {d['precision']['source']['configuration_id'] for d in additions
+                       if d['status'] == rnd.optimizer.PASS and d['precision']['source']['configuration_id']
+                       in self.samer.active}
+            try:
+                begin = time.monotonic()
+                self.samer.promote(winners)
+                self.precision.seconds += time.monotonic()-begin
+            except (ArithmeticError,ValueError,KeyError,TypeError,OSError):
+                refined_only = False
         terminal_only = (not scientific and not self.rebuild and additions and self.samer
                 and all('terminal_version' in d for d in additions)
                 and all(r['kind'] == 'PREPARATION:determination' for r in updates))
@@ -587,7 +645,7 @@ class Round:
         results = dict(PR_DF=dict(by_configuration=rows, stop_reason=None,
                                   scaled_shots=dict(estimated_order=list(leaders.values()))))
         self.last_results = results
-        if scientific or (self.samer and direct):
+        if (scientific and not refined_only) or (self.samer and direct):
             self.price_wave(results)
             if self.samer and self.answers.dirty:
                 # Select again with the new points before advancing any family.
@@ -596,6 +654,8 @@ class Round:
         boundary = dict(PR_DF=dict(by_configuration=projected))
         options = {}
         updated_ids = affected if terminal_only else None
+        if refined_only:
+            updated_ids = affected | {cid for method,cid in changed if not method.startswith('PREPARATION:')}
         if self.incremental and self.started and not self.rebuild and not additions:
             updated_ids = {cid for method, cid in changed if not method.startswith('PREPARATION:')}
         if self.planner.run.get('kappa_price_screen', {}).get('layers'):
@@ -621,7 +681,11 @@ class Round:
                                                         if self.samer else current)
                 self.rebuild = False
                 if self.state.get('routes'):
-                    self.search.refresh_routes(self.planner)
+                    ids = None
+                    if refined_only:
+                        groups = {comparison_group(indexed[cid]) for cid in updated_ids}
+                        ids = {cid for cid,c in indexed.items() if comparison_group(c) in groups}
+                    self.search.refresh_routes(self.planner,ids)
             if self.samer:
                 self.samer.reconsider(self.search.price_screen)
             options['price_screen'] = self.search.price_screen
@@ -809,8 +873,9 @@ class Round:
                                     ((pr_group(*key[:2]), progress.get(key, ('OPEN',))[0])
                                      for key in self.adaptive.families), all_failed=self.all_failed)
 
+        options = dict(refined=self.precision.refined) if self.precision else {}
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
-                                         self.upper, allowed)
+                                         self.upper, allowed, **options)
         finalists = {g:v for g,v in self.finalists.items() if allowed is None or g in allowed}
         if finalists:
             from .rpe_phase1_screening import check_action
@@ -860,6 +925,14 @@ class Round:
                 break
             offered.add(key)
         exhausted = set()
+        if self.precision and self.precision.available:
+            begin = time.monotonic()
+            try:
+                self.precision.offer(slots, offered)
+                self.planner.issues.pop(('precision_queue','retry'),None)
+            except Exception as exc:
+                self.planner.issue('precision_queue','retry',exc)
+            self.precision.seconds += time.monotonic()-begin
         for rank, (source, action) in enumerate(self.actions):
             if len(offered) >= slots:
                 break
@@ -894,6 +967,10 @@ class Round:
         directory = Path(row['directory'])
         request = read(directory/'REQUEST.json')
         cid = action['configuration_id']
+        if action['kind'] == 'MSE':
+            from .rpe_minimal_import import scientific_key
+            if scientific_key(request) != source:
+                raise ValueError('Different accepted Q3 request')
         route = request['route']
         if route.pop('input_storage', None):
             for item in route['configurations'][cid].values():
@@ -917,6 +994,12 @@ class Round:
         prior = dict(request_id=source, identity=identity, status=row['outcome_status'])
         if action['kind'] == 'TERMINAL':
             prior['MSE_upper'] = terminal_upper(row)
+        if action['kind'] == 'MSE':
+            from .rpe_minimal_store import interval
+            from .rpe_method_optimizer import frac
+            prior['MSE_lower'], prior['MSE_upper'] = [
+                dict(numerator=hex(x.numerator), denominator=hex(x.denominator))
+                for x in (frac(interval(row)[0]),self.upper(source))]
         packet = decision_packet(self.state['plan'], self.cases[cid], action, request, prior, [])
         if action['kind'] == 'PRICE':
             packet['indices'] = [i for i in range(self.plan['scope']['price_paths'])
@@ -925,9 +1008,16 @@ class Round:
         backend.settings = self.settings
         backend.wave = SimpleNamespace(policy_id=digest(self.state['policy']))
         backend.screen_files = self.planner.run['screen_files']
+        if action['kind'] == 'MSE':
+            config = self.precision.config
+            adapter = config['adapter']
+            backend.screen_files = dict(backend.screen_files, MSE=adapter['preparation_adapter_manifest']['files'])
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
         spec = backend.preparation(packet['plan'], action['kind'], sha)
         self.artifact_cache.put({sha:base64.b64encode(raw).decode()})
         self.artifact_cache.publish()
+        if action['kind'] == 'MSE':
+            return self.answers.offer(spec, priority=(2,rank), dependencies=[source],
+                    precision_adapter=adapter, cpu=1, memory=config['memory'], seconds=config['seconds'])
         return self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])

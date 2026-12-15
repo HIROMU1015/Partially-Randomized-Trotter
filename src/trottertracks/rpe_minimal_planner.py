@@ -315,7 +315,7 @@ class Planner:
                     if row['outcome_status'] != 'PREPARATION_FAILED':
                         if self.compile_memory and row['kind'] == 'PREPARATION:compile':
                             self.compile_memory.ingest(row)
-                        if row.get('serial_axes'):
+                        if row.get('serial_axes') or row.get('precision'):
                             continue  # Never mix axis modes in the parallel estimates.
                         self.samples.append((row['kind'], row['ended']-row['started'],
                                              row['cpu_seconds'], row.get('peak_tree_bytes') or row['peak_bytes'],
@@ -657,6 +657,11 @@ class Planner:
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
         status['leaders'] = self.state.get('leaders', {})
         status['kappa_price_screen'] = self.screen_status
+        if getattr(loop, 'precision', None):
+            status['precision'] = loop.precision.report()
+        if getattr(loop, 'leader_prices', None):
+            status['leader_prices'] = loop.leader_prices.status
+            status['leader_price_seconds'] = loop.leader_prices.seconds
         if getattr(loop, 'samer', None):
             status['samer_price'] = loop.samer.status
             if self.compile_memory:

@@ -1,0 +1,126 @@
+"""Direct prices for the eight closed H4 point winners, before final P4 selection."""
+from collections import Counter, defaultdict
+from fractions import Fraction
+import time
+
+from .rpe_df_closure_screening import recorded_closure
+from .rpe_kappa_price_screen import _interval
+from .rpe_price_policy import fraction
+
+GROUPS = {method+'/'+formula for method in ('FULL_PF','TRUNCATED_PF','PR_DF')
+          for formula in ('2nd','4th','4th(m5_best)')} - {'PR_DF/2nd'}
+
+
+def plan_prices(case, best, axes, market):
+    """Only P4 and the current validated layer can supply a PR upper endpoint."""
+    pr = case['method'] == 'PR_DF'
+    upper, need = Fraction(), {}
+    for cell, x, y in zip(case['rounds'], best['N_X'], best['N_Y'], strict=True):
+        pid = cell['id']
+        for axis,n in (('X',x),('Y',y)):
+            if not n:
+                continue
+            if pr:
+                rec = market.current[pid,axis]
+                basis = rec.get('basis',{})
+                if (rec['stage'] != 'P4' and (basis.get('validation_version') != market.spec['validation_version']
+                        or basis.get('sha256') != market.spec['sha256'])) or not _interval(rec):
+                    need[pid] = cell
+                    continue
+                value = fraction(rec['hi'])
+            else:
+                quote = axes[pid,axis]
+                if quote['kind'] != 'DIRECT_COMPILED_RZ':
+                    need[pid] = cell
+                    continue
+                value = fraction(quote['unit_price_RZ'])
+            upper += n*value
+    return need, None if need else upper
+
+
+class LeaderPrices:
+    def __init__(self, loop, adapter):
+        self.loop, self.adapter = loop, adapter
+        self.pending, self.values, self.status, self.owners = {}, {}, {}, defaultdict(set)
+        self.closed, self.previous, self.changes = {}, {}, Counter()
+        self.observed = 0
+        self.requested = defaultdict(set)
+        self.seconds = 0.
+        for cid,record in loop.state['prices'].items():
+            case = loop.cases.get(cid)
+            if case and case['method'] in ('FULL_PF','TRUNCATED_PF'):
+                for a in next(iter(record['methods'].values()))['axes']:
+                    if a['kind'] != 'DIRECT_COMPILED_RZ':
+                        self.owners[a['physical_id']].add((case['method'],cid))
+
+    def axes(self, axes):
+        return [dict(a,kind='DIRECT_COMPILED_RZ',unit_price_RZ=self.values[a['physical_id']][a['axis']])
+                if a['physical_id'] in self.values else a for a in axes]
+
+    def collect(self, updates):
+        l = self.loop
+        for row in updates:
+            if not row.get('leader_price') or row['outcome_status'] != 'PREPARATION_COMPLETE':
+                continue
+            pid = row['leader_price'][0]
+            if pid in self.owners and pid not in self.values:
+                try:
+                    self.values[pid] = l.samer.sample(pid,0)
+                    l.answers.dirty.update(self.owners[pid])
+                except (OSError, KeyError, ValueError, TypeError) as exc:
+                    l.planner.issue('leader_input',pid,exc)
+                    l.answers.dirty.add((row['kind'],row['key']))
+
+    def ready(self, case):
+        entries = self.loop.state.get('entries',{}).get(case['id'],{}).get('signal_closure',{})
+        return all(self.closed.get(cell['id'],entries.get(str(m),{}).get('status'))=='WITHIN_STRICT_TOLERANCE'
+                   for m,cell in enumerate(case['rounds']))
+
+    def update(self):
+        start = time.monotonic()
+        l = self.loop
+        for d in l.state['decisions'][self.observed:]:
+            for row in d.get('rounds',{}).values():
+                self.closed[row['physical_id']] = recorded_closure(row)['status']
+        self.observed = len(l.state['decisions'])
+        wanted = {}
+        status = {}
+        for group in sorted(GROUPS & l.search.leaders.keys()):
+            cid = l.search.leaders[group]['configuration_id']
+            case = l.cases[cid]
+            win = l.search.results[case['method'],cid]
+            info = status[group] = dict(cid=cid,point=str(win['cost']),upper=None)
+            if not self.ready(case):
+                info['closure_pending'] = True
+                continue
+            if self.previous.setdefault(group,cid) != cid:
+                self.changes[group] += 1
+                self.previous[group] = cid
+            axes = next(iter(l.state['prices'][cid]['methods'].values()))['axes']
+            need, u = plan_prices(case,win,{(a['physical_id'],a['axis']):a for a in self.axes(axes)},l.samer)
+            n = 8 if case['method']=='PR_DF' else 1
+            for pid, cell in need.items():
+                for i in range(n):
+                    if (pid,i) not in l.paid and (pid,i) not in l.samer.p4_paths:
+                        wanted.setdefault((pid,i),(group,case,cell))
+                        self.requested[group].add((pid,i))
+            paths = self.requested[group]
+            info.update(upper=str(u) if u is not None else None, missing=len(need),
+                        circuits=len({p for p,i in paths}), paths=len(paths),
+                        accepted=sum(p in l.paid for p in paths), changes=self.changes[group])
+        for pair,key in list(self.pending.items()):
+            if pair not in wanted:
+                if key not in l.planner.assigned:
+                    l.answers.pending.pop(key,None)
+                del self.pending[pair]
+        for pair,(group,case,cell) in wanted.items():
+            if pair in self.pending and self.pending[pair] in l.answers.pending:
+                continue
+            try:
+                key = l.samer.offer(case, pair[0], cell, pair[1], leader=self.adapter)
+                self.pending[pair] = key
+                l.planner.issues.pop(('leader_price',pair),None)
+            except (OSError,KeyError,ValueError,TypeError) as exc:
+                l.planner.issue('leader_price',pair,exc)
+        self.status = status
+        self.seconds = round(time.monotonic()-start,6)

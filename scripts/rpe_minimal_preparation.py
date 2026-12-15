@@ -12,9 +12,10 @@ def main(work, config, adapter=None):
     profile = dict(run['preparation_profile'], work_dir=str(work),
                    artifact_cache_directory=str(work/'cache'),
                    prior_artifact_cache_directories=[str(work/'input-cas')])
-    if adapter and req['preparation']['stage'] == 'compile' and run['molecule'] == 'H4':
+    stage = req['preparation']['stage']
+    if adapter and stage in ('compile','determination') and run['molecule'] == 'H4':
         for item in profile['preparation_profiles']:
-            if item['stage'] == 'compile':
+            if item['stage'] == stage:
                 item['profile'].update(adapter)
     assignment = dict(job_id=req['request_id'], request=req, request_sha256=digest(req),
                       source_manifest=req['preparation']['source'])

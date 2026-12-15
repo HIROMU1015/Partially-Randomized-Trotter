@@ -22,6 +22,9 @@ from trottertracks.rpe_price_policy import fraction
 def execute(packet, provider_path, assets, view, output):
     action, req, prior = packet['action'], packet['request'], packet['outcome']
     kind, plan, case = action['kind'], packet['plan'], packet['case']
+    if kind == 'MSE':
+        from trottertracks.rpe_minimal_precision import execute as refine
+        return refine(packet, view)
     if (kind not in ('TERMINAL', 'STRICT_CLOSURE', 'PRICE') or action['phase'] != 1
             or action['evaluator'] != VERSION or allocation_id(req) != action['allocation']
             or action['id'] != digest({k: v for k, v in action.items() if k != 'id'})

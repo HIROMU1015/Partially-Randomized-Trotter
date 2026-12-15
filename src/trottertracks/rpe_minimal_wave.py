@@ -54,7 +54,11 @@ class TerminalAllFail:
         return before ^ after
 
     def covered(self, cid, row):
-        if (row.get('minimum_status') != 'NO_CONFIRMED_GRID_POINT' or row.get('best')
+        precision = getattr(self.loop, 'precision', None)
+        refined = bool(precision and any(a.get('job') in precision.overrides
+                                        for a in row.get('allocations', ())))
+        if ((row.get('minimum_status') != 'NO_CONFIRMED_GRID_POINT' and not (
+                refined and row.get('minimum_status') == 'NO_GRID_POINT_MEETS_LIMIT')) or row.get('best')
                 or row.get('execution_hold') or row.get('technical_recovery_only')
                 or (row.get('adaptive_shots') or {}).get('wait')):
             return False
@@ -69,7 +73,7 @@ class TerminalAllFail:
                 or {tuple(a['vector']) for a in allocations} != grid):
             return False
         signal = loop.state.get('entries', {}).get(cid, {}).get('signal_packet_sha256', self.signals.get(cid))
-        seen = False
+        seen = refined
         for a in allocations:
             if (a.get('conflicting_results') or a.get('smallest_grid_k') is None
                     or any(type(n) is not int for axis in ('N_X', 'N_Y') for n in a[axis])
@@ -164,9 +168,11 @@ def price_cohorts(cases, rows, state, frontier, *, all_failed=()):
     return complete
 
 
-def screen(cases, rows, state, paths, upper, price_groups=None):
+def screen(cases, rows, state, paths, upper, price_groups=None, *, refined=()):
     """Read an exact upper endpoint only for a terminal proof which uses it."""
     checks = list(completed_checks(state.get('decisions', ())))
+    if refined:
+        checks = [(a,p) for a,p in checks if a['kind'] != 'TERMINAL' or a['allocation'] not in refined]
     proofs = {a['allocation'] for a, _ in checks if a['kind'] == 'TERMINAL'}
     unavailable = set()
     for row in rows:

@@ -33,7 +33,7 @@ def command(run, task, work):
     request = task['request']
     replace(work/'REQUEST.json', request)
     if 'preparation' in request:
-        if adapter := task.get('samer_adapter'):
+        if adapter := task.get('samer_adapter') or task.get('precision_adapter'):
             if task.get('serial_axes'):
                 adapter = dict(adapter, task_cpu_count=1)
             entry = Path(adapter['preparation_adapter_root'])/'scripts/rpe_minimal_preparation.py'

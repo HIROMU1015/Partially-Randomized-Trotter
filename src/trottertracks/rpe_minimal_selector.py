@@ -110,6 +110,12 @@ class IncrementalSearch:
                 if not answers.dirty:
                     break
                 self.refresh(planner)
+            if getattr(self.loop, 'leader_prices', None):
+                try:
+                    self.loop.leader_prices.update()
+                    planner.issues.pop(('leader_selection','retry'),None)
+                except Exception as exc:
+                    planner.issue('leader_selection','retry',exc)
         else:
             answers.dirty.clear()
 
@@ -156,13 +162,21 @@ class IncrementalSearch:
                     continue
                 prices = state.get('prices', {}).get(cid, {}).get('methods', {})
                 axes = next(iter(prices.values()))['axes'] if prices else []
+                direct = getattr(self.loop, 'leader_prices', None)
+                if direct and method in ('FULL_PF','TRUNCATED_PF'):
+                    axes = direct.axes(axes)
                 horizon = (len(next(iter(rows.values()))['N_X'])-1 if rows else template['expected']['M'])
                 candidate = dict(configuration_id=cid, name=cid, method=method, key={}, ready=True,
                                  M=horizon, labels=[], needs=[],
                                  terminal_shot_minimum=state.get('terminal_minima', {}).get(cid, 1),
                                  prices=registered_prices([x['unit_price_RZ'] for x in axes]) if axes else None)
+                precision = getattr(self.loop, 'precision', None)
+                selected = rows.values()
+                if precision and precision.overrides:
+                    selected = [dict(a,outcome_status=precision.overrides[k]) if k in precision.overrides
+                                else a for k,a in rows.items()]
                 def ordinary(**options):
-                    return select(method, [candidate], (a for a in rows.values()
+                    return select(method, [candidate], (a for a in selected
                                   if not a.get('standby') or a['key'] in answers.adopted),
                                   state['problem']['search'], **options)
                 result = ordinary()

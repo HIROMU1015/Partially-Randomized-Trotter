@@ -28,6 +28,10 @@ def main(role, control, node, root, version):
                         return 0
                     if cfg.get('samer_price') and service.run['molecule'] == 'H4':
                         service.run['samer_price'] = cfg['samer_price']
+                        if cfg.get('precision'):
+                            service.run['precision'] = cfg['precision']
+                        if cfg.get('leader_price'):
+                            service.run['leader_price'] = cfg['leader_price']
                     service.tick(paused=cfg['state'] == 'paused')
             except OSError as exc:
                 print(exc, file=sys.stderr, flush=True)

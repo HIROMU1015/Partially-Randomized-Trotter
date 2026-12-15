@@ -211,6 +211,10 @@ def publish(root, task, work, metrics):
         req = task['request']
         if 'preparation' in req:
             row['outputs'] = req['preparation'].get('outputs', [])
+            if task.get('precision_adapter'):
+                row['precision'] = task['dependencies'][0]
+            if task.get('leader_price'):
+                row['leader_price'] = task['leader_price']
         if 'configuration_id' in req:
             row.update({k: req[k] for k in ('configuration_id', 'N_X', 'N_Y')})
         row.update(compact(outcome))

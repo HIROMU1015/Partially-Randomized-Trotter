@@ -1000,13 +1000,20 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
     if stage != "signal":
         if plan.get('adaptive_price_calibration') is True:
             pricing = transport_module('rpe_hchain_adaptive_price')
-            if plan.get('samer_calibration'):
+            if plan.get('leader_direct'):
+                if stage != 'compile' or plan['binding']['system'] != 'H4' or plan.get('samer_calibration'):
+                    raise ValueError('Expected a direct H4 compile')
+                # Only exact cells of independently restored schedules can match.
+                ids = {cell['id'] for cell,_,_ in selected}
+                restored_plan['designs'] = [dict(anchors=[c for case in restored_plan['cases']
+                    for c in case['rounds'] if c['id'] in ids], holdout=None)]
+            elif plan.get('samer_calibration'):
                 # Restore from the same verified case, including minimum R.
                 restored_plan['designs'] = pricing.samer_designs(restored_plan['cases'],
                                                                   plan['samer_calibration'], provider)
             else:
                 restored_plan["designs"] = pricing.allowed_designs(state.cases, provider)
-            if plan.get('matched_pr_price') is True and not plan.get('samer_calibration'):
+            if plan.get('matched_pr_price') is True and not plan.get('samer_calibration') and not plan.get('leader_direct'):
                 policy = (transport_package_module('rpe_price_policy').PricePolicy(**plan['price_policy'])
                           if plan.get('price_policy') else None)
                 for design in pricing.matched_designs(restored_plan['cases'], provider,
