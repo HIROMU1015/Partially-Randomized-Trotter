@@ -615,6 +615,8 @@ class Round:
                                             {**current, **self.samer.current})
                 except (OSError, KeyError, ValueError, TypeError, ArithmeticError):
                     snapshot = None
+                if snapshot and self.leader_prices:
+                    snapshot.dual_prices(self.leader_prices.ceilings)
                 self.samer.reconsider(snapshot)
             return
         from .rpe_df_closure_screening import recorded_closure
@@ -678,6 +680,8 @@ class Round:
                 self.search.price_screen = build_screen(self.planner.run, self.plan, self.adaptive.search_cases,
                                                         rows, {**current, **self.samer.current}
                                                         if self.samer else current)
+                if self.leader_prices:
+                    self.search.price_screen.dual_prices(self.leader_prices.ceilings)
                 self.rebuild = False
                 if self.state.get('routes'):
                     ids = None
@@ -783,7 +787,7 @@ class Round:
             self.artifact_cache.publish()
         self.planner.record(routes={row['configuration_id']:template})
 
-    def route(self, case, names):
+    def route_inputs(self, case, names):
         import rpe_hchain_q3 as q3
         from .rpe_preparation_artifacts import reference_hchain_q3
         for name in names:
@@ -797,6 +801,11 @@ class Round:
             execution_profile=dict(self.state['round']['executor'], dp_workers=None))
         request = reference_hchain_q3(template, self.artifact_cache)
         self.artifact_cache.publish()
+        return request, entry
+
+    def route(self, case, names):
+        cid = case['id']
+        request, entry = self.route_inputs(case,names)
         self.planner.record(routes={cid:request}, entries={cid:entry},
             terminal_minima={cid:entry.get('terminal_shot_minimum', 1)},
             dependencies={cid:list(dict.fromkeys(self.outputs[name]['key'] for name in names))})
@@ -873,9 +882,14 @@ class Round:
                                      for key in self.adaptive.families), all_failed=self.all_failed)
 
         options = dict(refined=self.precision.refined) if self.precision else {}
+        if self.leader_prices and self.leader_prices.ceilings:
+            options['ceilings'] = self.leader_prices.ceilings
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
                                          self.upper, allowed, **options)
         finalists = {g:v for g,v in self.finalists.items() if allowed is None or g in allowed}
+        if self.leader_prices:
+            finalists = {g:v for g,v in finalists.items()
+                         if self.leader_prices.status.get(g,{}).get('group_close_ready',True)}
         if finalists:
             from .rpe_phase1_screening import check_action
             from .rpe_phase2_decision import allocation_id

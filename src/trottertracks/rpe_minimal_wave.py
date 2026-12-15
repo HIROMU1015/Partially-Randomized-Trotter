@@ -168,7 +168,7 @@ def price_cohorts(cases, rows, state, frontier, *, all_failed=()):
     return complete
 
 
-def screen(cases, rows, state, paths, upper, price_groups=None, *, refined=()):
+def screen(cases, rows, state, paths, upper, price_groups=None, *, refined=(), ceilings=None):
     """Read an exact upper endpoint only for a terminal proof which uses it."""
     checks = list(completed_checks(state.get('decisions', ())))
     if refined:
@@ -191,7 +191,8 @@ def screen(cases, rows, state, paths, upper, price_groups=None, *, refined=()):
     current = {(x['physical_id'], x['axis']): x for x in state.get('direct', ())}
     settings = state['round']['hchain']['phase1_screening']
     return plan_checks(cases, rows, current, checks, actions=settings['actions'], paths=paths,
-                       threshold=Fraction(EPSILON)**2, price_cohorts=price_groups, cohort=comparison_group)
+                       threshold=Fraction(EPSILON)**2, price_cohorts=price_groups, cohort=comparison_group,
+                       ceilings=ceilings)
 
 
 def grid_exclusions(plan, policy, cases, minima):

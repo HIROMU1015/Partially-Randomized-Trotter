@@ -662,6 +662,9 @@ class Planner:
         if getattr(loop, 'leader_prices', None):
             status['leader_prices'] = loop.leader_prices.status
             status['leader_price_seconds'] = loop.leader_prices.seconds
+            if flags := getattr(loop.leader_prices,'neighbors',None):
+                status['neighbor_q3'] = dict(requested=len(flags.requests),
+                    accepted=sum(k in rows for k in flags.requests), reading=len(flags.reads))
         if getattr(loop, 'samer', None):
             status['samer_price'] = loop.samer.status
             if self.compile_memory:

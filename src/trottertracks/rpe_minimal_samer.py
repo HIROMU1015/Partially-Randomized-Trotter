@@ -254,6 +254,9 @@ class SameR:
             self.deferred = held
         self.bands = Counter(len(case['rounds']) - 1
                              for pair, (case, *_) in self.needed.items() if pair not in held)
+        from .rpe_minimal_screen import comparison_group
+        self.by_group = dict(Counter(comparison_group(self.needed[pair][0])
+                                     for pair in held-self.allfail_paths))
         self.last_leaders = screen.leaders.copy() if screen else None
         self.reprice = screen is None
         self.decision_seconds = time.monotonic()-start
@@ -314,7 +317,7 @@ class SameR:
         priced = len(deferred) - len(self.allfail_paths)
         self.status.update(terminal_allfail_paths=len(self.allfail_paths),
             terminal_allfail_configurations=len(getattr(loop, 'all_failed', ())),
-            price_deferred=priced, price_defer_reason=(
+            price_deferred_by_group=getattr(self,"by_group",{}), price_deferred=priced, price_defer_reason=(
             'remaining dependent configurations have estimated L > U within their method/formula' if priced else None),
             price_defer_seconds=round(getattr(self, 'decision_seconds', 0), 4))
         capacity = sum(n['cpu'] for n in nodes.values())
@@ -345,6 +348,8 @@ class SameR:
                 if pair in self.needed and (job.get('samer_adapter') or pair in self.allfail_paths or
                         key in (beats.get(node) or {}).get('running', ())):
                     pending.setdefault(key, job.copy())
+            if key in pending and pending[key].get('leader_price'):
+                continue
             if key in pending and pair in self.needed:
                 # Restore just the resource hints on older, immutable packets.
                 item = pending[key]

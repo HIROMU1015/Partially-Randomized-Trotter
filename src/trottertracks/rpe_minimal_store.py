@@ -216,6 +216,8 @@ def publish(root, task, work, metrics):
             if task.get('leader_price'):
                 row['leader_price'] = task['leader_price']
         if 'configuration_id' in req:
+            if task.get('neighbor'):
+                row.update(neighbor=True, standby=True)
             row.update({k: req[k] for k in ('configuration_id', 'N_X', 'N_Y')})
         row.update(compact(outcome))
         if outcome['status'] == 'PREPARATION_COMPLETE':
