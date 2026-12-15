@@ -241,7 +241,7 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
             elif p4_mode == 'LEGACY' and a['cost']['missing'] and paths >= 8 and scoped[cid]['method'] == 'PR_DF':
                 # Do not reserve a shared cell on behalf of a still-open cohort.
                 if price_cohorts is not None and cohort not in price_cohorts:
-                    break
+                    continue  # A later PASS may still need strict closure.
                 if 'PRICE' in actions and a['job']:
                     missing = a['cost']['missing']
                     if cohort in result['incumbents']:

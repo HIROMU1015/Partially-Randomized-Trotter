@@ -46,7 +46,7 @@ q3 の発行上限を指定できる。再起動しても受け箱の履歴を�
 変更可能な `OPS.json` の例。ノードの cpu、memory、end は割当済み資源と
 予約の終了時刻（Unix 秒）を使う。下の end は説明用の値で実際の予約には使わない。
 時間は秒、容量はバイト。見積秒 × factor ＋ grace を超えた仕事は heartbeat と status.json の overdue に表示し、実行を続ける。
-時間とメモリには標本の95百分位 × margin を使い、実効 CPU は CPU 秒 / 経過秒の95百分位を
+時間とメモリには標本の95百分位 × margin を使い、実効 CPU は同じ種類の CPU 秒の合計を経過秒の合計で割り、
 0.1単位で切り上げる（最低1）。実行時のスレッド数は整数に切り上げる。
 資源不足による拒否は max_assignments に含めない。系列や価格、判定の入力に問題があれば
 issue_count と issues（先頭10件）を見て、次の結果到着時の再処理を確認する。
@@ -102,9 +102,11 @@ status の割当と索引への新しい受理を確認する。稼働中の版�
 価格は種類別と大きさ比例の見積もりの大きい方。固定費が支配する小回路を除き、
 1 万単位以上で単位当たりの95百分位を学ぶ。H4 の初期値は 009 と 017 の実測。
 種類ごとに直近 4096 標本を残し、発行済みの予約値は更新しない。Q3 の DP は常に 1。
-PREPARATION_FAILED で signal がある場合だけ確定を見送り、元の max_assignments 内で
-メモリを上げて再発行する。status の preparation_failures は現 RUN の索引と実行失敗を
+PREPARATION_FAILED で signal がある場合だけ確定を見送り、max_assignments の回数からも除く。
+前回の予約とプロセス木のピークの大きい方の 1.25 倍以上で再発行する。
+どのノードの予約にも収まらなければ exhausted とする。status の preparation_failures は現 RUN の索引と実行失敗を
 種類・phase・signal 有無で集計する。signal_reissued は実際に受け箱へ出した件数。
+signal_waiting_count は出し直し待ちの全件数、signal_waiting はその先頭 10 件。
 exhausted_count と exhausted_reasons で上限に達した件数と最後の理由を確認する。
 
 running 中の実行係は約 30 秒ごとに準備の本体と子孫を調べる。同じ木が 10 分以上

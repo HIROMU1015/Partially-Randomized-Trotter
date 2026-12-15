@@ -124,8 +124,11 @@ def estimates(samples, margin, seed=None):
         estimate = result[kind] = dict(seconds=high([v[0] for v in values])*margin)
         if memory := [v[2] for v in values if v[2]]:
             estimate['memory'] = math.ceil(high(memory)*margin)
-        if ratios := [c/s for s, c, _, _ in values if c]:
-            estimate['cpu'] = max(1, math.ceil(10 * high(ratios)) / 10)
+        # Weight by elapsed seconds so short bursts do not dominate the reservation.
+        measured = [(wall, cpu) for wall, cpu, _, _ in values if cpu is not None]
+        if measured:
+            wall, cpu = zip(*measured)
+            estimate['cpu'] = max(1, math.ceil(10 * math.fsum(cpu) / math.fsum(wall)) / 10)
         rates = [m/u for _, _, m, u in values if m and u and u >= 10000]
         if rates:
             estimate['per_unit'] = high(rates)*margin
@@ -192,10 +195,15 @@ class Planner:
         for box in (root/'nodes').glob('*/inbox.jsonl'):
             node = box.parent.name
             for msg in self.streams.tail(box):
-                self.count.update(msg.get('failed', ()))
                 self.signal_reissued += msg.get('signal_reissued', 0)
-                for key, detail in msg.get('failure_reasons', {}).items():
-                    self.failure(key, *detail)
+                for key in msg.get('failed', ()):
+                    detail = msg.get('failure_reasons', {}).get(key)
+                    if detail is None:  # older inbox without diagnostics
+                        self.count[key] += 1
+                    elif self.failure(key, *detail):
+                        before = self.assigned.get(key)
+                        if before and before[0] == node and before[1].get('samer_adapter'):
+                            self.restore_retry(before[1])
                 for key in msg.get('withdraw', ()):
                     if self.assigned.get(key, (None,))[0] == node:
                         del self.assigned[key]
@@ -212,12 +220,8 @@ class Planner:
                     # adapter would generate a different PLAN for this path.
                     if (node, key) in self.displaced:
                         self.displaced.remove((node, key))
-                        self.retry_memory[key] = max(self.retry_memory[key], task['memory'])
-                        if key not in self.answers.rows:
-                            packet = {k:v for k,v in task.items() if k not in ('cpu','memory','number')}
-                            if units := price_units(task):
-                                packet['price_units'] = units
-                            self.answers.pending[key] = packet
+                        self.raise_memory(key, task['memory'])
+                        self.restore_retry(task)
                         continue
                     if key not in self.answers.rows and (key not in self.assigned or
                             task['number'] > self.assigned[key][1]['number']):
@@ -225,13 +229,33 @@ class Planner:
         for spec in self.run.get('tasks', ()):
             self.answers.offer(**spec)
 
+    def restore_retry(self, task):
+        key = task['key']
+        if key not in self.answers.rows:
+            packet = {k:v for k,v in task.items() if k not in ('cpu','memory','number')}
+            if units := price_units(task):
+                packet['price_units'] = units
+            self.answers.pending[key] = packet
+
+    def raise_memory(self, key, previous):
+        # A displaced result and its original assignment arrive separately.
+        self.retry_memory[key] = max(self.retry_memory.get(key, 0), (5*previous + 3)//4)
+
+    def exhausted(self, key):
+        return self.count[key] >= self.limits or (
+            key in self.retry_memory and all(self.retry_memory[key] > n['memory']
+                                              for n in self.ops['nodes'].values()))
+
     def failure(self, key, kind, reason, memory):
         self.last_error[key] = reason[:200]
-        if match := SIGNAL.match(reason):
-            _, peak, phase = match.groups()
-            self.preparation_failures[kind, phase, True] += 1
-            self.retry_memory[key] = max(self.retry_memory.get(key, 0), memory,
-                                         math.ceil(int(peak)*self.ops.get('margin', 1.25)))
+        match = SIGNAL.match(reason)
+        if not match or not kind.startswith('PREPARATION:'):
+            self.count[key] += 1
+            return False
+        _, peak, phase = match.groups()
+        self.preparation_failures[kind, phase, True] += 1
+        self.raise_memory(key, max(memory, int(peak)))
+        return True
 
     def issue(self, stage, key, error):
         self.issues[stage, key] = f'{type(error).__name__}: {error}'[:240]
@@ -268,7 +292,6 @@ class Planner:
                 if row.get('outcome_status') == 'PREPARATION_FAILED':
                     if reason := legacy_failure(row):
                         self.displaced.add((row['node'], key))
-                        self.count[key] += 1
                         self.failure(key, row['kind'], reason, 0)
                         continue
                     self.preparation_failures[row['kind'], row['failure_phase'], False] += 1
@@ -367,13 +390,13 @@ class Planner:
             loop.samer.fill(sized, ahead, nodes, beats)
         if elastic:
             waiting = phase1_cpu_wait(((k, sized(t)) for k, t in pending.items()
-                                       if self.count[k] < self.limits and ready(t)), self.assigned, live)
+                                       if not self.exhausted(k) and ready(t)), self.assigned, live)
             if loop.check_slots is None or waiting != loop.cpu_wait:
                 loop.fill_checks(cpu_wait=waiting, beats=beats)
             self.screen_status.update(check_slots=loop.check_slots, phase1_cpu_wait=waiting)
 
         tasks = {k: sized(v) for k,v in pending.items()
-                 if self.count[k] < self.limits and ready(v)}
+                 if not self.exhausted(k) and ready(v)}
         # The existing selector generates admissible standby rows. Never adopt on prefetch.
         supply = sum(seconds(t) for k, t in tasks.items() if k not in self.assigned)
         # Count only capacity not already committed in this window.
@@ -392,7 +415,7 @@ class Planner:
                 and hasattr(self.selector, 'prefetch_standby')):
             for item in self.selector.prefetch_standby(self):
                 k = item['key']
-                if k not in rows and k not in pending and ready(item) and (k in self.assigned or self.count[k] < self.limits):
+                if k not in rows and k not in pending and ready(item) and (k in self.assigned or not self.exhausted(k)):
                     tasks[k] = dict(sized(item), standby=True, priority=[math.inf])
 
         for key, (node, task) in list(self.assigned.items()):
@@ -446,10 +469,9 @@ class Planner:
                     self.prefetch_counts['withdrawn'] += 1
             for key, detail in failures[node].items():
                 self.failure(key, *detail)
-                self.count[key] += 1
                 if key in tasks and key in self.retry_memory:
                     tasks[key]['memory'] = max(tasks[key]['memory'], self.retry_memory[key])
-                if self.count[key] >= self.limits:
+                if self.exhausted(key):
                     tasks.pop(key, None)
                     if loop and key in getattr(loop, 'checks', ()):
                         refill = True
@@ -459,7 +481,7 @@ class Planner:
             else:
                 loop.fill_checks()
             for key in loop.checks:
-                if key in pending and ready(pending[key]) and self.count[key] < self.limits:
+                if key in pending and ready(pending[key]) and not self.exhausted(key):
                     tasks[key] = sized(pending[key])
         for node, batch in updates.items():
             for i in range(0, len(batch), 64):
@@ -531,8 +553,13 @@ class Planner:
         cutoff = time.time()-3600
         self.recent = collections.deque(t for t in self.recent if t >= cutoff)
         self.waiting = {k:v for k,v in self.waiting.items() if k in pending}
-        exhausted = [k for k in pending if self.count[k]>=self.limits and k not in self.assigned]
-        retry_waiting = [k for k in self.retry_memory if k in pending and k not in self.assigned
+        # Include a larger learned estimate as well as the mandatory retry floor.
+        retries = (self.retry_memory.keys() & pending.keys()) - self.assigned.keys()
+        oversized = {k for k in retries if all(sized(pending[k])['memory'] > n['memory']
+                                                  for n in nodes.values())}
+        exhausted = [k for k in pending if k not in self.assigned and
+                     (self.count[k] >= self.limits or k in oversized)]
+        retry_waiting = [k for k in self.retry_memory if k in retries and k not in oversized
                          and self.count[k] < self.limits]
         status = dict(accepted=len(rows), assigned=len(self.assigned), pending=len(pending),
                       idle_cpu={n:b['cpu'] for n,b in beats.items() if b},
@@ -543,13 +570,15 @@ class Planner:
                       issues=[dict(stage=stage, key=key, reason=why)
                               for (stage,key),why in list(self.issues.items())[:10]],
                       exhausted=exhausted[:10], exhausted_count=len(exhausted),
-                      exhausted_reasons={k:self.last_error.get(k, 'unknown') for k in exhausted[:10]},
+                      exhausted_reasons={k:('signal retry memory exceeds node' if k in oversized
+                                            else self.last_error.get(k, 'unknown')) for k in exhausted[:10]},
                       preparation_failures=[dict(kind=k, phase=p, signal=sig, count=n)
                                             for (k,p,sig),n in self.preparation_failures.most_common(20)],
                       stall_killed=sum(b.get('stall_killed', 0) for b in beats.values() if b),
                       stall_killed_keys=[key for b in beats.values() if b
                                          for key in b.get('stall_killed_keys', ())][:10],
-                      signal_reissued=self.signal_reissued, signal_waiting=retry_waiting[:10],
+                      signal_reissued=self.signal_reissued, signal_waiting_count=len(retry_waiting),
+                      signal_waiting=retry_waiting[:10],
                       stalled=[n for n in nodes if not beats[n] and self.clock()-self.beats[n][1]>=600],
                       differences=self.differences, prefetch=self.prefetch_counts.copy(),
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})

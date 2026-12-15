@@ -764,7 +764,8 @@ class Round:
             from .rpe_phase1_screening import check_action
             from .rpe_phase2_decision import allocation_id
             closed = {f'PR_DF/{m}' for m in finalists}
-            self.actions = [(group,a) for group,a in self.actions if group not in closed]
+            self.actions = [(group, a) for group, a in self.actions
+                            if group not in closed or a['kind'] != 'PRICE']
             for m, winner in finalists.items():
                 for pid in sorted({pid for pid,_ in winner['required_p4']}):
                     action = check_action(dict(winner, allocation=allocation_id(winner)), 'PRICE',
@@ -821,9 +822,9 @@ class Round:
                     ready = all(dep in self.answers.rows and
                                 self.answers.rows[dep]['outcome_status'] != 'PREPARATION_FAILED'
                                 for dep in task['dependencies'])
-                    if key in self.planner.assigned or (ready and self.planner.count[key] < self.planner.limits):
+                    if key in self.planner.assigned or (ready and not self.planner.exhausted(key)):
                         offered.add(key)
-                    elif self.planner.count[key] >= self.planner.limits:
+                    elif self.planner.exhausted(key):
                         exhausted.add(key)
                     else:
                         self.answers.pending.pop(key, None)

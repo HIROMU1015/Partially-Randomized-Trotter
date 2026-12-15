@@ -1168,6 +1168,12 @@ def test_price_waits_for_its_own_selection_frontier_and_grid():
                  numerical=dict(closure=0.), signal=dict(allowance_evidence=dict(raw_corrected_vector_closure=0.)))
     proofs = [(closure, dict(rounds={'0':proof}))]
     assert checks(blocked, proofs) == [terminal]
+    data.update(cases('later'))
+    rows.append(row('later', 3, PASS))
+    next_closure, same_terminal = checks(blocked, proofs)
+    assert next_closure['kind'] == 'STRICT_CLOSURE' and next_closure['configuration_id'] == 'later'
+    assert same_terminal == terminal
+    rows.pop()
     assert [a['kind'] for a in checks(closed, proofs)] == ['PRICE', 'TERMINAL']
     rows[1]['allocations'][0]['cost'] = None
     assert checks(closed, proofs) == [terminal]
@@ -1510,3 +1516,122 @@ def test_stall_requires_uninterrupted_idle_preparation(tmp_path, monkeypatch):
     now[0] = 2250
     w.check_stalls()
     assert sent == [3, 4]
+
+
+def test_last_same_r_price_opens_new_kappa_signal(tmp_path, monkeypatch):
+    from test_rpe_adaptive_common_driver import fixture as family
+    from test_rpe_h4_q_extrapolation import fixture as price_fixture
+    from trottertracks.rpe_minimal_loop import Round, rnd
+    from trottertracks.rpe_minimal_selector import IncrementalSearch
+    from trottertracks.rpe_hchain_price_wave import PASS
+
+    plan, provider = family('H4')
+    monkeypatch.setattr(rnd, 'load_provider', lambda *_: (provider, provider))
+    fixture(tmp_path, [])
+    search = IncrementalSearch()
+    p = Planner(tmp_path, selector=search)
+    _, _, run = price_fixture(tmp_path)
+    p.run.update(molecule='H4', price_root=str(tmp_path), samer_price=run['price_rule'],
+                 fixed_plan_sha256='mock-plan', kappa_price_screen=dict(layers=[]))
+    cases = plan.pop('cases')
+    plan['provider_contract'] = None
+    settings = dict(provider_directory='provider', provider_source=dict(commit='fixture', files={}),
+                    plan=dict(sha256='fixed'), assets={}, batch_sizes=dict(signal=2),
+                    matched_pr_price=True, adaptive_price_calibration=True)
+    grid = dict(M=[0], adaptive_bounds=False, compare_paper=False, grid=dict(divisor=4, min_k=0, max_k=0))
+    policy = dict(rule='RPE_SCALED_SHOTS_V1', exploratory_cost=True, max_steps_per_method=None,
+                  native_hchain_horizons=True, work_conserving_search=True, scaled_shots=grid)
+    p.record(plan=plan, cases=cases, problem=dict(search=policy), direct=[], decisions=[], prices={},
+             round=dict(hchain=settings), models={}, terminal_minima={},
+             adaptive=dict(seed_ids=sorted(c['id'] for c in cases), fixed_plan_sha256='fixed', waves=[]))
+    for i, case in enumerate(cases):
+        pid = case['rounds'][0]['id']
+        p.answers.ingest(dict(key='s'+pid, kind='PREPARATION:signal', outputs=[f'signals/{pid}.json'],
+                              outcome_status='PREPARATION_COMPLETE'))
+        p.answers.ingest(dict(key='q'+pid, kind='PR_DF', configuration_id=case['id'],
+                              outcome_status=PASS, N_X=[11], N_Y=[11]))
+        path = f'prices/{pid}-0.json'
+        price = dict(key='p'+pid, kind='PREPARATION:compile', outputs=[path],
+                     outcome_status='PREPARATION_COMPLETE',
+                     price={'artifacts/'+path:{a:dict(rz=3-i) for a in 'XY'}})
+        if i < 2:
+            p.answers.ingest(price)
+    loop = search.loop = Round(p, search)
+    loop.samer.active.update(c['id'] for c in cases)
+    search(p)
+    assert not p.issues and not loop.adaptive.waves and loop.samer.status['waiting'] == 1
+    p.answers.ingest(price)
+    search(p)
+    assert not p.issues and loop.samer.status['waiting'] == 0
+    new, = loop.adaptive.waves
+    task, = p.answers.pending.values()
+    assert task['kind'] == 'PREPARATION:signal' and task['priority'][0] == 0
+    assert task['request']['preparation']['outputs'] == [f"signals/{new[0]['rounds'][0]['id']}.json"]
+
+
+def test_signal_retry_grows_across_restart_until_node_limit(tmp_path):
+    cfg = fixture(tmp_path, [])
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), max_assignments=2))
+    ops = read(tmp_path/'OPS.json')
+    ops['nodes']['a']['memory'] = 2000
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    req = dict(route={}, preparation=dict(stage='compile', inputs={}))
+    key = p.answers.offer(req, samer_adapter={'fixed':True})
+    reason = 'killed by signal 9, peak_tree 500, phase PROVIDER_RETURN'
+    for number, memory in enumerate([1024, 1280, 1600, 2000], 1):
+        assert p.tick()['assigned'] == 1
+        w.receive()
+        task = w.queue.pop(key)
+        assert task['memory'] == memory and task['number'] == number
+        assert task['request'] == dict(req, request_id=key)
+        w.report(task, reason)
+        w.tick(cfg)
+        status = p.tick()
+        assert p.count[key] == 0 and status['exhausted_count'] == int(number == 4)
+        if number in (1, 2, 4):
+            p = Planner(tmp_path)
+            assert p.count[key] == 0 and p.retry_memory[key] == memory * 5 // 4
+    status = p.tick()
+    assert status['signal_reissued'] == 3 and not p.assigned
+    assert status['exhausted_reasons'] == {key:'signal retry memory exceeds node'}
+
+
+def test_effective_cpu_uses_elapsed_weight_but_keeps_other_quantiles(tmp_path):
+    from trottertracks.rpe_minimal_planner import Samples, estimates
+    kind = 'PREPARATION:compile'
+    samples = Samples([(kind, 1, 2, 500)]*10 + [(kind, 90, 111, 1000), (kind, 1, None, 1200)])
+    assert estimates(samples, 1.25)[kind] == dict(cpu=1.4, memory=1250, seconds=1.25)
+    cfg = fixture(tmp_path, [])
+    ops = read(tmp_path/'OPS.json')
+    ops.update(effective_cores=True)
+    ops['nodes']['a']['cpu'] = 4
+    replace(tmp_path/'OPS.json', ops)
+    Worker(tmp_path, 'a', 1).tick(cfg)
+    p = Planner(tmp_path)
+    p.samples = samples
+    def offer(name):
+        return p.answers.offer(dict(route={}, preparation=dict(stage='compile', outputs=[name], inputs={})))
+    first = offer('one')
+    p.tick()
+    p.samples.append((kind, 200, 400, 1000))
+    second = offer('two')
+    p.tick()
+    assert (p.assigned[first][1]['cpu'], p.assigned[second][1]['cpu']) == (1.4, 1.8)
+
+
+def test_finalist_preserves_non_price_checks(monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_minimal_wave as wave
+    from trottertracks.rpe_minimal_loop import Round
+    loop = Round.__new__(Round)
+    loop.cases, loop.state, loop.finalists = {}, {}, {0:dict(required_p4=[])}
+    loop.plan = dict(scope=dict(price_paths=8))
+    loop.planner = SimpleNamespace(run={})
+    loop.fill_checks = lambda: None
+    actions = [('PR_DF/0', dict(kind=k)) for k in ('STRICT_CLOSURE','PRICE','TERMINAL')]
+    monkeypatch.setattr(wave, 'screen', lambda *args:(actions, dict(details={}), {}))
+    loop.determinations([])
+    assert [a['kind'] for _,a in loop.actions] == ['STRICT_CLOSURE','TERMINAL']
