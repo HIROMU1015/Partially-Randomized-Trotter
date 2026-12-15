@@ -143,6 +143,15 @@ def check_action(a, kind, **fields):
     return dict(spec, id=digest(spec))
 
 
+def terminal_failed(proof, status, upper, threshold):
+    """Use the same strict comparison for independent checks and grid selection."""
+    lower = fraction(proof['lower'])
+    if (status != 'INCONCLUSIVE' or proof['terminal_version'] != TERMINAL
+            or not 0 <= lower <= fraction(upper)):
+        raise ValueError('Terminal result inconsistent with Q3')
+    return lower > threshold
+
+
 def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
                 model=None, p4_mode='LEGACY', p4_min_affected=None, price_cohorts=None, cohort=None):
     """Rebuild decisions from accepted observations. Prices never change MSE."""
@@ -190,13 +199,8 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
                 raise ValueError('Duplicate or mismatched scoped allocation')
             seen.add(aid)
             proof = terminal.get(aid)
-            if proof:
-                lower = fraction(proof['lower'])
-                if (status != 'INCONCLUSIVE' or proof['terminal_version'] != TERMINAL
-                        or not 0 <= lower <= fraction(a['MSE_upper'])):
-                    raise ValueError('Terminal result inconsistent with Q3')
-                if lower > threshold:
-                    status = FAIL
+            if proof and terminal_failed(proof, status, a['MSE_upper'], threshold):
+                status = FAIL
             allocations.append(dict(configuration_id=cid, allocation=aid, mse=status, N_X=a['N_X'],
                                     N_Y=a['N_Y'], registered=a.get('cost'), job=a.get('job')))
     direct = {k: p if p['stage'] == 'P4' else dict(stage='P1', point=p.get('point'))

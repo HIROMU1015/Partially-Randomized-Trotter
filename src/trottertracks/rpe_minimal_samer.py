@@ -63,6 +63,8 @@ def historical_costs(loop, prices):
 
 
 class SameR:
+    allfail_paths = frozenset()
+
     def __init__(self, loop):
         self.loop = loop
         run = loop.planner.run
@@ -186,12 +188,16 @@ class SameR:
         loop = self.loop
         # A shared probe stays live if even one of its physical targets has
         # an undecided owner. Failed reads and absent allocations stay live.
-        live = set()
+        live, unproven = set(), set()
+        failed = getattr(loop, 'all_failed', ())
         for cid in self.active:
             case = loop.cases[cid]
             targets = [x['id'] for x in case['rounds'] if x['id'] in self.missing]
             if not targets:
                 continue
+            if cid in failed and not any(x['id'] in self.unreadable for x in case['rounds']):
+                continue
+            unproven.update(targets)
             try:
                 if (screen is not None and not any(x['id'] in self.unreadable for x in case['rounds'])
                         and above_leader(screen, loop.search.allocations[cid])):
@@ -201,6 +207,8 @@ class SameR:
             live.update(targets)
         keep = {pair for pid in live for pair in self.missing[pid]}
         held = self.needed.keys() - keep
+        # Work is keyed by (physical probe, path), even across distinct target cells.
+        self.allfail_paths = held.difference(pair for pid in unproven-live for pair in self.missing[pid])
         if held != self.deferred:
             for pair in self.deferred - held:
                 if pair in self.needed and pair not in self.jobs and not any(
@@ -258,8 +266,11 @@ class SameR:
         if SERIAL_PATH in self.needed:
             case, _, probe, i = self.needed[SERIAL_PATH]
             self.status['serial_path_priority'] = self.priority(case, probe, i)
-        self.status.update(price_deferred=len(deferred), price_defer_reason=(
-            'all dependent configurations have estimated L > U within their method/formula' if deferred else None),
+        priced = len(deferred) - len(self.allfail_paths)
+        self.status.update(terminal_allfail_paths=len(self.allfail_paths),
+            terminal_allfail_configurations=len(getattr(loop, 'all_failed', ())),
+            price_deferred=priced, price_defer_reason=(
+            'remaining dependent configurations have estimated L > U within their method/formula' if priced else None),
             price_defer_seconds=round(getattr(self, 'decision_seconds', 0), 4))
         capacity = sum(n['cpu'] for n in nodes.values())
         limit = max(n['memory'] for n in nodes.values())
@@ -275,7 +286,7 @@ class SameR:
                 waiting[len(self.needed[pair][0]['rounds']) - 1] -= 1
             if key in loop.planner.assigned and key not in loop.answers.rows:
                 node, job = loop.planner.assigned[key]
-                if pair in self.needed and (job.get('samer_adapter') or
+                if pair in self.needed and (job.get('samer_adapter') or pair in self.allfail_paths or
                         key in (beats.get(node) or {}).get('running', ())):
                     pending.setdefault(key, job.copy())
             if key in pending and pair in self.needed:
@@ -285,10 +296,12 @@ class SameR:
                     probe = self.needed[pair][2]
                     item['compile_shape'] = shape(probe)
                     item['price_units'] = rnd.circuit_size(probe)[0]
-                if key not in running and item.get('samer_adapter'):
-                    case, _, probe, i = self.needed[pair]
-                    item['priority'] = self.priority(case, probe, i)
-                    if pair in deferred:
+                if key not in running and (item.get('samer_adapter') or pair in self.allfail_paths
+                                           or item.get('price_deferred')):
+                    if item.get('samer_adapter'):
+                        case, _, probe, i = self.needed[pair]
+                        item['priority'] = self.priority(case, probe, i)
+                    if pair in deferred and not (pair in self.allfail_paths and key in loop.planner.assigned):
                         item['price_deferred'] = True
                         continue
                     item.pop('price_deferred', None)
@@ -478,6 +491,7 @@ class SameR:
         for pair in self.jobs.keys() - needed.keys():
             loop.answers.pending.pop(self.jobs.pop(pair), None)
         self.deferred.intersection_update(needed.keys())
+        self.allfail_paths = self.allfail_paths.intersection(self.deferred)
         self.unreadable = failed | invalid
         self.missing = missing
         promoted = self.priorities(missing)

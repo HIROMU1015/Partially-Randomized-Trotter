@@ -3,12 +3,114 @@ from collections import defaultdict
 from fractions import Fraction
 
 from .rpe_hchain_adaptive_scope import family_key, kappa_frontier, physical_schedule
-from .rpe_hchain_determination import phase1_wave
+from .rpe_hchain_determination import FAIL, phase1_wave
 from .rpe_hchain_price_wave import decide_price_groups
 from .rpe_minimal_screen import comparison_group
-from .rpe_phase1_screening import plan_checks
+from .rpe_phase1_screening import TERMINAL, VERSION, check_action, plan_checks, terminal_failed
 from .rpe_phase2_decision import allocation_id
-from .rpe_scaled_shots import EPSILON
+from .rpe_scaled_shots import EPSILON, allocation_menu
+
+
+class TerminalAllFail:
+    """A transient projection of accepted checks on the current RUN's fixed grid."""
+    def __init__(self, loop):
+        self.loop = loop
+        self.policy = loop.state['problem']['search']['scaled_shots']
+        self.grids = {}
+        self.proofs = {}
+        # SameR replaces imported prices. Keep their signal binding, not the price.
+        self.signals = {cid:p['signal_packet_sha256'] for cid,p in loop.state['prices'].items()
+                        if 'signal_packet_sha256' in p}
+        self.failed = set()
+        self.initial = True
+
+    def update(self, changed, additions):
+        loop = self.loop
+        touched = {cid for method,cid in changed if not method.startswith('PREPARATION:')}
+        for proof in loop.state['decisions'] if self.initial else additions:
+            if 'terminal_version' not in proof:
+                continue
+            source = proof.get('source') or {}
+            cid = source.get('configuration_id')
+            if cid and proof.get('allocation'):
+                self.proofs[proof['allocation']] = proof
+                touched.add(cid)
+        if not touched:
+            return set()
+        rows = loop.search.allocations
+        before = self.failed.intersection(touched)
+        after = set()
+        for cid in touched:
+            try:
+                if cid in rows and self.covered(cid, rows[cid]):
+                    after.add(cid)
+            except (KeyError, ValueError, TypeError, ArithmeticError, OSError):
+                # A missing binding cannot certify this grid. Independent checks
+                # still see the original Q3 rows and enforce their own invariants.
+                continue
+        self.initial = False
+        self.failed.difference_update(before)
+        self.failed.update(after)
+        return before ^ after
+
+    def covered(self, cid, row):
+        if (row.get('minimum_status') != 'NO_CONFIRMED_GRID_POINT' or row.get('best')
+                or row.get('execution_hold') or row.get('technical_recovery_only')
+                or (row.get('adaptive_shots') or {}).get('wait')):
+            return False
+        loop = self.loop
+        case = loop.cases[cid]
+        m = len(case['rounds']) - 1
+        if m not in self.grids:
+            self.grids[m] = set(allocation_menu(m, self.policy))
+        grid = self.grids[m]
+        allocations = row['allocations']
+        if (len(allocations) != len(grid) or row['configuration_id'] != cid
+                or {tuple(a['vector']) for a in allocations} != grid):
+            return False
+        signal = loop.state.get('entries', {}).get(cid, {}).get('signal_packet_sha256', self.signals.get(cid))
+        seen = False
+        for a in allocations:
+            if (a.get('conflicting_results') or a.get('smallest_grid_k') is None
+                    or any(type(n) is not int for axis in ('N_X', 'N_Y') for n in a[axis])
+                    or tuple(a['N_X']) != tuple(a['vector'][::2]) or tuple(a['N_Y']) != tuple(a['vector'][1::2])):
+                return False
+            if a['status'] == FAIL:
+                continue
+            if a['status'] != 'INCONCLUSIVE':
+                return False
+            job = loop.answers.rows[a['job']]
+            aid = allocation_id(dict(a, configuration_id=cid))
+            proof = self.proofs.get(aid)
+            if (not proof or job['configuration_id'] != cid or job['outcome_status'] != 'INCONCLUSIVE'
+                    or job['kind'] != case['method'] or allocation_id(job) != aid):
+                return False
+            # The accepting worker checks the Q3 identity and physical rounds
+            # against this PLAN. Never use a receipt as its own signal reference.
+            import rpe_hchain_q3 as q3
+            source = proof['source']
+            if not signal:
+                # Only inherited, unpriced grids may lack both in-memory links.
+                # Recover their original Q3 reference at most once per grid.
+                from pathlib import Path
+                from .rpe_minimal_import import scientific_key
+                from .rpe_minimal_store import read
+                request = read(Path(job['directory'])/'REQUEST.json')
+                if scientific_key(request) != a['job'] or request['route']['binding'] != loop.plan['binding']:
+                    return False
+                signal = request['route']['configurations'][cid]['signal_packet']['sha256']
+                self.signals[cid] = signal
+            if (not signal or source['signal_packet_sha256'] != signal or source['configuration_id'] != cid
+                    or source['source_job'] != loop.plan['owner'] or source['view_commit'] != q3.RISK_COMMIT
+                    or source['route'] != q3.KIND or source['evaluator'] != 'rpe_total_risk'
+                    or proof['evaluator'] != VERSION or proof['terminal_version'] != TERMINAL):
+                return False
+            action = check_action(dict(job, allocation=aid), 'TERMINAL', terminal_version=TERMINAL)
+            if (action['id'] != proof['request_id']
+                    or not terminal_failed(proof, a['status'], loop.upper(a['job']), Fraction(EPSILON)**2)):
+                return False
+            seen = True
+        return seen
 
 
 def aliases(cases, adaptive):
@@ -35,7 +137,7 @@ def completed_checks(decisions):
                        physical_rounds=[r['physical_id'] for r in item['rounds'].values()]), item
 
 
-def price_cohorts(cases, rows, state, frontier):
+def price_cohorts(cases, rows, state, frontier, *, all_failed=()):
     """Only PR_DF requests P4. Use the selection frontier, never a P4-only projection."""
     from .rpe_hchain_determination import PASS, TERMINAL
     from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
@@ -50,7 +152,7 @@ def price_cohorts(cases, rows, state, frontier):
         cid = row['configuration_id']
         case = cases[cid]
         group = comparison_group(case)
-        if group not in complete:
+        if group not in complete or cid in all_failed:
             continue
         allocations = row.get('allocations', ())
         if (not allocations or row.get('execution_hold') or row.get('technical_recovery_only')
@@ -66,11 +168,20 @@ def screen(cases, rows, state, paths, upper, price_groups=None):
     """Read an exact upper endpoint only for a terminal proof which uses it."""
     checks = list(completed_checks(state.get('decisions', ())))
     proofs = {a['allocation'] for a, _ in checks if a['kind'] == 'TERMINAL'}
+    unavailable = set()
     for row in rows:
         for a in row.get('allocations', ()):
-            if a['status'] == 'INCONCLUSIVE' and allocation_id(dict(
-                    a, configuration_id=row['configuration_id'])) in proofs:
-                a['MSE_upper'] = upper(a['job'])
+            if a['status'] != 'INCONCLUSIVE':
+                continue
+            aid = allocation_id(dict(a, configuration_id=row['configuration_id']))
+            if aid in proofs:
+                try:
+                    a['MSE_upper'] = upper(a['job'])
+                except (KeyError, OSError):
+                    unavailable.add(aid)
+    if unavailable:
+        checks = [(a, proof) for a, proof in checks
+                  if a['kind'] != 'TERMINAL' or a['allocation'] not in unavailable]
     current = {(x['physical_id'], x['axis']): x for x in state.get('direct', ())}
     settings = state['round']['hchain']['phase1_screening']
     return plan_checks(cases, rows, current, checks, actions=settings['actions'], paths=paths,
@@ -106,12 +217,15 @@ def grid_exclusions(plan, policy, cases, minima):
     return excluded
 
 
-def kappa_rows(plan, indexed, rows, current, excluded, *, projected=None):
+def kappa_rows(plan, indexed, rows, current, excluded, *, projected=None, all_failed=()):
     """Independent screening supplies evidence to checks, not replacement selection rows."""
     if (plan.get('phase2_policy') or {}).get('mode') == 'APPLY':
         if projected is None:
             _, projected = phase1_wave(indexed, rows, current)
         rows = projected
+    elif all_failed:
+        rows = [dict(configuration_id=r['configuration_id'], minimum_status='NO_GRID_POINT_MEETS_LIMIT')
+                if r['configuration_id'] in all_failed else r for r in rows]
     if not excluded:
         return rows
     present = {r['configuration_id'] for r in rows}

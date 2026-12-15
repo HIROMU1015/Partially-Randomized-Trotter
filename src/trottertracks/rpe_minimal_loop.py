@@ -11,7 +11,7 @@ import run_rpe_hchain_round as rnd
 from . import rpe_hchain_matched_price as matched
 from . import rpe_hchain_prices as prices
 from .rpe_hchain_adaptive_scope import AdaptiveCases
-from .rpe_minimal_wave import grid_exclusions, kappa_rows
+from .rpe_minimal_wave import TerminalAllFail, grid_exclusions, kappa_rows
 from .rpe_hchain_price_wave import decide_price_groups
 from .rpe_minimal_store import read
 from .rpe_minimal_screen import comparison_group, pr_group
@@ -66,6 +66,8 @@ def terminal_upper(row):
 class Round:
     incremental = False
     samer = None
+    terminal_allfail = None
+    all_failed = frozenset()
 
     def __init__(self, planner, search):
         self.planner, self.search = planner, search
@@ -145,6 +147,15 @@ class Round:
         self.samer = None
         if planner.run.get('samer_price') and planner.run['molecule'] == 'H4':
             from .rpe_minimal_samer import SameR
+            from .rpe_scaled_shots import EPSILON
+            screening = self.settings.get('phase1_screening') or {}
+            if ('TERMINAL' in screening.get('actions', ()) and self.state.get('policy') is not None
+                    and screening.get('plan_sha256') == saved['fixed_plan_sha256'] == planner.run.get('fixed_plan_sha256')
+                    and self.state['problem']['accuracy']['epsilon_E_decimal'] == str(EPSILON)
+                    and policy.get('grid') and not policy.get('adaptive_bounds')
+                    and not policy.get('adaptive_boundaries') and not policy.get('compare_paper')
+                    and (self.plan.get('phase2_policy') or {}).get('mode') != 'APPLY'):
+                self.terminal_allfail = TerminalAllFail(self)
             self.samer = SameR(self)
 
     def index(self, rows):
@@ -510,16 +521,30 @@ class Round:
                     self.planner.issue('decision_result', (row['kind'],row['key']), exc)
         if additions:
             self.planner.record(new_decisions=additions, new_direct=direct)
+        affected = set()
+        if self.terminal_allfail is not None:
+            try:
+                affected = self.terminal_allfail.update(changed, additions)
+                self.all_failed = self.terminal_allfail.failed
+                self.planner.issues.pop(('terminal_projection', 'retry'), None)
+            except Exception as exc:
+                # Projection is optional. Retry from accepted rows on the next wave.
+                self.terminal_allfail.initial = True
+                affected = set(self.all_failed)
+                self.terminal_allfail.failed.clear()
+                self.all_failed = frozenset()
+                self.planner.issue('terminal_projection', 'retry', exc)
+            if affected:
+                self.samer.reprice = True
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
-        # A terminal proof updates the independent checks only. It changes
-        # neither the saved Q3 classification nor the price/closure snapshot.
-        if (not scientific and not self.rebuild and additions and self.samer
+        terminal_only = (not scientific and not self.rebuild and additions and self.samer
                 and all('terminal_version' in d for d in additions)
-                and all(r['kind'] == 'PREPARATION:determination' for r in updates)):
+                and all(r['kind'] == 'PREPARATION:determination' for r in updates))
+        if terminal_only and not affected:
             self.determinations(self.last_results['PR_DF']['by_configuration'])
             self.planner.screen_status['requests'] = dict(Counter(a['kind'] for _, a in self.actions))
             return
-        if not scientific and not additions and all(r['kind'] in ('PREPARATION:compile','PREPARATION:audit')
+        if not scientific and not additions and not affected and all(r['kind'] in ('PREPARATION:compile','PREPARATION:audit')
                                                    for r in updates):
             self.price_wave(self.last_results)
             if self.samer and self.samer.reprice and not self.answers.dirty:
@@ -547,8 +572,9 @@ class Round:
             rows.append(dict(row, signal_closure=evidence) if evidence else row)
         current = {(item['physical_id'],item['axis']):item for item in self.state['direct']}
         indexed = self.indexed
-        projected = rows if self.incremental else kappa_rows(self.plan, indexed, rows, current, self.excluded)
-        if self.state.get('policy') is not None:
+        projected = rows if self.incremental else kappa_rows(
+            self.plan, indexed, rows, current, self.excluded, all_failed=self.all_failed)
+        if self.state.get('policy') is not None and not terminal_only:
             self.groups = decide_price_groups({k:c for k,c in indexed.items() if c['method']=='PR_DF'}, rows, current,
                                               cohort=comparison_group)
         leaders = {}
@@ -569,7 +595,7 @@ class Round:
         from .rpe_minimal_screen import build_screen, report
         boundary = dict(PR_DF=dict(by_configuration=projected))
         options = {}
-        updated_ids = None
+        updated_ids = affected if terminal_only else None
         if self.incremental and self.started and not self.rebuild and not additions:
             updated_ids = {cid for method, cid in changed if not method.startswith('PREPARATION:')}
         if self.planner.run.get('kappa_price_screen', {}).get('layers'):
@@ -585,7 +611,7 @@ class Round:
                     updated_ids.update(competitors)
                     self.search.refresh_routes(self.planner, competitors)
                 self.previous_leaders = leaders
-            if self.rebuild or additions or (not self.incremental and any(
+            if self.rebuild or (additions and not terminal_only) or (not self.incremental and any(
                     method == 'PR_DF' and ((method, cid) not in self.search.ready or
                         any(a['status'] == rnd.optimizer.PASS for a in
                             self.search.allocations.get(cid, {}).get('allocations', ())))
@@ -603,7 +629,8 @@ class Round:
             # Neither the index nor the next screen is built from that projection.
             if self.search.screened:
                 boundary = dict(PR_DF=dict(by_configuration=[
-                    self.search.screened.get(r['configuration_id'], r) for r in projected]))
+                    r if r['configuration_id'] in self.all_failed else self.search.screened.get(r['configuration_id'], r)
+                    for r in projected]))
         added = self.adaptive.advance(boundary, updated_ids=updated_ids, **options)
         if options:
             screen = self.search.price_screen
@@ -616,7 +643,7 @@ class Round:
         signals = {name for r in updates if r['kind'] == 'PREPARATION:signal' for name in r.get('outputs', ())}
         if not self.started or added or signals:
             self.signal_wave(signals)
-        if self.state.get('policy') is not None and (scientific or additions):
+        if self.state.get('policy') is not None and (scientific or additions or affected):
             self.determinations(rows)
         if options and self.planner.run.get('molecule') == 'H4':
             self.planner.screen_status['families'] = dict(Counter(
@@ -766,25 +793,24 @@ class Round:
         decision.pop('receipts')
         return records
 
-    def determinations(self, rows):
-        from .rpe_minimal_wave import price_cohorts, screen
+    def upper(self, key):
         from .rpe_minimal_store import interval
         from .rpe_method_optimizer import frac
+        if key not in self.terminal_bounds:
+            self.terminal_bounds[key] = frac(interval(self.answers.rows[key])[1])
+        return self.terminal_bounds[key]
+
+    def determinations(self, rows):
+        from .rpe_minimal_wave import price_cohorts, screen
         allowed = None
         if self.planner.run.get('molecule') == 'H4':
             progress = getattr(self.adaptive, 'family_progress', {})
             allowed = price_cohorts(self.cases, rows, self.state,
                                     ((pr_group(*key[:2]), progress.get(key, ('OPEN',))[0])
-                                     for key in self.adaptive.families))
-        def upper(key):
-            # Accepted Q3 endpoints are immutable. Cache only successful exact
-            # conversions actually requested by terminal proofs in this RUN.
-            if key not in self.terminal_bounds:
-                self.terminal_bounds[key] = frac(interval(self.answers.rows[key])[1])
-            return self.terminal_bounds[key]
+                                     for key in self.adaptive.families), all_failed=self.all_failed)
 
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
-                                         upper, allowed)
+                                         self.upper, allowed)
         finalists = {g:v for g,v in self.finalists.items() if allowed is None or g in allowed}
         if finalists:
             from .rpe_phase1_screening import check_action

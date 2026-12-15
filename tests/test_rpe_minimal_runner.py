@@ -1958,3 +1958,110 @@ def test_terminal_only_keeps_the_group_price_snapshot(monkeypatch):
     r.actions = [('b', dict(kind='TERMINAL'))]
     r.advance({(row['kind'], 'a')})
     assert calls == [rows] and r.planner.screen_status == dict(points=1, requests=dict(TERMINAL=1))
+
+
+def test_terminal_projection_needs_the_entire_bound_grid(tmp_path):
+    from copy import deepcopy
+    from fractions import Fraction
+    from types import SimpleNamespace
+    import rpe_hchain_q3 as q3
+    from trottertracks.rpe_minimal_wave import (TerminalAllFail, kappa_rows, price_cohorts,
+        allocation_id, check_action, TERMINAL, VERSION, EPSILON, allocation_menu)
+    policy = dict(grid=dict(min_k=0, max_k=1, divisor=1), compare_paper=False)
+    case = dict(method='PR_DF', formula='2nd', prefix=1, rounds=[dict(id='physical')])
+    checks, items, jobs = [], [], {}
+    for k, vector in enumerate(allocation_menu(0, policy)):
+        shots = dict(configuration_id='cfg', N_X=list(vector[::2]), N_Y=list(vector[1::2]))
+        aid = allocation_id(shots)
+        jobs[k] = dict(shots, kind='PR_DF', outcome_status='INCONCLUSIVE')
+        items.append(dict(shots, job=k, status='INCONCLUSIVE', vector=vector, smallest_grid_k=k))
+        action = check_action(dict(shots, allocation=aid), 'TERMINAL', terminal_version=TERMINAL)
+        source = dict(configuration_id='cfg', source_job='run', signal_packet_sha256='packet',
+                      view_commit=q3.RISK_COMMIT, route=q3.KIND, evaluator='rpe_total_risk')
+        checks.append(dict(source=source, evaluator=VERSION, terminal_version=TERMINAL,
+                           allocation=aid, request_id=action['id'], lower='1/4'))
+    row = dict(configuration_id='cfg', allocations=items, minimum_status='NO_CONFIRMED_GRID_POINT')
+    state = dict(problem=dict(search=dict(scaled_shots=policy)), prices={}, decisions=checks[:1],
+                 entries={'cfg':dict(signal_packet_sha256='packet')})
+    loop = SimpleNamespace(state=state, plan=dict(owner='run'), cases={'cfg':case},
+        answers=SimpleNamespace(rows=jobs), search=SimpleNamespace(allocations={'cfg':row}), upper=lambda k:1)
+    projection = TerminalAllFail(loop)
+    assert not projection.update(set(), ()) and not projection.failed
+    last = checks[-1]
+    for invalid in (dict(lower=str(Fraction(EPSILON)**2)), dict(lower='2'), dict(request_id='other'),
+                    dict(source=dict(last['source'], signal_packet_sha256='other')),
+                    dict(terminal_version='other'), dict(evaluator='other')):
+        assert not projection.update(set(), [dict(last, **invalid)]) and not projection.failed
+    saved = deepcopy((row, checks))
+    state['entries'].clear()
+    assert not projection.update(set(), [last]) and not projection.failed
+    state['entries']['cfg'] = dict(signal_packet_sha256='packet')
+    assert projection.update(set(), [last]) == {'cfg'}
+    assert projection.update(set(), []) == set()
+    frontier = [('PR_DF/2nd', 'NO_FEASIBLE_OBSERVED')]
+    assert not price_cohorts(loop.cases, [row], state, frontier)
+    assert price_cohorts(loop.cases, [row], state, frontier, all_failed=projection.failed) == {'PR_DF/2nd'}
+    assert kappa_rows({}, {}, [row], {}, {}, all_failed=projection.failed) == [
+        dict(configuration_id='cfg', minimum_status='NO_GRID_POINT_MEETS_LIMIT')]
+    assert (row, checks) == saved
+    for field in ['execution_hold', 'technical_recovery_only']:
+        assert not projection.covered('cfg', dict(row, **{field:True}))
+    assert not projection.covered('cfg', dict(row, allocations=items[:1]))
+    for invalid in (dict(status='PASS'), dict(status='PRICE_DEFERRED'), dict(N_X=[99])):
+        assert not projection.covered('cfg', dict(row, allocations=[items[0], dict(items[1], **invalid)]))
+    del jobs[1]
+    assert projection.update({('PR_DF', 'cfg')}, []) == {'cfg'} and not projection.failed
+    # A compact, unpriced import must bind to its own Q3 request.
+    state['entries'].clear()
+    loop.plan['binding'] = 'fixed'
+    request = dict(configuration_id='cfg', N_X=items[0]['N_X'], N_Y=items[0]['N_Y'], route=dict(binding='fixed', configurations={
+        'cfg':dict(signal_packet=dict(sha256='packet'))}))
+    replace(tmp_path/'REQUEST.json', request)
+    jobs[0]['directory'] = str(tmp_path)
+    jobs[1] = dict(shots, kind='PR_DF', outcome_status='INCONCLUSIVE')
+    assert not projection.update({('PR_DF', 'cfg')}, [])
+    items[0]['job'] = scientific_key(request)
+    jobs[items[0]['job']] = jobs.pop(0)
+    assert projection.update({('PR_DF', 'cfg')}, []) == {'cfg'}
+
+
+def test_terminal_calibration_keeps_shared_work_and_reopens():
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_samer import SameR
+    market = SameR.__new__(SameR)
+    market.active = {'lost', 'pass'}
+    market.loop = SimpleNamespace(all_failed={'lost'}, seen=set(),
+        cases={cid:dict(rounds=[dict(id=cid)]) for cid in ('lost', 'pass', 'next')})
+    shared, own = ('probe', 0), ('probe', 1)
+    market.needed = {pair:(market.loop.cases['lost'], 'lost', {}, pair[1]) for pair in (shared, own)}
+    market.missing = {'lost':[shared, own], 'pass':[shared], 'next':[own]}
+    market.jobs, market.deferred, market.unreadable = {}, set(), set()
+    market.backlog = {'both':[(1, own), (2, shared)]}
+    market.reconsider(None)
+    assert market.allfail_paths == market.deferred == {own}
+    assert market.backlog['both'] == [(2, shared)]
+    offered = []
+    market.enqueue = offered.append
+    market.active.add('next')
+    market.reconsider(None)
+    market.reconsider(None)
+    assert not market.deferred and not market.allfail_paths and offered == [own]
+
+
+def test_terminal_allfail_does_not_pause_assigned_calibration():
+    from collections import Counter
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_samer import SameR
+    market = SameR.__new__(SameR)
+    market.deferred = market.allfail_paths = {('probe', i) for i in range(3)}
+    market.needed = {p:({}, 'cell', {}, p[1]) for p in market.deferred}
+    market.jobs = {p:p[1] for p in market.deferred}
+    market.status, market.backlog, market.bands = {}, {}, Counter()
+    answers = SimpleNamespace(rows={}, pending={2:dict(samer_adapter=True, compile_shape='X')})
+    planner = SimpleNamespace(assigned={0:('node', {}), 1:('node', {})})
+    market.loop = SimpleNamespace(answers=answers, planner=planner)
+    market.priority = lambda *args: [0]
+    market.fill(lambda item: dict(cpu=1, memory=1, seconds=1), 1,
+                {'node':dict(cpu=2, memory=3)}, {'node':dict(running={0})})
+    assert answers.pending[0] == answers.pending[1] == {}
+    assert answers.pending[2]['price_deferred']
