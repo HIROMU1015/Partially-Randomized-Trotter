@@ -1,0 +1,34 @@
+#!/bin/bash
+#PBS -r n
+#PBS -q workq
+#PBS -l select=1:ncpus=96:mem=350gb
+#PBS -l place=exclhost
+#PBS -j oe
+set -eu
+umask 077
+cd "${OWNER_BASE:?}"
+source ./env.sh
+export NODE=$(hostname -s | tr A-Z a-z)
+case "$NODE" in cpucluster009|cpucluster012) exit 15;; cpucluster[0-9][0-9][0-9]) ;; *) exit 16;; esac
+export PYTHON="$Y" CONTROL="$OWNER_BASE/control/standalone.json"
+export OPENBLAS_CORETYPE=HASWELL OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 RAYON_NUM_THREADS=1 QISKIT_PARALLEL=FALSE PYTHONDONTWRITEBYTECODE=1
+export RPE_LITE_LOCAL="${TMPDIR:-/tmp}/minimal-${PBS_JOBID:?}"
+mkdir -p "$RPE_LITE_LOCAL"
+export MPLCONFIGDIR="$RPE_LITE_LOCAL/mpl"
+exec >"$OWNER_BASE/worker-$PBS_JOBID.log" 2>&1
+date -Ins
+code=$("$PYTHON" -B - "$CONTROL" "$NODE" <<'PY'
+from pathlib import Path
+import json, sys
+
+control, node = Path(sys.argv[1]), sys.argv[2]
+cfg = json.loads(control.read_bytes())
+# The existing keeper starts a planner only on cfg['planner'].
+nodes = json.loads((Path(cfg['run'])/'OPS.json').read_bytes())['nodes']
+if node == cfg['planner'] or node not in nodes:
+    sys.exit(f'{node} is not an additional worker in OPS')
+print(cfg['code'])
+PY
+)
+export KEEPER="$code/scripts/rpe_minimal_keeper.py"
+exec /bin/bash "$code/scripts/rpe_minimal_owner.pbs"

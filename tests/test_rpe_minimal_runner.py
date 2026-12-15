@@ -1635,3 +1635,78 @@ def test_finalist_preserves_non_price_checks(monkeypatch):
     monkeypatch.setattr(wave, 'screen', lambda *args:(actions, dict(details={}), {}))
     loop.determinations([])
     assert [a['kind'] for _,a in loop.actions] == ['STRICT_CLOSURE','TERMINAL']
+
+
+def test_standalone_extra_worker_keeps_owner_and_ops(tmp_path):
+    (tmp_path/'control').mkdir()
+    (tmp_path/'env.sh').write_text(f'Y="{sys.executable}"\n')
+    hostname = tmp_path/'hostname'
+    hostname.write_text('#!/bin/sh\necho "$HOST_TEST"\n')
+    hostname.chmod(0o755)
+    scripts = tmp_path/'fixed/scripts'
+    scripts.mkdir(parents=True)
+    (scripts/'rpe_minimal_owner.pbs').write_text(
+        'test "$KEEPER" = "$OWNER_BASE/fixed/scripts/rpe_minimal_keeper.py" && '
+        'test "$NODE" = cpucluster041 && test "$CONTROL" = "$OWNER_BASE/control/standalone.json"')
+    ctrl = tmp_path/'control/standalone.json'
+    cfg = dict(run=str(tmp_path), code=str(tmp_path/'fixed'), version=3, state='running',
+               planner='cpucluster019')
+    ops = dict(nodes={n:dict(cpu=96) for n in ('cpucluster019', 'cpucluster041')})
+    replace(ctrl, cfg)
+    replace(tmp_path/'OPS.json', ops)
+    for node in ('cpucluster041', 'cpucluster019', 'cpucluster042'):
+        env = dict(os.environ, OWNER_BASE=str(tmp_path), TMPDIR=str(tmp_path), PBS_JOBID='test',
+                   PATH=str(tmp_path)+':'+os.environ['PATH'], HOST_TEST=node)
+        result = subprocess.run(['bash', ROOT/'scripts/standalone-worker-v1.pbs'], env=env)
+        assert (result.returncode == 0) == (node == 'cpucluster041')
+        assert read(ctrl) == cfg and read(tmp_path/'OPS.json') == ops
+
+
+def test_add_and_remove_worker_without_planner_restart(tmp_path, monkeypatch):
+    cfg = fixture(tmp_path)
+    now = [0]
+    p = Planner(tmp_path, clock=lambda: now[0])
+    a = Worker(tmp_path, 'a', 1)
+    a.tick(cfg)
+    p.tick()
+    original = p.assigned.copy()
+    path = tmp_path/'OPS.json'
+    ops = read(path)
+    replace(path, dict(ops, nodes=dict(ops['nodes'], b=ops['nodes']['a'])))
+    p.tick()
+    assert p.assigned == original and not p.inbox('b').exists()
+    b = Worker(tmp_path, 'b', 1)
+    b.tick(cfg)
+    for i in range(1, 5):
+        spec = p.run['tasks'][0]
+        p.answers.offer(dict(spec['request'], case=i), priority=[i])
+    p.tick()
+    a.receive()
+    b.receive()
+    assert a.queue.keys().isdisjoint(b.queue) and len(a.queue) + len(b.queue) == 5
+    assert all(p.assigned[k] == t for k,t in original.items())
+    assert b.received == max(t['number'] for t in b.queue.values()) and len(b.queue) >= 2
+    # A wall-clock jump cannot age a sequence number or expire an unbounded reservation.
+    with monkeypatch.context() as m:
+        m.setattr(time, 'time', lambda: 2_000_000_000)
+        now[0] = 599
+        assert p.heartbeat('b') is not None
+        now[0] = 600
+        assert p.heartbeat('b') is None
+    for w in (a, b):
+        replace(w.heartbeat, dict(read(w.heartbeat), seq=2, queued=list(w.queue)))
+    key = next(iter(b.queue))
+    row = dict(key=key, kind='TEST', node='b', outcome_status='OK')
+    b.accept(b.queue.pop(key), row)
+    p.tick()
+    assert p.answers.rows[key] == row and key not in p.assigned
+    append(a.index, dict(row, node='a'))
+    p.tick()
+    assert p.answers.rows == {key:row}
+    replace(path, ops)
+    a.next_beat = 0
+    a.tick(dict(cfg, state='paused'))
+    replace(a.heartbeat, dict(beat(tmp_path), state='running'))
+    p.tick()
+    b.receive()
+    assert not b.queue and len(p.assigned) == 4 and all(n == 'a' for n,_ in p.assigned.values())
