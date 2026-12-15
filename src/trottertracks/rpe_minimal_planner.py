@@ -380,6 +380,8 @@ class Planner:
             task = {**self.ops['default'], **estimate, **resources, **item}
             if units := price_units(item):
                 task['price_units'] = units
+                if item.get('compile_shape') and getattr(loop,'stage1',None):
+                    loop.stage1.reserve(task)
                 if item.get('compile_shape') and self.compile_memory:
                     floor = estimate.get('memory', self.ops['default']['memory'])
                     task['memory'], task['serial_axes'] = self.compile_memory.reservation(
@@ -403,6 +405,10 @@ class Planner:
         loop = getattr(self.selector, 'loop', None)
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
+        if getattr(loop, 'stage1', None):
+            for key, (_, task) in self.assigned.items():
+                if key not in rows and task['kind'] in ('PREPARATION:compile','PREPARATION:audit'):
+                    pending.setdefault(key, task.copy())
         if getattr(loop, 'samer', None):
             # Keep the preceding adapter on already running price work only.
             for key, (node, task) in self.assigned.items():
@@ -479,7 +485,8 @@ class Planner:
                 fresh = tasks.get(key, {})
                 if fresh.get('compile_shape'):
                     for field in ('cpu', 'memory', 'serial_axes', 'compile_shape'):
-                        revised[field] = fresh[field]
+                        if field in fresh:
+                            revised[field] = fresh[field]
                 if revised != task:
                     updates[node].append(revised)
             if key in pending and pending[key].get('price_deferred'):
@@ -657,6 +664,8 @@ class Planner:
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
         status['leaders'] = self.state.get('leaders', {})
         status['kappa_price_screen'] = self.screen_status
+        if getattr(loop, 'stage1', None):
+            status['h68_stage1'] = loop.stage1.status
         if getattr(loop, 'precision', None):
             status['precision'] = loop.precision.report()
         if getattr(loop, 'leader_prices', None):

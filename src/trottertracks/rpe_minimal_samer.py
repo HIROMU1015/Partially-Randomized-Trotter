@@ -63,7 +63,64 @@ def historical_costs(loop, prices):
     return costs
 
 
-class SameR:
+class PricePaths:
+    """Shared physical receipts and fixed preparation packets."""
+    def sample(self, pid, index):
+        key = pid, index
+        if key in self.p4_paths and key not in self.loop.paid:
+            if key not in self.samples:
+                axes = json.loads(Path(self.p4_paths[key]).read_bytes())['axes']
+                self.samples[key] = {a: axes[a]['rz'] for a in 'XY'}
+            return self.samples[key]
+        if key not in self.loop.paid:
+            return None
+        if key not in self.samples:
+            name = f'prices/{pid}-{index}.json'
+            row = self.loop.outputs[name]
+            axes = row.get('price', {}).get('artifacts/'+name)
+            if axes is None:
+                axes = json.loads((Path(row['directory'])/'artifacts'/name).read_bytes())['axes']
+            self.samples[key] = {a: axes[a]['rz'] for a in 'XY'}
+        return self.samples[key]
+
+    def offer(self, case, target, probe, index, *, leader=None):
+        loop = self.loop
+        packet = dict(loop.plan, matched_pr_price=True, adaptive_price_calibration=True,
+                      samer_calibration=target, adaptive_case_definitions=[] if case['id'] in self.seed else [case])
+        adapter = self.spec['adapter']
+        root = Path(__file__).resolve().parents[2]
+        if leader:
+            packet.pop('samer_calibration')
+            packet['leader_direct'] = True
+            if case['method'] != 'PR_DF':
+                packet.pop('matched_pr_price')
+                packet.pop('adaptive_case_definitions')
+            adapter = leader
+        elif getattr(loop, 'leader_prices', None):
+            root = Path(adapter['preparation_adapter_root'])
+        from types import SimpleNamespace
+        executor = SimpleNamespace(artifact_cache=loop.artifact_cache, distributed=dict(
+            stage_adapter_roots=dict(compile=root)))
+        task = rnd.batch_definition(executor, packet, [('compile', probe, index)], loop.settings, loop.budgets)
+        req = task['request']
+        size = rnd.dispatch_preparation_order('price', probe, (0, 1))
+        priority = self.priority(case, probe, index, size)
+        loop.dependencies = ()
+        key = loop.submit_preparation(req)
+        item = loop.answers.pending.get(key)
+        if item is not None:
+            item.update(priority=priority, samer_adapter=adapter, compile_shape=shape(probe))
+            if leader:
+                item.update(priority=[0, -1, *size, probe['id'], index], leader_price=[probe['id'],index])
+            if probe['system'] == 'H4' and (probe['id'], index) == SERIAL_PATH:
+                item['serial_probe'] = True  # sizing only, after ordinary selection
+            item['price_units'] = size[2] if size[0] == 2 else size[1]
+            if size[0] == 2:
+                item['seconds'] = max(60, 15 + size[2]*loop.planner.ops.get('price_seconds_per_unit', .05))
+        return key
+
+
+class SameR(PricePaths):
     allfail_paths = frozenset()
 
     def __init__(self, loop):
@@ -269,24 +326,6 @@ class SameR:
         prefix = [m, 0, rank] if rank is not None else [m]
         return [*prefix, *size, *pair]
 
-    def sample(self, pid, index):
-        key = pid, index
-        if key in self.p4_paths and key not in self.loop.paid:
-            if key not in self.samples:
-                axes = json.loads(Path(self.p4_paths[key]).read_bytes())['axes']
-                self.samples[key] = {a: axes[a]['rz'] for a in 'XY'}
-            return self.samples[key]
-        if key not in self.loop.paid:
-            return None
-        if key not in self.samples:
-            name = f'prices/{pid}-{index}.json'
-            row = self.loop.outputs[name]
-            axes = row.get('price', {}).get('artifacts/'+name)
-            if axes is None:
-                axes = json.loads((Path(row['directory'])/'artifacts'/name).read_bytes())['axes']
-            self.samples[key] = {a: axes[a]['rz'] for a in 'XY'}
-        return self.samples[key]
-
     def enqueue(self, pair):
         case, _, probe, index = self.needed[pair]
         priority = self.priority(case, probe, index)
@@ -434,42 +473,6 @@ class SameR:
                     yield task
         for pair in self.retry:
             self.enqueue(pair)
-
-    def offer(self, case, target, probe, index, *, leader=None):
-        loop = self.loop
-        packet = dict(loop.plan, matched_pr_price=True, adaptive_price_calibration=True,
-                      samer_calibration=target, adaptive_case_definitions=[] if case['id'] in self.seed else [case])
-        adapter = self.spec['adapter']
-        root = Path(__file__).resolve().parents[2]
-        if leader:
-            packet.pop('samer_calibration')
-            packet['leader_direct'] = True
-            if case['method'] != 'PR_DF':
-                packet.pop('matched_pr_price')
-                packet.pop('adaptive_case_definitions')
-            adapter = leader
-        elif getattr(loop, 'leader_prices', None):
-            root = Path(adapter['preparation_adapter_root'])
-        from types import SimpleNamespace
-        executor = SimpleNamespace(artifact_cache=loop.artifact_cache, distributed=dict(
-            stage_adapter_roots=dict(compile=root)))
-        task = rnd.batch_definition(executor, packet, [('compile', probe, index)], loop.settings, loop.budgets)
-        req = task['request']
-        size = rnd.dispatch_preparation_order('price', probe, (0, 1))
-        priority = self.priority(case, probe, index, size)
-        loop.dependencies = ()
-        key = loop.submit_preparation(req)
-        item = loop.answers.pending.get(key)
-        if item is not None:
-            item.update(priority=priority, samer_adapter=adapter, compile_shape=shape(probe))
-            if leader:
-                item.update(priority=[0, -1, *size, probe['id'], index], leader_price=[probe['id'],index])
-            if (probe['id'], index) == SERIAL_PATH:
-                item['serial_probe'] = True  # sizing only, after ordinary selection
-            item['price_units'] = size[2] if size[0] == 2 else size[1]
-            if size[0] == 2:
-                item['seconds'] = max(60, 15 + size[2]*loop.planner.ops.get('price_seconds_per_unit', .05))
-        return key
 
     def update(self, candidates):
         start = time.monotonic()

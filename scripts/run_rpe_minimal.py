@@ -26,6 +26,8 @@ def main(role, control, node, root, version):
                     if (cfg['run'] != str(root) or cfg['state'] == 'stopped'
                             or cfg['version'] != version or cfg.get('planner') != node):
                         return 0
+                    if cfg.get('h68_stage1') and service.run['molecule'] in ('H6','H8'):
+                        service.run['h68_stage1'] = cfg['h68_stage1']
                     if cfg.get('samer_price') and service.run['molecule'] == 'H4':
                         service.run['samer_price'] = cfg['samer_price']
                         if cfg.get('precision'):

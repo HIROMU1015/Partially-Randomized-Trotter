@@ -39,7 +39,12 @@ def command(run, task, work):
             entry = Path(adapter['preparation_adapter_root'])/'scripts/rpe_minimal_preparation.py'
             return [run['preparation_python'], '-B', str(entry), str(work), str(run['run_file']),
                     json.dumps(adapter)]
-        return [run['preparation_python'], '-B', run['preparation_entry'], str(work), str(run['run_file'])]
+        entry = run['preparation_entry']
+        spec = request['preparation']
+        if (run.get('molecule') == 'H6' and spec['stage'] == 'signal'
+                and 'src/trottertracks/rpe_hchain_mapper.py' in spec.get('required_adapter_files',{})):
+            entry = str(Path(__file__).resolve().parents[2]/'scripts/rpe_minimal_preparation.py')
+        return [run['preparation_python'], '-B', entry, str(work), str(run['run_file'])]
     if request['route']['kind'] != 'hchain_scoped_q3':
         raise ValueError('Only scoped H-chain requests are supported')
     resolved = dict(request, hchain_input_cache=run['inputs'])

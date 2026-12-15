@@ -53,11 +53,12 @@ class TerminalAllFail:
         self.failed.update(after)
         return before ^ after
 
-    def covered(self, cid, row):
+    def covered(self, cid, row, *, known_only=False):
         precision = getattr(self.loop, 'precision', None)
         refined = bool(precision and any(a.get('job') in precision.overrides
                                         for a in row.get('allocations', ())))
-        if ((row.get('minimum_status') != 'NO_CONFIRMED_GRID_POINT' and not (
+        expected = 'NO_GRID_POINT_MEETS_LIMIT' if known_only else 'NO_CONFIRMED_GRID_POINT'
+        if ((row.get('minimum_status') != expected and not (
                 refined and row.get('minimum_status') == 'NO_GRID_POINT_MEETS_LIMIT')) or row.get('best')
                 or row.get('execution_hold') or row.get('technical_recovery_only')
                 or (row.get('adaptive_shots') or {}).get('wait')):
@@ -73,15 +74,25 @@ class TerminalAllFail:
                 or {tuple(a['vector']) for a in allocations} != grid):
             return False
         signal = loop.state.get('entries', {}).get(cid, {}).get('signal_packet_sha256', self.signals.get(cid))
-        seen = refined
+        seen = refined or known_only
         for a in allocations:
             if (a.get('conflicting_results') or a.get('smallest_grid_k') is None
                     or any(type(n) is not int for axis in ('N_X', 'N_Y') for n in a[axis])
                     or tuple(a['N_X']) != tuple(a['vector'][::2]) or tuple(a['N_Y']) != tuple(a['vector'][1::2])):
                 return False
+            if known_only:
+                from .rpe_scaled_shots import TERMINAL_MSE_PRUNED
+                floor = loop.state['terminal_minima'].get(cid, 1)
+                if (a['status'] == TERMINAL_MSE_PRUNED and a.get('reason') == 'TERMINAL_SHOT_FLOOR'
+                        and a.get('minimum_terminal_shots') == floor and a['vector'][-1] < floor):
+                    continue
+                job = loop.answers.rows.get(a.get('job'), {})
+                if (job.get('outcome_status') != FAIL or job.get('configuration_id') != cid
+                        or job.get('kind') != case['method'] or job['N_X'] != a['N_X'] or job['N_Y'] != a['N_Y']):
+                    return False
             if a['status'] == FAIL:
                 continue
-            if a['status'] != 'INCONCLUSIVE':
+            if known_only or a['status'] != 'INCONCLUSIVE':
                 return False
             job = loop.answers.rows[a['job']]
             aid = allocation_id(dict(a, configuration_id=cid))

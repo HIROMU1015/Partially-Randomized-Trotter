@@ -110,6 +110,12 @@ class IncrementalSearch:
                 if not answers.dirty:
                     break
                 self.refresh(planner)
+            if getattr(self.loop, 'stage1', None):
+                try:
+                    self.loop.stage1.schedule()
+                    planner.issues.pop(('h68','schedule'),None)
+                except Exception as exc:
+                    planner.issue('h68','schedule',exc)
             if getattr(self.loop, 'leader_prices', None):
                 try:
                     self.loop.leader_prices.update()
@@ -120,8 +126,13 @@ class IncrementalSearch:
             answers.dirty.clear()
 
     def screening(self, planner, template):
-        if self.price_screen is None or template is None or template['method'] != 'PR_DF':
+        if self.price_screen is None or template is None:
             return {}
+        screen = self.price_screen
+        if template['method'] != 'PR_DF':
+            screen = getattr(self.loop,'stage1',None)
+            if not screen or template['method'] not in screen.allowed_methods or not screen.upper:
+                return {}
         from .rpe_minimal_import import scientific_key
 
         def owners(cid, vectors):
@@ -133,12 +144,13 @@ class IncrementalSearch:
                 if key in planner.count or key in planner.assigned or key in planner.answers.rows:
                     owned.add(v)
             return owned
-        return dict(price_screen=self.price_screen, allocation_owners=owners)
+        return dict(price_screen=screen, allocation_owners=owners)
 
     def refresh_routes(self, planner, ids=None):
         dirty = planner.answers.dirty
         planner.answers.dirty = {(r['method'],cid) for cid,r in planner.state.get('routes', {}).items()
-                                 if r['method'] == 'PR_DF' and (ids is None or cid in ids)}
+                                 if (r['method'] == 'PR_DF' or getattr(self.loop,'stage1',None))
+                                 and (ids is None or cid in ids)}
         try:
             self.refresh(planner)
         finally:
@@ -232,7 +244,8 @@ class IncrementalSearch:
             winners = {}
             for (method, cid), result in self.results.items():
                 if result:
-                    group = comparison_group(self.loop.cases[cid]) if self.loop else method
+                    group = (comparison_group(self.loop.cases[cid])
+                             if self.loop and not getattr(self.loop,'incremental',False) else method)
                     rank = result['cost'], result['M'], cid
                     if group not in winners or rank < winners[group][0]:
                         winners[group] = rank, result

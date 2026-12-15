@@ -1,0 +1,144 @@
+"""Artificial fixed-grid and price packets. No provider, compiler or Q3 calls."""
+from fractions import Fraction
+from types import SimpleNamespace as NS
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'src'), str(ROOT/'scripts')]
+from trottertracks import rpe_minimal_h68 as h
+from trottertracks.rpe_minimal_wave import allocation_menu
+from trottertracks.rpe_hchain_determination import FAIL
+from run_rpe_hchain_preparation import leaves
+
+
+def case(cid, r, q=16, prefix=2, method='PR_DF'):
+    cell = dict(id=cid, q=q, system='H8', formula='2nd', prefix=prefix,
+                method='PR' if method == 'PR_DF' else 'FULL', K=2, R_outer=r,
+                actual_step=dict(numerator=1,denominator=2), m=0)
+    return dict(id=cid, rounds=[cell], formula='2nd', prefix=prefix, K=2,
+                width_over_h='1', M=0, method=method)
+
+
+def setup(*cases):
+    policy = dict(grid=dict(min_k=0,max_k=1,divisor=1),compare_paper=False)
+    state = dict(adaptive=dict(seed_ids=[]), problem=dict(search=dict(scaled_shots=policy)),
+                 prices={},terminal_minima={},entries={})
+    loop = NS(state=state, cases={c['id']:c for c in cases}, paid=set(), worker=None,
+              search=NS(results={}, allocations={}), answers=NS(rows={},pending={}),
+              planner=NS(issues={},run=dict(molecule='H8'),ops={},assigned={}))
+    for c in cases:
+        cid = c['id']
+        loop.search.results[c['method'],cid] = dict(M=0, N_X=[1], N_Y=[2],cost=100)
+    return h.StageOne(loop, {})
+
+
+def test_known_grid_requires_matching_history_and_floor():
+    stage = setup(case('a',1))
+    loop = stage.loop
+    rows = []
+    for i,v in enumerate(allocation_menu(0,stage.shots)):
+        shots = dict(N_X=list(v[::2]),N_Y=list(v[1::2]))
+        loop.answers.rows[i] = dict(shots,configuration_id='a',kind='PR_DF',outcome_status=FAIL)
+        rows.append(dict(shots,job=i,smallest_grid_k=i,vector=v,status=FAIL))
+    loop.search.allocations['a'] = dict(configuration_id='a',minimum_status='NO_GRID_POINT_MEETS_LIMIT',
+                                         allocations=rows)
+    stage.classify({'a'})
+    assert loop.all_failed == {'a'}
+    loop.answers.rows[0]['N_Y'] = [999]
+    stage.classify({'a'})
+    assert not loop.all_failed
+    floor = rows[0]['N_Y'][0]+1
+    rows[0].update(job=None,reason='TERMINAL_SHOT_FLOOR',minimum_terminal_shots=floor)
+    loop.state['terminal_minima']['a'] = floor
+    stage.classify({'a'})
+    assert loop.all_failed
+    rows[-1]['status'] = 'INCONCLUSIVE'
+    stage.classify({'a'})
+    assert not loop.all_failed
+
+
+def test_same_r_then_winner_only_and_switch(monkeypatch):
+    a,b,z,rte = case('a',1),case('b',2),case('z',5,prefix=3),case('rte',999,prefix=0)
+    stage = setup(a,b,z,rte)
+    stage.loop.search.results['PR_DF','z']['cost'] = 121
+    def probes(cases, pid, worker):
+        cell = cases[0]['rounds'][0]
+        return [dict(anchors=[dict(cell,id=f'{pid}-{q}',q=q) for q in (1,2,4)])]
+    monkeypatch.setattr(h,'samer_designs',probes)
+    def pay(pid, n, v):
+        for i in range(n):
+            stage.loop.paid.add((pid,i))
+            stage.samples[pid,i] = dict(X=v,Y=2*v)
+    stage.strict = lambda c: True
+    stage.refresh(set())
+    assert len(stage.wanted) == 80
+    assert {p[0] for p in stage.wanted} == {f'{x}-{q}' for x in 'ab' for q in (1,2,4)}
+    for x in 'ab':
+        for q,n in [(1,8),(2,8),(4,24)]:
+            pay(f'{x}-{q}',n,q+(x=='b'))
+    stage.refresh(set())
+    assert stage.costs == {'a':80,'b':85} and not stage.upper
+    assert set(stage.wanted) == {('a',i) for i in range(8)}
+    raw = dict(configuration_id='a',best=dict(cost=100))
+    assert stage.project([raw])[0]['best']['cost'] == 80 and raw['best']['cost'] == 100
+    pay('a',8,19)
+    assert stage.refresh(set()) == {'a'}
+    assert set(stage.wanted) == {('b',i) for i in range(8)}
+    pay('b',8,17)
+    stage.refresh(set())
+    assert stage.upper == {'PR_DF/2nd':(85,False,'b')}
+    assert stage.changes['PR_DF/2nd'] == 1
+    stage.strict = lambda c: False
+    stage.refresh({('PR_DF','b')})
+    assert not stage.upper
+
+
+def test_only_short_q_and_worker_path_numbers():
+    c = case('b',7,3)
+    stage = setup(c)
+    stage.refresh(set())
+    assert len(stage.wanted) == 8 and all(x[2] is None for x in stage.wanted.values())
+    for system in ('H6','H8'):
+        probe = dict(c['rounds'][0],q=4,system=system)
+        plan = dict(scope=dict(price_paths=8),binding=dict(system=system),cases=[],
+                    designs=[dict(anchors=[probe],holdout=None)],samer_calibration='b')
+        assert next(leaves(plan,'compile',[('b',23)]))[1] == 23
+        with pytest.raises(ValueError):
+            list(leaves(plan,'compile',[('b',24)]))
+        probe['prefix'] = 0
+        with pytest.raises(ValueError):
+            list(leaves(plan,'compile',[('b',0)]))
+
+
+def test_deterministic_replaces_only_direct_axes_and_uses_strict_lower():
+    c = case('a',None,method='FULL_PF')
+    stage = setup(c)
+    stage.loop.state['prices']['a'] = dict(methods=dict(p=dict(axes=[
+        dict(physical_id='a',axis=axis,kind='MODEL',unit_price_RZ=500) for axis in 'XY'])))
+    stage.refresh(set())
+    assert set(stage.wanted) == {('a',0)} and not stage.upper
+    assert stage.lower(c,(1,2)) == 0
+    stage.loop.paid.add(('a',0))
+    stage.samples['a',0] = dict(X=8,Y=9)
+    stage.refresh(set())
+    assert stage.upper['FULL_PF/2nd'][0] == 26
+    assert stage.allocation('a',(1,2)) is None
+    assert stage.allocation('a',(2,2))['lower'] == '34'
+    assert h.fit(8,[dict(X=q,Y=q) for q in (1,2,4)])['Y'] == Fraction(8)
+
+
+def test_signal_mapper_keeps_exact_same_source():
+    from rpe_minimal_preparation import include_mapper
+    name = 'src/trottertracks/rpe_hchain_mapper.py'
+    profiles = [dict(stage=stage,profile=dict(preparation_adapter_root='root',
+        preparation_adapter_manifest=dict(commit='fixed',files=files)))
+        for stage,files in [('signal',{}), ('compile',{name:'fixed-mapper'})]]
+    profile = dict(preparation_profiles=profiles)
+    dst = profiles[0]['profile']['preparation_adapter_manifest']['files']
+    include_mapper(profile,dict(required_adapter_files={name:'changed'}))
+    assert not dst
+    include_mapper(profile,dict(required_adapter_files={name:'fixed-mapper'}))
+    assert dst == {name:'fixed-mapper'}

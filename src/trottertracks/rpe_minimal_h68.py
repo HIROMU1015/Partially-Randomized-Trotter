@@ -1,0 +1,491 @@
+"""Transient H6/H8 price frontier. Never register a fitted point as a bound."""
+from collections import Counter, defaultdict
+from fractions import Fraction
+from pathlib import Path
+import json
+import math
+import time
+
+from .rpe_hchain_adaptive_price import samer_designs
+from .rpe_hchain_mapper import family_key
+from .rpe_hchain_determination import FAIL
+from .rpe_hchain_matched_price import prediction_weights
+from .rpe_hchain_price_wave import PASS, shot_weights
+from .rpe_minimal_samer import PricePaths
+from .rpe_minimal_screen import comparison_group
+from .rpe_minimal_wave import TerminalAllFail
+from .rpe_price_policy import direct_interval, fraction
+
+
+# (size, peak GiB, wall seconds/unit) from H6 jobs6.csv and the H8
+# ee/e9 compile runs. Bootstrap only until this exact shape has measurements.
+H6_SEED = {
+    'FULL': ((140,2.54,.933), (580,8.96,1.911), (80,6.63,8.277)),
+    'B0I': ((76,1.97,.86), (133,3.78,1.872), (589,26.19,6.204)),
+    'PR': ((68,1.73,.705), (92,3.27,1.588), (184248,267.33,.146)),
+}
+
+
+def fit(q, means):
+    design = [[Fraction(1), Fraction(x)] for x in (1, 2, 4)]
+    weights = prediction_weights(design, [Fraction(1), Fraction(q)])
+    points = {a:sum(w*m[a] for w,m in zip(weights, means, strict=True)) for a in 'XY'}
+    if min(points.values()) <= 0:
+        raise ValueError('Nonpositive same-R prediction')
+    return points
+
+
+def target_key(case, cell):
+    return (cell['system'], case['formula'], case['prefix'], cell['K'],
+            cell['R_outer'], Fraction(**cell['actual_step']))
+
+
+def path_name(pair):
+    return 'prices/%s-%d.json' % pair
+
+
+class StageOne(PricePaths):
+    def __init__(self, loop, adapter):
+        self.loop, self.spec = loop, dict(adapter=adapter)
+        self.seed = set(loop.state['adaptive']['seed_ids'])
+        self.p4_paths, self.samples = {}, {}
+        self.grid = TerminalAllFail(loop)
+        self.peaks = {}
+        self.shots = self.grid.policy
+        self.allowed_methods = ('FULL_PF', 'TRUNCATED_PF')
+        self.exact = {}
+        self.updated = set()
+        self.cohorts = defaultdict(set)
+        for cid,c in loop.cases.items():
+            self.cohorts[comparison_group(c)].add(cid)
+        self.passed, self.pass_cells = set(), set()
+        self.ordinary, self.paths, self.wanted = {}, {}, {}
+        self.costs, self.intervals, self.upper, self.closure = {}, {}, {}, {}
+        self.probes, self.previous = {}, {}
+        self.changes = Counter()
+        self.status = {}
+        self.stopped = 0
+        self.retiring = set()
+        self.retry = True
+        self.started = False
+
+    def observe(self, rows):
+        for row in rows:
+            units, peak = row.get('price_units'), row.get('peak_tree_bytes')
+            if not (row.get('compile_shape') and units and peak):
+                continue
+            shape = tuple(row['compile_shape'])
+            size, high = self.peaks.get(shape,(0,0))
+            self.peaks[shape] = max(size,units), max(high,peak)
+
+    def reserve(self, task):
+        shape = tuple(task['compile_shape'])
+        kind,formula,prefix = shape
+        units = task['price_units']
+        if self.loop.planner.run['molecule'] == 'H6':
+            size,gb,rate = H6_SEED[kind][('2nd','4th','4th(m5_best)').index(formula)]
+            if kind == 'PR' and formula == '4th(m5_best)' and prefix:
+                # The largest pure-RTE observations have very different costs.
+                size,gb,rate = 589,26.19,4.83
+        else:
+            size,gb,rate = 300,11.69,14.67
+        n, peak = self.peaks.get(shape,(size,gb*2**30))
+        margin = self.loop.planner.ops.get('margin',1.25)
+        task['memory'] = max(task['memory'], math.ceil(peak*max(1,units/n)*margin))
+        task['seconds'] = max(task['seconds'], math.ceil(units*rate))
+        task['serial_axes'] = False
+
+    def prepare(self, ids):
+        # Count only unissued leaves actually withdrawn from a previous
+        # frontier. Already absent work at startup saves no additional CPU.
+        loop = self.loop
+        previous = (getattr(loop,'eligible',None) or set()) & loop.all_failed
+        self.retiring.clear()
+        if previous:
+            retired = {c['id'] for cid in previous for c in loop.cases[cid]['rounds']}
+            from .rpe_hchain_adaptive_price import designs
+            for design in designs([loop.cases[cid] for cid in previous],loop.worker):
+                retired.update(c['id'] for c in design['anchors'] + design['adaptive_holdouts'])
+            self.retiring = {name for name,key in self.ordinary.items()
+                             if name.endswith('.json') and name[7:].rsplit('-',1)[0] in retired
+                             and key not in loop.planner.assigned and key not in loop.answers.rows}
+        self.ordinary.clear()
+        self.pass_cells = {r['id'] for cid in ids & self.passed for r in self.loop.cases[cid]['rounds']}
+
+    def rank(self, key, item):
+        for name in item['request']['preparation']['outputs']:
+            self.ordinary[name] = key
+            if name[7:].rsplit('-', 1)[0] in self.pass_cells and item['priority'][0] >= 0:
+                item['priority'].insert(0, -1)
+
+    def classify(self, touched):
+        loop = self.loop
+        for cid in touched:
+            row = loop.search.allocations.get(cid, {})
+            self.passed.discard(cid)
+            self.grid.failed.discard(cid)
+            if row.get('minimum_status') == 'NO_GRID_POINT_MEETS_LIMIT':
+                if self.grid.covered(cid, row, known_only=True):
+                    self.grid.failed.add(cid)
+            elif any(a['status'] == PASS for a in row.get('allocations', ())):
+                self.passed.add(cid)
+        loop.all_failed = self.grid.failed
+
+    def direct(self, cell, intervals):
+        pid = cell['id']
+        if (pid, 'X') in self.intervals:
+            for a in 'XY':
+                intervals[pid,a] = self.intervals[pid,a]
+        elif all((pid,i) in self.loop.paid for i in range(8)):
+            samples = [self.sample(pid,i) for i in range(8)]
+            for a in 'XY':
+                point, (lo, hi), _ = direct_interval([v[a] for v in samples])
+                intervals[pid,a] = dict(stage='P4', state='ADMITTED', basis=dict(paths=8),
+                                        point=point, lo=lo, hi=hi)
+        else:
+            return None
+        return {a:intervals[pid,a]['point'] for a in 'XY'}
+
+    def require(self, wanted, case, target, probe, n, level):
+        missing = False
+        for i in range(n):
+            pair = probe['id'], i
+            if pair in self.loop.paid:
+                continue
+            missing = True
+            if pair not in wanted or level < wanted[pair][0]:
+                wanted[pair] = level, case, target, probe
+        return missing
+
+    def calibrate(self, cases, wanted, intervals):
+        groups = defaultdict(dict)
+        for case, best in cases:
+            for cell, x, y in zip(case['rounds'], best['N_X'], best['N_Y'], strict=True):
+                if x or y:
+                    groups[target_key(case,cell)][cell['id']] = case, cell
+        # First enumerate missing leaves. Do not open inherited receipts until
+        # a complete comparison is possible, including both neighbouring spans.
+        complete, pending, campaigns = [], False, []
+        for key, targets in groups.items():
+            missing = []
+            for pid, (case, cell) in targets.items():
+                if all((pid,i) in self.loop.paid for i in range(8)):
+                    complete.append(cell)
+                else:
+                    missing.append((case,cell))
+            if not missing:
+                continue
+            if max(c['q'] for _,c in targets.values()) <= 4:
+                for case,cell in missing:
+                    pending |= self.require(wanted, case, None, cell, 8, -2)
+                continue
+            case, cell = missing[0]
+            pid = cell['id']
+            if key not in self.probes:
+                self.probes[key] = samer_designs([case], pid, self.loop.worker)[0]['anchors']
+            anchors = self.probes[key]
+            work = [(p,n) for p,n in zip(anchors, (8,8,24), strict=True)]
+            for p,n in work:
+                pending |= self.require(wanted, case, pid, p, n, -2)
+            campaigns.append((work, missing))
+        if pending:
+            return {}
+        points = {c['id']:self.direct(c,intervals) for c in complete}
+        for work,missing in campaigns:
+            means = [{a:sum(fraction(self.sample(p['id'],i)[a]) for i in range(n))/n
+                      for a in 'XY'} for p,n in work]
+            for _,target in missing:
+                points[target['id']] = fit(target['q'], means)
+        return points
+
+    def strict(self, case):
+        from rpe_hchain_q3 import verify_signal_input
+        entries = self.loop.state.get('entries', {}).get(case['id'], {}).get('signal_closure', {})
+        plan = self.loop.plan
+        for i,cell in enumerate(case['rounds']):
+            pid = cell['id']
+            status = entries.get(str(i), {}).get('status')
+            if not status and pid not in self.closure:
+                name = 'signals/'+pid+'.json'
+                row = self.loop.outputs.get(name)
+                if not row:
+                    return False
+                raw = json.loads((Path(row['directory'])/'artifacts'/name).read_bytes())
+                _, record = verify_signal_input(raw, cell, plan['owner'], plan.get('provider_contract'), case['method'])
+                self.closure[pid] = record['status']
+            if (status or self.closure.get(pid)) != 'WITHIN_STRICT_TOLERANCE':
+                return False
+        return True
+
+    def deterministic(self, case, best, wanted, leader=False):
+        record = self.loop.state['prices'][case['id']]
+        axes = next(iter(record['methods'].values()))['axes']
+        values = {}
+        need = set()
+        for a in axes:
+            pid, axis = a['physical_id'], a['axis']
+            value = fraction(a['unit_price_RZ'])
+            if a['kind'] == 'DIRECT_COMPILED_RZ':
+                self.exact[pid,axis] = value
+            else:
+                if (pid,0) in self.loop.paid:
+                    value = self.sample(pid,0)[axis]
+                    self.exact[pid,axis] = value
+                else:
+                    need.add(pid)
+            values[pid,axis] = value
+        if leader:
+            for cell in case['rounds']:
+                if cell['id'] in need:
+                    self.require(wanted,case,None,cell,1,-3)
+        return sum(n*values[k] for k,n in shot_weights(case,best)), need
+
+    def select(self, group, members, wanted, costs, intervals, upper):
+        loop = self.loop
+        original = min(best['cost'] for case,best in members)
+        pr = group.startswith('PR_DF/')
+        ranked = []
+        ready = True
+        families = set()
+        if pr:
+            # Keep the original cohort until the new points are comparable.
+            # If they expose a cheaper outside family include its neighbours
+            # before sending any leader-only P4.
+            families = {family_key(c) for c,b in members if b['cost']*5 <= original*6}
+            all_members = members
+            members = [(c,b) for c,b in members if family_key(c) in families]
+            points = self.calibrate(members, wanted, intervals)
+        for case,best in members:
+            cid = case['id']
+            if pr:
+                weights = [(k,n) for k,n in shot_weights(case,best) if n]
+                if any(pid not in points for (pid,_),_ in weights):
+                    ready = False
+                    price = best['cost']
+                else:
+                    price = sum(n*points[pid][a] for (pid,a),n in weights)
+                    costs[cid] = price
+            else:
+                price, _ = self.deterministic(case,best,wanted)
+            ranked.append((price,best['M'],cid))
+        if pr and not ready:
+            # No partial reordering of a family while other endpoints lack prices.
+            for c,_ in members:
+                costs.pop(c['id'],None)
+            ranked = [(b['cost'],b['M'],c['id']) for c,b in members]
+        if pr and ready:
+            threshold = min(ranked)[0]
+            extra = [(c,b) for c,b in all_members if family_key(c) not in families
+                     and b['cost']*5 <= threshold*6]
+            if extra:
+                broader = families | {family_key(c) for c,_ in extra}
+                for family in broader - families:
+                    cohort = [(c,b) for c,b in all_members if family_key(c) == family]
+                    quotes = self.calibrate(cohort,wanted,intervals)
+                    if not quotes:
+                        ready = False
+                        continue
+                    for c,b in cohort:
+                        price = sum(n*quotes[pid][a] for (pid,a),n in shot_weights(c,b) if n)
+                        costs[c['id']] = price
+                        ranked.append((price,b['M'],c['id']))
+                families = broader
+        price,m,cid = min(ranked)
+        case = loop.cases[cid]
+        best = loop.search.results[case['method'],cid]
+        need = set()
+        high = None
+        if ready and pr:
+            for cell in case['rounds']:
+                if self.require(wanted,case,None,cell,8,-3):
+                    need.add(cell['id'])
+            if not need:
+                high = sum(n*intervals[k]['hi'] for k,n in shot_weights(case,best) if n)
+                if self.strict(case):
+                    upper[group] = high, False, cid
+        elif not pr:
+            price, need = self.deterministic(case,best,wanted,True)
+            if not need:
+                high = price
+                upper[group] = high, False, cid
+        if ready:
+            initial = min((b['cost'],b['M'],c['id']) for c,b in members)[2]
+            if self.previous.get(group,initial) != cid:
+                self.changes[group] += 1
+            self.previous[group] = cid
+        return dict(configuration_id=cid, M=m, cost=str(price), families=len(families),
+                    ready=ready, direct_missing=len(need) if ready else None,
+                    price_upper=str(high) if high is not None else None,
+                    upper=str(high) if group in upper else None, changes=self.changes[group])
+
+    def refresh(self, changed):
+        loop = self.loop
+        touched = {cid for method,cid in changed if not method.startswith('PREPARATION:')}
+        if not self.started:
+            touched.update(loop.search.allocations)
+        start = time.monotonic()
+        try:
+            self.classify(touched)
+            for cid in touched:
+                self.cohorts[comparison_group(loop.cases[cid])].add(cid)
+            if not touched and not self.retry and not any(pair in loop.paid for pair in self.wanted):
+                return set()
+            groups = defaultdict(list)
+            for (method,cid),best in loop.search.results.items():
+                if best and (method in ('FULL_PF','TRUNCATED_PF') or
+                             (method == 'PR_DF' and loop.cases[cid]['prefix'] > 0)):
+                    c = loop.cases[cid]
+                    groups[comparison_group(c)].append((c,best))
+            wanted, intervals, upper, costs, leaders = {}, {}, {}, {}, {}
+            self.retry = False
+            for group, members in groups.items():
+                requests, points, direct, bounds = {}, {}, {}, {}
+                try:
+                    leaders[group] = self.select(group,members,requests,points,direct,bounds)
+                    loop.planner.issues.pop(('h68_group',group),None)
+                except Exception as exc:
+                    loop.planner.issue('h68_group',group,exc)
+                    self.retry = True
+                    continue
+                wanted.update(requests)
+                costs.update(points)
+                intervals.update(direct)
+                upper.update(bounds)
+            self.started = True
+            loop.planner.issues.pop(('h68','selection'),None)
+        except Exception as exc:
+            loop.planner.issue('h68','selection',exc)
+            self.retry = True
+            self.started = False
+            loop.all_failed = frozenset()
+            wanted, intervals, upper, costs, leaders = {}, {}, {}, {}, {}
+        revised = {cid for cid in self.costs.keys() | costs.keys() if self.costs.get(cid) != costs.get(cid)}
+        changed_groups = {g for g in upper.keys() | self.upper.keys() if upper.get(g) != self.upper.get(g)}
+        if intervals.keys() != self.intervals.keys():
+            changed_groups.update(g for g in upper if g.startswith('PR_DF/'))
+        self.updated.update(changed_groups)
+        if changed_groups:
+            loop.rebuild = True
+            for group in changed_groups:
+                revised.update(self.cohorts[group])
+        self.wanted, self.costs, self.intervals, self.upper = wanted, costs, intervals, upper
+        self.status = dict(all_failed=len(loop.all_failed), stopped=self.stopped, leaders=leaders,
+                           repriced=len(costs), revised=len(revised), seconds=time.monotonic()-start)
+        return revised
+
+    def project(self, rows):
+        if not self.costs:
+            return rows
+        return [self.project_one(r) if r['configuration_id'] in self.costs else r for r in rows]
+
+    def project_one(self, row):
+        cid = row['configuration_id']
+        case = self.loop.cases[cid]
+        if row.get('best'):
+            row = dict(row,best=dict(row['best'],cost=self.costs[cid]))
+        evidence = dict(row.get('signal_closure',{}))
+        for i,cell in enumerate(case['rounds']):
+            if cell['id'] in self.closure:
+                evidence[str(i)] = dict(status=self.closure[cell['id']])
+        return dict(row,signal_closure=evidence) if evidence else row
+
+    def lower(self, case, vector):
+        if case['method'] != 'PR_DF':
+            prices = (self.exact.get((c['id'],a),0) for c in case['rounds'] for a in 'XY')
+        else:
+            screen = self.loop.search.price_screen
+            if case['prefix'] and case['id'] in screen.cases and screen._eligible(screen.cases[case['id']]):
+                explicit = screen.cases[case['id']]
+                prices = screen._prices(explicit,explicit)
+            else:
+                prices = (self.intervals.get((c['id'],a),{}).get('lo',0) for c in case['rounds'] for a in 'XY')
+        return sum(n*p for n,p in zip(vector,prices,strict=True))
+
+    def allocation(self, cid, vector):
+        case = self.loop.cases[cid]
+        incumbent = self.upper.get(comparison_group(case))
+        if incumbent:
+            high,_,winner = incumbent
+            low = self.lower(case, vector)
+            if low > high:
+                return dict(lower=str(low),upper=str(high),leader=winner,
+                            model_upper=False,status='ESTIMATED_PRICE_DEFERRED')
+
+    def closed(self, group, high):
+        # The grid is nested componentwise. Its first surviving vector gives
+        # the cheapest possible competitor, including an unanswered point.
+        from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
+        loop = self.loop
+        screen = loop.search.price_screen
+        for cid in self.cohorts[group]:
+            if cid in loop.all_failed or cid in loop.excluded or cid in loop.adaptive.aliases:
+                continue
+            case = loop.cases[cid]
+            row = loop.search.allocations.get(cid)
+            if not row or row.get('execution_hold') or row.get('technical_recovery_only'):
+                return False
+            if case['method'] == 'PR_DF':
+                progress = getattr(loop.adaptive,'family_progress',{})
+                if family_key(case) not in progress or progress[family_key(case)][0] not in KAPPA_FAMILY_CLOSED:
+                    return False
+            failed = {tuple(a['vector']) for a in row['allocations'] if a['status'] == FAIL
+                      and not a.get('conflicting_results')}
+            grid = screen._grid(len(case['rounds'])-1)
+            first = next((v for v in grid if v not in failed),None)
+            if first is None or self.lower(case,first)*21 <= high*20:
+                return False
+        return True
+
+    def bind(self, screen):
+        # The ordinary screen indexes direct endpoints and never uses a fitted point.
+        screen.leaders = {g:u for g,u in self.upper.items() if g.startswith('PR_DF/')}
+        for g,(_,_,cid) in screen.leaders.items():
+            best = self.loop.search.results['PR_DF',cid]
+            screen._winning_shots[g] = tuple(best['N_X']),tuple(best['N_Y'])
+
+    def priority(self, case, probe, index, size):
+        return [-2, *size, probe['id'], index]
+
+    def schedule(self):
+        loop = self.loop
+        pending = loop.answers.pending
+        owned = {n:k for k,(_,t) in loop.planner.assigned.items()
+                 for n in t.get('request',{}).get('preparation',{}).get('outputs',())}
+        counts = Counter()
+        # One owner per physical path even when a late ordinary campaign
+        # requests a leaf that is already in flight as a direct measurement.
+        for name,key in owned.items():
+            other = self.ordinary.get(name)
+            if other and other != key and name.startswith('prices/'):
+                pending.pop(other,None)
+        for pair,key in list(self.paths.items()):
+            if pair not in self.wanted or path_name(pair) in self.ordinary and key not in loop.planner.assigned:
+                pending.pop(key,None)
+                del self.paths[pair]
+        for pair,(level,case,target,probe) in self.wanted.items():
+            name = path_name(pair)
+            key = owned.get(name) or self.ordinary.get(name) or self.paths.get(pair)
+            if not key:
+                try:
+                    key = self.offer(case,target,probe,pair[1],
+                                     leader=self.spec['adapter'] if target is None else None)
+                    self.paths[pair] = key
+                    if key in pending and level == -2:
+                        pending[key].pop('leader_price', None)
+                    loop.planner.issues.pop(('h68_path',pair),None)
+                except Exception as exc:
+                    loop.planner.issue('h68_path',pair,exc)
+                    continue
+            if key in pending:
+                item = pending[key]
+                if self.paths.get(pair) == key:
+                    item['priority'][0] = level
+                else:
+                    if item['priority'][0] < 0:
+                        item['priority'][0] = level
+                    else:
+                        item['priority'].insert(0,level)
+                counts['direct' if level == -3 else 'calibration'] += 1
+        self.status.update(direct=counts['direct'],calibration=counts['calibration'])
+        for g,(high,_,_) in self.upper.items():
+            self.status['leaders'][g]['closed_eta_5'] = self.closed(g,high)

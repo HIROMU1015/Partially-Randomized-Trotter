@@ -77,9 +77,14 @@ def leaves(plan, stage, targets):
             raise ValueError("Preparation target is outside the specified plan and stage")
         cell = inputs[physical_id]
         paths = plan["scope"]["price_paths"] if stage != "signal" and cell["method"] == "PR" else 1
+        if (plan.get('leader_direct') and cell['system'] in ('H6','H8') and cell['method']=='PR'
+                and (not cell['prefix'] or paths != 8 or cell['K'] != 2)):
+            raise ValueError('Expected a non-RTE eight-path PR leader')
         if plan.get('samer_calibration'):
-            if (stage, cell['system'], cell['method'], cell['K']) != ('compile', 'H4', 'PR', 2):
-                raise ValueError('Expected an H4 same-R probe')
+            if ((stage, cell['method'], cell['K']) != ('compile', 'PR', 2)
+                    or cell['system'] not in ('H4','H6','H8')
+                    or (cell['system'] != 'H4' and (not cell['prefix'] or cell['system'] != plan['binding']['system']))):
+                raise ValueError('Expected a same-R probe')
             paths = {1: 8, 2: 8, 4: 24}[cell['q']]
         if type(index) is not int or not 0 <= index < paths:
             raise ValueError("Preparation path index is outside the fixed plan")
@@ -1001,8 +1006,8 @@ def run(plan, stage, targets, assets, output, provider, *, prepare_spectra=None,
         if plan.get('adaptive_price_calibration') is True:
             pricing = transport_module('rpe_hchain_adaptive_price')
             if plan.get('leader_direct'):
-                if stage != 'compile' or plan['binding']['system'] != 'H4' or plan.get('samer_calibration'):
-                    raise ValueError('Expected a direct H4 compile')
+                if stage != 'compile' or plan['binding']['system'] not in ('H4','H6','H8') or plan.get('samer_calibration'):
+                    raise ValueError('Expected a direct leader compile')
                 # Only exact cells of independently restored schedules can match.
                 ids = {cell['id'] for cell,_,_ in selected}
                 restored_plan['designs'] = [dict(anchors=[c for case in restored_plan['cases']

@@ -4,6 +4,20 @@ import sys
 from pathlib import Path
 
 
+def include_mapper(profile, spec):
+    """H6 adaptive signals use the mapper already fixed by this RUN's compile profile."""
+    name = 'src/trottertracks/rpe_hchain_mapper.py'
+    expected = spec.get('required_adapter_files',{}).get(name)
+    if not expected:
+        return
+    stages = {item['stage']:item['profile'] for item in profile['preparation_profiles']}
+    signal, compile_profile = stages['signal'], stages['compile']
+    dst, src = (p['preparation_adapter_manifest'] for p in (signal,compile_profile))
+    if (signal['preparation_adapter_root'] == compile_profile['preparation_adapter_root']
+            and dst['commit'] == src['commit'] and src['files'].get(name) == expected):
+        dst['files'].setdefault(name,expected)
+
+
 def main(work, config, adapter=None):
     run = json.loads(config.read_bytes())
     sys.path.insert(0, str(Path(run['preparation_root'])/'src'))
@@ -13,7 +27,10 @@ def main(work, config, adapter=None):
                    artifact_cache_directory=str(work/'cache'),
                    prior_artifact_cache_directories=[str(work/'input-cas')])
     stage = req['preparation']['stage']
-    if adapter and stage in ('compile','determination') and run['molecule'] == 'H4':
+    if stage == 'signal' and run['molecule'] == 'H6':
+        include_mapper(profile, req['preparation'])
+    if adapter and ((stage in ('compile','determination') and run['molecule'] == 'H4')
+                    or (stage == 'compile' and run['molecule'] in ('H6','H8'))):
         for item in profile['preparation_profiles']:
             if item['stage'] == stage:
                 item['profile'].update(adapter)

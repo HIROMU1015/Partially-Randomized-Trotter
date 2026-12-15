@@ -689,7 +689,8 @@ def run(name, candidates, knowledge, backend, search, threshold, max_new, *, spe
     exploratory = search.get('exploratory_cost') is True
     # Conditional estimates apply only to new exploratory grid work. An
     # adaptive walk needs its actual edge results to define the next grid.
-    if price_screen is not None and (not exploratory or name != 'PR_DF' or adaptive or walking
+    if price_screen is not None and (not exploratory or adaptive or walking
+                                     or name not in getattr(price_screen, 'allowed_methods', ('PR_DF',))
                                      or policy['grid'] != price_screen.shots['grid']
                                      or policy['compare_paper'] != price_screen.shots['compare_paper']
                                      or price_screen.shots.get('adaptive_bounds')

@@ -67,6 +67,7 @@ def terminal_upper(row):
 class Round:
     incremental = False
     samer = None
+    stage1 = None
     terminal_allfail = None
     precision = None
     leader_prices = None
@@ -148,6 +149,13 @@ class Round:
         self.dependencies = ()
         self.index(self.answers.rows.values())
         self.samer = None
+        if self.incremental and planner.run.get('h68_stage1'):
+            from .rpe_minimal_h68 import StageOne
+            if (saved['fixed_plan_sha256'] == planner.run.get('fixed_plan_sha256')
+                    and policy.get('grid') and not policy.get('adaptive_bounds')
+                    and not policy.get('adaptive_boundaries') and not policy.get('compare_paper')
+                    and (self.plan.get('phase2_policy') or {}).get('mode') != 'APPLY'):
+                self.stage1 = StageOne(self, planner.run['h68_stage1'])
         if planner.run.get('samer_price') and planner.run['molecule'] == 'H4':
             from .rpe_minimal_samer import SameR
             from .rpe_scaled_shots import EPSILON
@@ -323,6 +331,8 @@ class Round:
                     groups[key].append(case)
         for design in plan['designs']:
             try:
+                if self.stage1 and any(c['id'] in self.stage1.passed for c in groups[self.worker.design_key(design)]):
+                    self.stage1.pass_cells.update(c['id'] for c in design['anchors'] + design['adaptive_holdouts'])
                 if all((self.worker.design_key(design),a) in self.models for a in 'XY'):
                     continue
                 for cell in [*design['anchors'], *design['adaptive_holdouts']]:
@@ -390,9 +400,13 @@ class Round:
 
     def price_wave(self, results):
         eligible = rnd.exploratory_price_candidates(results,
-            group=lambda r: comparison_group(self.cases[r['configuration_id']]),
+            group=None if self.incremental else lambda r: comparison_group(self.cases[r['configuration_id']]),
             adaptive=self.state['problem']['search']['scaled_shots'].get('adaptive_bounds') is True)
         winners = {a['configuration_id'] for a in results['PR_DF']['scaled_shots']['estimated_order']}
+        if self.stage1:
+            eligible.difference_update(self.all_failed)
+            winners.difference_update(self.all_failed)
+            self.stage1.prepare(eligible | winners)
         selected = [c for cid,c in self.cases.items() if cid in eligible or cid in winners]
         if self.samer:
             self.samer.update(c['id'] for c in selected if c['method'] == 'PR_DF')
@@ -474,6 +488,8 @@ class Round:
             if key in self.answers.pending:
                 item = self.answers.pending[key]
                 item['priority'] = list(rank)
+                if self.stage1:
+                    self.stage1.rank(key, item)
                 item['price_units'] = rank[3] if rank[1] == 2 else rank[2]
                 if rank[1] == 2:
                     item['seconds'] = max(60, 15 + rank[3] * self.planner.ops.get('price_seconds_per_unit', .05))
@@ -487,6 +503,10 @@ class Round:
                 retained.add(key)
             else:
                 self.answers.pending.pop(key, None)
+        if self.stage1 and self.stage1.retiring:
+            self.stage1.stopped += sum(name not in self.stage1.ordinary and
+                name[7:].rsplit('-',1)[0] not in held for name in self.stage1.retiring)
+            self.stage1.status['stopped'] = self.stage1.stopped
         self.matched_pending = retained
         if changed:
             for case in selected:
@@ -579,6 +599,9 @@ class Round:
                 self.precision.initial = True
                 self.planner.issue('precision_heads','retry',exc)
             self.precision.seconds += time.monotonic()-begin
+        if self.stage1:
+            self.stage1.observe(updates)
+        revised = self.stage1.refresh(changed) if self.stage1 else set()
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
         refined_only = (self.precision and self.started and not self.rebuild and updates
                         and all(r.get('precision') for r in updates)
@@ -601,7 +624,7 @@ class Round:
             self.determinations(self.last_results['PR_DF']['by_configuration'])
             self.planner.screen_status['requests'] = dict(Counter(a['kind'] for _, a in self.actions))
             return
-        if not scientific and not additions and not affected and all(r['kind'] in ('PREPARATION:compile','PREPARATION:audit')
+        if not scientific and not revised and not additions and not affected and all(r['kind'] in ('PREPARATION:compile','PREPARATION:audit')
                                                    for r in updates):
             self.price_wave(self.last_results)
             if self.samer and self.samer.reprice and not self.answers.dirty:
@@ -637,6 +660,11 @@ class Round:
         leaders = {}
         for (method,cid), best in self.search.results.items():
             if best and method == 'PR_DF':
+                if self.incremental:
+                    key = best['M']
+                    if key not in leaders or best['cost'] < leaders[key]['cost']:
+                        leaders[key] = dict(best, leads_horizon=True)
+                    continue
                 key = comparison_group(indexed[cid])
                 if key not in leaders or (best['cost'], best['M'], cid) < (
                         leaders[key]['cost'], leaders[key]['M'], leaders[key]['configuration_id']):
@@ -657,6 +685,12 @@ class Round:
             updated_ids = affected | {cid for method,cid in changed if not method.startswith('PREPARATION:')}
         if self.incremental and self.started and not self.rebuild and not additions:
             updated_ids = {cid for method, cid in changed if not method.startswith('PREPARATION:')}
+        if self.stage1:
+            if revised and updated_ids is not None:
+                updated_ids.update(revised)
+            projected = self.stage1.project(rows)
+            boundary = dict(PR_DF=dict(by_configuration=projected))
+            current = self.stage1.intervals
         if self.planner.run.get('kappa_price_screen', {}).get('layers'):
             # Rebuild only at an actual frontier, after a price change or a new leader.
             if self.incremental:
@@ -666,7 +700,7 @@ class Round:
                             if leaders.get(g) != self.previous_leaders.get(g)}
                 if affected and updated_ids is not None:
                     competitors = {cid for cid, case in indexed.items()
-                                   if case['method'] == 'PR_DF' and comparison_group(case) in affected}
+                                   if case['method'] == 'PR_DF' and case['M'] in affected}
                     updated_ids.update(competitors)
                     self.search.refresh_routes(self.planner, competitors)
                 self.previous_leaders = leaders
@@ -676,11 +710,18 @@ class Round:
                             self.search.allocations.get(cid, {}).get('allocations', ())))
                     for method, cid in changed)):
                 self.search.price_screen = build_screen(self.planner.run, self.plan, self.adaptive.search_cases,
-                                                        rows, {**current, **self.samer.current}
+                                                        projected if self.stage1 else rows, {**current, **self.samer.current}
                                                         if self.samer else current)
+                if self.stage1:
+                    self.stage1.bind(self.search.price_screen)
                 self.rebuild = False
                 if self.state.get('routes'):
                     ids = None
+                    if self.stage1 and self.started:
+                        active = {cid for _,cid in self.search.ready} | self.search.screened.keys()
+                        ids = {cid for cid in active if comparison_group(indexed[cid]) in self.stage1.updated}
+                    if self.stage1:
+                        self.stage1.updated.clear()
                     if refined_only:
                         groups = {comparison_group(indexed[cid]) for cid in updated_ids}
                         ids = {cid for cid,c in indexed.items() if comparison_group(c) in groups}
@@ -755,7 +796,7 @@ class Round:
             if key in self.answers.pending:
                 # Only adaptive signals unlock a new κ route. Keep their internal
                 # order and the seed and price bands unchanged.
-                self.answers.pending[key]['priority'] = [0, *rank]
+                self.answers.pending[key]['priority'] = list(rank) if self.incremental else [0, *rank]
         from itertools import chain
         seed = (c for c in self.adaptive.seed if signals and any(
                 f"signals/{cell['id']}.json" in signals for cell in c['rounds']))
