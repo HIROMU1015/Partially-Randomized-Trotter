@@ -2065,3 +2065,81 @@ def test_terminal_allfail_does_not_pause_assigned_calibration():
                 {'node':dict(cpu=2, memory=3)}, {'node':dict(running={0})})
     assert answers.pending[0] == answers.pending[1] == {}
     assert answers.pending[2]['price_deferred']
+
+
+def test_h68_refresh_legacy_queue_keeps_running_and_assignment(tmp_path):
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_h68 import StageOne
+    from trottertracks.rpe_minimal_memory import CompileMemory
+    cfg = fixture(tmp_path, [])
+    cfg['h68_stage1'] = {'root':'fixed'}
+    ops = read(tmp_path/'OPS.json')
+    ops['nodes']['a']['memory'] = 32*2**30
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    stage = StageOne.__new__(StageOne)
+    stage.memory = CompileMemory((), seed_h4=False)
+    stage.physical_peaks, stage.predictions, stage.status = {}, {}, {}
+    p.selector = SimpleNamespace(loop=SimpleNamespace(stage1=stage, precision=None))
+    def offer(i):
+        return p.answers.offer(dict(route={}, preparation=dict(stage='compile',
+            inputs={'PLAN.json':'plan'}, source={'commit':'fixed'},
+            outputs=[f'prices/legacy-{i}.json'])), price_units=40000)
+    active, waiting = offer(0), offer(1)
+    p.distribute()
+    w.receive()
+    running = w.queue.pop(active)
+    w.active[active] = running
+    before = w.queue[waiting]
+    stage.observe([dict(outputs=['prices/legacy-3.json'], price_units=40000,
+                        peak_tree_bytes=40*2**30, outcome_status='PREPARATION_FAILED')])
+    replace(w.heartbeat,dict(beat(tmp_path),seq=2,received=2,running=[active],queued=[waiting]))
+    p.distribute()
+    w.receive()
+    assert w.queue[waiting] == dict(before, memory=50*2**30)
+    assert w.active[active] == running and running['memory'] < 16*2**30
+    assert p.assigned[active][1] == running and p.issued['preparation'] == 2
+    w.active.clear()
+    w.tick(cfg)
+    assert waiting in w.queue and not w.errors
+
+
+def test_manual_hold_preserves_receipt_and_never_relaunches_old_number(tmp_path, monkeypatch):
+    cfg = fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    outputs = ['prices/cell-2.json']
+    req = dict(route={}, preparation=dict(stage='compile', outputs=outputs, inputs={}, source=dict(commit='fixed')))
+    key = p.answers.offer(req, price_units=1000)
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    p.distribute()
+    w.receive()
+    old = w.queue[key]
+    holds = {key:dict(number=old['number'],output=outputs[0],source='fixed',units=1000,memory=100000)}
+    w.held_compile = holds
+    w.active[key] = dict(old, pid=999, boot='different')
+    replace(w.markers/(key+'.json'), w.active[key])
+    def unexpected_signal(*args):
+        raise AssertionError('second signal')
+    monkeypatch.setattr(w, 'cancel', unexpected_signal)
+    w.collect_one(key, w.active[key])
+    assert w.errors[key] == [old['number'], 'withdrawn']
+    path = result_path(tmp_path, old)
+    data = path.parent/'immutable'
+    data.mkdir(parents=True)
+    path.symlink_to(data.name)
+    row = dict(kind=old['kind'], key=key, node='a', directory=str(path), outputs=outputs,
+               outcome_status='PREPARATION_FAILED', failure_phase='PROVIDER_RETURN', peak_tree_bytes=80000)
+    replace(data/'RESULT.json', dict(row, files={}))
+    append(w.index,row)
+    assert key in Planner(tmp_path, held_compile=holds).answers.rows
+    path.rename(path.with_suffix('.held'))
+    assert key in Planner(tmp_path, held_compile=holds).answers.rows
+    holds[key]['release'] = True
+    restart = Planner(tmp_path, held_compile=holds)
+    assert restart.answers.pending[key]['request'] == old['request']
+    assert restart.retry_memory[key] == 100000
+    assert key not in Worker(tmp_path, 'a', 2, held_compile=holds).queue
+    assert read(data/'RESULT.json')['key'] == key

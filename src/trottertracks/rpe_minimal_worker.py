@@ -169,8 +169,21 @@ def wrapper():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def archived_compile(row, holds):
+    # An explicit future release preserves the original immutable failure.
+    # Never move a pointer during intake, or infer permission from a signal.
+    if not holds or row.get('outcome_status') != 'PREPARATION_FAILED':
+        return False
+    entry = holds.get(row['key'])
+    if not entry or not entry.get('release') or row['kind'] != 'PREPARATION:compile':
+        return False
+    path = Path(row['directory']).with_suffix('.held')
+    return (entry['output'] in row.get('outputs', ()) and path.is_symlink()
+            and read(path/'RESULT.json')['key'] == row['key'])
+
+
 class Worker:
-    def __init__(self, root, node, version, *, memory=available_memory, clock=time.monotonic):
+    def __init__(self, root, node, version, *, memory=available_memory, clock=time.monotonic, held_compile=None):
         self.root, self.node, self.clock = root, node, clock
         self.directory = root/'nodes'/node
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -181,6 +194,7 @@ class Worker:
         self.index = root/'index'/(node+'.jsonl')
         self.version, self.memory = version, memory
         self.active, self.queue, self.errors = {}, {}, {}
+        self.held_compile = held_compile or {}
         self.streams = Streams()
         self.heartbeat = self.directory/'heartbeat.json'
         self.received = 0
@@ -204,7 +218,16 @@ class Worker:
             if key in self.queue and self.queue[key]['number'] == error[0]:
                 self.errors[key] = error
                 del self.queue[key]
-        done = {row['key'] for row in self.streams.tail(self.index) if not legacy_failure(row)}
+        done = set()
+        for row in self.streams.tail(self.index):
+            if legacy_failure(row):
+                continue
+            key = row['key']
+            if archived_compile(row, self.held_compile):
+                # Never revive the old inbox entry during a restart.
+                if self.queue.get(key, {}).get('number', 0) > self.held_compile[key]['number']:
+                    continue
+            done.add(key)
         for key in done:
             self.queue.pop(key, None)
         for marker in self.markers.glob('*.json'):
@@ -345,6 +368,8 @@ class Worker:
             if not alive and 'pid' in old:
                 # A manual withdrawal only labels an already exited wrapper.
                 # Never send another signal or learn from a partial result.
+                if self.held_compile.get(key, {}).get('number') == old['number']:
+                    info['error'] = 'withdrawn'
                 if info.get('error') == 'withdrawn' or info.get('error', '').startswith('killed by signal '):
                     del self.active[key]
                     self.remove_marker(key)
@@ -396,6 +421,7 @@ class Worker:
         if state != 'stopped' and control['version'] != self.version:
             return 75
         ops = read(self.root/'OPS.json')
+        self.held_compile = control.get('held_compile', {})
         self.collect()
         self.receive()
         if state == 'stopped':
@@ -411,7 +437,9 @@ class Worker:
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
-                if task.get('compile_shape') and task['memory'] > cap['memory']:
+                if task['memory'] > cap['memory'] and (
+                        task.get('compile_shape') or (control.get('h68_stage1') and
+                            task['kind'] == 'PREPARATION:compile' and task.get('price_units'))):
                     continue  # queued reservation can shrink on a later refresh
                 if task['cpu'] > cpu:
                     continue

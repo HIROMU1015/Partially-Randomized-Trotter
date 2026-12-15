@@ -285,3 +285,93 @@ def test_frozen_three_stage_runner_is_preserved_except_for_v2(monkeypatch,tmp_pa
     assert rule['profile']['task_cpu_count']==1
     assert rule['profile']['preparation_sources']=={'Q3':'view','source':'provider'}
     assert seen[1][0]=='legacy/src' and seen[1][1]['stage']=='compile'
+
+
+def test_legacy_peak_curve_keeps_large_parallel_samples_and_failed_physical_floor():
+    stage = setup()
+    gib = 2**30
+    family = ('PR', '4th(m5_best)', 2)
+    stage.memory.cells.update(dict(large=family, next=family, small=family))
+    def row(pid, units, peak, status='PREPARATION_COMPLETE'):
+        return dict(price_units=units, peak_tree_bytes=peak*gib,
+                    outputs=[f'prices/{pid}-2.json'], outcome_status=status)
+    def reserve(pid, units, old=1):
+        spec = dict(outputs=[f'prices/{pid}-1.json'])
+        item = dict(request=dict(preparation=spec), price_units=units, memory=old)
+        stage.reserve_tree(item, 1.25)
+        return item['memory']
+    assert not stage.memory.peaks
+    stage.observe([row('large', 20000, 32)])
+    assert reserve('next', 40000) == 80*gib
+    stage.observe([row('small', 30, 1)]*4100)
+    assert reserve('small', 30) == h.math.ceil(4.08*gib)
+    assert reserve('next', 40000) == 80*gib
+    assert reserve('unknown', 40000) == 80*gib
+    stage.observe([row('next', 40000, 100, 'PREPARATION_FAILED')])
+    assert reserve('next', 40000) == 125*gib
+    assert reserve('unknown', 40000) == 80*gib
+    stage.observe([row('next', 40000, 88)])
+    assert reserve('unknown', 40000) == 110*gib
+    assert reserve('next', 40000, 140*gib) == 140*gib
+
+
+def test_legacy_mapping_once_and_tagged_peak(monkeypatch):
+    from trottertracks import rpe_hchain_adaptive_price as ap
+    a = case('a', 30)
+    stage = setup(a)
+    stage.loop.search.allocations['a'] = {}
+    calls = []
+    def designs(cases, worker):
+        calls.append(cases)
+        return [dict(anchors=[dict(a['rounds'][0], id='old')], adaptive_holdouts=[])]
+    monkeypatch.setattr(ap, 'designs', designs)
+    monkeypatch.setattr(ap, 'matched_designs', lambda *args, **kw: {})
+    stage.map_prices(set())
+    stage.map_prices({('PR_DF', 'a')})
+    assert calls == [[a]]
+    stage.observe([dict(compile_shape=['PR','2nd',2],price_units=30,peak_tree_bytes=12*2**30)])
+    task = dict(request=dict(preparation=dict(outputs=['prices/old-7.json'])),
+                memory=1, price_units=30)
+    stage.reserve_tree(task, 1.25)
+    assert task['memory'] == 15*2**30
+
+
+def test_oversized_manual_hold_blocks_other_packet_until_explicit_pass():
+    stage = setup()
+    stage.classified = True
+    stage.loop.all_failed = set()
+    stage.unresolved = {'old'}
+    spec = dict(outputs=['prices/cell-1.json'], source=dict(commit='fixed'))
+    task = dict(kind='PREPARATION:compile', priority=[8], memory=20*2**30, price_units=1000,
+                number=2, request=dict(preparation=spec))
+    planner = stage.loop.planner
+    planner.assigned['old'] = ('a', task)
+    record = dict(output=spec['outputs'][0], number=2, memory=30*2**30, units=1000, source='fixed')
+    planner.run['held_compile'] = {'old':record}
+    def submit():
+        tasks = dict(old=task.copy(), alias=task.copy())
+        stage.manual_prices(tasks)
+        return tasks
+    assert not submit()
+    assert stage.status['oversized_old']['old']['number'] == 2
+    stage.unresolved.clear()
+    stage.consumers['cell'].add('x')
+    assert not submit() and stage.status['oversized_old']
+    stage.loop.all_failed.add('x')
+    assert not submit() and not stage.status['oversized_old']
+    stage.loop.all_failed.clear()
+    stage.passed.add('x')
+    assert not submit() and not stage.status['oversized_old']
+    stage.passed.clear()
+    stage.wanted['cell', 3] = {}
+    assert not submit() and not stage.status['oversized_old']
+    planner.assigned.clear()
+    stage.pass_cells.add('cell')
+    assert not submit()
+    record['release'] = True
+    stage.pass_cells.clear()
+    assert not submit()
+    stage.pass_cells.add('cell')
+    assert submit() == {'old':dict(task, memory=30*2**30)}
+    record['source'] = 'different'
+    assert not submit()

@@ -14,7 +14,9 @@ def main(role, control, node, root, version):
     root, control, version = Path(root), Path(control), int(version)
     worker = role == 'worker'
     with owner(root/'nodes'/node if worker else root/'plan'):
-        service = Worker(root, node, version) if worker else Planner(root, selector=IncrementalSearch())
+        held = read(control).get('held_compile', {})
+        service = (Worker(root, node, version, held_compile=held) if worker else
+                   Planner(root, selector=IncrementalSearch(), held_compile=held))
         while True:
             try:
                 cfg = read(control)
@@ -29,6 +31,7 @@ def main(role, control, node, root, version):
                     if cfg.get('h68_stage1') and service.run['molecule'] in ('H6','H8'):
                         service.run['h68_stage1'] = cfg['h68_stage1']
                         service.run['h68_hold'] = cfg.get('h68_hold', False)
+                        service.run['held_compile'] = cfg.get('held_compile', {})
                         if cfg.get('precision'):
                             service.run['precision'] = cfg['precision']
                     if cfg.get('samer_price') and service.run['molecule'] == 'H4':

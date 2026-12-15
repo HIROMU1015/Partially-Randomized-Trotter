@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
-from .rpe_minimal_worker import ordering
+from .rpe_minimal_worker import archived_compile, ordering
 
 
 class Answers:
@@ -162,9 +162,11 @@ def phase1_cpu_wait(tasks, assigned, live):
 
 
 class Planner:
-    def __init__(self, root, *, clock=time.monotonic, selector=None):
+    def __init__(self, root, *, clock=time.monotonic, selector=None, held_compile=None):
         self.root, self.clock = root, clock
         self.run, self.ops = read(root/'RUN.json'), read(root/'OPS.json')
+        if held_compile:
+            self.run['held_compile'] = held_compile
         self.events = root/'plan/events.jsonl'
         self.screen_status = {}
         self.price_rule_shadow = None
@@ -297,6 +299,10 @@ class Planner:
                 if 'difference' in row:
                     self.differences.append(dict(key=key, **row['difference']))
                 if row.get('outcome_status') == 'PREPARATION_FAILED':
+                    if archived_compile(row, self.run.get('held_compile')):
+                        self.displaced.add((row['node'], key))
+                        self.raise_memory(key, row.get('peak_tree_bytes') or 0)
+                        continue
                     if reason := legacy_failure(row):
                         self.displaced.add((row['node'], key))
                         self.failure(key, row['kind'], reason, 0)
@@ -391,6 +397,8 @@ class Planner:
                 elif rate:
                     task['memory'] = max(task['memory'], math.ceil(rate*units),
                                          estimate.get('memory', 0))
+                if getattr(loop, 'stage1', None) and kind == 'PREPARATION:compile':
+                    loop.stage1.reserve_tree(task, margin)
             if task.get('key') in self.retry_memory:
                 task['memory'] = max(task['memory'], self.retry_memory[task['key']])
             return task
@@ -500,6 +508,8 @@ class Planner:
                     for field in ('cpu', 'memory', 'serial_axes', 'compile_shape'):
                         if field in fresh:
                             revised[field] = fresh[field]
+                elif stage and fresh.get('price_units') and fresh['kind'] == 'PREPARATION:compile':
+                    revised.update(memory=fresh['memory'], price_units=fresh['price_units'])
                 if revised != task:
                     updates[node].append(revised)
             if key in pending and pending[key].get('price_deferred'):
@@ -588,6 +598,8 @@ class Planner:
                 if fits(node, task):
                     reserve(node, task)
 
+        if stage and self.run.get('h68_hold'):
+            stage.manual_prices(tasks)
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
         planned = self.issued.copy()
 

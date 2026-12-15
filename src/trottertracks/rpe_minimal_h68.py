@@ -11,6 +11,7 @@ from .rpe_hchain_mapper import family_key
 from .rpe_hchain_determination import FAIL
 from .rpe_hchain_matched_price import prediction_weights
 from .rpe_hchain_price_wave import PASS, shot_weights
+from .rpe_minimal_memory import CompileMemory, shape
 from .rpe_minimal_samer import PREFETCH_BYTES, PricePaths
 from .rpe_minimal_screen import comparison_group
 from .rpe_minimal_wave import TerminalAllFail
@@ -44,6 +45,12 @@ def path_name(pair):
     return 'prices/%s-%d.json' % pair
 
 
+def price_id(spec):
+    outputs = spec.get('outputs')
+    if outputs and outputs[0].startswith('prices/'):
+        return outputs[0][7:].rsplit('-', 1)[0]
+
+
 class StageOne(PricePaths):
     def __init__(self, loop, adapter):
         self.loop, self.spec = loop, dict(adapter=adapter)
@@ -51,6 +58,12 @@ class StageOne(PricePaths):
         self.p4_paths, self.samples = {}, {}
         self.grid = TerminalAllFail(loop)
         self.peaks = {}
+        self.memory = CompileMemory((), seed_h4=False)
+        self.mapped = set()
+        self.consumers = defaultdict(set)
+        self.physical_peaks = {}
+        self.predictions = {}
+        self.first_dispatch = True
         self.shots = self.grid.policy
         self.allowed_methods = ('FULL_PF', 'TRUNCATED_PF')
         self.exact = {}
@@ -74,14 +87,80 @@ class StageOne(PricePaths):
         self.retry = True
         self.started = False
 
+    def map_prices(self, changed):
+        # Old index rows have a physical id but no family. Resolve each
+        # configuration once, through the same fixed mapper as the requests.
+        from .rpe_hchain_adaptive_price import designs, matched_designs
+        loop = self.loop
+        ids = {cid for kind,cid in changed if not kind.startswith('PREPARATION:')}
+        if not self.started:
+            ids.update(loop.search.allocations)
+        ids.difference_update(self.mapped)
+        ids.intersection_update(loop.cases.keys())
+        if not ids:
+            return
+        cases = [loop.cases[cid] for cid in ids]
+        cells = self.memory.cells
+        families = {}
+        for case in cases:
+            for cell in case['rounds']:
+                family = shape(cell)
+                cells[cell['id']] = families.setdefault(family, family)
+        matches = matched_designs(cases, loop.worker, all_formulas=True)
+        if loop.planner.run.get('held_compile'):
+            # A failed sibling can remove a whole matched-R design from the
+            # ready frontier. Retain its actual consumers for a manual hold.
+            watched = {price_id(t['request']['preparation']) for _,t in loop.planner.assigned.values()
+                       if t['kind'] == 'PREPARATION:compile'}
+            watched.update(x['output'][7:].rsplit('-',1)[0] for x in loop.planner.run['held_compile'].values())
+            probes = {key: d['anchors'][-1]['id'] for key,d in matches.items()
+                      if d['anchors'][-1]['id'] in watched}
+            if probes:
+                for case in cases:
+                    for cell in case['rounds']:
+                        if cell['method'] == 'PR':
+                            pid = probes.get((loop.worker.group_key(cell), cell['R_outer']))
+                            if pid:
+                                self.consumers[pid].add(case['id'])
+        for group in (designs(cases, loop.worker), matches.values()):
+            for d in group:
+                for cell in d['anchors'] + d['adaptive_holdouts']:
+                    family = shape(cell)
+                    cells[cell['id']] = families.setdefault(family, family)
+        self.mapped.update(ids)
+
     def observe(self, rows):
         for row in rows:
             units, peak = row.get('price_units'), row.get('peak_tree_bytes')
-            if not (row.get('compile_shape') and units and peak):
+            if not (units and peak) or row.get('serial_axes'):
                 continue
-            shape = tuple(row['compile_shape'])
-            size, high = self.peaks.get(shape,(0,0))
-            self.peaks[shape] = max(size,units), max(high,peak)
+            self.predictions.clear()
+            pid = price_id(row)
+            if pid:
+                self.physical_peaks[pid] = max(peak, self.physical_peaks.get(pid, 0))
+            family = tuple(row.get('compile_shape') or ()) or self.memory.cells.get(pid)
+            if row.get('compile_shape'):
+                size, high = self.peaks.get(family, (0,0))
+                self.peaks[family] = max(size,units), max(high,peak)
+            # A killed tree is a lower bound, never a completed calibration.
+            if row.get('outcome_status') != 'PREPARATION_FAILED':
+                self.memory.observe(None, units, peak)
+                if family:
+                    self.memory.observe(family, units, peak)
+
+    def reserve_tree(self, task, margin):
+        pid = price_id(task['request']['preparation'])
+        family = tuple(task.get('compile_shape') or ()) or self.memory.cells.get(pid)
+        units = task['price_units']
+        key = family, units
+        if key not in self.predictions:
+            # Unseen families borrow the pooled size curve of this RUN only.
+            self.predictions[key] = (self.memory.predict(family, units)
+                                     or self.memory.predict(None, units) or 0)
+        peak = max(self.predictions[key], self.physical_peaks.get(pid, 0))
+        # Both axes still run in parallel. Do not apply H4's serial discount.
+        task['memory'] = max(task['memory'], math.ceil(4.08*2**30),
+                             math.ceil(peak*max(margin, 1.25)))
 
     def reserve(self, task):
         shape = tuple(task['compile_shape'])
@@ -149,6 +228,12 @@ class StageOne(PricePaths):
     def defer(self, tasks, assigned):
         # Work on the dispatch snapshot only. Pending keys and their
         # dependencies remain intact, including all old-model requests.
+        if self.first_dispatch:
+            # The one-time mapper creates many short-lived probe dictionaries.
+            # Finish their full collection at startup, outside subsequent waves.
+            import gc
+            self.first_dispatch = False
+            gc.collect()
         if not self.classified:
             self.status['hold'] = dict(available=False, returned=self.returned)
             return
@@ -177,6 +262,61 @@ class StageOne(PricePaths):
                                    returned=self.returned, small=count, small_cpu_hours=small/3600)
         for key in waiting:
             del tasks[key]
+
+    def manual_prices(self, tasks):
+        # A manual stop is not a scientific failure or an automatic retry.
+        # Report the actual admission estimate even for inherited running work.
+        planner = self.loop.planner
+        held = planner.run.get('held_compile', {})
+        if not held:
+            return
+        live, waiting = {}, {}
+        for key, (_, task) in planner.assigned.items():
+            if (task['kind'] != 'PREPARATION:compile' or task.get('samer_adapter')
+                    or task.get('leader_price') or task.get('compile_shape')):
+                continue
+            fresh = tasks.get(key)
+            if not (self.classified and fresh and fresh['priority'][0] >= 0
+                    and fresh['memory'] > PREFETCH_BYTES):
+                continue
+            spec = task['request']['preparation']
+            pid = price_id(spec)
+            users = self.consumers.get(pid, set()) - self.loop.all_failed
+            if (pid and (key in self.unresolved or users) and not users.intersection(self.passed)
+                    and pid not in self.pass_cells and not any(p == pid for p, i in self.wanted)):
+                live[key] = dict(output=spec['outputs'][0], number=task['number'],
+                                 units=fresh['price_units'], memory=fresh['memory'],
+                                 source=spec['source']['commit'])
+        blocked = set()
+        for key, record in held.items():
+            name = record['output']
+            pid = name[7:].rsplit('-',1)[0]
+            row = self.loop.answers.rows.get(key, {})
+            if row.get('outcome_status') == 'PREPARATION_COMPLETE':
+                continue
+            item = dict(request=dict(preparation=dict(outputs=[name])),
+                        price_units=record['units'], memory=record['memory'])
+            self.reserve_tree(item, planner.ops.get('margin', 1.25))
+            passed = self.classified and (pid in self.pass_cells or
+                                          bool(self.passed.intersection(self.consumers.get(pid, ()))))
+            waiting[key] = dict(output=name, memory=item['memory'], passed=passed,
+                                assigned=key in planner.assigned)
+            # Release needs both an explicit selection and a current consumer.
+            blocked.add(name)
+            task = tasks.get(key)
+            if task:
+                spec = task['request']['preparation']
+                if (record.get('release') and passed and name in spec['outputs']
+                        and spec['source']['commit'] == record['source']):
+                    task['memory'] = max(task['memory'], item['memory'])
+                else:
+                    del tasks[key]
+        for key in list(tasks):
+            task = tasks[key]
+            if (key not in held and task['kind'] == 'PREPARATION:compile'
+                    and task['request']['preparation']['outputs'][0] in blocked):
+                del tasks[key]
+        self.status.update(oversized_old=live, manual_hold=waiting)
 
     def rank(self, key, item):
         for name in item['request']['preparation']['outputs']:

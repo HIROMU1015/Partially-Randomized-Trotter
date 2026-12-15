@@ -606,6 +606,11 @@ class Round:
                 self.planner.issue('precision_heads','retry',exc)
             self.precision.seconds += time.monotonic()-begin
         if self.stage1:
+            try:
+                self.stage1.map_prices(changed)
+                self.planner.issues.pop(('price_memory', 'mapper'), None)
+            except Exception as exc:
+                self.planner.issue('price_memory', 'mapper', exc)
             self.stage1.observe(updates)
         revised = self.stage1.refresh(changed) if self.stage1 else set()
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)

@@ -10,12 +10,14 @@ def shape(cell):
 
 
 class CompileMemory:
-    def __init__(self, cases):
-        from .rpe_h4_q_extrapolation import probes
+    def __init__(self, cases, *, seed_h4=True):
         self.cells = {}
         self.peaks = defaultdict(dict)
         self.failures = Counter()
         self.fallback = set()
+        if not seed_h4:
+            return
+        from .rpe_h4_q_extrapolation import probes
         # Pre-upgrade OUTCOME measurements, unavailable in the old compact index.
         path = Path(__file__).resolve().parents[2]/'scripts/rpe_minimal_h4_compile_peaks.json'
         for family, points in json.loads(path.read_bytes()):
