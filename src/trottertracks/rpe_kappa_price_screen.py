@@ -126,11 +126,11 @@ class KappaPriceScreen:
                     continue
                 provisional = any(n and key in self.models for key, n in weights)
                 rank = upper, provisional, case['id']
-                m = case['M']
+                group = self.leader_key(case)
                 shots = (tuple(a['N_X']), tuple(a['N_Y']))
-                if m not in self.leaders or (rank, shots) < (self.leaders[m], self._winning_shots[m]):
-                    self.leaders[m] = rank
-                    self._winning_shots[m] = shots
+                if group not in self.leaders or (rank, shots) < (self.leaders[group], self._winning_shots[group]):
+                    self.leaders[group] = rank
+                    self._winning_shots[group] = shots
 
         # Index only original intervals. The same physical round can occur at
         # many logical points. A carried lower bound never enters this index.
@@ -148,6 +148,10 @@ class KappaPriceScreen:
                         prices[_key(case, cell, axis)][r] = key
         self._index = {key: (sorted(values), values) for key, values in prices.items()}
 
+    @staticmethod
+    def leader_key(case):
+        return case.get('M')
+
     def _explicit(self, case):
         return case if 'M' in case else dict(case, M=self.horizon)
 
@@ -162,7 +166,7 @@ class KappaPriceScreen:
         return self.system, case['formula'], case['prefix'], case['K']
 
     def _eligible(self, case):
-        return (case['method'] == 'PR_DF' and case.get('M') in self.leaders
+        return (case['method'] == 'PR_DF' and self.leader_key(case) in self.leaders
                 and self._layer(case) in self.layers and case['formula'] in FORMULAS
                 and len(case['rounds']) == case['M'] + 1
                 and all(c['system'] == self.system and c['method'] == 'PR'
@@ -208,7 +212,7 @@ class KappaPriceScreen:
                      for cell, last in zip(case['rounds'], right, strict=True) for axis in 'XY')
 
     def _decision(self, case, vector, prices):
-        upper, provisional, leader = self.leaders[case['M']]
+        upper, provisional, leader = self.leaders[self.leader_key(case)]
         lower = sum(n * price for n, price in zip(vector, prices, strict=True))
         if lower > upper:
             return dict(lower=str(lower), upper=str(upper), leader=leader,
@@ -226,17 +230,17 @@ class KappaPriceScreen:
             return self._decision(case, vector, prices)
 
     def finalists(self):
-        """One strict-closure grid PASS per M. Request only its missing P4.
+        """One strict-closure grid PASS per comparison group. Request only its missing P4.
 
         Absence means no finite incumbent. Rebuild after any new measurements
         before publishing a winner, since both U and the winner can change.
         """
         targets = {}
-        for m, (upper, model, cid) in sorted(self.leaders.items()):
-            nx, ny = self._winning_shots[m]
+        for group, (upper, model, cid) in sorted(self.leaders.items()):
+            nx, ny = self._winning_shots[group]
             weights = shot_weights(self.cases[cid], dict(N_X=nx, N_Y=ny))
             needs = sorted({key for key, n in weights if n and key in self.models})
-            targets[m] = dict(configuration_id=cid, N_X=nx, N_Y=ny, upper=str(upper),
+            targets[group] = dict(configuration_id=cid, N_X=nx, N_Y=ny, upper=str(upper),
                               status='NEEDS_P4' if model else 'DIRECT_PASS', required_p4=needs)
         return targets
 
@@ -284,7 +288,7 @@ class KappaPriceScreen:
             if status == TERMINAL_MSE_PRUNED:
                 failed.add(tuple(a['vector']) if 'vector' in a else
                            tuple(n for pair in zip(a['N_X'], a['N_Y'], strict=True) for n in pair))
-        if (not held and not rest) or (not held and self.leaders[case['M']][2] == cid):
+        if (not held and not rest) or (not held and self.leaders[self.leader_key(case)][2] == cid):
             return row
         if held and rest and not independent_kappa_grid(rest):
             return row

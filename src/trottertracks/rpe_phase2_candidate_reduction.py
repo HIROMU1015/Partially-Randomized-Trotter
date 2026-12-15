@@ -74,7 +74,7 @@ def classify(allocations,cases,prices,closure, *, checked_model_cells=()):
     groups=defaultdict(list);details={}
     for a in allocations:
         c=cases[a['configuration_id']]
-        g=f"{c['method']}/{c['M']}"
+        g=c.get("cohort") or f"{c['method']}/{c['M']}"
         cost=bounds(a,c,prices)
         d=dict(a,cost=cost,cohort=g)
         details[a['allocation']]=d;groups[g].append(d)

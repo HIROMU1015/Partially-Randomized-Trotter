@@ -525,12 +525,13 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
     # or APPLY); its domain campaigns do not revise legacy registration.
     domain_enabled = revisions is not None or plan.get('pr_price_domain_validation') is True
 
-    contenders = {(row['M'], row['configuration_id']) for result in results.values()
+    contenders = {(row.get('leads_group', row['M']), row['configuration_id']) for result in results.values()
                   for field in ('estimated_order', 'unpriced_feasible')
                   for row in result.get('scaled_shots', {}).get(field, ()) if 'M' in row}
-    counts = Counter(M for M, _ in contenders)
+    counts = Counter(group for group, _ in contenders)
+    groups = {cid:group for group, cid in contenders}
     winners = {row['configuration_id'] for row in results.get('PR_DF', {}).get('scaled_shots', {}).get(
-        'estimated_order', ()) if row['leads_horizon']}
+        'estimated_order', ()) if row.get('leads_group') or row.get('leads_horizon')}
     if revisions is not None:
         revisions.register(provider, plan, plan['cases'], rows)
         handoff = getattr(revisions,'determination_price_candidates',())
@@ -568,7 +569,7 @@ def matched_price_wave(executor, plan, fixed_plan, run, provider, worker, settin
         recovering = cid in recovery_ids
         if not recovering and row.get('price_axes') is None:
             continue
-        allow_extra = recovering or plan.get('refine_price_uncertainty') is not True or counts[row['M']] > 1
+        allow_extra = recovering or plan.get('refine_price_uncertainty') is not True or counts[groups.get(cid, row['M'])] > 1
         extra = [case] if cid not in original_ids else []
         packet = dict(plan, matched_pr_price=True, adaptive_case_definitions=extra)
         if revisions is not None:
@@ -1695,22 +1696,22 @@ def install_signal_ready(provider, plan, run, rows, routes, expected, spec, excl
     return changed
 
 
-def exploratory_price_candidates(results, *, adaptive):
+def exploratory_price_candidates(results, *, adaptive, group=None):
     """Price only candidates where observed Q3 can affect exploratory selection."""
     eligible = set()
     for result in results.values():
         rows = result.get('by_configuration', ())
-        # The exploratory upper edge uses priced feasible points from this
-        # method and horizon. Peer hints are outside that comparison.
-        priced_horizons = {row['M'] for row in rows
-                           if row.get('best') is not None and row.get('prices') is not None}
+        # Peer hints are outside the configured comparison.
+        key = group or (lambda row: row.get('M'))
+        priced = {key(row) for row in rows
+                  if row.get('best') is not None and row.get('prices') is not None}
         for row in rows:
             if row.get('prices') is not None:
                 continue
             statuses = {point['status'] for point in row.get('allocations', ())
                         if point.get('smallest_grid_k') is not None}
             if statuses & {optimizer.PASS, 'INCONCLUSIVE'} or (
-                    adaptive and row.get('M') in priced_horizons and statuses
+                    adaptive and key(row) in priced and statuses
                     and statuses <= {optimizer.FAIL, scaled.TERMINAL_MSE_PRUNED}
                     and result['stop_reason'] not in HCHAIN_LIMIT_STOPS):
                 eligible.add(row['configuration_id'])

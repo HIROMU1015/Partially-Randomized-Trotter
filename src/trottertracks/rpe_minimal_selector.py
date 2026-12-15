@@ -4,6 +4,7 @@ from fractions import Fraction
 
 from . import rpe_method_optimizer as optimizer
 from . import rpe_scaled_shots as scaled
+from .rpe_minimal_screen import comparison_group, pr_group
 
 
 def certified_status(answer, threshold):
@@ -212,14 +213,18 @@ class IncrementalSearch:
                 self.deferred.pop(cid, None)
                 for previous in self.offered.pop(key, ()):
                     answers.pending.pop(previous, None)
-        for method in changed:
-            best = min((r for (m, _), r in self.results.items() if m == method and r),
-                       key=lambda r: (r['cost'], r['M'], r['configuration_id']), default=None)
-            if best:
-                self.leaders[method] = dict(configuration_id=best['configuration_id'], M=best['M'],
-                                            cost=str(best['cost']), key=best['evidence'])
-            else:
-                self.leaders.pop(method, None)
+        if changed:
+            # A bare selector (without a PLAN) has no formula or prefix.
+            winners = {}
+            for (method, cid), result in self.results.items():
+                if result:
+                    group = comparison_group(self.loop.cases[cid]) if self.loop else method
+                    rank = result['cost'], result['M'], cid
+                    if group not in winners or rank < winners[group][0]:
+                        winners[group] = rank, result
+            self.leaders = {group:dict(configuration_id=r['configuration_id'], M=r['M'],
+                                       cost=str(r['cost']), key=r['evidence'])
+                            for group, (_, r) in winners.items()}
         if changed and state.get('leaders', {}) != self.leaders:
             if getattr(self.loop, 'samer', None):
                 state['leaders'] = self.leaders.copy()
@@ -237,7 +242,8 @@ class IncrementalSearch:
         indexed = {c['id']:c for c in cases}
         allowed = None
         if planner.run.get('molecule') == 'H4':
-            allowed = price_cohorts(indexed, rows, state, ((v.get('M'), v['status']) for v in following))
+            allowed = price_cohorts(indexed, rows, state, (
+                (pr_group(v['formula'], v['prefix']), v['status']) for v in following))
         actions, _, _ = screen(indexed, rows, state, state['scope']['price_paths'],
                                lambda k: optimizer.frac(interval(planner.answers.rows[k])[1]),
                                price_groups=allowed)

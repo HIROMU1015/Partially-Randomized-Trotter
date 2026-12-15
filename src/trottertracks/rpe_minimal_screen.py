@@ -5,6 +5,17 @@ from .rpe_kappa_price_screen import KappaPriceScreen
 from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
 
 
+def pr_group(formula, prefix):
+    return ('RTE/' if prefix == 0 else 'PR_DF/') + formula
+
+
+def comparison_group(case):
+    """The optimization objective spans M, step, κ and cut position."""
+    if case['method'] == 'PR_DF':
+        return pr_group(case['formula'], case['prefix'])
+    return case['method'] + '/' + case['formula']
+
+
 def layer(case):
     return case['rounds'][0]['system'], case['formula'], case['prefix'], case['K']
 
@@ -14,6 +25,8 @@ def configured_layers(plan):
 
 
 class WaveScreen(KappaPriceScreen):
+    leader_key = staticmethod(comparison_group)
+
     def defer_span(self, case, ordered):
         if not super().defer_span(case, ordered):
             return False
@@ -47,13 +60,16 @@ def report(screen, adaptive, rows, deferred):
         key = screen.system, formula, prefix, order
         if key in counts and status == 'CLOSED_BY_PRICE_RULE':
             counts[key]['closed'] += 1
-        states[screen.horizon if m is None else m].add(status)
-    closed = {m for m, statuses in states.items() if statuses <= KAPPA_FAMILY_CLOSED}
-    finalists = {m:r for m,r in screen.finalists().items() if m in closed}
+        states[pr_group(formula, prefix)].add(status)
+    closed = {g for g, statuses in states.items() if statuses <= KAPPA_FAMILY_CLOSED}
+    finalists = {g:r for g,r in screen.finalists().items() if g in closed}
     for winner in finalists.values():
         key = layer(screen.cases[winner['configuration_id']])
         if key in counts:
             counts[key]['pending_p4'] += len({pid for pid,_ in winner['required_p4']})
     summary = {name:sum(v[name] for v in counts.values()) for name in next(iter(counts.values()))}
+    summary['upper_by_group'] = {
+        group:dict(upper=str(upper), model=model, configuration_id=cid, M=screen.cases[cid]['M'])
+        for group, (upper, model, cid) in screen.leaders.items()}
     summary['layers'] = [dict(layer=list(key), **value) for key,value in counts.items()]
     return summary, finalists

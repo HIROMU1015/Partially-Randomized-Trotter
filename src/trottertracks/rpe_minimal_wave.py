@@ -5,6 +5,7 @@ from fractions import Fraction
 from .rpe_hchain_adaptive_scope import family_key, kappa_frontier, physical_schedule
 from .rpe_hchain_determination import phase1_wave
 from .rpe_hchain_price_wave import decide_price_groups
+from .rpe_minimal_screen import comparison_group
 from .rpe_phase1_screening import plan_checks
 from .rpe_phase2_decision import allocation_id
 from .rpe_scaled_shots import EPSILON
@@ -39,10 +40,8 @@ def price_cohorts(cases, rows, state, frontier):
     from .rpe_hchain_determination import PASS, TERMINAL
     from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
 
-    scope = state['plan']['scope']
     complete, waiting = set(), set()
-    for m, status in frontier:
-        group = f"PR_DF/{scope['M'] if m is None else m}"
+    for group, status in frontier:
         (complete if status in KAPPA_FAMILY_CLOSED else waiting).add(group)
     complete -= waiting
     # A registered price already suffices for ordinary selection. Requiring
@@ -50,7 +49,7 @@ def price_cohorts(cases, rows, state, frontier):
     for row in rows:
         cid = row['configuration_id']
         case = cases[cid]
-        group = case['method'] + '/' + str(len(case['rounds']) - 1)
+        group = comparison_group(case)
         if group not in complete:
             continue
         allocations = row.get('allocations', ())
@@ -75,7 +74,7 @@ def screen(cases, rows, state, paths, upper, price_groups=None):
     current = {(x['physical_id'], x['axis']): x for x in state.get('direct', ())}
     settings = state['round']['hchain']['phase1_screening']
     return plan_checks(cases, rows, current, checks, actions=settings['actions'], paths=paths,
-                       threshold=Fraction(EPSILON)**2, price_cohorts=price_groups)
+                       threshold=Fraction(EPSILON)**2, price_cohorts=price_groups, cohort=comparison_group)
 
 
 def grid_exclusions(plan, policy, cases, minima):
@@ -128,7 +127,8 @@ def frontier(cases, rows, current, adaptive, scope, *, state=None):
     policy = state.get('problem', {}).get('search', {}).get('scaled_shots', {})
     excluded = grid_exclusions(plan, policy, cases, state.get('terminal_minima', {}))
     projected = kappa_rows(plan, indexed, rows, current, excluded, projected=projected)
-    prices = decide_price_groups({k:v for k,v in indexed.items() if v['method']=='PR_DF'}, rows, current)
+    prices = decide_price_groups({k:v for k,v in indexed.items() if v['method']=='PR_DF'}, rows, current,
+                                 cohort=comparison_group)
     rule = adaptive.get('adaptive_kappa_rule') or {}
     maximum = scope.get('maximum_kappa')
     retired = set((adaptive.get('adaptive_kappa_activation') or {}).get('extra_case_ids', ()))

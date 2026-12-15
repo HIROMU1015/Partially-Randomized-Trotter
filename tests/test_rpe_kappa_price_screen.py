@@ -398,7 +398,7 @@ def test_calibration_uses_all_live_owners_and_reopens():
     a, b = 'X', 'Y'
     market = SameR.__new__(SameR)
     market.active = set(ids)
-    market.needed = {('shared', 0): None, ('own', 0): None}
+    market.needed = {pair: (first, a, {}, 0) for pair in [('shared', 0), ('own', 0)]}
     market.missing = {a: [('shared', 0), ('own', 0)], b:[('shared', 0)]}
     market.loop = SimpleNamespace(search=SimpleNamespace(allocations=allocations),
         cases={k:dict(rounds=[dict(id=pid)]) for k,pid in zip(ids, (a,b))}, seen=set())

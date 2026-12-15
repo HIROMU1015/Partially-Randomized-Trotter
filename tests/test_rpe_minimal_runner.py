@@ -660,6 +660,11 @@ def test_price_screen_is_transient_and_protects_dispatched_vectors(tmp_path):
     search.price_screen = build_screen(dict(kappa_price_screen=enabled), sample.plan,
                                        sample.cases, [sample.winner], sample.current)
     cid = sample.seed[0]['id']
+    assert search.price_screen.allocation(cid, (11,11)) is None  # different formula
+    sample.direct(sample.seed[2], 1)
+    sample.winner['configuration_id'] = sample.seed[2]['id']
+    search.price_screen = build_screen(dict(kappa_price_screen=enabled), sample.plan,
+                                       sample.cases, [sample.winner], sample.current)
     template = dict(method='PR_DF', configuration_id=cid, expected=dict(M=0,configuration_id=cid),
                     route=dict(kind='hchain_scoped_q3', price_independent=True))
     row = dict(N_X=[11], N_Y=[11], origin={})
@@ -729,12 +734,12 @@ def test_closed_family_requests_only_unmeasured_final_p4():
                                    [dict(path='fixture', sha256='a'*64)], point=80, validated_q=1)
     options = dict(kappa_price_screen=dict(layers=configured_layers(dict(cases=s.cases)), model_layers=[]))
     screen = build_screen(options, s.plan, s.cases, [s.winner], s.current)
-    family = family_key(s.seed[0])
+    family = family_key(s.leader)
     adaptive = SimpleNamespace(family_progress={family:('PENDING',)})
     assert report(screen, adaptive, [], {})[1] == {}
     adaptive.family_progress[family] = ('CLOSED_BY_PRICE_RULE',)
     counts, heads = report(screen, adaptive, [], {})
-    assert heads[0]['required_p4'] == [axis]
+    assert heads['PR_DF/2nd']['required_p4'] == [axis]
     assert counts['pending_p4'] == counts['closed'] == 1
 
 
@@ -1147,8 +1152,10 @@ def test_independent_screen_keeps_selection_and_only_closes_impossible_grid(monk
 def test_price_waits_for_its_own_selection_frontier_and_grid():
     from fractions import Fraction
     from test_rpe_phase1_screening import cases, row, KINDS, PASS, plan_checks
-    from trottertracks.rpe_minimal_wave import price_cohorts
+    from trottertracks.rpe_minimal_wave import price_cohorts, comparison_group
     data = cases('winner', 'other')
+    for case in data.values():
+        case.update(formula='2nd', prefix=1)
     rows = [row('winner', 1, PASS), row('other', 2)]
     state = dict(plan=dict(scope=dict(M=1)), prices={})
     done = 'REFINED_TO_RELATIVE_TOLERANCE'
@@ -1157,11 +1164,11 @@ def test_price_waits_for_its_own_selection_frontier_and_grid():
     def checks(front, proofs=()):
         allowed = price_cohorts(data, rows, state, front)
         jobs, _, _ = plan_checks(data, rows, {}, proofs, actions=KINDS, paths=8,
-                                 threshold=Fraction(1, 4), price_cohorts=allowed)
+                                 threshold=Fraction(1, 4), price_cohorts=allowed, cohort=comparison_group)
         return [a for _, a in jobs]
 
-    blocked = [(0, done), (0, pending), (None, done)]
-    closed = [(0, done), (None, pending)]
+    blocked = [('PR_DF/2nd', done), ('PR_DF/2nd', pending), ('RTE/2nd', done)]
+    closed = [('PR_DF/2nd', done), ('RTE/2nd', pending)]
     closure, terminal = checks(blocked)
     assert (closure['kind'], terminal['kind']) == ('STRICT_CLOSURE', 'TERMINAL')
     proof = dict(physical_id='winner', raw_corrected_independent_propagation=True,
@@ -1169,6 +1176,7 @@ def test_price_waits_for_its_own_selection_frontier_and_grid():
     proofs = [(closure, dict(rounds={'0':proof}))]
     assert checks(blocked, proofs) == [terminal]
     data.update(cases('later'))
+    data['later'].update(formula='2nd', prefix=2)
     rows.append(row('later', 3, PASS))
     next_closure, same_terminal = checks(blocked, proofs)
     assert next_closure['kind'] == 'STRICT_CLOSURE' and next_closure['configuration_id'] == 'later'
@@ -1627,11 +1635,11 @@ def test_finalist_preserves_non_price_checks(monkeypatch):
     from trottertracks import rpe_minimal_wave as wave
     from trottertracks.rpe_minimal_loop import Round
     loop = Round.__new__(Round)
-    loop.cases, loop.state, loop.finalists = {}, {}, {0:dict(required_p4=[])}
+    loop.cases, loop.state, loop.finalists = {}, {}, {'PR_DF/2nd':dict(required_p4=[])}
     loop.plan = dict(scope=dict(price_paths=8))
     loop.planner = SimpleNamespace(run={})
     loop.fill_checks = lambda: None
-    actions = [('PR_DF/0', dict(kind=k)) for k in ('STRICT_CLOSURE','PRICE','TERMINAL')]
+    actions = [('PR_DF/2nd', dict(kind=k)) for k in ('STRICT_CLOSURE','PRICE','TERMINAL')]
     monkeypatch.setattr(wave, 'screen', lambda *args:(actions, dict(details={}), {}))
     loop.determinations([])
     assert [a['kind'] for _,a in loop.actions] == ['STRICT_CLOSURE','TERMINAL']
@@ -1780,13 +1788,13 @@ def test_same_r_window_holds_and_fills_only_available_memory(tmp_path, monkeypat
     market = SameR.__new__(SameR)
     market.loop = SimpleNamespace(answers=planner.answers, planner=planner)
     market.needed, market.jobs, market.status = {}, {}, {}
-    market.backlog, market.promoted, market.first_m = defaultdict(list), {}, 8
+    market.backlog, market.promoted = defaultdict(list), {}
     sizes = dict(held=18, large=9, second=8, small=3, tiny=2, later=1)
     for rank, (key, units) in enumerate(sizes.items()):
         cell = dict(id=key, method='PR', formula='mock', prefix=0, q=1, R_outer=units-1)
         pair = key, 0
         market.promoted[pair] = rank
-        market.needed[pair] = {}, key, cell, 0
+        market.needed[pair] = dict(rounds=[{}] * (10 if key in ('tiny', 'later') else 9)), key, cell, 0
         market.enqueue(pair)
     def sized(item):
         return dict(item, cpu=1, seconds=10, memory=item.get('price_units', 1))
@@ -1888,3 +1896,65 @@ def test_withdrawn_marker_is_neither_failure_nor_measurement(tmp_path, monkeypat
         assert not instance.count[key] and key not in instance.last_error
         assert key not in instance.retry_memory and key not in instance.assigned
         assert not instance.preparation_failures and not instance.signal_reissued
+
+
+def test_group_spans_horizons_but_separates_rte_and_formulas():
+    from test_rpe_kappa_price_screen import scenario
+    from trottertracks.rpe_minimal_screen import WaveScreen, comparison_group, report
+    from trottertracks.rpe_minimal_samer import above_leader, SameR
+    from types import SimpleNamespace
+    s = scenario('H4', leader_price=1)
+    def candidate(name, prefix, formula='2nd'):
+        rounds = [dict(s.leader['rounds'][0], id=name+str(m), prefix=prefix, formula=formula, m=m)
+                  for m in (0,1)]
+        for cell in rounds:
+            s.direct(dict(rounds=[cell]), 100)
+        return dict(s.leader, id=name, prefix=prefix, formula=formula, rounds=rounds, M=1)
+    rivals = [candidate('pr', 3), candidate('rte', 0), candidate('y', 3, '4th'),
+              candidate('m5', 3, '4th(m5_best)')]
+    layers = [('H4', c['formula'], c['prefix'], 2) for c in rivals]
+    screen = WaveScreen(s.plan, [s.leader, *rivals], [s.winner], s.current, layers=layers)
+    assert len({comparison_group(c) for c in rivals}) == 4
+    assert [above_leader(screen, dict(configuration_id=c['id'])) for c in rivals] == [True,False,False,False]
+    assert screen.finalists()['PR_DF/2nd']['configuration_id'] == s.leader['id']
+    done = ('REFINED_TO_RELATIVE_TOLERANCE',)
+    progress = {('2nd',1,1,2,0):done, ('2nd',3,1,2,1):('OPEN',), ('2nd',0,1,2,1):('OPEN',)}
+    adaptive = SimpleNamespace(family_progress=progress)
+    assert not report(screen, adaptive, [], {})[1]
+    progress['2nd',3,1,2,1] = done
+    assert set(report(screen, adaptive, [], {})[1]) == {'PR_DF/2nd'}
+    market = SameR.__new__(SameR)
+    market.promoted = {('later', 0):0}
+    assert market.priority(s.leader, dict(id='early'), 0, [2,1]) < market.priority(
+        rivals[0], dict(id='later'), 0, [2,1])
+
+
+def test_exploratory_group_requires_own_priced_peer():
+    from run_rpe_hchain_round import exploratory_price_candidates, optimizer
+    from trottertracks.rpe_minimal_screen import comparison_group
+    rows = [dict(method='PR_DF', configuration_id=str(i), M=m, prefix=p, formula=f,
+                 allocations=[dict(status=optimizer.FAIL, smallest_grid_k=0)])
+            for i,(m,p,f) in enumerate([(1,1,'4th'), (2,2,'4th'), (1,0,'4th'), (1,1,'4th(m5_best)')])]
+    rows[0].update(best={}, prices=[1])
+    results = dict(PR_DF=dict(by_configuration=rows, stop_reason=None))
+    assert exploratory_price_candidates(results, adaptive=True, group=comparison_group) == {'1'}
+
+
+def test_terminal_only_keeps_the_group_price_snapshot(monkeypatch):
+    from types import SimpleNamespace
+    from trottertracks import rpe_minimal_loop as loop
+    r = loop.Round.__new__(loop.Round)
+    r.started, r.rebuild, r.samer = True, False, object()
+    r.state = dict(decisions=[])
+    row = dict(kind='PREPARATION:determination', key='a', screen=True, directory='mock')
+    r.answers = SimpleNamespace(rows={'a':row})
+    r.index = lambda rows: None
+    r.planner = SimpleNamespace(issues={}, record=lambda **kw: None, screen_status=dict(points=1))
+    monkeypatch.setattr(loop, 'read', lambda path: dict(request_id='check', terminal_version=1))
+    rows = [dict(configuration_id='case')]
+    r.last_results = dict(PR_DF=dict(by_configuration=rows))
+    calls = []
+    r.determinations = calls.append
+    r.actions = [('b', dict(kind='TERMINAL'))]
+    r.advance({(row['kind'], 'a')})
+    assert calls == [rows] and r.planner.screen_status == dict(points=1, requests=dict(TERMINAL=1))

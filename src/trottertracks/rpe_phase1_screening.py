@@ -144,7 +144,7 @@ def check_action(a, kind, **fields):
 
 
 def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
-                model=None, p4_mode='LEGACY', p4_min_affected=None, price_cohorts=None):
+                model=None, p4_mode='LEGACY', p4_min_affected=None, price_cohorts=None, cohort=None):
     """Rebuild decisions from accepted observations. Prices never change MSE."""
     scoped, allocations, pending, closure = {}, [], {}, {}
     terminal, measured = {}, {}
@@ -171,6 +171,8 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
         if len(pids) != horizon + 1:
             raise ValueError('Inconsistent determination schedule')
         scoped[cid] = dict(method=case['method'], rounds=pids, M=horizon)
+        if cohort:
+            scoped[cid]['cohort'] = cohort(case)
         needed = confirmation_rounds(horizon, row.get('signal_closure') or {},
                                      row.get('closure_screening_rounds') or {})
         pending[cid] = [str(m) for m, pid in enumerate(pids) if str(m) in needed and pid not in measured]
@@ -224,7 +226,7 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
             return
         jobs.append((a['cohort'], check_action(a, kind, **fields)))
 
-    # First acquire a ceiling, one promising PASS per method and horizon.
+    # First acquire a ceiling, one promising PASS per comparison group.
     for cohort, group in sorted(candidates.items()):
         for a in sorted(group, key=order_key):
             cid = a['configuration_id']

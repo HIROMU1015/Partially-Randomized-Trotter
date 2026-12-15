@@ -24,7 +24,7 @@ def above_leader(screen, row):
     """The first surviving vector minimizes every nonnegative price dot product."""
     cid = row['configuration_id']
     case = screen.cases.get(cid)
-    if (not case or case['M'] not in screen.leaders or row.get('execution_hold')
+    if (not case or screen.leader_key(case) not in screen.leaders or row.get('execution_hold')
             or row.get('technical_recovery_only') or screen.shots.get('adaptive_bounds')
             or screen.shots.get('adaptive_boundaries')):
         return False
@@ -151,7 +151,8 @@ class SameR:
             family = self.rank_family.get(self.promoted.get(pair), family_of.get(case['id']))
             kappa = earliest.get((family, pair[0]))
             if kappa is not None:
-                groups[family].append((self.priority(case, probe, i), kappa, pair))
+                priority = self.priority(case, probe, i)
+                groups[priority[0], family].append((priority, kappa, pair))
         for group in groups.values():
             group.sort()
             for (slot, _, _), (prior, _, pair) in zip(group, sorted(group, key=lambda r:r[1])):
@@ -192,6 +193,8 @@ class SameR:
                     group[:] = [item for item in group if item[1] not in held]
                     heapq.heapify(group)
             self.deferred = held
+        self.bands = Counter(len(case['rounds']) - 1
+                             for pair, (case, *_) in self.needed.items() if pair not in held)
         self.last_leaders = screen.leaders.copy() if screen else None
         self.reprice = screen is None
         self.decision_seconds = time.monotonic()-start
@@ -203,7 +206,8 @@ class SameR:
         size = size or rnd.dispatch_preparation_order('price', probe, (0, 1))
         # Use the front of the existing price band, after signals and Q3.
         rank = self.promoted.get(pair)
-        prefix = [self.first_m, 0, rank] if rank is not None else [len(case['rounds'])-1]
+        m = len(case['rounds']) - 1
+        prefix = [m, 0, rank] if rank is not None else [m]
         return [*prefix, *size, *pair]
 
     def sample(self, pid, index):
@@ -237,7 +241,7 @@ class SameR:
             case, _, probe, i = self.needed[SERIAL_PATH]
             self.status['serial_path_priority'] = self.priority(case, probe, i)
         self.status.update(price_deferred=len(deferred), price_defer_reason=(
-            'all dependent configurations have estimated L > U at their M' if deferred else None),
+            'all dependent configurations have estimated L > U within their method/formula' if deferred else None),
             price_defer_seconds=round(getattr(self, 'decision_seconds', 0), 4))
         capacity = sum(n['cpu'] for n in nodes.values())
         limit = max(n['memory'] for n in nodes.values())
@@ -247,7 +251,10 @@ class SameR:
         pending = loop.answers.pending
         count = held = 0
         running = {k for b in beats.values() if b for k in b.get('running', ())}
+        waiting = getattr(self, 'bands', Counter()).copy()
         for pair, key in list(self.jobs.items()):
+            if key in running and pair in self.needed and pair not in deferred:
+                waiting[len(self.needed[pair][0]['rounds']) - 1] -= 1
             if key in loop.planner.assigned and key not in loop.answers.rows:
                 node, job = loop.planner.assigned[key]
                 if pair in self.needed and (job.get('samer_adapter') or
@@ -276,6 +283,7 @@ class SameR:
                 if pair not in deferred:
                     self.enqueue(pair)
 
+        self.status['waiting_by_m'] = dict(+waiting)
         # One heap head per distinct shape and size, not one scan per free slot.
         self.minimum = task['memory']
         self.heads = []
@@ -455,9 +463,10 @@ class SameR:
         self.unreadable = failed | invalid
         self.missing = missing
         promoted = self.priorities(missing)
-        if self.needed.keys() != needed.keys() or self.promoted != promoted:
+        if (self.needed.keys() != needed.keys() or self.promoted != promoted
+                or len(self.active) != previous_count):
+            self.reprice = True
             self.promoted = promoted
-            self.first_m = min((len(loop.cases[k]['rounds'])-1 for k in self.active), default=0)
             self.needed = needed
             self.order_family_slots(missing)
             for pair, key in self.jobs.items():

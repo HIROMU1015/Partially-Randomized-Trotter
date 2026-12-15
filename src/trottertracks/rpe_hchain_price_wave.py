@@ -58,8 +58,8 @@ def shot_weights(case, allocation):
         yield (cell['id'], 'Y'), ny
 
 
-def decide_price_groups(cases, outcomes, current):
-    """Select P2 groups using only certified (method, M) competitor ceilings."""
+def decide_price_groups(cases, outcomes, current, *, cohort=None):
+    """Select P2 groups using only certified competitor ceilings in the same cohort."""
     intervals = {k: (r['lo'], r['hi']) for k,r in current.items()}
     best, allocations = {}, []
     for row in outcomes:
@@ -67,7 +67,7 @@ def decide_price_groups(cases, outcomes, current):
         case = cases.get(cid)
         if case is None:
             continue
-        group = case['method'], case['M']
+        group = cohort(case) if cohort else f"{case['method']}/{case['M']}"
         for a in row.get('allocations', ()):
             if a['status'] != PASS:
                 continue
@@ -91,7 +91,7 @@ def decide_price_groups(cases, outcomes, current):
     priority = sorted(scheduled, key=lambda key: (-len(scheduled[key]), key))
     return dict(groups=[dict(group=list(key), candidates=sorted(scheduled[key])) for key in priority],
                 candidates=sorted(affected), irrelevant=sorted(irrelevant-affected),
-                ceilings={f'{m}/{M}': str(v) for (m,M),v in best.items()})
+                ceilings={k: str(v) for k,v in best.items()})
 
 
 class RevisionWave:

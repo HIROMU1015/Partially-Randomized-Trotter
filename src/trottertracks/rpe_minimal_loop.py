@@ -14,6 +14,7 @@ from .rpe_hchain_adaptive_scope import AdaptiveCases
 from .rpe_minimal_wave import grid_exclusions, kappa_rows
 from .rpe_hchain_price_wave import decide_price_groups
 from .rpe_minimal_store import read
+from .rpe_minimal_screen import comparison_group, pr_group
 
 
 class Inputs:
@@ -112,7 +113,7 @@ class Round:
         self.outputs, self.paid, self.seen = {}, set(), set()
         self.calibration = {}
         # The phase-1 runs have no direct price intervals or determination
-        # revisions. No other horizon can change their allocation bounds.
+        # revisions. Their allocation bounds are independent of competitors.
         self.incremental = (planner.run.get('molecule') in ('H6', 'H8')
                             and self.state.get('policy') is None and not self.state['direct'])
         self.price_groups, self.horizons = {}, {}
@@ -368,6 +369,7 @@ class Round:
 
     def price_wave(self, results):
         eligible = rnd.exploratory_price_candidates(results,
+            group=lambda r: comparison_group(self.cases[r['configuration_id']]),
             adaptive=self.state['problem']['search']['scaled_shots'].get('adaptive_bounds') is True)
         winners = {a['configuration_id'] for a in results['PR_DF']['scaled_shots']['estimated_order']}
         selected = [c for cid,c in self.cases.items() if cid in eligible or cid in winners]
@@ -509,6 +511,14 @@ class Round:
         if additions:
             self.planner.record(new_decisions=additions, new_direct=direct)
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
+        # A terminal proof updates the independent checks only. It changes
+        # neither the saved Q3 classification nor the price/closure snapshot.
+        if (not scientific and not self.rebuild and additions and self.samer
+                and all('terminal_version' in d for d in additions)
+                and all(r['kind'] == 'PREPARATION:determination' for r in updates)):
+            self.determinations(self.last_results['PR_DF']['by_configuration'])
+            self.planner.screen_status['requests'] = dict(Counter(a['kind'] for _, a in self.actions))
+            return
         if not scientific and not additions and all(r['kind'] in ('PREPARATION:compile','PREPARATION:audit')
                                                    for r in updates):
             self.price_wave(self.last_results)
@@ -539,13 +549,15 @@ class Round:
         indexed = self.indexed
         projected = rows if self.incremental else kappa_rows(self.plan, indexed, rows, current, self.excluded)
         if self.state.get('policy') is not None:
-            self.groups = decide_price_groups({k:c for k,c in indexed.items() if c['method']=='PR_DF'}, rows, current)
+            self.groups = decide_price_groups({k:c for k,c in indexed.items() if c['method']=='PR_DF'}, rows, current,
+                                              cohort=comparison_group)
         leaders = {}
         for (method,cid), best in self.search.results.items():
             if best and method == 'PR_DF':
-                key = best['M']
-                if key not in leaders or best['cost'] < leaders[key]['cost']:
-                    leaders[key] = dict(best, leads_horizon=True)
+                key = comparison_group(indexed[cid])
+                if key not in leaders or (best['cost'], best['M'], cid) < (
+                        leaders[key]['cost'], leaders[key]['M'], leaders[key]['configuration_id']):
+                    leaders[key] = dict(best, leads_group=key)
         results = dict(PR_DF=dict(by_configuration=rows, stop_reason=None,
                                   scaled_shots=dict(estimated_order=list(leaders.values()))))
         self.last_results = results
@@ -565,11 +577,11 @@ class Round:
             if self.incremental:
                 # No intervals means no price-based deferrals. Refresh ordinary
                 # series in __call__, plus competitors of revised PR_DF leaders.
-                affected = {m for m in leaders.keys() | self.previous_leaders.keys()
-                            if leaders.get(m) != self.previous_leaders.get(m)}
+                affected = {g for g in leaders.keys() | self.previous_leaders.keys()
+                            if leaders.get(g) != self.previous_leaders.get(g)}
                 if affected and updated_ids is not None:
                     competitors = {cid for cid, case in indexed.items()
-                                   if case['method'] == 'PR_DF' and case['M'] in affected}
+                                   if case['method'] == 'PR_DF' and comparison_group(case) in affected}
                     updated_ids.update(competitors)
                     self.search.refresh_routes(self.planner, competitors)
                 self.previous_leaders = leaders
@@ -762,7 +774,7 @@ class Round:
         if self.planner.run.get('molecule') == 'H4':
             progress = getattr(self.adaptive, 'family_progress', {})
             allowed = price_cohorts(self.cases, rows, self.state,
-                                    ((key[-1], progress.get(key, ('OPEN',))[0])
+                                    ((pr_group(*key[:2]), progress.get(key, ('OPEN',))[0])
                                      for key in self.adaptive.families))
         def upper(key):
             # Accepted Q3 endpoints are immutable. Cache only successful exact
@@ -773,18 +785,17 @@ class Round:
 
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
                                          upper, allowed)
-        finalists = {m:v for m,v in self.finalists.items() if allowed is None or f'PR_DF/{m}' in allowed}
+        finalists = {g:v for g,v in self.finalists.items() if allowed is None or g in allowed}
         if finalists:
             from .rpe_phase1_screening import check_action
             from .rpe_phase2_decision import allocation_id
-            closed = {f'PR_DF/{m}' for m in finalists}
             self.actions = [(group, a) for group, a in self.actions
-                            if group not in closed or a['kind'] != 'PRICE']
-            for m, winner in finalists.items():
+                            if group not in finalists or a['kind'] != 'PRICE']
+            for group, winner in finalists.items():
                 for pid in sorted({pid for pid,_ in winner['required_p4']}):
                     action = check_action(dict(winner, allocation=allocation_id(winner)), 'PRICE',
                                           stage='P4', physical_id=pid)
-                    self.actions.append((f'PR_DF/{m}', action))
+                    self.actions.append((group, action))
         self.actions = [(result['details'].get(action.get('allocation'), {}).get('job'), action)
                         for _, action in self.actions]
         if allowed is None:

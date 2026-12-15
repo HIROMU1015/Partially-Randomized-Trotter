@@ -263,9 +263,9 @@ def test_samer_family_order_across_windows(tmp_path, monkeypatch):
     expected = [pair for _, pair in sorted(x for group in market.backlog.values() for x in group)]
     assert len(set(expected)) == len(expected) == 240
     assert [market.needed[p][1] for p in expected] == (
-        ['shared']*40 + ['c']*8 + ['d']*8 + ['c']*8 + ['d']*8 +
-        ['c']*24 + ['d']*24 + ['b']*40 + ['late']*8 + ['tail']*8 +
-        ['late']*8 + ['tail']*8 + ['late']*24 + ['tail']*24)
+        ['shared']*40 + ['b']*40 + ['late']*8 + ['tail']*8 +
+        ['late']*8 + ['tail']*8 + ['late']*24 + ['tail']*24 +
+        ['c']*8 + ['d']*8 + ['c']*8 + ['d']*8 + ['c']*24 + ['d']*24)
     assert all(market.needed[p][0]['id']=='a' for p in expected[:40])
     for start in (0, 60, 120, 180):
         market.fill(lambda _: dict(cpu=1, seconds=1, memory=1), 59, {'node':dict(cpu=1, memory=4)}, {})
