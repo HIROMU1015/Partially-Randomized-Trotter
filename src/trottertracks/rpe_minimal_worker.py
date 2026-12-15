@@ -34,6 +34,8 @@ def command(run, task, work):
     replace(work/'REQUEST.json', request)
     if 'preparation' in request:
         if adapter := task.get('samer_adapter'):
+            if task.get('serial_axes'):
+                adapter = dict(adapter, task_cpu_count=1)
             entry = Path(adapter['preparation_adapter_root'])/'scripts/rpe_minimal_preparation.py'
             return [run['preparation_python'], '-B', str(entry), str(work), str(run['run_file']),
                     json.dumps(adapter)]
@@ -143,6 +145,8 @@ def wrapper():
                        startup_seconds=init-info['launch'], input_seconds=input_seconds,
                        cpu_seconds=usage.ru_utime+usage.ru_stime, peak_bytes=usage.ru_maxrss*1024,
                        exit_code=code)
+        if task.get('compile_shape'):
+            metrics.update(compile_shape=task['compile_shape'], serial_axes=task.get('serial_axes', False))
         if task.get('standby'):
             metrics['standby'] = True
         row = publish(Path(root), task, work, metrics)
@@ -398,6 +402,8 @@ class Worker:
             required = ops.get('disk_reserve', 0)
             reserved = sum(info.get('disk', 0) for info in self.active.values())
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
+                if task.get('compile_shape') and task['memory'] > cap['memory']:
+                    continue  # queued reservation can shrink on a later refresh
                 if task['cpu'] > cpu:
                     continue
                 try:

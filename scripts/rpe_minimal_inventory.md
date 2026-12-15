@@ -1,10 +1,10 @@
 # H-chain RPE 最適化の実装と本番設定
 
 **2026-12-15 16:13:38〜16:13:40 JST** に H4・H6・H8 の各配置から設定と status を読み取った。
-基準は `codex/rpe-minimal-runner-20261214` の `5f86c8c0cfa`。H4 はこの版、H6・H8 は
+基準は `codex/rpe-minimal-runner-20261214` の本表と同じ commit（親 `074773b03a5`、以下「充填版」）。H4 は充填版、H6・H8 は
 `d5978797992`。公開共通版は `0cceeaa9d212`。配置先と版番号は [§5](#5-分子ごとの本番の版) に示す。
 同日 16:34 JST に H8 へ実行係を 1 台追加した。行 23・24・34・42・44 と §3・§5 は追加後の構成を示す。
-そのほかの status の値は冒頭の取得時点のもの。
+同日夕方の H4 更新は行 16・21・23・24・26・28〜31・39 と §5 に反映。status の値は冒頭の取得時点（H4 は 5f86c8c0cfa）のもの。
 
 3 分子とも固定グリッドと相対 5% の適応 κ を使う。**同じ R の較正、独立判定、絞り込み後の P4 は H4 だけ**。
 H6・H8 は直接 P4 の転用を許可しているが、供給する判定方針がない。H2 は別系列で、既存記録だけを参照した。
@@ -18,7 +18,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 
 |ブランチ・作業ツリー|先端または固定 commit|役割|今の扱い・根拠|
 |---|---|---|---|
-|rpe-minimal-runner-20261214|5f86c8c0cfa|計画係、実行係、keeper、選択器の接続と同じ R の較正|3 分子の本番系列。配備差は §5|
+|rpe-minimal-runner-20261214|充填版|計画係、実行係、keeper、選択器の接続と同じ R の較正|3 分子の本番系列。配備差は §5|
 |rpe-minimal-baseline-20261214（detached）|7965e69443b|最小構成の分岐元|比較用|
 |rpe-common-hchain-fleet-20261126|公開 0cceeaa9d212、手元 770d514bfb8|旧 PBS fleet、準備・価格・Q3 の固定版の系譜|旧 runner はこの 3 RUN で引退。公開版は参照用。手元の値は整理記録|
 |compile-count-common-20261214（detached）|0cceeaa9d212|共通先端の計数統合を確認する作業ツリー|参照用|
@@ -65,7 +65,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 |略記|ファイル・値|
 |---|---|
 |R、O、C、S|各配置の `run/RUN.json`、`run/OPS.json`、`control/standalone.json`、`run/status.json`|
-|A、B|C.code の版 A＝5f86c8c0cfa、B＝d5978797992。独立の設定鍵がない処理はこの値で区別|
+|A、B|C.code の版 A＝充填版、B＝d5978797992。独立の設定鍵がない処理はこの値で区別|
 |K、T、J|R.kappa_price_screen、S.kappa_price_screen、C.samer_price。C に J がない場合は R の samer_price も確認|
 |実装欄|短名 `planner` 等は `src/trottertracks/rpe_minimal_<短名>.py`。ほかの Python ファイルは同じディレクトリ、または明記した scripts 配下。commit は導入・接続・該当修正の版|
 
@@ -93,12 +93,12 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 |13 同じ R の q 外挿|samer・rpe_h4_q_extrapolation.py c4b4a8cef70|有|有 J、S.samer_price.cells は点1370、区間630|無 J なし|無 J なし|12/15 基本モデルによる代用を終了|独立 P4・直接価格を優先。公式・L_D・実刻み・R を合わせ、q=1,2,4 に 8,8,24 経路。非正は保留|
 |14 幅の表 v2|scripts/rpe_minimal_h4_samer_layers.json 5a502e127ba|有|有 J.validation_version と S.samer_price.version が §5 で一致|無 J なし|無 J なし|12/15 検証済みの大 R を追加|m5_best、L_D=1〜3、R=614〜1387、q=5〜16、表の実刻み内に ±4%。幅なしは順位用の点だけ〔順序〕|
 |15 較正順 v2 と旧446構成の昇格|samer.historical_costs・priority 5a502e127ba|有|有 A＋J、S.samer_price.waiting=2350|無 J なし|無 J なし|12/15 旧上位の再比較を早める|引継ぎ PASS の旧最安で系列順を固定。系列内は旧費用、不足数、ID。共有代表を維持し、最上位の順位だけ移す。446 は旧対象数|
-|16 較正の要求作成と再訪|samer.fill・update d5978797992|有|有 J、S.samer_price.missing_paths=108189|無 J なし|無 J なし|12/15 例外で必要な組を失わない|offer 例外は末尾へ。入力を読めなければ旧要求を保ち価格判定から外す〔メモリ〕|
+|16 較正の要求作成と再訪|samer.fill・update d5978797992、充填版|有|有 J、S.samer_price.missing_paths=108189|無 J なし|無 J なし|12/15 例外で必要な組を失わない|offer 例外は次周に同順位で再訪。入力を読めなければ旧要求を保ち価格判定から外す〔メモリ〕|
 |17 計数の一括走査|§1 の price_source と各固定 provider 4d5a78332cc、71a13a3471d|固定入口|有 R.price_source.commit=4d5a78332cc|有 71a13a3471d|有 71a13a3471d|12/14 compile・audit の重複走査を削減|固定入口への接続を確認。プロセス内の実行は未確認〔接続〕|
 |18 TERMINAL|wave.screen・loop 0e6435fffae、ce0d696be7b|有|有 R.screen_files.TERMINAL、T.requests.TERMINAL=1403|無 R.screen_files=null|無 同 null|12/14 未確定の終端を判定|要求候補数。実行中の件数とは異なる|
 |19 STRICT_CLOSURE|wave.screen・rpe_phase1_screening.py 0e6435fffae、5f86c8c0cfa|有|有 R.screen_files.STRICT_CLOSURE、T.requests.STRICT_CLOSURE=2|無 同 null|無 同 null|12/14〜15 閉包を別に確認|D9 の後続候補を含む|
 |20 PRICE（直接 P4）|wave.price_cohorts・loop d2d4077b6d1|有|条件付 R.screen_files.PRICE 有、T.requests に PRICE なし|無 同 null|無 同 null|12/15 第1フェーズの絞り込み後に測る|手法・M ごとに格子・入力・価格待ち等が解消し対象 κ 系列が閉じてから。既走分は維持。首位変更時は再選択〔P4〕|
-|21 判定枠 28 / 96|planner.phase1_cpu_wait・loop.fill_checks d2d4077b6d1|有|有 T.phase1_cpu_wait=true、check_slots=28|無 R.screen_files=null、T に枠なし|無 同 null、枠なし|12/15 第1フェーズが CPU を待つ間だけ 3/10|96 CPU の場合、待ちなしは96件。メモリだけの待ち、判定自身、先読みは対象外。実行枠の保証なし|
+|21 判定枠 28 / 96|planner.phase1_cpu_wait・loop.fill_checks d2d4077b6d1|有|有 A、記録時 T.phase1_cpu_wait=true、check_slots=28|無 R.screen_files=null、T に枠なし|無 同 null、枠なし|12/15 第1フェーズが CPU を待つ間だけ 3/10|96 CPU の場合、待ちなしは96件。メモリだけの待ち、判定自身、先読みは対象外。実行枠の保証なし|
 |22 D9 の価格候補の置換|loop・rpe_phase1_screening.py 5f86c8c0cfa|有|有 A、T.requests.STRICT_CLOSURE=2|未配備 B、判定無|未配備 B、判定無|12/15 閉包の脱落を防ぐ|置換は PRICE だけ。対象外の PRICE で後続候補を打ち切らない〔再発行〕|
 
 ### 2.3 割り振り・資源・計画係の再利用
@@ -106,14 +106,14 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 |機能|実装・commit|収録|H4|H6|H8|決定日・理由|備考|
 |---|---|---|---|---|---|---|---|
 |23 優先順と空きへの割当|planner・worker 55cd9b689a7、loop 5a06643de5f|有|有 A、O.nodes.cpucluster017.cpu=96|有 B、006 は96|有 B、019・041 各96。019 の計画係が両方へ割当|12/14〜15 小さい順位を先にする|priority 辞書順、同順位は見積秒の長い順、次にキー。信号・Q3 と価格は M などを含む順位。判定は M 上限+1、先読みは最後。H4 の追加信号は行05|
-|24 受け箱への先積み|planner 55cd9b689a7、6392f058cc5|有|有 O.ahead_seconds=900|有 1800|有 各ノード 1800 秒。受け箱と受信通番はノード別|12/14〜15 計画係が止まる間も供給|CPU 秒換算。起動時刻の保証なし。受信済み通番で二重計上を抑える。現在の空きの計算は下記の未配備の修正を参照|
+|24 受け箱への先積み|planner 55cd9b689a7、6392f058cc5|有|有 O.ahead_seconds=900|有 1800|有 各ノード 1800 秒。受け箱と受信通番はノード別|12/14〜15 計画係が止まる間も供給|CPU 秒換算。起動時刻の保証なし。受信済み通番で二重計上を抑える。H4 は下記の修正を適用|
 |25 候補の先読み|selector・planner e8a885ea8f5、55cd9b689a7|有|有 O.prefetch=true、S.prefetch.issued=0|有 true、0|有 true、0|12/14 通常要求で埋まらない空きを使う|不足判定は1800秒。通常順で採用、不要なら撤回。used は昇格・採用の両方で増え得る|
-|26 同じ R の要求作成の窓|samer.fill c4b4a8cef70|有|有 J、O.ahead_seconds=900|無 J なし|無 J なし|12/15 必要分だけ組み立てる|各項を切上げ、96/予約CPU ＋ 96×900/(種類別秒×予約CPU)。個別の長い秒数は窓に使わない|
+|26 同じ R の要求作成の窓|samer.fill・fill_gaps c4b4a8cef70、充填版|有|有 J、O.ahead_seconds=900|無 J なし|無 J なし|12/15 必要分だけ組み立てる|各項を切上げ、96/予約CPU ＋ 96×900/(種類別秒×予約CPU)。窓の外から残りに収まる分だけ追加。全ノードの上限を超える分は窓に入れず S.samer_price.memory_held、memory_hold_reason に記録し毎周再判定|
 |27 予約の初期値|planner 55cd9b689a7、d5978797992|有|有 O.default=1 CPU・8 GiB・60秒、R.samples=700件|有 同値、samples なし|有 同値、samples なし|12/14〜15 未学習の仕事を開始|全 O.resources で compile・audit は各2 CPU。実効値を学習後はそちらを優先|
-|28 プロセス木のメモリ|worker・planner d5978797992|有|有 A、O.margin=1.25|有 B、1.25|有 B、1.25|12/15 子孫を含む消費を反映|準備の peak_tree_bytes、欠損時 peak_bytes。種類別直近4096標本の p95×margin。発行済みは維持|
-|29 価格の大きさ比例|planner.estimates・store.price_units d5978797992|有|有 A、R.molecule=H4、専用初期値あり|条件付 B、H6、専用初期値なし|条件付 B、H8、専用初期値なし|12/15 大回路の過小予約を緩和|1万単位以上で bytes/単位の p95 を学習。種類別と比例値の大きい方。H6・H8 の学習成立は未確認|
-|30 H4 のメモリ初期値|planner.H4_PRICE_SEED d5978797992|有|有 R.molecule=H4、O.margin=1.25|無 H6|無 H8|12/15 009・017 の既存標本で補う|余裕前の bytes と bytes/単位は compile 6390366208・434648.419、audit 20227342336・683595.838。上限値ではない|
-|31 実効 CPU と 0.1 単位の切上げ|planner.estimates d0934f77dca、5f86c8c0cfa|有|有 A、O.effective_cores=true、時間平均|有 B、true、個別比 p95|有 B、true、個別比 p95|12/15 短時間の突出を抑える変更は H4 のみ|A は CPU 秒合計÷経過秒合計。両版とも最低1。S.effective_cores は H4 compile=1.4、H6・H8 PR_DF=1。既割当の予約値とは異なる|
+|28 プロセス木のメモリ|worker・planner d5978797992|有|有 A、O.margin=1.25|有 B、1.25|有 B、1.25|12/15 子孫を含む消費を反映|準備の peak_tree_bytes、欠損時 peak_bytes。種類別直近4096標本の p95×margin。H4 の同じ R は待機中だけ同番号で予約更新|
+|29 価格の大きさ比例|planner.estimates・store.price_units d5978797992|有|有 A、R.molecule=H4、専用初期値あり|条件付 B、H6、専用初期値なし|条件付 B、H8、専用初期値なし|12/15 大回路の過小予約を緩和|1万単位以上で bytes/単位の p95 を学習。種類別と比例値の大きい方。H4 の同じ R の compile は下記の形別を優先。H6・H8 の学習成立は未確認|
+|30 H4 のメモリ初期値|planner.H4_PRICE_SEED d5978797992|有|有 R.molecule=H4、O.margin=1.25|無 H6|無 H8|12/15 009・017 の既存標本で補う|余裕前の bytes と bytes/単位は compile 6390366208・434648.419、audit 20227342336・683595.838。上限値ではない。形別は rpe_minimal_h4_compile_peaks.json と索引を使う|
+|31 実効 CPU と 0.1 単位の切上げ|planner.estimates d0934f77dca、5f86c8c0cfa|有|有 A、O.effective_cores=true、時間平均|有 B、true、個別比 p95|有 B、true、個別比 p95|12/15 短時間の突出を抑える変更は H4 のみ|A は CPU 秒合計÷経過秒合計。両版とも最低1。S.effective_cores は H4 compile=1.4、H6・H8 PR_DF=1。H4 の大きい同じ R は例外で 1 CPU|
 |32 秒数と期限表示|planner・worker 55cd9b689a7、samer c4b4a8cef70|有|有 O.margin=1.25、factor=5、grace=120|有 同値|有 同値|12/14〜15 長い仕事の見積もり|種類別 p95×margin。大きい価格の個別指定は max(60,15+0.05×単位数) 秒が優先。O.price_seconds_per_unit 省略。超過だけでは止めない|
 |33 Q3 の DP 並列数|worker d5978797992|有|有 A、R.science_root=4339868f4d|有 B、f726e81c4a|有 B、f726e81c4a|12/15 予約の小数と実行数を分離|固定入口に整数 dp_workers=1。旧版も起動時には整数化していた〔メモリ〕|
 |34 起動時の空き判定|worker 55cd9b689a7、6c8d9e071f2|有|有 O.nodes.cpucluster017.memory=340 GiB|有 006 同値|有 019・041 各340 GiB|12/14 収まる仕事だけを起動|予約残と MemAvailable の小さい方。全 O で end、disk_reserve、disk_per_task 未指定。D12 参照|
@@ -124,9 +124,13 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 同じ帯では信号の種別値が0、64単位以下の価格が1、それより大きい価格が2。
 同じ R の昇格分には行15の順位が先に付く。Q3 は保存した構成別順位を使い、走行中の仕事は取り上げない。
 
-**行 23・24 の未配備の修正（12/15）**　稼働版は先積み全件の予約を現在の空きから引く。
-修正案では先積み時間に全件を含め、今の空きからは実行係の順で CPU とメモリの両方に収まる分だけを引く。
-手元の試験のみ。判定と較正の優先順位、各仕事の予約値、§5 の本番構成は変えていない。
+**行 23・24**　H4 は 074773b03a5 を含む。先積み時間には全件を含め、現在の空きからは実行係の順で
+CPU とメモリの両方に収まる分だけを引く。判定の優先順位と較正順 v2 は維持。H6・H8 は従来どおり。
+
+**行 28〜31**　充填版の `rpe_minimal_memory.CompileMemory` は method・公式・prefix ごとに
+単位数を 2 倍刻みに分け、木の最大ピークを使う。最大実測を超えたら比例で延ばす。余裕 1.25 倍と種類別下限は維持。
+並列見積もりが 68 GiB を超えると 1 CPU で X、Y の順に変換。初期は並列見積もりの 60% と種類別下限の大きい方で、その後は別に学ぶ。
+形の実測なし、または同じ形で停滞処理外の signal 9 が成功を挟まず 2 回なら従来式。行 39 の再予約下限を常に維持。
 
 ### 2.4 失敗・起動・表示
 
@@ -136,7 +140,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 |---|---|---|---|---|---|---|---|
 |37 通常失敗と受付拒否|planner・worker 6c8d9e071f2|有|有 R.max_assignments=2|有 2|有 2|12/14 資源不足だけで打ち切らない|実行失敗を数え、受付拒否や撤回は除外。signal なしの受理済み科学的失敗は確定を維持|
 |38 準備の signal 失敗を再発行|worker・planner d5978797992、5f86c8c0cfa|有|有 A、回数に含めない|有 B、回数に含む|有 B、回数に含む|12/15 一時的な異常終了で経路を塞がない|PREPARATION_FAILED かつ正の signal。H6・H8 へ後続2版を配備しない判断〔判断・再発行〕|
-|39 再予約のメモリと打切り|planner.raise_memory・exhausted 5f86c8c0cfa|有|有 A、O.nodes の上限340 GiB|旧式 B、O.margin=1.25|旧式 B、同1.25|12/15 前回値のまま繰り返さない|A は max(前回予約,木の peak)×1.25 以上に切上げ。全ノードに収まらなければ signal retry memory exceeds node。B は前回予約と peak×margin と見積もりの最大|
+|39 再予約のメモリと打切り|planner.raise_memory・exhausted 5f86c8c0cfa|有|有 A、O.nodes の上限340 GiB|旧式 B、O.margin=1.25|旧式 B、同1.25|12/15 前回値のまま繰り返さない|A の形別見積もりにも適用。A は max(前回予約,木の peak)×1.25 以上に切上げ。全ノードに収まらなければ signal retry memory exceeds node。B は前回予約と peak×margin と見積もりの最大|
 |40 旧版の .signal と起動時復元|store.legacy_failure・planner d5978797992、5f86c8c0cfa|有|有 A、旧失敗も回数外|旧式 B、回数に含む|旧式 B、回数に含む|12/15 元キーと要求を維持|索引の旧行と受け箱から復元。旧009の2件の退避は既報。今回の変更なし|
 |41 止まった準備の自動停止|worker.sleeping_provider 5a06643de5f|有|有 A、C.state=running、S.stall_killed=0|無 B、欄なし|無 B、欄なし|12/15 子の消失後に残る待ちを解く|約30秒ごと。同じ木が10分以上全標本 S、合計1 CPU秒以下で再照合。包みと Q3 は対象外。D・読取失敗・木の交代・60秒超の間隔で取り直す|
 |42 予約を保つ keeper|scripts/rpe_minimal_keeper.py・rpe_minimal_owner.pbs 55cd9b689a7、d0934f77dca|有|有 C.planner=cpucluster017、running|有 cpucluster006、running|有 019 は計画係と実行係、041 は実行係のみ|12/14 予約と RUN の切替を分離|O.nodes は H4・H6 各1台、H8 は2台。各予約の keeper は同じ RUN の C.planner に従う。版更新で keeper は交代しない|
@@ -214,12 +218,12 @@ code は同じ親の `rev-<commit>/transport`。ノードは OPS.nodes と一致
 
 |分子|ノード・job（記録）|RUN|C.code の commit|C.version|同じ R の表|最後の切替 JST・根拠|
 |---|---|---|---|---|---|---|
-|H4|cpucluster017・270474|`minimal-H4-1797251678/run`|5f86c8c0cfa|1797315133|H4-same-R-20261215-2|12/15 15:12:27〔再発行〕|
+|H4|cpucluster017・270474|`minimal-H4-1797251678/run`|充填版（本表と同じ commit）|1797326812|H4-same-R-20261215-2|12/15 夕方〔充填〕|
 |H6|cpucluster006・270453|`minimal-H6-1797252807/run`|d5978797992|1797307996|指定なし|12/15 13:18:45〔メモリ〕|
 |H8|cpucluster019・270465（計画係兼任）、cpucluster041・270545（実行係のみ）|`.rpe-central/deployment/h8-minimal-inherit-20261215/run`|d5978797992|1797307996|指定なし|12/15 13:18:56〔メモリ〕、16:34 に 041 追加、版は維持〔2台目〕|
 |H2（記録のみ）|旧 cpucluster008・269789、12/13 解放|`runs/molecules/H2/88f428564d6533a02e4d/independent-search/parts/dbd92efdcef500473d95`|旧 controller 5ea59af5e8、Q3 cbc471c913、provider c5d99dcb4f|未確認|未確認|12/11 17:11 SHADOW の記録〔H2〕。以後の配置・現況は未確認|
 
-H4 は 12/15 13:15:39 に d5978797992、14:42:39 に 5a06643de5f、15:12:27 に現行版へ切替。
+H4 は 12/15 13:15:39 に d5978797992、14:42:39 に 5a06643de5f、15:12:27 に 5f86c8c0cfa（版 1797315133）、夕方に充填版へ切替。確定時刻と SHA は〔充填〕参照。
 表は 10:47:53 の切替から維持。J.artifact は `rev-5a502e127ba/transport/scripts/rpe_minimal_h4_samer_layers.json`、
 J.adapter.preparation_adapter_root は `rev-c4b4a8cef70/transport`。
 J.sha256 と S.samer_price.sha256 はともに `0adb5284d2ab273876fbda547f7d554b30e220b6debf0b1c94ad59ae74673611`。
@@ -238,6 +242,7 @@ J.sha256 と S.samer_price.sha256 はともに `0adb5284d2ab273876fbda547f7d554b
 |モデル・同R|`codex-h4-model-exclusion-result-20261215.md`、`codex-h4-samer-recal-shadow-result-20261214.md`、`codex-minimal-h4-samer-price-result-20261215.md`|
 |順序|`codex-minimal-h4-calibration-order-review-result-20261215.md`、`codex-minimal-h4-calibration-order-result-20261215.md`|
 |P4・周回|`codex-minimal-p4-after-narrowing-result-20261215.md`、`codex-minimal-planner-cycle-result-20261215.md`|
+|充填|`codex-minimal-h4-memory-fill-result-20261215.md`|
 |メモリ・停滞・再発行|`codex-minimal-memory-retry-restart-result-20261215.md`、`codex-minimal-hung-compile-kappa-signal-result-20261215.md`、`codex-minimal-retry-cpu-d9-result-20261215.md`|
 |2台目|`codex-minimal-h8-second-node-result-20261215.md`|
 |H2|`codex-inst-h2-decision-replay-20261211.md`、`codex-h2-shadow-determination-result-20261211.md`、`codex-h2-complete-run-result-20261211.md`、`review(12).md` 12/13 20:51 の予約解放記録|

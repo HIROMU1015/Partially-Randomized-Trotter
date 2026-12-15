@@ -260,7 +260,7 @@ def test_samer_family_order_across_windows(tmp_path, monkeypatch):
     assert market.costs == {'z': Fraction(2,3), 'y': 12, 'c': 12, 'b': 4}
     assert list(prices) == ['z'] and market.status['preparation_hold'] == {}
     assert all(r['point']==45 for r in market.current.values())
-    expected = list(reversed(market.backlog))
+    expected = [pair for _, pair in sorted(x for group in market.backlog.values() for x in group)]
     assert len(set(expected)) == len(expected) == 240
     assert [market.needed[p][1] for p in expected] == (
         ['shared']*40 + ['c']*8 + ['d']*8 + ['c']*8 + ['d']*8 +
@@ -268,14 +268,14 @@ def test_samer_family_order_across_windows(tmp_path, monkeypatch):
         ['late']*8 + ['tail']*8 + ['late']*24 + ['tail']*24)
     assert all(market.needed[p][0]['id']=='a' for p in expected[:40])
     for start in (0, 60, 120, 180):
-        market.fill(lambda _: dict(cpu=1, seconds=1), 59, {'node':dict(cpu=1)}, {})
+        market.fill(lambda _: dict(cpu=1, seconds=1, memory=1), 59, {'node':dict(cpu=1, memory=4)}, {})
         batch = sorted((t for k,t in answers.pending.items() if k not in planner.assigned), key=ordering)
         assert [t['key'] for t in batch] == expected[start:start+60]
         for t in batch:
             planner.assigned[t['key']] = 'node', t
         if not start:
             assert batch[0]['seconds'] == 15 + 1005*.05
-    assert not market.backlog
+    assert not any(market.backlog.values())
 
 
 def test_large_m5_table_boundaries():
@@ -309,8 +309,9 @@ def test_samer_retries_offer_and_preserves_input_hold(tmp_path, monkeypatch):
         paid=set(), seen=set(), outputs={}, rebuild=False)
     market = sm.SameR(loop)
     market.update([])
-    pair = market.backlog[-1]
-    market.backlog = [pair]
+    pair = min(x for group in market.backlog.values() for x in group)[1]
+    market.backlog.clear()
+    market.enqueue(pair)
     calls = []
     def offer(*args):
         calls.append(args)
@@ -320,9 +321,10 @@ def test_samer_retries_offer_and_preserves_input_hold(tmp_path, monkeypatch):
         return 'job'
     market.offer = offer
     def fill():
-        market.fill(lambda _: dict(cpu=1, seconds=1), 1, {'n':dict(cpu=1)}, {})
+        market.fill(lambda _: dict(cpu=1, seconds=1, memory=1), 1, {'n':dict(cpu=1, memory=4)}, {})
+        list(market.fill_gaps(None, {}))
     fill()
-    assert len(calls)==1 and market.backlog==[pair] and ('price_offer',pair) in issues
+    assert len(calls)==1 and [p for group in market.backlog.values() for _,p in group]==[pair] and ('price_offer',pair) in issues
     fill()
     assert len(calls)==2 and market.jobs[pair]=='job' and not issues
     with monkeypatch.context() as mp:

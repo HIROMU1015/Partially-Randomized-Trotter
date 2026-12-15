@@ -1741,3 +1741,80 @@ def test_checks_fill_memory_gap_without_extending_lookahead(tmp_path):
     replace(path, dict(h, seq=4, cpu=4, received=4, queued=list(p.assigned)))
     p.distribute()
     assert checks[-1] not in p.assigned
+
+
+def test_compile_shape_modes_and_signal_fallback(tmp_path):
+    from trottertracks.rpe_minimal_memory import CompileMemory
+    from trottertracks.rpe_minimal_worker import command
+    model = CompileMemory([])
+    family = 'PR', 'mock', 0
+    def reserve(n):
+        return model.reservation(family, n, 12, 330, 1.25, 340)
+    assert reserve(100) == (330, False)
+    model.observe(family, 10, 8)
+    model.observe(family, 30, 32)
+    assert reserve(8) == (12, False) and reserve(25) == (40, False)
+    assert reserve(45) == (60, False) and reserve(90) == (72, True)
+    model.ingest(dict(price_units=90, peak_tree_bytes=52, compile_shape=list(family), serial_axes=True))
+    assert reserve(90) == (65, True) and model.predict(family, 90) == 96
+    model.failures.update([family])
+    assert family in model.fallback_after([family])
+    model.cells['old'] = family
+    model.ingest(dict(price_units=306784, peak_tree_bytes=140, outputs=['prices/old-1.json']))
+    assert model.predict(family, 306784) == 140 and not model.fallback_after([family])
+    model.fallback = model.fallback_after([family, family])
+    assert reserve(90) == (330, False) and len(model.fallback) == 1
+    adapter = dict(task_cpu_count=2, preparation_adapter_root='fixed')
+    task = dict(request=dict(preparation={}), samer_adapter=adapter, serial_axes=True)
+    args = command(dict(preparation_python='test', run_file='RUN'), task, tmp_path)
+    assert json.loads(args[-1])['task_cpu_count'] == 1 and adapter['task_cpu_count'] == 2
+    assert read(tmp_path/'REQUEST.json') == task['request']
+
+
+def test_same_r_window_holds_and_fills_only_available_memory(tmp_path, monkeypatch):
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_samer import SameR
+    cfg = fixture(tmp_path)
+    planner = Planner(tmp_path)
+    market = SameR.__new__(SameR)
+    market.loop = SimpleNamespace(answers=planner.answers, planner=planner)
+    market.needed, market.jobs, market.status = {}, {}, {}
+    market.backlog, market.promoted, market.first_m = defaultdict(list), {}, 8
+    sizes = dict(held=18, large=9, second=8, small=3, tiny=2, later=1)
+    for rank, (key, units) in enumerate(sizes.items()):
+        cell = dict(id=key, method='PR', formula='mock', prefix=0, q=1, R_outer=units-1)
+        pair = key, 0
+        market.promoted[pair] = rank
+        market.needed[pair] = {}, key, cell, 0
+        market.enqueue(pair)
+    def sized(item):
+        return dict(item, cpu=1, seconds=10, memory=item.get('price_units', 1))
+    def offer(case, key, cell, i):
+        planner.answers.pending[key] = dict(key=key, priority=market.priority(case, cell, i),
+                                            price_units=sizes[key])
+        return key
+    market.offer = offer
+    nodes = dict(a=dict(cpu=1, memory=10))
+    market.fill(sized, 1, nodes, {})
+    assert list(market.jobs.values()) == ['large', 'second'] and market.status['memory_held'] == 1
+    free = dict(a=[2, 5])
+    gaps = market.fill_gaps(sized, free)
+    assert next(gaps)['key'] == 'small'
+    free['a'] = [1, 2]
+    assert next(gaps)['key'] == 'tiny'
+    free['a'] = [0, 0]
+    assert not list(gaps) and 'later' not in planner.answers.pending
+    # A completion frees 10. Even with the gap job queued first the large job starts first.
+    worker = Worker(tmp_path, 'a', 1)
+    worker.queue = {k:sized(planner.answers.pending[k]) for k in ('tiny','large','second')}
+    replace(tmp_path/'OPS.json', dict(planner.ops, nodes=nodes))
+    starts = []
+    monkeypatch.setattr(worker, 'start', lambda task, ops: starts.append(task['key']))
+    worker.tick(cfg)
+    assert starts == ['large']
+    def smaller(t):
+        return dict(sized(t), memory=1)
+    market.fill(smaller, 1, nodes, {})
+    assert market.status['memory_held'] == 0
+    assert next(market.fill_gaps(smaller, dict(a=[1, 1])))['key'] == 'held'

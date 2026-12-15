@@ -1,5 +1,6 @@
 """Transient H4 PR-DF prices, rebuilt from accepted paths on each planner start."""
-from collections import Counter
+from collections import Counter, defaultdict
+import heapq
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,7 @@ from .rpe_h4_q_extrapolation import NonpositivePrice, load_rule, quote
 from .rpe_hchain_mapper import family_key
 from .rpe_hchain_price_wave import PASS
 from .rpe_price_policy import fraction
+from .rpe_minimal_memory import shape
 
 
 def historical_costs(loop, prices):
@@ -49,7 +51,7 @@ class SameR:
         self.current = {}
         self.jobs = {}
         self.needed = {}
-        self.backlog = []
+        self.backlog = defaultdict(list)
         # Keep in-flight physical paths across a restart, even if the price
         # that first requested the calibration has since become direct.
         packets = {key: item for key, (_, item) in loop.planner.assigned.items()}
@@ -114,40 +116,93 @@ class SameR:
             self.samples[key] = {a: axes[a]['rz'] for a in 'XY'}
         return self.samples[key]
 
+    def enqueue(self, pair):
+        case, _, probe, index = self.needed[pair]
+        priority = self.priority(case, probe, index)
+        units = rnd.circuit_size(probe)[0]
+        heapq.heappush(self.backlog[shape(probe), units], (priority, pair))
+
     def fill(self, sized, ahead, nodes, beats):
-        # Materialize packets only for the same window that distribute can
-        # assign. All probes share the compile resource class.
         loop = self.loop
         capacity = sum(n['cpu'] for n in nodes.values())
+        limit = max(n['memory'] for n in nodes.values())
         task = sized(dict(kind='PREPARATION:compile'))
         parallel = math.ceil(capacity/task['cpu'])
         window = parallel + math.ceil(capacity*ahead/(task['seconds']*task['cpu']))
         pending = loop.answers.pending
+        count = held = 0
+        running = {k for b in beats.values() if b for k in b.get('running', ())}
         for pair, key in list(self.jobs.items()):
             if key in loop.planner.assigned and key not in loop.answers.rows:
                 node, job = loop.planner.assigned[key]
                 if pair in self.needed and (job.get('samer_adapter') or
                         key in (beats.get(node) or {}).get('running', ())):
-                    pending.setdefault(key, job)
-            if key not in pending and pair in self.needed and key not in loop.answers.rows:
+                    pending.setdefault(key, job.copy())
+            if key in pending and pair in self.needed:
+                # Restore just the resource hints on older, immutable packets.
+                item = pending[key]
+                if item.get('samer_adapter') and 'compile_shape' not in item:
+                    probe = self.needed[pair][2]
+                    item['compile_shape'] = shape(probe)
+                    item['price_units'] = rnd.circuit_size(probe)[0]
+                if key not in running and sized(item)['memory'] > limit:
+                    held += 1
+                elif key not in loop.planner.assigned:
+                    count += 1
+            elif pair in self.needed and key not in loop.answers.rows:
                 del self.jobs[pair]
-                self.backlog.append(pair)
-        count = sum(key in pending and key not in loop.planner.assigned for key in self.jobs.values())
-        retry = []
-        while self.backlog and count < window:
-            pair = self.backlog.pop()
-            if pair in self.jobs:
+                self.enqueue(pair)
+
+        # One heap head per distinct shape and size, not one scan per free slot.
+        self.minimum = task['memory']
+        self.heads = []
+        self.retry = []
+        for (family, units), group in self.backlog.items():
+            if not group:
                 continue
-            args = self.needed[pair]
-            try:
-                key = self.offer(*args)
-                getattr(loop.planner, 'issues', {}).pop(('price_offer', pair), None)
-                self.jobs[pair] = key
-                count += key in pending
-            except (OSError, KeyError, ValueError, TypeError) as exc:
-                loop.planner.issue('price_offer', pair, exc)
-                retry.append(pair)
-        self.backlog.extend(reversed(retry))
+            item = sized(dict(kind='PREPARATION:compile', compile_shape=family, price_units=units))
+            if item['memory'] > limit:
+                held += len(group)
+            else:
+                self.heads.append((group[0], item['cpu'], item['memory'], group))
+        heapq.heapify(self.heads)
+        self.status['memory_held'] = held
+        self.status['memory_hold_reason'] = 'compile reservation exceeds node memory' if held else None
+        while self.heads and count < window:
+            if self.next_job() in pending:
+                count += 1
+
+    def next_job(self):
+        (_, pair), cpu, memory, group = heapq.heappop(self.heads)
+        heapq.heappop(group)
+        if group:
+            heapq.heappush(self.heads, (group[0], cpu, memory, group))
+        try:
+            key = self.offer(*self.needed[pair])
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            self.loop.planner.issue('price_offer', pair, exc)
+            self.retry.append(pair)
+            return None
+        getattr(self.loop.planner, 'issues', {}).pop(('price_offer', pair), None)
+        self.jobs[pair] = key
+        return key
+
+    def fill_gaps(self, sized, free):
+        # The planner debits free after each yield. A skipped group cannot
+        # fit later in this pass and stays intact for the next heartbeat.
+        while self.heads and any(c >= 1 and m >= self.minimum for c,m in free.values()):
+            _, cpu, memory, _ = self.heads[0]
+            if not any(cpu <= c and memory <= m for c,m in free.values()):
+                heapq.heappop(self.heads)
+                continue
+            key = self.next_job()
+            planner = self.loop.planner
+            if key in self.loop.answers.pending and key not in planner.assigned and not planner.exhausted(key):
+                task = sized(self.loop.answers.pending[key])
+                if any(task['cpu'] <= c and task['memory'] <= m for c,m in free.values()):
+                    yield task
+        for pair in self.retry:
+            self.enqueue(pair)
 
     def offer(self, case, target, probe, index):
         loop = self.loop
@@ -165,7 +220,7 @@ class SameR:
         key = loop.submit_preparation(req)
         item = loop.answers.pending.get(key)
         if item is not None:
-            item.update(priority=priority, samer_adapter=adapter)
+            item.update(priority=priority, samer_adapter=adapter, compile_shape=shape(probe))
             item['price_units'] = size[2] if size[0] == 2 else size[1]
             if size[0] == 2:
                 item['seconds'] = max(60, 15 + size[2]*loop.planner.ops.get('price_seconds_per_unit', .05))
@@ -275,12 +330,11 @@ class SameR:
                 if key not in loop.planner.assigned and key in loop.answers.pending:
                     case, _, probe, i = needed[pair]
                     loop.answers.pending[key]['priority'] = self.priority(case, probe, i)
-            def order(pair):
-                case, _, probe, i = needed[pair]
-                return self.priority(case, probe, i)
-            self.backlog = sorted((pair for pair in needed if pair not in self.jobs
-                                  and not any((stage, *pair) in loop.seen for stage in ('compile', 'audit'))),
-                                  key=order, reverse=True)
+            self.needed = needed
+            self.backlog.clear()
+            for pair in needed:
+                if pair not in self.jobs and not any((stage, *pair) in loop.seen for stage in ('compile', 'audit')):
+                    self.enqueue(pair)
         self.needed = needed
         # Accepted failed attempts retain their original retry/STOP state.
         failed_paths = sum(pair in needed and pair not in available

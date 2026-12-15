@@ -186,6 +186,10 @@ class Planner:
         self.limits = self.run['max_assignments']
         for patch in self.streams.tail(self.events):
             self.apply(patch)
+        self.compile_memory = None
+        if self.run.get('molecule') == 'H4' and self.state.get('cases'):
+            from .rpe_minimal_memory import CompileMemory
+            self.compile_memory = CompileMemory(self.state['cases'])
         for path in sorted((root/'inherited').glob('*.jsonl')):
             for row in self.streams.tail(path):
                 self.answers.ingest(row)
@@ -196,6 +200,9 @@ class Planner:
             node = box.parent.name
             for msg in self.streams.tail(box):
                 self.signal_reissued += msg.get('signal_reissued', 0)
+                if self.compile_memory:
+                    for family in msg.get('compile_fallback', ()):
+                        self.compile_memory.fallback.add(tuple(family))
                 for key in msg.get('failed', ()):
                     detail = msg.get('failure_reasons', {}).get(key)
                     if detail is None:  # older inbox without diagnostics
@@ -306,6 +313,10 @@ class Planner:
                     if not row['kind'].startswith('PREPARATION:'):
                         self.recent.append(row['ended'])
                     if row['outcome_status'] != 'PREPARATION_FAILED':
+                        if self.compile_memory and row['kind'] == 'PREPARATION:compile':
+                            self.compile_memory.ingest(row)
+                        if row.get('serial_axes'):
+                            continue  # Never mix axis modes in the parallel estimates.
                         self.samples.append((row['kind'], row['ended']-row['started'],
                                              row['cpu_seconds'], row.get('peak_tree_bytes') or row['peak_bytes'],
                                              row.get('price_units')))
@@ -352,6 +363,9 @@ class Planner:
         effective = self.ops.get('effective_cores', True)
         ahead = min(1800, max(900, self.ops.get('ahead_seconds', 1200)))
 
+        capacity = max((n['memory'] for n in nodes.values()), default=0)
+        margin = self.ops.get('margin', 1.25)
+
         def sized(item):
             kind = item['kind']
             estimate = learned.get(kind, {}).copy()
@@ -364,10 +378,17 @@ class Planner:
                 estimate.pop('cpu', None)
             rate = estimate.pop('per_unit', 0)
             task = {**self.ops['default'], **estimate, **resources, **item}
-            if rate and (units := price_units(item)):
+            if units := price_units(item):
                 task['price_units'] = units
-                task['memory'] = max(task['memory'], math.ceil(rate*units),
-                                     estimate.get('memory', 0))
+                if item.get('compile_shape') and self.compile_memory:
+                    floor = estimate.get('memory', self.ops['default']['memory'])
+                    task['memory'], task['serial_axes'] = self.compile_memory.reservation(
+                        tuple(item['compile_shape']), units, floor, max(floor, math.ceil(rate*units)),
+                        margin, capacity)
+                    task['cpu'] = 1 if task['serial_axes'] else estimate.get('cpu', task['cpu'])
+                elif rate:
+                    task['memory'] = max(task['memory'], math.ceil(rate*units),
+                                         estimate.get('memory', 0))
             if task.get('key') in self.retry_memory:
                 task['memory'] = max(task['memory'], self.retry_memory[task['key']])
             return task
@@ -387,7 +408,7 @@ class Planner:
             for key, (node, task) in self.assigned.items():
                 if (task['kind'] in ('PREPARATION:compile', 'PREPARATION:audit') and key not in rows
                         and key in (beats.get(node) or {}).get('running', ())):
-                    pending.setdefault(key, task)
+                    pending.setdefault(key, task.copy())
             loop.samer.fill(sized, ahead, nodes, beats)
         if elastic:
             waiting = phase1_cpu_wait(((k, sized(t)) for k, t in pending.items()
@@ -448,9 +469,15 @@ class Planner:
                     del self.assigned[key]
                 continue
             if (hb and key in hb.get('queued', ()) and key in pending and not standby
-                    and task['priority'] != [2**63-1] and task['priority'] != pending[key]['priority']):
-                # The worker ignores a same-number update if it has begun.
-                updates[node].append(dict(task, priority=pending[key]['priority']))
+                    and task['priority'] != [2**63-1]):
+                # The worker accepts a same-number refresh only while still queued.
+                revised = dict(task, priority=pending[key]['priority'])
+                fresh = tasks.get(key, {})
+                if fresh.get('compile_shape'):
+                    for field in ('cpu', 'memory', 'serial_axes', 'compile_shape'):
+                        revised[field] = fresh[field]
+                if revised != task:
+                    updates[node].append(revised)
             if node in live and key not in hb['running'] and committed(node, task):
                 load[node] += seconds(task)
                 queued_keys[node].append(key)
@@ -461,8 +488,26 @@ class Planner:
             message = dict(withdraw=keys)
             if node in failures:
                 message.update(failed=list(failures[node]), failure_reasons=failures[node])
+            signals = []
+            if self.compile_memory and failures.get(node):
+                stalls = (beats.get(node) or {}).get('stall_killed_keys', ())
+                for key, (_, reason, _) in failures[node].items():
+                    packet = self.assigned[key][1]
+                    family = packet.get('compile_shape')
+                    if not family and packet['kind'] == 'PREPARATION:compile':
+                        outputs = packet['request']['preparation'].get('outputs', ())
+                        if outputs:
+                            family = self.compile_memory.cells.get(Path(outputs[0]).stem.rsplit('-', 1)[0])
+                    # SIGKILL outside the stall handler is a possible OOM.
+                    if family and key not in stalls and reason.startswith('killed by signal 9,'):
+                        signals.append(tuple(family))
+                if signals:
+                    message['compile_fallback'] = sorted(self.compile_memory.fallback_after(signals))
             if not send(node, message):
                 continue
+            if signals:
+                self.compile_memory.failures.update(signals)
+                self.compile_memory.fallback.update(message['compile_fallback'])
             for key in keys:
                 _, task = self.assigned.pop(key)
                 if task.get('standby'):
@@ -513,7 +558,13 @@ class Planner:
 
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
         planned = self.issued.copy()
-        for task in tasks:
+
+        def candidates():
+            yield from tasks
+            if getattr(loop, 'samer', None):
+                yield from loop.samer.fill_gaps(sized, free)
+
+        for task in candidates():
             key = task['key']
             self.waiting.setdefault(key, now)
             options = []
@@ -596,6 +647,8 @@ class Planner:
         status['kappa_price_screen'] = self.screen_status
         if getattr(loop, 'samer', None):
             status['samer_price'] = loop.samer.status
+            if self.compile_memory:
+                status['samer_price']['fallback_shapes'] = sorted(self.compile_memory.fallback)
         if self.run.get('price_rule'):
             if self.price_rule_shadow is None:
                 from .rpe_h4_q_extrapolation import status as shadow_status
