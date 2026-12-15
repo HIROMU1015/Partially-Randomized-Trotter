@@ -585,6 +585,18 @@ def test_new_wave_signal_packets_resume(tmp_path, monkeypatch):
     task = r.answers.pending[key]
     packet = read(tmp_path/'results/inputs'/task['request']['preparation']['inputs']['PLAN.json'])
     assert packet['adaptive_cases'] == new
+    assert task['priority'][:2] == [0, 0] and scientific_key(task['request']) == key
+    from trottertracks.rpe_minimal_worker import ordering
+    worker = Worker(tmp_path, 'a', 1)
+    worker.tick(dict(run=str(tmp_path), state='running', version=1))
+    prices = [planner.answers.offer(dict(route={}, preparation=dict(stage='compile', inputs={},
+              outputs=[str(i)])), priority=[8, 0, i]) for i in (3, 1)]
+    planner.distribute()
+    worker.receive()
+    expected = [key, *reversed(prices)]
+    assert list(worker.queue) == expected
+    assert [v['key'] for v in sorted(worker.queue.values(), key=ordering)] == expected
+    assert worker.queue[key]['request'] == task['request']
     p = Planner(tmp_path)
     resumed = Round(p, IncrementalSearch())
     resumed.signal_wave()
@@ -1415,3 +1427,86 @@ def test_old_wrapper_signal_keeps_evidence_and_no_acceptance(tmp_path):
     assert not worker.index.exists() and not target.exists()
     assert target.with_suffix('.signal').resolve() == stage
     assert worker.errors[task['key']][1].startswith('killed by signal 9, peak_tree 8192')
+
+
+def test_stalled_provider_only_and_existing_retry(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import sleeping_provider, kill_group
+    monkeypatch.setenv('RPE_LITE_LOCAL', str(tmp_path/'local'))
+    cfg = fixture(tmp_path, [])
+    provider = tmp_path/'fake_provider.py'
+    provider.write_text("""
+import os, sys, subprocess, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+Path(__file__).with_suffix('.pids').write_text(f'{os.getpid()} {child.pid}')
+child.wait()
+""")
+    adapter = tmp_path/'fake_adapter.py'
+    adapter.write_text("""
+import json, sys, subprocess
+from pathlib import Path
+p = subprocess.run([sys.executable, str(Path(__file__).with_name('fake_provider.py'))])
+out = dict(status='PREPARATION_FAILED', failure_diagnostic=dict(signal=-p.returncode, phase='PROVIDER_RETURN'),
+           resource_measurement=dict(peak_sampled_rss_bytes=8000))
+Path('OUTCOME.json').write_text(json.dumps(out))
+""")
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), preparation_entry=str(adapter),
+                                     preparation_python=sys.executable))
+    now = [0]
+    w = Worker(tmp_path, 'a', 1, clock=lambda: now[0])
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    key = p.answers.offer(dict(route={}, preparation=dict(stage='compile', inputs={})))
+    p.tick()
+    w.tick(cfg)
+    info = w.active[key]
+    try:
+        wait_for(provider.with_suffix('.pids').exists)
+        pids = list(map(int, provider.with_suffix('.pids').read_text().split()))
+        def asleep():
+            sample = sleeping_provider(info)
+            return sample and list(sample[0][2]) == pids
+        wait_for(asleep)
+        for now[0] in range(30, 630, 30):
+            w.tick(cfg)
+        assert w.stall_killed == 0 and all(identity(i) for i in pids)
+        now[0] = 630
+        w.tick(cfg)
+        assert w.stall_killed == 1
+        wait_for(lambda: (w.tick(cfg), key in w.errors)[1])
+        wait_for(lambda: all(identity(i) is None for i in pids))
+        assert w.errors[key][1].startswith('killed by signal 9, peak_tree 8000')
+        assert not entries(tmp_path)
+        status = p.tick()
+        assert status['stall_killed'] == 1 and status['stall_killed_keys'] == [key]
+        assert p.tick()['signal_reissued'] == 1
+        assert p.assigned[key][1]['memory'] == 10000
+        assert Worker(tmp_path, 'a', 1).stall_killed == 1
+    finally:
+        if identity(info['pid']) == info['ticks']:
+            kill_group(info['pgid'])
+
+
+def test_stall_requires_uninterrupted_idle_preparation(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as worker
+    fixture(tmp_path, [])
+    now = [0]
+    w = Worker(tmp_path, 'a', 1, clock=lambda: now[0])
+    w.active = {'prep':dict(kind='PREPARATION:audit', pid=1, pgid=1, ticks=111, boot=w.boot),
+                'q3':dict(kind='PR_DF', pid=10, pgid=10, ticks=111, boot=w.boot)}
+    sent = []
+    monkeypatch.setattr(worker.os, 'kill', lambda pid, sig: sent.append(pid))
+    monkeypatch.setattr(worker, 'children', lambda pid: [pid+1] if pid < 4 else [])
+    def proc(pid, group):
+        assert group == 1
+        if pid == 4 and now[0] == 1200:
+            raise OSError('missing')
+        state = b'D' if pid == 4 and now[0] == 600 else b'S'
+        return 111, state, max(0, min(now[0], 1800) - 1200)*os.sysconf('SC_CLK_TCK')//300
+    monkeypatch.setattr(worker, 'process_stat', proc)
+    for now[0] in range(0, 2250, 30):
+        w.check_stalls()
+    assert not sent
+    now[0] = 2250
+    w.check_stalls()
+    assert sent == [3, 4]

@@ -107,6 +107,15 @@ PREPARATION_FAILED で signal がある場合だけ確定を見送り、元の m
 種類・phase・signal 有無で集計する。signal_reissued は実際に受け箱へ出した件数。
 exhausted_count と exhausted_reasons で上限に達した件数と最後の理由を確認する。
 
+running 中の実行係は約 30 秒ごとに準備の本体と子孫を調べる。同じ木が 10 分以上
+全標本で S、合計 1 CPU 秒以下なら、本体と子孫に限って SIGKILL を送る。
+包みが記録する signal 9 は通常の再発行対象。Q3 は対象外。D 状態、木の交代、
+読み取り失敗、実行係の再起動で観測をやり直す。heartbeat と status の
+stall_killed は停止件数、stall_killed_keys は直近 10 件のキー。
+
+追加の κ に必要な信号は元の priority の先頭に 0 を付けて較正より先に送る。
+計画係は TERMINAL が参照した受理済み Q3 の上端だけをキーごとに厳密数で再利用する。
+
 ## 台帳と選択器の境界
 
 `scripts/import_rpe_minimal.py export LEDGER PART [--since EPOCH]` の標準出力は

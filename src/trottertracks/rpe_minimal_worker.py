@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 
 from .rpe_minimal_local import local_dir, stage_inputs
@@ -56,6 +57,66 @@ def identity(pid):
         return None if fields[0] == 'Z' else int(fields[19])
     except (ProcessLookupError, FileNotFoundError):
         return None
+
+
+def process_stat(pid, group):
+    with open(f'/proc/{pid}/stat', 'rb') as stream:
+        fields = stream.read().rsplit(b')', 1)[1].split()
+    if int(fields[2]) != group or int(fields[3]) != group or fields[0] in (b'D', b'Z'):
+        raise ValueError('Changed process group or blocked process')
+    return int(fields[19]), fields[0], sum(map(int, fields[11:15]))
+
+
+def children(pid):
+    tasks = f'/proc/{pid}/task'
+    result = []
+    for thread in os.listdir(tasks):
+        with open(f'{tasks}/{thread}/children', 'rb') as stream:
+            result.extend(map(int, stream.read().split()))
+    return result
+
+
+def sleeping_provider(info):
+    # The session leader runs wrapper(), its one child writes the preparation
+    # receipt. Neither may be signalled. Only the next level is the provider.
+    group = info['pid']
+    if group != info['pgid'] or process_stat(group, group)[0] != info['ticks']:
+        return
+    adapter, = children(group)
+    adapter_start = process_stat(adapter, group)[0]
+    provider, = children(adapter)
+    todo = [provider]
+    tree = {}
+    cpu = 0
+    for pid in todo:
+        if pid in (group, adapter) or pid in tree:
+            return
+        start, state, ticks = process_stat(pid, group)
+        if state != b'S':
+            return
+        tree[pid] = start
+        cpu += ticks
+        todo.extend(children(pid))
+    return (adapter, adapter_start, tree), cpu
+
+
+def kill_provider(group, tree):
+    # Stop the provider first so a Pool cannot replace a killed child.
+    # Its children can be reparented but must still belong to this session.
+    killed = False
+    for pid, start in tree.items():
+        try:
+            current, state, _ = process_stat(pid, group)
+            if current != start or (not killed and state != b'S'):
+                if not killed:
+                    return False
+                continue
+            os.kill(pid, signal.SIGKILL)
+            killed = True
+        except (OSError, ValueError, IndexError):
+            if not killed:
+                return False
+    return killed
 
 
 def wrapper():
@@ -115,8 +176,14 @@ class Worker:
         self.heartbeat = self.directory/'heartbeat.json'
         self.received = 0
         self.seq = 0
+        self.sleeping = {}
+        self.next_check = 0
+        self.stall_killed = 0
+        self.stall_killed_keys = []
         with contextlib.suppress(FileNotFoundError):
             previous = read(self.heartbeat)
+            self.stall_killed = previous.get('stall_killed', 0)
+            self.stall_killed_keys = previous.get('stall_killed_keys', [])
             self.seq, self.errors = previous['seq'], previous.get('errors', {})
         self.next_beat = 0
         self.children = []
@@ -281,6 +348,38 @@ class Worker:
         self.remove_marker(key)
         self.next_beat = 0
 
+    def check_stalls(self):
+        now = self.clock()
+        if now < self.next_check:
+            return
+        self.next_check = now + 30
+        previous, self.sleeping = self.sleeping, {}
+        for key, info in self.active.items():
+            if not info.get('kind', '').startswith('PREPARATION:') or info.get('boot') != self.boot:
+                continue
+            try:
+                sample = sleeping_provider(info)
+                if not sample:
+                    continue
+                identity, ticks = sample
+                old, window = previous.get(key, (None, deque()))
+                if not window or identity != old or now - window[-1][0] > 60 or ticks < window[-1][1]:
+                    window.clear()
+                window.append((now, ticks))
+                while len(window) > 1 and now - window[1][0] >= 600:
+                    window.popleft()
+                self.sleeping[key] = identity, window
+                if now - window[0][0] < 600 or ticks - window[0][1] > os.sysconf('SC_CLK_TCK'):
+                    continue
+                # Recheck the whole tree before sending the first signal.
+                if sleeping_provider(info) == sample and kill_provider(info['pid'], identity[2]):
+                    del self.sleeping[key]
+                    self.stall_killed += 1
+                    self.stall_killed_keys = [key, *self.stall_killed_keys[:9]]
+                    self.next_beat = 0
+            except (OSError, IndexError, KeyError, TypeError, ValueError):
+                self.sleeping.pop(key, None)
+
     def tick(self, control):
         state = control['state'] if Path(control['run']) == self.root else 'stopped'
         if state != 'stopped' and control['version'] != self.version:
@@ -295,6 +394,7 @@ class Worker:
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
         mem = min(self.memory(), cap['memory'] - sum(v['memory'] for v in self.active.values()))
         if state == 'running':
+            self.check_stalls()
             required = ops.get('disk_reserve', 0)
             reserved = sum(info.get('disk', 0) for info in self.active.values())
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
@@ -333,6 +433,7 @@ class Worker:
             self.seq += 1
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
                 running=list(self.active), received=self.received,
+                stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,
                 overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()
                          if 'deadline' in v and self.clock() >= v['deadline']},
                 queued=list(self.queue), errors=self.errors,

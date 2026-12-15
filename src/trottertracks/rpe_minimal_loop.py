@@ -100,6 +100,7 @@ class Round:
         self.started = False
         self.matched_pending = set()
         self.finalists = {}
+        self.terminal_bounds = {}
         self.checks = []
         self.check_slots = None
         self.rebuild = True
@@ -636,7 +637,9 @@ class Round:
                                     self.budgets, set(), set(), {}, dynamic_ranks=ranks, outputs=self.outputs)
         for key, rank in ranks.items():
             if key in self.answers.pending:
-                self.answers.pending[key]['priority'] = list(rank)
+                # Only adaptive signals unlock a new κ route. Keep their internal
+                # order and the seed and price bands unchanged.
+                self.answers.pending[key]['priority'] = [0, *rank]
         from itertools import chain
         seed = (c for c in self.adaptive.seed if signals and any(
                 f"signals/{cell['id']}.json" in signals for cell in c['rounds']))
@@ -747,9 +750,15 @@ class Round:
             allowed = price_cohorts(self.cases, rows, self.state,
                                     ((key[-1], progress.get(key, ('OPEN',))[0])
                                      for key in self.adaptive.families))
+        def upper(key):
+            # Accepted Q3 endpoints are immutable. Cache only successful exact
+            # conversions actually requested by terminal proofs in this RUN.
+            if key not in self.terminal_bounds:
+                self.terminal_bounds[key] = frac(interval(self.answers.rows[key])[1])
+            return self.terminal_bounds[key]
+
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
-                                         lambda key:frac(interval(self.answers.rows[key])[1]),
-                                         allowed)
+                                         upper, allowed)
         finalists = {m:v for m,v in self.finalists.items() if allowed is None or f'PR_DF/{m}' in allowed}
         if finalists:
             from .rpe_phase1_screening import check_action

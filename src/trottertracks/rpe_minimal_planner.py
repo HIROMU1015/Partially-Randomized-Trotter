@@ -546,6 +546,9 @@ class Planner:
                       exhausted_reasons={k:self.last_error.get(k, 'unknown') for k in exhausted[:10]},
                       preparation_failures=[dict(kind=k, phase=p, signal=sig, count=n)
                                             for (k,p,sig),n in self.preparation_failures.most_common(20)],
+                      stall_killed=sum(b.get('stall_killed', 0) for b in beats.values() if b),
+                      stall_killed_keys=[key for b in beats.values() if b
+                                         for key in b.get('stall_killed_keys', ())][:10],
                       signal_reissued=self.signal_reissued, signal_waiting=retry_waiting[:10],
                       stalled=[n for n in nodes if not beats[n] and self.clock()-self.beats[n][1]>=600],
                       differences=self.differences, prefetch=self.prefetch_counts.copy(),
