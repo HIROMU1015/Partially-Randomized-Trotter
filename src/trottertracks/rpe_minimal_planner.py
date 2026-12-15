@@ -516,6 +516,12 @@ class Planner:
                 self.compile_memory.fallback.update(message['compile_fallback'])
             for key in keys:
                 _, task = self.assigned.pop(key)
+                if (task.get('samer_adapter') and (beats.get(node) or {}).get('errors', {}).get(key)
+                        == [task['number'], 'withdrawn']):
+                    # Drop the inherited packet. SameR restores the path to its
+                    # regular heap on the next fill, outside the ready window.
+                    pending.pop(key, None)
+                    tasks.pop(key, None)
                 if task.get('standby'):
                     self.prefetch_counts['withdrawn'] += 1
             for key, detail in failures[node].items():
@@ -579,7 +585,7 @@ class Planner:
                     continue
                 immediate = fits(node, task)
                 delay = load[node]/nodes[node]['cpu']
-                if not immediate and not task.get('serial_probe') and (delay >= ahead or
+                if not immediate and (delay >= ahead or
                         time.time()+delay+task['seconds'] > nodes[node].get('end', math.inf)):
                     continue
                 options.append((not immediate, delay, -free[node][0], node))

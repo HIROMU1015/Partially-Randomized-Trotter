@@ -17,7 +17,7 @@ from .rpe_scaled_shots import TERMINAL_MSE_PRUNED
 
 
 # One waiting H4 physical path, never a new calibration or a replacement key.
-FIRST_SERIAL = ('7be3503557b32eb708f6', 0)
+SERIAL_PATH = ('7be3503557b32eb708f6', 0)
 
 
 def above_leader(screen, row):
@@ -184,7 +184,7 @@ class SameR:
         held = self.needed.keys() - keep
         if held != self.deferred:
             for pair in self.deferred - held:
-                if pair != FIRST_SERIAL and pair in self.needed and pair not in self.jobs and not any(
+                if pair in self.needed and pair not in self.jobs and not any(
                         (stage, *pair) in loop.seen for stage in ('compile','audit')):
                     self.enqueue(pair)
             for group in self.backlog.values():
@@ -228,11 +228,14 @@ class SameR:
         case, _, probe, index = self.needed[pair]
         priority = self.priority(case, probe, index)
         units = rnd.circuit_size(probe)[0]
-        heapq.heappush(self.backlog[shape(probe), units], (priority, pair))
+        heapq.heappush(self.backlog[shape(probe), units, pair == SERIAL_PATH], (priority, pair))
 
     def fill(self, sized, ahead, nodes, beats):
         loop = self.loop
         deferred = getattr(self, 'deferred', set())
+        if SERIAL_PATH in self.needed:
+            case, _, probe, i = self.needed[SERIAL_PATH]
+            self.status['serial_path_priority'] = self.priority(case, probe, i)
         self.status.update(price_deferred=len(deferred), price_defer_reason=(
             'all dependent configurations have estimated L > U at their M' if deferred else None),
             price_defer_seconds=round(getattr(self, 'decision_seconds', 0), 4))
@@ -244,13 +247,6 @@ class SameR:
         pending = loop.answers.pending
         count = held = 0
         running = {k for b in beats.values() if b for k in b.get('running', ())}
-        if (FIRST_SERIAL in self.needed and FIRST_SERIAL not in self.jobs and FIRST_SERIAL not in deferred
-                and not any((stage, *FIRST_SERIAL) in loop.seen for stage in ('compile','audit'))):
-            try:
-                self.jobs[FIRST_SERIAL] = self.offer(*self.needed[FIRST_SERIAL])
-                loop.planner.issues.pop(('price_offer', FIRST_SERIAL), None)
-            except (OSError, KeyError, ValueError, TypeError) as exc:
-                loop.planner.issue('price_offer', FIRST_SERIAL, exc)
         for pair, key in list(self.jobs.items()):
             if key in loop.planner.assigned and key not in loop.answers.rows:
                 node, job = loop.planner.assigned[key]
@@ -267,8 +263,6 @@ class SameR:
                 if key not in running and item.get('samer_adapter'):
                     case, _, probe, i = self.needed[pair]
                     item['priority'] = self.priority(case, probe, i)
-                    if pair == FIRST_SERIAL:
-                        item.update(serial_probe=True, priority=[self.first_m, 0, -1, *item['priority'][-6:]])
                     if pair in deferred:
                         item['price_deferred'] = True
                         continue
@@ -279,17 +273,18 @@ class SameR:
                     count += 1
             elif pair in self.needed and key not in loop.answers.rows:
                 del self.jobs[pair]
-                if pair not in deferred and pair != FIRST_SERIAL:
+                if pair not in deferred:
                     self.enqueue(pair)
 
         # One heap head per distinct shape and size, not one scan per free slot.
         self.minimum = task['memory']
         self.heads = []
         self.retry = []
-        for (family, units), group in self.backlog.items():
+        for (family, units, serial_path), group in self.backlog.items():
             if not group:
                 continue
-            item = sized(dict(kind='PREPARATION:compile', compile_shape=family, price_units=units))
+            item = sized(dict(kind='PREPARATION:compile', compile_shape=family, price_units=units,
+                              serial_probe=serial_path))
             if item['memory'] > limit:
                 held += len(group)
             else:
@@ -320,8 +315,8 @@ class SameR:
         # The planner debits free after each yield. A skipped group cannot
         # fit later in this pass and stays intact for the next heartbeat.
         while self.heads and any(c >= 1 and m >= self.minimum for c,m in free.values()):
-            _, cpu, memory, _ = self.heads[0]
-            if not any(cpu <= c and memory <= m for c,m in free.values()):
+            (_, pair), cpu, memory, _ = self.heads[0]
+            if pair == SERIAL_PATH or not any(cpu <= c and memory <= m for c,m in free.values()):
                 heapq.heappop(self.heads)
                 continue
             key = self.next_job()
@@ -350,6 +345,8 @@ class SameR:
         item = loop.answers.pending.get(key)
         if item is not None:
             item.update(priority=priority, samer_adapter=adapter, compile_shape=shape(probe))
+            if (probe['id'], index) == SERIAL_PATH:
+                item['serial_probe'] = True  # sizing only, after ordinary selection
             item['price_units'] = size[2] if size[0] == 2 else size[1]
             if size[0] == 2:
                 item['seconds'] = max(60, 15 + size[2]*loop.planner.ops.get('price_seconds_per_unit', .05))
@@ -469,7 +466,7 @@ class SameR:
                     loop.answers.pending[key]['priority'] = self.priority(case, probe, i)
             self.backlog.clear()
             for pair in needed:
-                if (pair != FIRST_SERIAL and pair not in self.deferred and pair not in self.jobs and
+                if (pair not in self.deferred and pair not in self.jobs and
                         not any((stage, *pair) in loop.seen for stage in ('compile', 'audit'))):
                     self.enqueue(pair)
         self.needed = needed

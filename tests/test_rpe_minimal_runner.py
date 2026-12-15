@@ -1833,7 +1833,7 @@ def test_one_serial_measurement_unlocks_shape():
     assert reserve(2**28) == (60*2**30, True)
 
 
-def test_deferred_queue_update_only_and_serial_reservation(tmp_path, monkeypatch):
+def test_serial_probe_does_not_block_smaller_work_or_bypass_defer(tmp_path, monkeypatch):
     cfg = fixture(tmp_path)
     worker = Worker(tmp_path,'a',1)
     starts = []
@@ -1844,7 +1844,9 @@ def test_deferred_queue_update_only_and_serial_reservation(tmp_path, monkeypatch
     worker.active['busy'] = dict(cpu=0, memory=1)
     monkeypatch.setattr(worker, 'collect', lambda:None)
     worker.tick(cfg)
-    assert not starts
+    assert starts == ['other']
+    starts.clear()
+    worker.queue['other'] = task
     worker.active.clear()
     append(worker.directory/'inbox.jsonl', dict(priority_only=True, assign=[dict(task,price_deferred=True)]))
     worker.tick(cfg)
@@ -1854,3 +1856,35 @@ def test_deferred_queue_update_only_and_serial_reservation(tmp_path, monkeypatch
     append(worker.directory/'inbox.jsonl', dict(priority_only=True, assign=[task]))
     worker.tick(cfg)
     assert starts == ['probe','other']
+
+
+def test_withdrawn_marker_is_neither_failure_nor_measurement(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as worker
+    fixture(tmp_path)
+    w = Worker(tmp_path, 'a', 2)
+    p = Planner(tmp_path)
+    key = 'measured-path'
+    task = dict(key=key, kind='PREPARATION:compile', number=42744, serial_probe=True,
+                samer_adapter={'fixed':True}, memory=1000, cpu=1, seconds=10,
+                priority=[8,0,-1], dependencies=[], compile_shape=['PR','4th',0])
+    append(p.inbox('a'), dict(assign=[task]))
+    p = Planner(tmp_path)
+    p.answers.pending[key] = dict(task, priority=[11,2,1])
+    mark = dict(task, boot=w.boot, pid=123, ticks=456, pgid=123, error='withdrawn')
+    replace(w.markers/(key+'.json'), mark)
+    w.active[key] = mark
+    monkeypatch.setattr(worker, 'kill_group', lambda _: 1/0)
+    monkeypatch.setattr(worker, 'identity', lambda _:456)
+    w.collect()
+    assert key in w.active
+    monkeypatch.setattr(worker, 'identity', lambda _:None)
+    w.collect()
+    assert key not in w.active and w.errors[key]==[42744,'withdrawn'] and not entries(tmp_path)
+    replace(w.heartbeat,dict(state='running', seq=1, errors=w.errors, running=[], queued=[],
+                             cpu=1, memory=10000, received=42744))
+    p.distribute()
+    assert key not in p.answers.pending and key not in p.assigned
+    for instance in (p, Planner(tmp_path)):
+        assert not instance.count[key] and key not in instance.last_error
+        assert key not in instance.retry_memory and key not in instance.assigned
+        assert not instance.preparation_failures and not instance.signal_reissued

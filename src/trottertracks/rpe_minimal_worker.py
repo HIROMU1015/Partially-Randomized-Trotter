@@ -338,7 +338,9 @@ class Worker:
             row = recover(result_path(self.root, old))
         except FileNotFoundError:
             if not alive and 'pid' in old:
-                if info.get('error', '').startswith('killed by signal '):
+                # A manual withdrawal only labels an already exited wrapper.
+                # Never send another signal or learn from a partial result.
+                if info.get('error') == 'withdrawn' or info.get('error', '').startswith('killed by signal '):
                     del self.active[key]
                     self.remove_marker(key)
                     self.report(old, info['error'])
@@ -424,8 +426,6 @@ class Worker:
                 if task['memory'] > mem and self.active:
                     # A preloaded job can wait for this node's own allocations.
                     self.queue[key] = task
-                    if task.get('serial_probe'):
-                        mem = max(0, mem-task['memory'])  # reserve this one measurement first
                     continue
                 if task['memory'] > mem or time.time()+task['seconds'] > cap.get('end', float('inf')):
                     self.report(task, 'memory' if task['memory'] > mem else 'reservation')

@@ -1,10 +1,10 @@
 # H-chain RPE 最適化の実装と本番設定
 
 **2026-12-15 16:13:38〜16:13:40 JST** に H4・H6・H8 の各配置から設定と status を読み取った。
-基準は `codex/rpe-minimal-runner-20261214` の本表と同じ commit（親 `292c548fa06`、以下「κ 較正版」）。H4 は κ 較正版、H6・H8 は
+基準は `codex/rpe-minimal-runner-20261214` の本表と同じ commit（親 `3f0771bf5bf`、以下「通常順復帰版」）。H4 は通常順復帰版、H6・H8 は
 `d5978797992`。公開共通版は `0cceeaa9d212`。配置先と版番号は [§5](#5-分子ごとの本番の版) に示す。
 同日 16:34 JST に H8 へ実行係を 1 台追加した。行 23・24・34・42・44 と §3・§5 は追加後の構成を示す。
-同日夜の H4 更新は行 15・16・26・29、§3〜5 に反映。夕方の充填版（292c548fa06）は行 16・21・23・24・26・28〜31・39 と §5 に反映。status の値は冒頭の取得時点（H4 は 5f86c8c0cfa）のもの。
+同日夜の H4 の κ 較正版（3f0771bf5bf）は行 15・16・26・29、§3〜5 に反映。通常順への復帰は行 23・24・26・29 と §5 に反映。夕方の充填版（292c548fa06）は行 16・21・23・24・26・28〜31・39 と §5 に反映。status の値は冒頭の取得時点（H4 は 5f86c8c0cfa）のもの。
 
 3 分子とも固定グリッドと相対 5% の適応 κ を使う。**同じ R の較正、独立判定、絞り込み後の P4 は H4 だけ**。
 H6・H8 は直接 P4 の転用を許可しているが、供給する判定方針がない。H2 は別系列で、既存記録だけを参照した。
@@ -18,7 +18,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 
 |ブランチ・作業ツリー|先端または固定 commit|役割|今の扱い・根拠|
 |---|---|---|---|
-|rpe-minimal-runner-20261214|κ 較正版|計画係、実行係、keeper、選択器の接続と同じ R の較正|3 分子の本番系列。配備差は §5|
+|rpe-minimal-runner-20261214|通常順復帰版|計画係、実行係、keeper、選択器の接続と同じ R の較正|3 分子の本番系列。配備差は §5|
 |rpe-minimal-baseline-20261214（detached）|7965e69443b|最小構成の分岐元|比較用|
 |rpe-common-hchain-fleet-20261126|公開 0cceeaa9d212、手元 770d514bfb8|旧 PBS fleet、準備・価格・Q3 の固定版の系譜|旧 runner はこの 3 RUN で引退。公開版は参照用。手元の値は整理記録|
 |compile-count-common-20261214（detached）|0cceeaa9d212|共通先端の計数統合を確認する作業ツリー|参照用|
@@ -65,7 +65,7 @@ H6・H8 は直接 P4 の転用を許可しているが、供給する判定方�
 |略記|ファイル・値|
 |---|---|
 |R、O、C、S|各配置の `run/RUN.json`、`run/OPS.json`、`control/standalone.json`、`run/status.json`|
-|A、B|C.code の版 A＝κ 較正版、B＝d5978797992。独立の設定鍵がない処理はこの値で区別|
+|A、B|C.code の版 A＝通常順復帰版、B＝d5978797992。独立の設定鍵がない処理はこの値で区別|
 |K、T、J|R.kappa_price_screen、S.kappa_price_screen、C.samer_price。C に J がない場合は R の samer_price も確認|
 |実装欄|短名 `planner` 等は `src/trottertracks/rpe_minimal_<短名>.py`。ほかの Python ファイルは同じディレクトリ、または明記した scripts 配下。commit は導入・接続・該当修正の版|
 
@@ -137,7 +137,9 @@ CPU とメモリの両方に収まる分だけを引く。判定の優先順位�
 並列見積もりが 68 GiB を超えると 1 CPU で X、Y の順に変換。初期は並列見積もりの 60% と種類別下限の大きい方で、その後は別に学ぶ。
 形の実測なし（下記の 1 経路を除く）、または同じ形で停滞処理外の signal 9 が成功を挟まず 2 回なら従来式。行 39 の再予約下限を常に維持。
 
-行 29 の例外として、κ 較正版で H4 の既存経路 `7be3503557b32eb708f6-0`（4th・prefix 0）だけを先に 1 CPU で測る。
+**行 23・24・26・29 の通常順への復帰**　H4 の既存経路 `7be3503557b32eb708f6-0`（4th・prefix 0）を通常の較正順に戻した。
+帯 8 先頭への昇格、メモリ先取り、先積み上限の例外を廃止。後ろからの空き埋めにも使わない。
+順位は S.samer_price.serial_path_priority。割り当てるときは 1 CPU・逐次変換の予約を維持する。
 4th(m5_best)・prefix 0 の最大実測から比例で伸ばし、余裕 1.25 倍を維持。以後は大きな逐次変換に同じ形の逐次実測を使う。
 
 ### 2.4 失敗・起動・表示
@@ -229,12 +231,12 @@ code は同じ親の `rev-<commit>/transport`。ノードは OPS.nodes と一致
 
 |分子|ノード・job（記録）|RUN|C.code の commit|C.version|同じ R の表|最後の切替 JST・根拠|
 |---|---|---|---|---|---|---|
-|H4|cpucluster017・270474|`minimal-H4-1797251678/run`|κ 較正版（本表と同じ commit）|1797331662|H4-same-R-20261215-2|12/15 夜〔κ 較正〕|
+|H4|cpucluster017・270474|`minimal-H4-1797251678/run`|通常順復帰版（本表と同じ commit）|1797332889|H4-same-R-20261215-2|12/15 夜〔通常順〕|
 |H6|cpucluster006・270453|`minimal-H6-1797252807/run`|d5978797992|1797307996|指定なし|12/15 13:18:45〔メモリ〕|
 |H8|cpucluster019・270465（計画係兼任）、cpucluster041・270545（実行係のみ）|`.rpe-central/deployment/h8-minimal-inherit-20261215/run`|d5978797992|1797307996|指定なし|12/15 13:18:56〔メモリ〕、16:34 に 041 追加、版は維持〔2台目〕|
 |H2（記録のみ）|旧 cpucluster008・269789、12/13 解放|`runs/molecules/H2/88f428564d6533a02e4d/independent-search/parts/dbd92efdcef500473d95`|旧 controller 5ea59af5e8、Q3 cbc471c913、provider c5d99dcb4f|未確認|未確認|12/11 17:11 SHADOW の記録〔H2〕。以後の配置・現況は未確認|
 
-H4 は 12/15 13:15:39 に d5978797992、14:42:39 に 5a06643de5f、15:12:27 に 5f86c8c0cfa（版 1797315133）、18:29:53 に充填版 292c548fa06（版 1797326812）、夜に κ 較正版へ切替。時刻と SHA は〔κ 較正〕参照。
+H4 は 12/15 13:15:39 に d5978797992、14:42:39 に 5a06643de5f、15:12:27 に 5f86c8c0cfa（版 1797315133）、18:29:53 に充填版 292c548fa06（版 1797326812）、19:49:18 に κ 較正版 3f0771bf5bf（版 1797331662）、その後通常順復帰版へ切替。時刻と SHA は〔通常順〕参照。
 表は 10:47:53 の切替から維持。J.artifact は `rev-5a502e127ba/transport/scripts/rpe_minimal_h4_samer_layers.json`、
 J.adapter.preparation_adapter_root は `rev-c4b4a8cef70/transport`。
 J.sha256 と S.samer_price.sha256 はともに `0adb5284d2ab273876fbda547f7d554b30e220b6debf0b1c94ad59ae74673611`。
@@ -253,6 +255,7 @@ J.sha256 と S.samer_price.sha256 はともに `0adb5284d2ab273876fbda547f7d554b
 |モデル・同R|`codex-h4-model-exclusion-result-20261215.md`、`codex-h4-samer-recal-shadow-result-20261214.md`、`codex-minimal-h4-samer-price-result-20261215.md`|
 |順序|`codex-minimal-h4-calibration-order-review-result-20261215.md`、`codex-minimal-h4-calibration-order-result-20261215.md`|
 |P4・周回|`codex-minimal-p4-after-narrowing-result-20261215.md`、`codex-minimal-planner-cycle-result-20261215.md`|
+|通常順|`codex-minimal-h4-probe-stop-reorder-result-20261215.md`|
 |κ 較正|`codex-minimal-h4-kappa-calibration-need-result-20261215.md`|
 |充填|`codex-minimal-h4-memory-fill-result-20261215.md`|
 |メモリ・停滞・再発行|`codex-minimal-memory-retry-restart-result-20261215.md`、`codex-minimal-hung-compile-kappa-signal-result-20261215.md`、`codex-minimal-retry-cpu-d9-result-20261215.md`|
