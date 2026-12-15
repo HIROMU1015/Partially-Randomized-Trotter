@@ -13,6 +13,31 @@ from .rpe_hchain_mapper import family_key
 from .rpe_hchain_price_wave import PASS
 from .rpe_price_policy import fraction
 from .rpe_minimal_memory import shape
+from .rpe_scaled_shots import TERMINAL_MSE_PRUNED
+
+
+# One waiting H4 physical path, never a new calibration or a replacement key.
+FIRST_SERIAL = ('7be3503557b32eb708f6', 0)
+
+
+def above_leader(screen, row):
+    """The first surviving vector minimizes every nonnegative price dot product."""
+    cid = row['configuration_id']
+    case = screen.cases.get(cid)
+    if (not case or case['M'] not in screen.leaders or row.get('execution_hold')
+            or row.get('technical_recovery_only') or screen.shots.get('adaptive_bounds')
+            or screen.shots.get('adaptive_boundaries')):
+        return False
+    failed = set()
+    for a in row.get('allocations', ()):
+        if a.get('conflicting_results'):
+            return False
+        if a.get('status') == TERMINAL_MSE_PRUNED:
+            failed.add(tuple(a['vector']))
+    # Unreported vectors remain undecided, including old cost cutoffs.
+    vector = next((v for v in screen._grid(case['M']) if v not in failed), None)
+    return vector is not None and bool(screen.allocation(cid, vector))
+
 
 
 def historical_costs(loop, prices):
@@ -72,6 +97,13 @@ class SameR:
         for cid in sorted(self.costs, key=lambda k: (self.costs[k], k)):
             self.families.setdefault(family_key(loop.cases[cid]), []).append(cid)
         self.promoted = {}
+        self.slots = {}
+        self.deferred = set()
+        self.missing = {}
+        self.reprice = True
+        self.last_leaders = None
+        self.unreadable = set()
+        self.decision_seconds = 0
         for cid in list(prices):
             if loop.cases[cid]['method'] == 'PR_DF':
                 self.active.add(cid)
@@ -80,18 +112,94 @@ class SameR:
     def priorities(self, missing):
         # Keep a family's original position even after its cheapest member finishes.
         promoted = {}
+        self.rank_family = {}
         rank = 0
-        for members in self.families.values():
+        for family, members in self.families.items():
             paths = {cid: {pair for cell in self.loop.cases[cid]['rounds']
                            for pair in missing.get(cell['id'], ())} for cid in members}
             for cid in sorted(members, key=lambda k: (self.costs[k], len(paths[k]), k)):
+                self.rank_family[rank] = family
                 for pair in paths[cid]:
                     promoted.setdefault(pair, rank)
                 rank += 1
         return promoted
 
+    def order_family_slots(self, missing):
+        # Retain exactly the v2 slots of each family. Shared paths use the
+        # first v2 owner for ordering only. No representative is changed.
+        self.slots = {}
+        members = defaultdict(list)
+        for cid in self.active:
+            case = self.loop.cases[cid]
+            if 'kappa' in case:
+                members[family_key(case)].append(case)
+        family_of = {}
+        earliest = {}
+        for family, group in members.items():
+            if len(group) < 2:
+                continue
+            for case in group:
+                family_of[case['id']] = family
+                kappa = fraction(case['kappa'])
+                for cell in case['rounds']:
+                    for pid in dict.fromkeys(p for p,_ in missing.get(cell['id'], ())):
+                        key = family, pid
+                        if key not in earliest or kappa < earliest[key]:
+                            earliest[key] = kappa
+        groups = defaultdict(list)
+        for pair, (case, _, probe, i) in self.needed.items():
+            family = self.rank_family.get(self.promoted.get(pair), family_of.get(case['id']))
+            kappa = earliest.get((family, pair[0]))
+            if kappa is not None:
+                groups[family].append((self.priority(case, probe, i), kappa, pair))
+        for group in groups.values():
+            group.sort()
+            for (slot, _, _), (prior, _, pair) in zip(group, sorted(group, key=lambda r:r[1])):
+                if slot != prior:
+                    # Preserve the real size and physical path at the tail,
+                    # including for old inbox readers which infer price_units.
+                    self.slots[pair] = [*slot, *prior[-6:]]
+
+    def reconsider(self, screen):
+        if screen is not None and not self.reprice and self.last_leaders == screen.leaders:
+            return
+        start = time.monotonic()
+        loop = self.loop
+        # A shared probe stays live if even one of its physical targets has
+        # an undecided owner. Failed reads and absent allocations stay live.
+        live = set()
+        for cid in self.active:
+            case = loop.cases[cid]
+            targets = [x['id'] for x in case['rounds'] if x['id'] in self.missing]
+            if not targets:
+                continue
+            try:
+                if (screen is not None and not any(x['id'] in self.unreadable for x in case['rounds'])
+                        and above_leader(screen, loop.search.allocations[cid])):
+                    continue
+            except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
+                pass
+            live.update(targets)
+        keep = {pair for pid in live for pair in self.missing[pid]}
+        held = self.needed.keys() - keep
+        if held != self.deferred:
+            for pair in self.deferred - held:
+                if pair != FIRST_SERIAL and pair in self.needed and pair not in self.jobs and not any(
+                        (stage, *pair) in loop.seen for stage in ('compile','audit')):
+                    self.enqueue(pair)
+            for group in self.backlog.values():
+                if group and any(pair in held for _, pair in group):
+                    group[:] = [item for item in group if item[1] not in held]
+                    heapq.heapify(group)
+            self.deferred = held
+        self.last_leaders = screen.leaders.copy() if screen else None
+        self.reprice = screen is None
+        self.decision_seconds = time.monotonic()-start
+
     def priority(self, case, probe, index, size=None):
         pair = probe['id'], index
+        if slot := getattr(self, 'slots', {}).get(pair):
+            return slot
         size = size or rnd.dispatch_preparation_order('price', probe, (0, 1))
         # Use the front of the existing price band, after signals and Q3.
         rank = self.promoted.get(pair)
@@ -124,6 +232,10 @@ class SameR:
 
     def fill(self, sized, ahead, nodes, beats):
         loop = self.loop
+        deferred = getattr(self, 'deferred', set())
+        self.status.update(price_deferred=len(deferred), price_defer_reason=(
+            'all dependent configurations have estimated L > U at their M' if deferred else None),
+            price_defer_seconds=round(getattr(self, 'decision_seconds', 0), 4))
         capacity = sum(n['cpu'] for n in nodes.values())
         limit = max(n['memory'] for n in nodes.values())
         task = sized(dict(kind='PREPARATION:compile'))
@@ -132,6 +244,13 @@ class SameR:
         pending = loop.answers.pending
         count = held = 0
         running = {k for b in beats.values() if b for k in b.get('running', ())}
+        if (FIRST_SERIAL in self.needed and FIRST_SERIAL not in self.jobs and FIRST_SERIAL not in deferred
+                and not any((stage, *FIRST_SERIAL) in loop.seen for stage in ('compile','audit'))):
+            try:
+                self.jobs[FIRST_SERIAL] = self.offer(*self.needed[FIRST_SERIAL])
+                loop.planner.issues.pop(('price_offer', FIRST_SERIAL), None)
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                loop.planner.issue('price_offer', FIRST_SERIAL, exc)
         for pair, key in list(self.jobs.items()):
             if key in loop.planner.assigned and key not in loop.answers.rows:
                 node, job = loop.planner.assigned[key]
@@ -145,13 +264,23 @@ class SameR:
                     probe = self.needed[pair][2]
                     item['compile_shape'] = shape(probe)
                     item['price_units'] = rnd.circuit_size(probe)[0]
+                if key not in running and item.get('samer_adapter'):
+                    case, _, probe, i = self.needed[pair]
+                    item['priority'] = self.priority(case, probe, i)
+                    if pair == FIRST_SERIAL:
+                        item.update(serial_probe=True, priority=[self.first_m, 0, -1, *item['priority'][-6:]])
+                    if pair in deferred:
+                        item['price_deferred'] = True
+                        continue
+                    item.pop('price_deferred', None)
                 if key not in running and sized(item)['memory'] > limit:
                     held += 1
                 elif key not in loop.planner.assigned:
                     count += 1
             elif pair in self.needed and key not in loop.answers.rows:
                 del self.jobs[pair]
-                self.enqueue(pair)
+                if pair not in deferred and pair != FIRST_SERIAL:
+                    self.enqueue(pair)
 
         # One heap head per distinct shape and size, not one scan per free slot.
         self.minimum = task['memory']
@@ -229,6 +358,7 @@ class SameR:
     def update(self, candidates):
         start = time.monotonic()
         loop = self.loop
+        previous_count = len(self.active)
         self.active.update(candidates)
         prices = loop.state['prices']
         # Independent P4 wins over any calibration or earlier price registration.
@@ -304,7 +434,9 @@ class SameR:
                 prices[cid] = record
                 loop.rows[cid] = dict(prices=True, price_axes=axes, M=len(case['rounds'])-1)
             loop.answers.dirty.add(('PR_DF', cid))
-        loop.rebuild |= self.current != current
+        changed = self.current != current
+        loop.rebuild |= changed
+        self.reprice |= changed or len(self.active) != previous_count or self.unreadable != (failed | invalid)
         self.current = current
         elapsed = time.monotonic()-start
         # Keep the previous owner and its requests on a transient read failure.
@@ -322,18 +454,23 @@ class SameR:
                     missing.setdefault(args[1], []).append(pair)
         for pair in self.jobs.keys() - needed.keys():
             loop.answers.pending.pop(self.jobs.pop(pair), None)
+        self.deferred.intersection_update(needed.keys())
+        self.unreadable = failed | invalid
+        self.missing = missing
         promoted = self.priorities(missing)
         if self.needed.keys() != needed.keys() or self.promoted != promoted:
             self.promoted = promoted
             self.first_m = min((len(loop.cases[k]['rounds'])-1 for k in self.active), default=0)
+            self.needed = needed
+            self.order_family_slots(missing)
             for pair, key in self.jobs.items():
                 if key not in loop.planner.assigned and key in loop.answers.pending:
                     case, _, probe, i = needed[pair]
                     loop.answers.pending[key]['priority'] = self.priority(case, probe, i)
-            self.needed = needed
             self.backlog.clear()
             for pair in needed:
-                if pair not in self.jobs and not any((stage, *pair) in loop.seen for stage in ('compile', 'audit')):
+                if (pair != FIRST_SERIAL and pair not in self.deferred and pair not in self.jobs and
+                        not any((stage, *pair) in loop.seen for stage in ('compile', 'audit'))):
                     self.enqueue(pair)
         self.needed = needed
         # Accepted failed attempts retain their original retry/STOP state.

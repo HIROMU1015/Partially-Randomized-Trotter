@@ -1818,3 +1818,39 @@ def test_same_r_window_holds_and_fills_only_available_memory(tmp_path, monkeypat
     market.fill(smaller, 1, nodes, {})
     assert market.status['memory_held'] == 0
     assert next(market.fill_gaps(smaller, dict(a=[1, 1])))['key'] == 'held'
+
+
+def test_one_serial_measurement_unlocks_shape():
+    from trottertracks.rpe_minimal_memory import CompileMemory
+    model = CompileMemory([])
+    family = ('PR','4th',0)
+    model.observe(('PR','4th(m5_best)',0), 2**26, 2**34)
+    def reserve(n, one=False):
+        return model.reservation(family, n, 10, 500*2**30, 1.25, 340*2**30, one)
+    assert reserve(2**27) == (500*2**30, False)
+    assert reserve(2**27, True) == (40*2**30, True)
+    model.observe(family, 2**27, 24*2**30, True)
+    assert reserve(2**28) == (60*2**30, True)
+
+
+def test_deferred_queue_update_only_and_serial_reservation(tmp_path, monkeypatch):
+    cfg = fixture(tmp_path)
+    worker = Worker(tmp_path,'a',1)
+    starts = []
+    monkeypatch.setattr(worker, 'start', lambda task, ops: starts.append(task['key']))
+    probe = dict(key='probe', number=1, serial_probe=True, priority=[0], cpu=1, memory=2**30, seconds=2)
+    task = dict(key='other', number=2, priority=[1], cpu=1, memory=1, seconds=2)
+    worker.queue = {'other':task, 'probe':probe}
+    worker.active['busy'] = dict(cpu=0, memory=1)
+    monkeypatch.setattr(worker, 'collect', lambda:None)
+    worker.tick(cfg)
+    assert not starts
+    worker.active.clear()
+    append(worker.directory/'inbox.jsonl', dict(priority_only=True, assign=[dict(task,price_deferred=True)]))
+    worker.tick(cfg)
+    assert starts == ['probe']
+    worker.tick(cfg)
+    assert starts == ['probe']
+    append(worker.directory/'inbox.jsonl', dict(priority_only=True, assign=[task]))
+    worker.tick(cfg)
+    assert starts == ['probe','other']

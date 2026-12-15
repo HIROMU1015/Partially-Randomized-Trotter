@@ -402,6 +402,8 @@ class Worker:
             required = ops.get('disk_reserve', 0)
             reserved = sum(info.get('disk', 0) for info in self.active.values())
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
+                if task.get('price_deferred'):
+                    continue  # reversible same-number update, never cancel a running task
                 if task.get('compile_shape') and task['memory'] > cap['memory']:
                     continue  # queued reservation can shrink on a later refresh
                 if task['cpu'] > cpu:
@@ -422,6 +424,8 @@ class Worker:
                 if task['memory'] > mem and self.active:
                     # A preloaded job can wait for this node's own allocations.
                     self.queue[key] = task
+                    if task.get('serial_probe'):
+                        mem = max(0, mem-task['memory'])  # reserve this one measurement first
                     continue
                 if task['memory'] > mem or time.time()+task['seconds'] > cap.get('end', float('inf')):
                     self.report(task, 'memory' if task['memory'] > mem else 'reservation')

@@ -61,11 +61,18 @@ class CompileMemory:
         size, peak = points[higher]
         return peak if units <= size else (peak*units + size-1)//size
 
-    def reservation(self, family, units, floor, old, margin, capacity):
+    def reservation(self, family, units, floor, old, margin, capacity, probe=False):
         if family in self.fallback:
             return old, False
         peak = self.predict(family, units)
         if not peak:
+            single = self.predict(family, units, True)
+            if single and (probe or old > capacity/5):
+                return max(floor, math.ceil(single*margin)), True
+            if probe:
+                reference = self.predict(('PR', '4th(m5_best)', 0), units)
+                if reference:
+                    return max(floor, math.ceil(reference*margin)), True
             return old, False
         parallel = max(floor, math.ceil(peak*margin))
         if parallel <= capacity/5:

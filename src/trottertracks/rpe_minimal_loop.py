@@ -512,6 +512,18 @@ class Round:
         if not scientific and not additions and all(r['kind'] in ('PREPARATION:compile','PREPARATION:audit')
                                                    for r in updates):
             self.price_wave(self.last_results)
+            if self.samer and self.samer.reprice and not self.answers.dirty:
+                # An incomplete configuration can gain one usable interval
+                # without advancing the Q3 frontier. Keep its snapshot private.
+                from .rpe_minimal_screen import build_screen
+                current = {(r['physical_id'], r['axis']): r for r in self.state['direct']}
+                try:
+                    snapshot = build_screen(self.planner.run, self.plan, self.adaptive.search_cases,
+                                            self.last_results['PR_DF']['by_configuration'],
+                                            {**current, **self.samer.current})
+                except (OSError, KeyError, ValueError, TypeError, ArithmeticError):
+                    snapshot = None
+                self.samer.reconsider(snapshot)
             return
         from .rpe_df_closure_screening import recorded_closure
         closure = {item['physical_id']:recorded_closure(item)
@@ -572,6 +584,8 @@ class Round:
                 self.rebuild = False
                 if self.state.get('routes'):
                     self.search.refresh_routes(self.planner)
+            if self.samer:
+                self.samer.reconsider(self.search.price_screen)
             options['price_screen'] = self.search.price_screen
             # Only this frontier sees the new, reversible allocation estimates.
             # Neither the index nor the next screen is built from that projection.

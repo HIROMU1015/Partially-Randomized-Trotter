@@ -336,3 +336,29 @@ def test_samer_retries_offer_and_preserves_input_hold(tmp_path, monkeypatch):
         assert loop.rows['case']['preparation_hold']=='input' and not market.current
     market.update([])
     assert not issues and market.jobs[pair]=='job'
+
+
+def test_order_only_exchanges_slots_within_family():
+    from trottertracks.rpe_minimal_samer import SameR
+    from trottertracks.rpe_hchain_mapper import family_key
+    market = SameR.__new__(SameR)
+    cases, missing = {}, {}
+    market.needed, market.promoted, market.rank_family = {}, {}, {}
+    market.first_m = 8
+    for rank, (cid, family, kappa) in enumerate([('big',1,4), ('middle',2,2), ('small',1,1)]):
+        cell = dict(id=cid, R_outer=1, q=2, prefix=0)
+        case = dict(id=cid, formula='4th', prefix=0, width_over_h=family,
+                    kappa=kappa, rounds=[cell])
+        cases[cid] = case
+        pair = cid, 0
+        missing[cid] = [pair]
+        market.needed[pair] = case, cid, cell, 0
+        market.promoted[pair] = rank
+        market.rank_family[rank] = family_key(case)
+    market.loop = SimpleNamespace(cases=cases)
+    market.active = set(cases)
+    original = market.needed.copy()
+    market.order_family_slots(missing)
+    order = sorted((market.priority(c, x, i), cid) for c, cid, x, i in market.needed.values())
+    assert [k for _,k in order] == ['small','middle','big']
+    assert [p[2] for p,k in order] == [0,1,2] and original == market.needed

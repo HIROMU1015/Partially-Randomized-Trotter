@@ -384,3 +384,54 @@ def test_nonmonotone_mse_does_not_hide_a_lower_shot_competitor():
     assert s.screen()._exploratory_row(row) is row
     row['allocations'].reverse()
     assert s.screen()._exploratory_row(row) is row
+
+
+def test_calibration_uses_all_live_owners_and_reopens():
+    from trottertracks.rpe_minimal_samer import SameR, above_leader
+    from collections import defaultdict
+    s = scenario('H4', leader_price=80)
+    screen = s.screen()
+    first, second = s.seed[:2]
+    ids = [c['id'] for c in (first, second)]
+    allocations = {k: dict(configuration_id=k, allocations=[]) for k in ids}
+    assert all(above_leader(screen, row) for row in allocations.values())
+    a, b = 'X', 'Y'
+    market = SameR.__new__(SameR)
+    market.active = set(ids)
+    market.needed = {('shared', 0): None, ('own', 0): None}
+    market.missing = {a: [('shared', 0), ('own', 0)], b:[('shared', 0)]}
+    market.loop = SimpleNamespace(search=SimpleNamespace(allocations=allocations),
+        cases={k:dict(rounds=[dict(id=pid)]) for k,pid in zip(ids, (a,b))}, seen=set())
+    market.reprice = True
+    market.jobs = dict(market.needed)
+    market.deferred, market.unreadable, market.backlog = set(), set(), defaultdict(list)
+    other = allocations.pop(ids[1])
+    market.reconsider(screen)
+    assert market.deferred == {('own', 0)}
+    allocations[ids[1]] = other
+    market.reprice = True
+    market.reconsider(screen)
+    assert market.deferred == set(market.needed)
+    seconds = market.decision_seconds
+    market.reconsider(screen)
+    assert market.decision_seconds == seconds
+    screen.leaders.clear()
+    market.reconsider(screen)
+    assert not market.deferred
+
+
+def test_calibration_revisits_undecided_and_equal_cost():
+    from trottertracks.rpe_minimal_samer import above_leader
+    s = scenario('H4', leader_price=100)
+    screen = s.screen()
+    cid = s.seed[0]['id']
+    v = screen._grid(0)[0]
+    row = dict(configuration_id=cid, allocations=[dict(vector=v, status=PASS)])
+    assert not above_leader(screen, row)
+    for status in ['INCONCLUSIVE', 'COST_PRUNED']:
+        row['allocations'][0]['status'] = status
+        assert not above_leader(screen, row)
+    row['allocations'][0]['status'] = scaled.TERMINAL_MSE_PRUNED
+    assert above_leader(screen, row)
+    row['allocations'][0]['conflicting_results'] = True
+    assert not above_leader(screen, row)

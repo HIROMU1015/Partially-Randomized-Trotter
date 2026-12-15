@@ -384,7 +384,7 @@ class Planner:
                     floor = estimate.get('memory', self.ops['default']['memory'])
                     task['memory'], task['serial_axes'] = self.compile_memory.reservation(
                         tuple(item['compile_shape']), units, floor, max(floor, math.ceil(rate*units)),
-                        margin, capacity)
+                        margin, capacity, item.get('serial_probe', False))
                     task['cpu'] = 1 if task['serial_axes'] else estimate.get('cpu', task['cpu'])
                 elif rate:
                     task['memory'] = max(task['memory'], math.ceil(rate*units),
@@ -412,13 +412,13 @@ class Planner:
             loop.samer.fill(sized, ahead, nodes, beats)
         if elastic:
             waiting = phase1_cpu_wait(((k, sized(t)) for k, t in pending.items()
-                                       if not self.exhausted(k) and ready(t)), self.assigned, live)
+                                       if not t.get('price_deferred') and not self.exhausted(k) and ready(t)), self.assigned, live)
             if loop.check_slots is None or waiting != loop.cpu_wait:
                 loop.fill_checks(cpu_wait=waiting, beats=beats)
             self.screen_status.update(check_slots=loop.check_slots, phase1_cpu_wait=waiting)
 
         tasks = {k: sized(v) for k,v in pending.items()
-                 if not self.exhausted(k) and ready(v)}
+                 if not v.get('price_deferred') and not self.exhausted(k) and ready(v)}
         # The existing selector generates admissible standby rows. Never adopt on prefetch.
         supply = sum(seconds(t) for k, t in tasks.items() if k not in self.assigned)
         # Count only capacity not already committed in this window.
@@ -472,12 +472,18 @@ class Planner:
                     and task['priority'] != [2**63-1]):
                 # The worker accepts a same-number refresh only while still queued.
                 revised = dict(task, priority=pending[key]['priority'])
+                if pending[key].get('price_deferred'):
+                    revised['price_deferred'] = True
+                else:
+                    revised.pop('price_deferred', None)
                 fresh = tasks.get(key, {})
                 if fresh.get('compile_shape'):
                     for field in ('cpu', 'memory', 'serial_axes', 'compile_shape'):
                         revised[field] = fresh[field]
                 if revised != task:
                     updates[node].append(revised)
+            if key in pending and pending[key].get('price_deferred'):
+                continue
             if node in live and key not in hb['running'] and committed(node, task):
                 load[node] += seconds(task)
                 queued_keys[node].append(key)
@@ -573,7 +579,7 @@ class Planner:
                     continue
                 immediate = fits(node, task)
                 delay = load[node]/nodes[node]['cpu']
-                if not immediate and (delay >= ahead or
+                if not immediate and not task.get('serial_probe') and (delay >= ahead or
                         time.time()+delay+task['seconds'] > nodes[node].get('end', math.inf)):
                     continue
                 options.append((not immediate, delay, -free[node][0], node))
