@@ -234,7 +234,7 @@ def test_cached_v2_uses_original_q3_and_shared_or_published_cas(tmp_path, monkey
     prior = dict(request_id='original',identity=ident,status='INCONCLUSIVE',MSE_lower=0,MSE_upper=1)
     (tmp_path/'OUTCOME.json').write_text(json.dumps(prior))
     b = m.binding(tmp_path,'plan',scientific_key(req),c,req,None,0)
-    action = dict(terminal=None,allocation=b['allocation'],binding=b,evaluator=m.VERSION,
+    action = dict(kind="MSE",terminal=None,allocation=b['allocation'],binding=b,evaluator=m.VERSION,
                   id=m.digest(b),pilot=str(tmp_path))
     packet = dict(plan=plan,case=c,action=action,original=str(tmp_path),inputs=str(cache))
     source = dict(source_job='owner',configuration_id='x')
@@ -249,7 +249,8 @@ def test_cached_v2_uses_original_q3_and_shared_or_published_cas(tmp_path, monkey
              MSE_upper=str(m.LIMIT),status=m.PASS)
     pilot = tmp_path/(b['allocation']+'.json.gz')
     res.write(pilot,dict(binding=b,result=z))
-    receipt = m.execute(packet,tmp_path,tmp_path/'out')
+    from run_rpe_phase1_screen_worker import execute
+    receipt = execute(packet, None, None, tmp_path, tmp_path/'out')
     assert receipt['pilot'] and receipt['status']==m.PASS
     cert.update(raw_bounds=['2','3'])
     res.write(pilot,dict(binding=b,result=z))
