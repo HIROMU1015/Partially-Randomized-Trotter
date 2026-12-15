@@ -292,3 +292,45 @@ def test_large_m5_table_boundaries():
                               formula=['2nd','4th']).items():
         for x in values:
             assert price.applicable(data, dict(cell, **{field:x})) is None
+
+
+def test_samer_retries_offer_and_preserves_input_hold(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_samer as sm
+    from trottertracks.rpe_minimal_planner import Answers
+    c, _, run = fixture(tmp_path)
+    run.update(samer_price=run.pop('price_rule'), kappa_price_screen=dict(layers=[['H4','2nd',4,2]]))
+    issues = {}
+    planner = SimpleNamespace(run=run, assigned={}, issues=issues,
+        issue=lambda stage,key,exc: issues.update({(stage,key):str(exc)}))
+    case = dict(method='PR_DF', id='case', rounds=[c])
+    loop = SimpleNamespace(planner=planner, answers=Answers(), search=SimpleNamespace(series={}),
+        fixed=dict(cases=[case]), state=dict(prices={'case':'old'}, direct=[]),
+        rows={}, cases={'case':case}, plan=dict(scope=dict(price_paths=8)),
+        paid=set(), seen=set(), outputs={}, rebuild=False)
+    market = sm.SameR(loop)
+    market.update([])
+    pair = market.backlog[-1]
+    market.backlog = [pair]
+    calls = []
+    def offer(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OSError('try later')
+        loop.answers.pending['job'] = {}
+        return 'job'
+    market.offer = offer
+    def fill():
+        market.fill(lambda _: dict(cpu=1, seconds=1), 1, {'n':dict(cpu=1)}, {})
+    fill()
+    assert len(calls)==1 and market.backlog==[pair] and ('price_offer',pair) in issues
+    fill()
+    assert len(calls)==2 and market.jobs[pair]=='job' and not issues
+    with monkeypatch.context() as mp:
+        def fail(*args, **kw):
+            raise OSError('busy')
+        mp.setattr(sm, 'quote', fail)
+        market.update([])
+        assert pair in market.needed and 'job' in loop.answers.pending and issues
+        assert loop.rows['case']['preparation_hold']=='input' and not market.current
+    market.update([])
+    assert not issues and market.jobs[pair]=='job'

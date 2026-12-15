@@ -85,6 +85,28 @@ RUN 外の `control/<予約>.json` は同じディレクトリで一時ファイ
   先読み、空き、枯渇、後着差異を、後者で通し番号・実行中・待機・失敗・版を確認する。
   stopped 中には計画係の表示は更新されない。
 
+### 最小構成の単独予約の再投入
+
+予約の終了を確認し、承認された同じ RUN を再開するときは、各配置先の
+`standalone-v2.pbs` を使う。例は `qsub -v OWNER_BASE="$base" "$base/standalone-v2.pbs"`。
+`base` は control と env.sh のある絶対パス。ノード指定がある場合は承認された
+ホストを select に含める。旧 standalone.pbs と running.json は使わない。
+
+起動時には env.sh の Python を使い、control/standalone.json の run が指す
+OPS.json の唯一の nodes エントリーを実ホスト名に付け替える。control の変更は
+planner と state のみ。版、code、同じ R の表と固定アダプターはそのまま使う。
+同じ code の owner と keeper が起動し、索引と受け箱を再生する。heartbeat の版、
+status の割当と索引への新しい受理を確認する。稼働中の版更新には再投入を使わない。
+
+準備のメモリはプロセス木のピーク（未記録なら peak_bytes）を使う。
+価格は種類別と大きさ比例の見積もりの大きい方。固定費が支配する小回路を除き、
+1 万単位以上で単位当たりの95百分位を学ぶ。H4 の初期値は 009 と 017 の実測。
+種類ごとに直近 4096 標本を残し、発行済みの予約値は更新しない。Q3 の DP は常に 1。
+PREPARATION_FAILED で signal がある場合だけ確定を見送り、元の max_assignments 内で
+メモリを上げて再発行する。status の preparation_failures は現 RUN の索引と実行失敗を
+種類・phase・signal 有無で集計する。signal_reissued は実際に受け箱へ出した件数。
+exhausted_count と exhausted_reasons で上限に達した件数と最後の理由を確認する。
+
 ## 台帳と選択器の境界
 
 `scripts/import_rpe_minimal.py export LEDGER PART [--since EPOCH]` の標準出力は

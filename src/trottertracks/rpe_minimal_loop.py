@@ -334,13 +334,16 @@ class Round:
         for c in missing:
             try:
                 self.axes(c)
+                self.planner.issues.pop(('calibration', c['id']), None)
             except Exception as exc:
                 self.planner.issue('calibration', c['id'], exc)
 
     def progress_or_hold(self, provider, plan, run, design, **options):
         try:
             if not self.incremental:
-                return self.price_progress(provider, plan, run, design, **options)
+                result = self.price_progress(provider, plan, run, design, **options)
+                self.planner.issues.pop(('price_progress', design['holdout']['id']), None)
+                return result
             # Only a newly paid path can advance an outstanding matched look.
             # Keep its dependencies with the work, never cache a failed read.
             key = design['holdout']['id'], options['allow_extra']
@@ -352,6 +355,7 @@ class Round:
                     return result, work
                 del self.waiting_prices[key]
             result, work = self.price_progress(provider, plan, run, design, **options)
+            self.planner.issues.pop(('price_progress', key[0]), None)
             if work:
                 self.waiting_prices[key] = design, result, work, self.dependencies
             return result, work
@@ -397,6 +401,7 @@ class Round:
                     else:
                         self.axes(case)
                 usable.append(case)
+                self.planner.issues.pop(('price', cid), None)
             except Exception as exc:
                 held.update(c['id'] for c in case['rounds'])
                 self.planner.issue('price', cid, exc)
@@ -407,6 +412,7 @@ class Round:
         seen = self.seen.copy()
         try:
             self.calibrate(selected, seen, ranks, pending_prices, hold)
+            self.planner.issues.pop(('calibration', 'designs'), None)
         except Exception as exc:
             self.planner.issue('calibration', 'designs', exc)
             held.update(Path(name).stem.rsplit('-', 1)[0] for _, _, name in pending_prices)
@@ -444,6 +450,7 @@ class Round:
             if key in self.answers.pending:
                 item = self.answers.pending[key]
                 item['priority'] = list(rank)
+                item['price_units'] = rank[3] if rank[1] == 2 else rank[2]
                 if rank[1] == 2:
                     item['seconds'] = max(60, 15 + rank[3] * self.planner.ops.get('price_seconds_per_unit', .05))
         # A HOLD has no new rank. Preserve the preceding requests of just
@@ -495,6 +502,7 @@ class Round:
                         if 'receipts' in decision:
                             direct.extend(self.revise_prices(row, decision))
                         additions.append(decision)
+                    self.planner.issues.pop(('decision_result', (row['kind'], row['key'])), None)
                 except Exception as exc:
                     self.planner.issue('decision_result', (row['kind'],row['key']), exc)
         if additions:
@@ -798,6 +806,7 @@ class Round:
                 if source is None:
                     raise KeyError(action['allocation'])
                 key = self.decision(action, source, rank)
+                self.planner.issues.pop(('decision', action.get('configuration_id', rank)), None)
                 if key in self.answers.pending:
                     task = self.answers.pending[key]
                     ready = all(dep in self.answers.rows and

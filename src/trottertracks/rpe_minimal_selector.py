@@ -96,6 +96,7 @@ class IncrementalSearch:
                 answers.dirty = set()
                 try:
                     self.loop.advance(changed)
+                    planner.issues.pop(('advance', 'retry'), None)
                 except OSError as exc:
                     # The index cursor already moved. Retry this delta and
                     # any changes made before the error on the next tick.
@@ -200,6 +201,7 @@ class IncrementalSearch:
                     self.offered[key].add(answers.offer(
                         request, priority=state.get('priorities', {}).get(cid, [0]),
                         dependencies=state.get('dependencies', {}).get(cid, ())))
+                planner.issues.pop(('series', key), None)
             except Exception as exc:
                 planner.issue('series', key, exc)
                 changed.add(method)
@@ -261,6 +263,7 @@ class IncrementalSearch:
                        submit_standby=view.prefetch_standby, **self.screening(planner, template))
                 deps = planner.state.get('dependencies', {}).get(key[1], ())
                 self.standby[key] = [dict(item, dependencies=list(deps)) for item in offers.pending.values()]
+                planner.issues.pop(('standby', key), None)
                 yield from self.standby[key]
             except Exception as exc:
                 planner.issue('standby', key, exc)

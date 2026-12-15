@@ -131,6 +131,56 @@ def preparation_values(stage, files):
     return {}
 
 
+def price_units(task):
+    """Also recover size from price packets queued before the upgrade."""
+    if 'price_units' in task:
+        return task['price_units']
+    if task['kind'] in ('PREPARATION:compile', 'PREPARATION:audit'):
+        rank = task.get('priority', ())
+        # Price order ends in size, events, base priority (0, 1).
+        # Same-R appends the physical id and path index.
+        if len(rank) >= 6 and isinstance(rank[-2], str):
+            rank = rank[:-2]
+        if len(rank) >= 6 and list(rank[-2:]) == [0, 1]:
+            return rank[-4]
+
+
+class PreparationSignal(ValueError):
+    pass
+
+
+def preparation_metrics(outcome, peak_bytes):
+    tree = int((outcome.get('resource_measurement') or {}).get('peak_sampled_rss_bytes') or 0)
+    metrics = dict(peak_tree_bytes=tree or peak_bytes)
+    if outcome['status'] == 'PREPARATION_FAILED':
+        diagnostic = outcome.get('failure_diagnostic') or {}
+        metrics['failure_phase'] = diagnostic.get('phase') or 'unknown'
+        if sig := int(diagnostic.get('signal') or 0):
+            raise PreparationSignal(f"killed by signal {sig}, peak_tree {tree or peak_bytes}, phase {metrics['failure_phase']}")
+    return metrics
+
+
+def legacy_failure(row, *, collecting=False):
+    """Read diagnostics only for pre-upgrade failure receipts, including displaced pointers."""
+    if row.get('outcome_status') != 'PREPARATION_FAILED' or 'failure_phase' in row:
+        return
+    if not row.get('directory'):
+        row['failure_phase'] = 'unknown'
+        return
+    target = Path(row['directory'])
+    saved = target.with_suffix('.signal')
+    source = saved if not collecting and saved.is_symlink() else target
+    try:
+        outcome = json.loads((source/'OUTCOME.json').read_bytes(), parse_int=str)
+        row.update(preparation_metrics(outcome, row.get('peak_bytes', 0)))
+    except PreparationSignal as exc:
+        return str(exc)
+    except (OSError, KeyError, TypeError, ValueError):
+        if collecting:
+            raise
+        row['failure_phase'] = 'unknown'
+
+
 def publish(root, task, work, metrics):
     target = result_path(root, task)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -139,6 +189,10 @@ def publish(root, task, work, metrics):
         outcome = json.loads((work/'OUTCOME.json').read_bytes(), parse_int=str)
         if outcome['status'] == 'UNKNOWN':
             raise ValueError('UNKNOWN')
+        if 'preparation' in task['request']:
+            metrics = dict(metrics, **preparation_metrics(outcome, metrics.get('peak_bytes', 0)))
+            if units := price_units(task):
+                metrics['price_units'] = units
         files = {'REQUEST.json': 'REQUEST.json', 'OUTCOME.json': 'OUTCOME.json'}
         for name in outcome.get('artifacts', {}):
             files['artifacts/' + name] = str(artifact_path(name))

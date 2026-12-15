@@ -52,7 +52,9 @@ class SameR:
         self.backlog = []
         # Keep in-flight physical paths across a restart, even if the price
         # that first requested the calibration has since become direct.
-        for key, (_, item) in loop.planner.assigned.items():
+        packets = {key: item for key, (_, item) in loop.planner.assigned.items()}
+        packets.update(loop.answers.pending)
+        for key, item in packets.items():
             if item['kind'] not in ('PREPARATION:compile', 'PREPARATION:audit'):
                 continue
             for output in item['request']['preparation']['outputs']:
@@ -131,6 +133,7 @@ class SameR:
                 del self.jobs[pair]
                 self.backlog.append(pair)
         count = sum(key in pending and key not in loop.planner.assigned for key in self.jobs.values())
+        retry = []
         while self.backlog and count < window:
             pair = self.backlog.pop()
             if pair in self.jobs:
@@ -138,10 +141,13 @@ class SameR:
             args = self.needed[pair]
             try:
                 key = self.offer(*args)
+                getattr(loop.planner, 'issues', {}).pop(('price_offer', pair), None)
                 self.jobs[pair] = key
                 count += key in pending
             except (OSError, KeyError, ValueError, TypeError) as exc:
-                loop.planner.issue('price', args[0]['id'], exc)
+                loop.planner.issue('price_offer', pair, exc)
+                retry.append(pair)
+        self.backlog.extend(reversed(retry))
 
     def offer(self, case, target, probe, index):
         loop = self.loop
@@ -160,6 +166,7 @@ class SameR:
         item = loop.answers.pending.get(key)
         if item is not None:
             item.update(priority=priority, samer_adapter=adapter)
+            item['price_units'] = size[2] if size[0] == 2 else size[1]
             if size[0] == 2:
                 item['seconds'] = max(60, 15 + size[2]*loop.planner.ops.get('price_seconds_per_unit', .05))
         return key
@@ -217,7 +224,7 @@ class SameR:
                         continue
                     except (OSError, KeyError, ValueError, TypeError) as exc:
                         failed.add(pid)
-                        loop.planner.issue('price', cid, exc)
+                        loop.planner.issue('price_input', pid, exc)
                         reason = 'input'
                         continue
                 for a in 'XY':
@@ -245,6 +252,19 @@ class SameR:
         loop.rebuild |= self.current != current
         self.current = current
         elapsed = time.monotonic()-start
+        # Keep the previous owner and its requests on a transient read failure.
+        # No price from the failed cell is included in current.
+        issues = getattr(loop.planner, 'issues', {})
+        for stage, pid in list(issues):
+            if stage == 'price_input' and pid not in failed and (
+                    pid in missing or pid in invalid or (pid, 'X') in current):
+                del issues[stage, pid]
+        if failed:
+            for pair in self.jobs:
+                args = self.needed.get(pair)
+                if args and args[1] in failed:
+                    needed.setdefault(pair, args)
+                    missing.setdefault(args[1], []).append(pair)
         for pair in self.jobs.keys() - needed.keys():
             loop.answers.pending.pop(self.jobs.pop(pair), None)
         promoted = self.priorities(missing)

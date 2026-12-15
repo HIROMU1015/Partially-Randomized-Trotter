@@ -761,7 +761,8 @@ def test_rejected_deliveries_survive_replay(tmp_path):
         p = Planner(tmp_path)
         if reason in ('memory','disk','reservation'):
             assert not status['exhausted'] and p.count[key] == 0
-    assert p.tick()['exhausted'] == [key]
+    status = p.tick()
+    assert status['exhausted'] == [key] and status['exhausted_reasons'][key] == 'exit 2'
 
 
 def test_bad_series_retries_on_next_result(tmp_path, monkeypatch):
@@ -1287,6 +1288,8 @@ def test_waiting_price_look_keeps_dependencies_until_update():
     from trottertracks.rpe_minimal_loop import Round
     r = Round.__new__(Round)
     r.incremental, r.waiting_prices, r.paid = True, {}, set()
+    from types import SimpleNamespace
+    r.planner = SimpleNamespace(issues={})
     calls = []
     def progress(provider, plan, run, design, *, allow_extra):
         calls.append(design)
@@ -1301,3 +1304,114 @@ def test_waiting_price_look_keeps_dependencies_until_update():
     assert look(1)[1][0][1]['m'] == 1
     r.paid.add(('probe', 0))
     assert look(1) == ({}, []) and not r.waiting_prices and len(calls) == 3
+
+
+def test_signal_retry_and_scientific_failure(tmp_path):
+    import pytest
+    cfg = fixture(tmp_path, [])
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    req = dict(route={}, preparation=dict(stage='compile', inputs={}))
+    p = Planner(tmp_path)
+    key = p.answers.offer(req, price_units=12000)
+    p.tick()
+    w.receive()
+    task = w.queue.pop(key)
+    replace(tmp_path/'REQUEST.json', task['request'])
+    outcome = dict(status='PREPARATION_FAILED',
+                   resource_measurement=dict(peak_sampled_rss_bytes=8000),
+                   failure_diagnostic=dict(signal=9, returncode=None, phase='PROVIDER_RETURN'))
+    replace(tmp_path/'OUTCOME.json', outcome)
+    with pytest.raises(ValueError, match='killed by signal 9, peak_tree 8000') as exc:
+        publish(tmp_path, task, tmp_path, dict(peak_bytes=100))
+    assert not result_path(tmp_path, task).exists()
+    w.report(task, str(exc.value))
+    w.tick(cfg)
+    assert p.tick()['assigned'] == 0
+    p = Planner(tmp_path)
+    p.answers.offer(req, price_units=12000)
+    assert p.tick()['signal_reissued'] == 1
+    retry = p.assigned[key][1]
+    assert retry['memory'] == 10000 and retry['request'] == task['request']
+    outcome['failure_diagnostic'].update(signal=None, returncode=1)
+    replace(tmp_path/'OUTCOME.json', outcome)
+    row = publish(tmp_path, retry, tmp_path, dict(peak_bytes=100))
+    assert row['peak_tree_bytes'] == 8000 and row['price_units'] == 12000
+    append(w.index, row)
+    p = Planner(tmp_path)
+    p.answers.offer(req)
+    status = p.tick()
+    assert key in p.answers.rows and key not in p.answers.pending
+    assert status['signal_reissued'] == 1
+    assert {(v['signal'],v['count']) for v in status['preparation_failures']} == {(False,1),(True,1)}
+
+
+def test_per_kind_price_memory_before_delivery(tmp_path):
+    from trottertracks.rpe_minimal_planner import estimates
+    cfg = fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    req = dict(route={}, preparation=dict(stage='audit', inputs={}))
+    key = p.answers.offer(req, price_units=20000)
+    p.samples.append(('PR_DF', 10, 11, 300))
+    p.samples.extend([('PREPARATION:compile', 10, 10, 1000, 10000)]*4100)
+    assert estimates(p.samples, 1.25)['PR_DF']['cpu'] == 1.1
+    assert len(p.samples.groups['PREPARATION:compile']) == 4096
+    p.tick()
+    p.samples.append(('PREPARATION:audit', 10, 10, 2000, 10000))
+    Worker(tmp_path, 'a', 1).tick(cfg)
+    p.tick()
+    assert p.assigned[key][1]['memory'] == 5000
+    p.samples.extend([('PREPARATION:audit', 10, 10, 4000, 10000)]*10)
+    p.tick()
+    assert p.assigned[key][1]['memory'] == 5000
+
+
+def test_q3_keeps_one_integer_dp_worker(tmp_path):
+    from trottertracks.rpe_minimal_worker import command
+    fixture(tmp_path)
+    run = read(tmp_path/'RUN.json')
+    for cpu in (1.1, 2.0):
+        task = dict(run['tasks'][0], cpu=cpu)
+        command(run, task, tmp_path)
+        workers = read(tmp_path/'input.json')['execution_profile']['dp_workers']
+        assert type(workers) is int and workers == 1 and task['cpu'] == cpu
+
+
+def test_standalone_restart_keeps_live_code_and_table(tmp_path):
+    scripts = tmp_path/'code/scripts'
+    scripts.mkdir(parents=True)
+    (tmp_path/'control').mkdir()
+    (tmp_path/'env.sh').write_text(f'Y="{sys.executable}"\n')
+    (tmp_path/'hostname').write_text('#!/bin/sh\necho cpucluster017\n')
+    (tmp_path/'hostname').chmod(0o755)
+    (scripts/'rpe_minimal_owner.pbs').write_text('test "$KEEPER" = "$OWNER_BASE/code/scripts/rpe_minimal_keeper.py"')
+    ctrl = tmp_path/'control/standalone.json'
+    cfg = dict(run=str(tmp_path), code=str(tmp_path/'code'), version=17, state='paused',
+               planner='old', samer_price=dict(validation_version='fixed'))
+    replace(ctrl, cfg)
+    replace(tmp_path/'OPS.json', dict(nodes=dict(old=dict(cpu=96)), margin=1.25))
+    env = dict(os.environ, OWNER_BASE=str(tmp_path), TMPDIR=str(tmp_path), PBS_JOBID='test',
+               PATH=str(tmp_path)+':'+os.environ['PATH'])
+    subprocess.run(['bash', ROOT/'scripts/standalone-v2.pbs'], env=env, check=True)
+    assert read(ctrl) == dict(cfg, state='running', planner='cpucluster017')
+    assert read(tmp_path/'OPS.json') == dict(nodes=dict(cpucluster017=dict(cpu=96)), margin=1.25)
+
+
+def test_old_wrapper_signal_keeps_evidence_and_no_acceptance(tmp_path):
+    from trottertracks.rpe_minimal_store import commit_directory, price_units
+    fixture(tmp_path, [])
+    worker = Worker(tmp_path, 'a', 2)
+    task = dict(key='abcdef', number=1, kind='PREPARATION:compile',
+                priority=[8,0,1,2,1,20000,19996,0,1,'probe',3])
+    assert price_units(task) == 20000
+    target = result_path(tmp_path, task)
+    stage = target.parent/'.data-old'
+    stage.mkdir(parents=True)
+    replace(stage/'OUTCOME.json', dict(status='PREPARATION_FAILED',
+            failure_diagnostic=dict(signal=9, phase='PROVIDER_RETURN')))
+    commit_directory(stage, target)
+    worker.accept(task, dict(task, directory=str(target), peak_bytes=8192,
+                             outcome_status='PREPARATION_FAILED'))
+    assert not worker.index.exists() and not target.exists()
+    assert target.with_suffix('.signal').resolve() == stage
+    assert worker.errors[task['key']][1].startswith('killed by signal 9, peak_tree 8192')

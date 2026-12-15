@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from .rpe_minimal_local import local_dir, stage_inputs
-from .rpe_minimal_store import (Streams, append, publish, read, recover, replace, result_path)
+from .rpe_minimal_store import (Streams, append, legacy_failure, publish, read, recover, replace, result_path)
 
 
 def available_memory():
@@ -42,7 +42,7 @@ def command(run, task, work):
     resolved = dict(request, hchain_input_cache=run['inputs'])
     if 'view_commit' in request['route']:
         resolved['route'] = dict(request['route'], view=run['views'][request['route']['view_commit']])
-    resolved['execution_profile'] = dict(request['execution_profile'], dp_workers=task['cpu'])
+    resolved['execution_profile'] = dict(request['execution_profile'], dp_workers=1)
     replace(work/'input.json', resolved)
     replace(work/'views.json', run['views'])
     return [run['python'], '-B', str(Path(run['science_root'])/'scripts/run_rpe_optimizer_q3_job.py'),
@@ -128,7 +128,7 @@ class Worker:
             if key in self.queue and self.queue[key]['number'] == error[0]:
                 self.errors[key] = error
                 del self.queue[key]
-        done = {row['key'] for row in self.streams.tail(self.index)}
+        done = {row['key'] for row in self.streams.tail(self.index) if not legacy_failure(row)}
         for key in done:
             self.queue.pop(key, None)
         for marker in self.markers.glob('*.json'):
@@ -149,11 +149,21 @@ class Worker:
                 self.active[key] = task
             else:
                 try:
-                    append(self.index, row)
-                except OSError as exc:
+                    self.accept(task, row)
+                except (OSError, KeyError, TypeError, ValueError) as exc:
                     print(key, exc, file=sys.stderr)
                     self.active[key] = task
             del self.queue[key]
+
+    def accept(self, task, row):
+        # A wrapper already running at upgrade can still publish an old-style
+        # failure. Remove its pointer before the planner sees a retryable error.
+        if reason := legacy_failure(row, collecting=True):
+            target = Path(row['directory'])
+            target.rename(target.with_suffix('.signal'))
+            self.report(task, reason)
+        else:
+            append(self.index, row)
 
     def remove_marker(self, key):
         try:
@@ -221,7 +231,7 @@ class Worker:
         try:
             replace(marker, info)
             with proc.stdin:
-                proc.stdin.write(json.dumps([str(self.root), str(marker), dict(task, cpu=threads), info]).encode())
+                proc.stdin.write(json.dumps([str(self.root), str(marker), task, info]).encode())
         except Exception:
             kill_group(proc.pid)
             raise
@@ -257,11 +267,16 @@ class Worker:
             row = recover(result_path(self.root, old))
         except FileNotFoundError:
             if not alive and 'pid' in old:
-                self.cancel(key, info.get('error', 'wrapper died'))
+                if info.get('error', '').startswith('killed by signal '):
+                    del self.active[key]
+                    self.remove_marker(key)
+                    self.report(old, info['error'])
+                else:
+                    self.cancel(key, info.get('error', 'wrapper died'))
             return
         if 'difference' in info:
             row['difference'] = info['difference']
-        append(self.index, row)
+        self.accept(old, row)
         del self.active[key]
         self.remove_marker(key)
         self.next_beat = 0

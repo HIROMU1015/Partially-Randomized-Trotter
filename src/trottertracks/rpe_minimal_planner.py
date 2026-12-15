@@ -1,12 +1,13 @@
 """Single-writer H-chain planner. Inbox replay reconstructs outstanding assignments."""
 import collections
 import math
+import re
 import time
 import zlib
 from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
-from .rpe_minimal_store import Streams, append, interval, read, replace
+from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
 from .rpe_minimal_worker import ordering
 
 
@@ -92,20 +93,47 @@ class MethodView:
         self.answers.pending.pop(scientific_key(self.make_request(row)), None)
 
 
-def estimates(samples, margin):
-    groups = collections.defaultdict(list)
-    for kind, wall, cpu, memory in samples:
+# H4, 009 + 017. Raw p95 tree bytes and p95 bytes per large circuit unit.
+# Below 10k units the fixed startup RSS dominates the ratio.
+H4_PRICE_SEED = {'PREPARATION:compile': (6390366208, 434648.419),
+                 'PREPARATION:audit': (20227342336, 683595.838)}
+SIGNAL = re.compile(r'killed by signal (\d+), peak_tree (\d+), phase (\S+)')
+
+
+class Samples:
+    def __init__(self, seed):
+        self.groups = collections.defaultdict(lambda: collections.deque(maxlen=4096))
+        self.extend(seed)
+
+    def extend(self, samples):
+        for sample in samples:
+            self.append(sample)
+
+    def append(self, sample):
+        kind, wall, cpu, memory, *extra = sample
         if wall and wall > 0:
-            groups[kind].append((wall, cpu, memory))
+            self.groups[kind].append((wall, cpu, memory, extra[0] if extra else None))
+
+
+def estimates(samples, margin, seed=None):
+    def high(data):
+        return sorted(data)[int(.95*(len(data)-1))]
+
     result = {}
-    for kind, values in groups.items():
-        def high(data):
-            return sorted(data)[int(.95*(len(data)-1))]
-        result[kind] = dict(seconds=high([s for s, _, _ in values])*margin)
-        if memory := [v for _, _, v in values if v]:
-            result[kind]['memory'] = math.ceil(high(memory)*margin)
-        if ratios := [c/s for s, c, _ in values if c]:
-            result[kind]['cpu'] = max(1, math.ceil(10 * high(ratios)) / 10)
+    for kind, values in samples.groups.items():
+        estimate = result[kind] = dict(seconds=high([v[0] for v in values])*margin)
+        if memory := [v[2] for v in values if v[2]]:
+            estimate['memory'] = math.ceil(high(memory)*margin)
+        if ratios := [c/s for s, c, _, _ in values if c]:
+            estimate['cpu'] = max(1, math.ceil(10 * high(ratios)) / 10)
+        rates = [m/u for _, _, m, u in values if m and u and u >= 10000]
+        if rates:
+            estimate['per_unit'] = high(rates)*margin
+    for kind, (memory, rate) in (seed or {}).items():
+        estimate = result.setdefault(kind, {})
+        estimate.setdefault('per_unit', rate*margin)
+        if not any(v[3] for v in samples.groups.get(kind, ())):
+            estimate['memory'] = math.ceil(memory*margin)
     return result
 
 
@@ -147,7 +175,11 @@ class Planner:
         self.differences, self.recent = [], collections.deque()
         self.prefetched = set()
         self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
-        self.samples = collections.deque(self.run.get('samples', ()), maxlen=4096)
+        self.samples = Samples(self.run.get('samples', ()))
+        self.last_error, self.retry_memory = {}, {}
+        self.preparation_failures = collections.Counter()
+        self.signal_reissued = 0
+        self.displaced = set()
         self.limits = self.run['max_assignments']
         for patch in self.streams.tail(self.events):
             self.apply(patch)
@@ -161,6 +193,9 @@ class Planner:
             node = box.parent.name
             for msg in self.streams.tail(box):
                 self.count.update(msg.get('failed', ()))
+                self.signal_reissued += msg.get('signal_reissued', 0)
+                for key, detail in msg.get('failure_reasons', {}).items():
+                    self.failure(key, *detail)
                 for key in msg.get('withdraw', ()):
                     if self.assigned.get(key, (None,))[0] == node:
                         del self.assigned[key]
@@ -173,11 +208,30 @@ class Planner:
                         continue
                     self.issued[category(task)] += 1
                     self.count.setdefault(key, 0)
+                    # Restore the original packet even if the current price
+                    # adapter would generate a different PLAN for this path.
+                    if (node, key) in self.displaced:
+                        self.displaced.remove((node, key))
+                        self.retry_memory[key] = max(self.retry_memory[key], task['memory'])
+                        if key not in self.answers.rows:
+                            packet = {k:v for k,v in task.items() if k not in ('cpu','memory','number')}
+                            if units := price_units(task):
+                                packet['price_units'] = units
+                            self.answers.pending[key] = packet
+                        continue
                     if key not in self.answers.rows and (key not in self.assigned or
                             task['number'] > self.assigned[key][1]['number']):
                         self.assigned[key] = node, task
         for spec in self.run.get('tasks', ()):
             self.answers.offer(**spec)
+
+    def failure(self, key, kind, reason, memory):
+        self.last_error[key] = reason[:200]
+        if match := SIGNAL.match(reason):
+            _, peak, phase = match.groups()
+            self.preparation_failures[kind, phase, True] += 1
+            self.retry_memory[key] = max(self.retry_memory.get(key, 0), memory,
+                                         math.ceil(int(peak)*self.ops.get('margin', 1.25)))
 
     def issue(self, stage, key, error):
         self.issues[stage, key] = f'{type(error).__name__}: {error}'[:240]
@@ -211,6 +265,13 @@ class Planner:
                 key = row['key']
                 if 'difference' in row:
                     self.differences.append(dict(key=key, **row['difference']))
+                if row.get('outcome_status') == 'PREPARATION_FAILED':
+                    if reason := legacy_failure(row):
+                        self.displaced.add((row['node'], key))
+                        self.count[key] += 1
+                        self.failure(key, row['kind'], reason, 0)
+                        continue
+                    self.preparation_failures[row['kind'], row['failure_phase'], False] += 1
                 if key in self.answers.rows:
                     continue
                 if row.get('standby'):
@@ -223,7 +284,8 @@ class Planner:
                         self.recent.append(row['ended'])
                     if row['outcome_status'] != 'PREPARATION_FAILED':
                         self.samples.append((row['kind'], row['ended']-row['started'],
-                                             row['cpu_seconds'], row['peak_bytes']))
+                                             row['cpu_seconds'], row.get('peak_tree_bytes') or row['peak_bytes'],
+                                             row.get('price_units')))
 
     def inbox(self, node):
         return self.root/'nodes'/node/'inbox.jsonl'
@@ -247,7 +309,7 @@ class Planner:
         withdrawals, batches = collections.defaultdict(list), collections.defaultdict(list)
         load = collections.Counter()
         skipped = set()
-        failures = collections.defaultdict(list)
+        failures = collections.defaultdict(dict)
         updates = collections.defaultdict(list)
 
         def send(node, message):
@@ -261,7 +323,8 @@ class Planner:
         now = self.clock()
         live = {n: b for n, b in beats.items() if b and b['state'] == 'running'}
         free = {n: [b['cpu'], b['memory']] for n,b in live.items()}
-        learned = estimates(self.samples, self.ops.get('margin', 1.25))
+        learned = estimates(self.samples, self.ops.get('margin', 1.25),
+                            H4_PRICE_SEED if self.run.get('molecule') == 'H4' else None)
         effective = self.ops.get('effective_cores', True)
         ahead = min(1800, max(900, self.ops.get('ahead_seconds', 1200)))
 
@@ -275,7 +338,15 @@ class Planner:
                 resources = {k:v for k,v in resources.items() if k != 'cpu'}
             else:
                 estimate.pop('cpu', None)
-            return {**self.ops['default'], **estimate, **resources, **item}
+            rate = estimate.pop('per_unit', 0)
+            task = {**self.ops['default'], **estimate, **resources, **item}
+            if rate and (units := price_units(item)):
+                task['price_units'] = units
+                task['memory'] = max(task['memory'], math.ceil(rate*units),
+                                     estimate.get('memory', 0))
+            if task.get('key') in self.retry_memory:
+                task['memory'] = max(task['memory'], self.retry_memory[task['key']])
+            return task
 
         def ready(item):
             return all(d in rows and rows[d]['outcome_status'] != 'PREPARATION_FAILED'
@@ -332,13 +403,14 @@ class Planner:
             # last running set or an explicit wrapper error proves execution.
             last = self.beats.get(node, (None, None, None))[2] or {}
             execution_failed = lost and key in last.get('running', ())
+            reason = 'heartbeat lost'
             if failed and failed[0] == task['number']:
                 skipped.add((node, key))
                 reason = failed[1]
                 execution_failed = (reason not in ('disk', 'memory', 'reservation', 'withdrawn', 'stopped')
                                     and not reason.startswith('launch: '))
             if execution_failed and key not in rows:
-                failures[node].append(key)
+                failures[node][key] = (task['kind'], reason[:200], task['memory'])
             standby = task.get('standby')
             if standby and key in pending:
                 self.prefetch_counts['used'] += 1
@@ -365,15 +437,18 @@ class Planner:
         for node, keys in withdrawals.items():
             message = dict(withdraw=keys)
             if node in failures:
-                message['failed'] = failures[node]
+                message.update(failed=list(failures[node]), failure_reasons=failures[node])
             if not send(node, message):
                 continue
             for key in keys:
                 _, task = self.assigned.pop(key)
                 if task.get('standby'):
                     self.prefetch_counts['withdrawn'] += 1
-            for key in failures[node]:
+            for key, detail in failures[node].items():
+                self.failure(key, *detail)
                 self.count[key] += 1
+                if key in tasks and key in self.retry_memory:
+                    tasks[key]['memory'] = max(tasks[key]['memory'], self.retry_memory[key])
                 if self.count[key] >= self.limits:
                     tasks.pop(key, None)
                     if loop and key in getattr(loop, 'checks', ()):
@@ -438,8 +513,13 @@ class Planner:
                 chunk = batch[i:i+64]
                 for number, task in enumerate(chunk, sum(self.issued.values())+1):
                     task['number'] = number
-                if not send(node, dict(assign=chunk)):
+                message = dict(assign=chunk)
+                retries = sum(bool(SIGNAL.match(self.last_error.get(t['key'], ''))) for t in chunk)
+                if retries:
+                    message['signal_reissued'] = retries
+                if not send(node, message):
                     break
+                self.signal_reissued += retries
                 for task in chunk:
                     key = task['key']
                     self.issued[category(task)] += 1
@@ -451,6 +531,9 @@ class Planner:
         cutoff = time.time()-3600
         self.recent = collections.deque(t for t in self.recent if t >= cutoff)
         self.waiting = {k:v for k,v in self.waiting.items() if k in pending}
+        exhausted = [k for k in pending if self.count[k]>=self.limits and k not in self.assigned]
+        retry_waiting = [k for k in self.retry_memory if k in pending and k not in self.assigned
+                         and self.count[k] < self.limits]
         status = dict(accepted=len(rows), assigned=len(self.assigned), pending=len(pending),
                       idle_cpu={n:b['cpu'] for n,b in beats.items() if b},
                       wait_seconds=max((self.clock()-t for t in self.waiting.values()), default=0),
@@ -459,7 +542,11 @@ class Planner:
                       issue_count=len(self.issues),
                       issues=[dict(stage=stage, key=key, reason=why)
                               for (stage,key),why in list(self.issues.items())[:10]],
-                      exhausted=[k for k in pending if self.count[k]>=self.limits and k not in self.assigned],
+                      exhausted=exhausted[:10], exhausted_count=len(exhausted),
+                      exhausted_reasons={k:self.last_error.get(k, 'unknown') for k in exhausted[:10]},
+                      preparation_failures=[dict(kind=k, phase=p, signal=sig, count=n)
+                                            for (k,p,sig),n in self.preparation_failures.most_common(20)],
+                      signal_reissued=self.signal_reissued, signal_waiting=retry_waiting[:10],
                       stalled=[n for n in nodes if not beats[n] and self.clock()-self.beats[n][1]>=600],
                       differences=self.differences, prefetch=self.prefetch_counts.copy(),
                       effective_cores={k:v['cpu'] for k,v in learned.items() if 'cpu' in v} if effective else {})
@@ -488,7 +575,6 @@ class Planner:
                     self.answers.dirty.add(key)
                 elif stage in ('price', 'decision') and isinstance(key, str):
                     self.answers.dirty.add(('PR_DF', key))
-            self.issues.clear()
         if self.selector:
             self.selector(self)
         else:
