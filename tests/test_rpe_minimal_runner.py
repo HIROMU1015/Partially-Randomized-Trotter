@@ -2143,3 +2143,127 @@ def test_manual_hold_preserves_receipt_and_never_relaunches_old_number(tmp_path,
     assert restart.retry_memory[key] == 100000
     assert key not in Worker(tmp_path, 'a', 2, held_compile=holds).queue
     assert read(data/'RESULT.json')['key'] == key
+
+
+def test_backfill_budget_and_pressure(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    G = mod.GIB
+    now = [0.]
+    w = Worker(tmp_path, 'a', 1, clock=lambda: now[0])
+    mem = tmp_path/'meminfo'
+    def available(n):
+        mem.write_text(f'MemAvailable: {n*G//1024} kB\n')
+        return mod.available_memory(mem)
+    b = w.live
+    assert b.budget(w, available(110), True) == 70*G
+    now[0] = 60
+    def item(n, extra):
+        task = dict(key=str(n), pid=n, pgid=n, ticks=n, number=n, launch=n,
+                    memory=16*G, boot=w.boot, backfill=extra)
+        replace(w.markers/(str(n)+'.json'), task)
+        w.active[str(n)] = task
+    item(1, True)
+    item(2, True)
+    item(3, False)
+    signals = []
+    monkeypatch.setattr(mod, 'group_usage', lambda gs: {n:(n*G, 5*n) for n in gs})
+    monkeypatch.setattr(mod, 'process_stat', lambda pid, g: (pid, None, None))
+    monkeypatch.setattr(mod.os, 'killpg', lambda g,s: signals.append((g,s)))
+    assert b.budget(w, available(100), True) == (100-40-10-15-14)*G
+    assert b.budget(w, available(24), True) == 0 and not signals
+    assert b.budget(w, available(23), True) == 0
+    assert signals == [(2, signal.SIGTERM)] and w.active['2']['returning'] == 10
+    del w.active['2']
+    assert not b.budget(w, available(31), True)
+    assert signals[-1] == (1, signal.SIGTERM)
+    del w.active['1']
+    assert not b.budget(w, available(90), True)
+    now[0] += 299
+    assert not b.budget(w, available(90), True)
+    now[0] += 1
+    assert b.budget(w, available(90), True) == 50*G
+    item(4, True)
+    monkeypatch.setattr(mod, 'group_usage', lambda gs: {})
+    assert b.budget(w, available(90), True) == 0
+    assert b.budget(w, available(10), False) == 0 and len(signals) == 2
+
+
+def test_backfill_normal_pass_first_and_limits(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    G = mod.GIB
+    cfg = fixture(tmp_path)
+    ops = read(tmp_path/'OPS.json')
+    ops.update(live_memory_backfill=True, nodes=dict(a=dict(cpu=10, memory=340*G)))
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path, 'a', 1, memory=lambda: 60*G)
+    w.active['existing'] = dict(memory=338*G, cpu=1, key='existing')
+    def start(task, ops):
+        w.active[task['key']] = task
+    monkeypatch.setattr(w, 'start', start)
+    for i,(size,duration) in enumerate([(17,100),(5,1801),(16,1800),(2,200),(6,10),(3,10)]):
+        w.queue[i] = dict(key=i, memory=size*G, seconds=duration, cpu=1, priority=[i], number=i)
+    w.queue[5]['price_deferred'] = True
+    w.tick(cfg)
+    assert list(w.active) == ['existing',3,2]
+    assert w.active[2]['backfill'] and 'backfill' not in w.active[3]
+    assert beat(tmp_path)['memory'] == 0 and beat(tmp_path)['cpu'] == 7
+    assert set(w.queue) == {0,1,4,5}
+    w.memory = lambda: (_ for _ in ()).throw(OSError('unavailable'))
+    w.tick(cfg)
+    assert list(w.active) == ['existing',3,2]
+
+
+def test_backfill_term_requeues_same_request(tmp_path):
+    from trottertracks import rpe_minimal_worker as mod
+    G = mod.GIB
+    cfg = fixture(tmp_path, [.65])
+    ops = read(tmp_path/'OPS.json')
+    ops.update(live_memory_backfill=True, nodes=dict(a=dict(cpu=2, memory=G)))
+    replace(tmp_path/'OPS.json', ops)
+    available = [80*G]
+    w = Worker(tmp_path, 'a', 1, memory=lambda: available[0])
+    w.tick(cfg)
+    planner = Planner(tmp_path)
+    planner.tick()
+    _,task = next(iter(planner.assigned.values()))
+    w.active['base'] = dict(key='base', cpu=1, memory=G)
+    w.tick(cfg)
+    key = task['key']
+    assert w.active[key]['backfill']
+    wait_for(lambda: log(tmp_path))
+    available[0] = 23*G
+    w.tick(cfg)
+    wait_for(lambda: (w.tick(cfg),key in w.queue)[1])
+    assert w.queue[key] == task and w.live.stats['stopped']==1
+    assert not w.errors and not entries(tmp_path)
+    planner.tick()
+    assert not planner.retry_memory and not planner.exhausted(key)
+    available[0] = 80*G
+    w.tick(cfg)
+    assert key in w.queue
+    del w.active['base']
+    wait_for(lambda: (w.tick(cfg),entries(tmp_path))[1])
+    assert len(log(tmp_path))==2 and len(entries(tmp_path))==1
+    assert entries(tmp_path)[0]['key']==key and not w.errors
+
+
+def test_backfill_disabled_keeps_running_on_restart(tmp_path):
+    from trottertracks.rpe_minimal_worker import GIB
+    cfg = fixture(tmp_path, [.35])
+    ops = read(tmp_path/'OPS.json')
+    ops.update(live_memory_backfill=True, nodes=dict(a=dict(cpu=2, memory=GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    first = Worker(tmp_path, 'a', 1, memory=lambda: 80*GIB)
+    first.tick(cfg)
+    planner = Planner(tmp_path)
+    planner.tick()
+    first.active['base'] = dict(key='base', cpu=1, memory=GIB)
+    first.tick(cfg)
+    wait_for(lambda: log(tmp_path))
+    replace(tmp_path/'OPS.json', dict(ops, live_memory_backfill=False))
+    w = Worker(tmp_path, 'a', 2, memory=lambda: 10*GIB)
+    wait_for(lambda: (w.tick(dict(cfg,version=2)), entries(tmp_path))[1])
+    assert entries(tmp_path)[0]['backfill'] and w.live.stats['stopped'] == 0
+    assert not w.errors and len(log(tmp_path)) == 1
+    for child in first.children:
+        child.wait(timeout=3)

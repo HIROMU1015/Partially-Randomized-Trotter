@@ -17,9 +17,99 @@ from .rpe_minimal_local import local_dir, stage_inputs
 from .rpe_minimal_store import (Streams, append, legacy_failure, publish, read, recover, replace, result_path)
 
 
-def available_memory():
-    with open('/proc/meminfo') as f:
+def available_memory(path='/proc/meminfo'):
+    with open(path) as f:
         return next(int(line.split()[1])*1024 for line in f if line.startswith('MemAvailable:'))
+
+
+GIB = 1 << 30
+FLOOR = 40 * GIB
+LOW = 24 * GIB
+
+
+def group_usage(groups):
+    """One /proc pass for just the wrapper sessions that can be reclaimed."""
+    totals = {}
+    if not groups:
+        return totals
+    page, hz = os.sysconf('SC_PAGE_SIZE'), os.sysconf('SC_CLK_TCK')
+    with os.scandir('/proc') as procs:
+        for entry in procs:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                with open(entry.path+'/stat', 'rb') as f:
+                    fields = f.read().rsplit(b') ', 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            group = int(fields[2])
+            if group in groups and int(fields[3]) == group and fields[0] != b'Z':
+                rss, cpu = totals.get(group, (0, 0.))
+                totals[group] = rss+int(fields[21])*page, cpu+sum(map(int, fields[11:15]))/hz
+    return totals
+
+
+class LiveMemory:
+    def __init__(self, previous):
+        self.history = deque()
+        self.tasks = {}
+        self.stats = dict(started=0, finished=0, stopped=0, stopped_cpu=0., cooldown=0.,
+                          reclaim=False, minimum=None, regular_signal9=0)
+        self.stats.update(previous)
+
+    def budget(self, worker, available, enabled):
+        if not enabled:
+            self.history.clear()
+            self.stats['reclaim'] = False
+            return 0
+        now = worker.clock()
+        s = self.stats
+        s['minimum'] = min(available, s['minimum'] if s['minimum'] is not None else available)
+        self.history.append((now, available))
+        while len(self.history) > 1 and self.history[1][0] <= now-60:
+            self.history.popleft()
+        start, first = self.history[0]
+        drop = max(0, first-available)*60/max(1, now-start)
+        extra = [v for v in worker.active.values() if v.get('backfill')]
+        s['reclaim'] = available < LOW or (s['reclaim'] and available < FLOOR)
+        if not extra and s['reclaim']:
+            s['reclaim'] = False
+            return 0
+        if not s['reclaim'] and (available <= FLOOR or now < s['cooldown']):
+            return 0
+        extra = [v for v in extra if 'returning' not in v]
+        if s['reclaim'] and not extra:
+            return 0
+        usage = group_usage({v['pgid'] for v in extra})
+        if s['reclaim']:
+            v = max(extra, key=lambda x:x['launch'])
+            group = v['pgid']
+            if (v['boot'] == worker.boot and v['pid'] == group and group in usage
+                    and process_stat(group, group)[0] == v['ticks']):
+                # Only a marked extra, one per tick. Check for a committed result
+                # and for surviving group members before returning the assignment.
+                marker = worker.markers/(v['key']+'.json')
+                record = read(marker)
+                if (not record.get('backfill') or record.get('finished') or record.get('error')
+                        or record['number'] != v['number'] or record['ticks'] != v['ticks']
+                        or record['pgid'] != group or record['boot'] != worker.boot):
+                    return 0
+                record['returning'] = usage[group][1]
+                replace(marker, record)
+                try:
+                    os.killpg(group, signal.SIGTERM)
+                except OSError:
+                    record.pop('returning')
+                    replace(marker, record)
+                    raise
+                v.update(record)
+                s['cooldown'] = now+300
+                worker.next_beat = 0
+            return 0
+        if any(v['pgid'] not in usage or usage[v['pgid']][0] <= 0 for v in extra):
+            return 0
+        growth = sum(max(0, v['memory']-usage[v['pgid']][0]) for v in extra)
+        return max(0, available-FLOOR-drop-growth)
 
 
 def kill_group(pgid):
@@ -134,7 +224,7 @@ def wrapper():
     root, marker, task, info = json.loads(packet)
     run = dict(read(Path(root)/'RUN.json'), run_file=str(Path(root)/'RUN.json'))
     local = Path(marker).parent.parent
-    work = Path(tempfile.mkdtemp(dir=local, prefix='rpe-'))
+    work = local/info['scratch'] if 'scratch' in info else Path(tempfile.mkdtemp(dir=local, prefix='rpe-'))
     try:
         init = time.monotonic()
         run['inputs'] = str(stage_inputs(task['request'], Path(run['inputs']), work, Path(root)/'results/inputs'))
@@ -154,6 +244,8 @@ def wrapper():
             metrics.update(compile_shape=task['compile_shape'], serial_axes=task.get('serial_axes', False))
         if task.get('standby'):
             metrics['standby'] = True
+        if info.get('backfill'):
+            metrics['backfill'] = True
         row = publish(Path(root), task, work, metrics)
         info['finished'] = True
         if 'difference' in row:
@@ -203,12 +295,14 @@ class Worker:
         self.next_check = 0
         self.stall_killed = 0
         self.stall_killed_keys = []
+        previous = {}
         with contextlib.suppress(FileNotFoundError):
             previous = read(self.heartbeat)
             self.stall_killed = previous.get('stall_killed', 0)
             self.stall_killed_keys = previous.get('stall_killed_keys', [])
             self.seq, self.errors = previous['seq'], previous.get('errors', {})
         self.next_beat = 0
+        self.live = LiveMemory(previous.get('backfill', {}))
         self.children = []
         self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         # A restart replays the whole inbox. Only the last assignment can fail.
@@ -291,6 +385,8 @@ class Worker:
             self.queue.pop(key, None)
 
     def report(self, task, reason):
+        if not task.get('backfill') and reason.startswith(('killed by signal 9,', 'exit -9 ')):
+            self.live.stats['regular_signal9'] += 1
         self.errors[task['key']] = [task['number'], reason]
         self.next_beat = 0
 
@@ -308,6 +404,7 @@ class Worker:
         except (OSError, KeyError, ValueError) as exc:
             print(key, exc, file=sys.stderr)
             return
+        self.live.tasks.pop(key, None)
         del self.active[key]
         self.remove_marker(key)
         self.report(info, reason)
@@ -324,10 +421,14 @@ class Worker:
         self.children.append(proc)
         marker = self.markers/(key+'.json')
         info = {k: task[k] for k in ('key', 'kind', 'number', 'cpu', 'memory')}
+        if task.get('backfill'):
+            info['backfill'] = True
         info.update(disk=task.get('disk', ops.get('disk_per_task', 1024**2)),
                     launch=launch, pid=proc.pid, ticks=identity(proc.pid), pgid=proc.pid, node=self.node, boot=self.boot,
                     version=self.version, deadline=self.clock()+task['seconds']*ops['factor']+ops['grace'])
         try:
+            if info.get('backfill'):
+                info['scratch'] = Path(tempfile.mkdtemp(dir=self.local, prefix='rpe-extra-')).name
             replace(marker, info)
             with proc.stdin:
                 proc.stdin.write(json.dumps([str(self.root), str(marker), task, info]).encode())
@@ -337,7 +438,12 @@ class Worker:
         self.active[key] = info
 
     def collect(self):
-        self.children = [p for p in self.children if p.poll() is None]
+        for proc in self.children:
+            if proc.poll() == -signal.SIGKILL and any(v.get('pid') == proc.pid
+                    and not v.get('backfill') for v in self.active.values()):
+                self.live.stats['regular_signal9'] += 1
+                self.next_beat = 0
+        self.children = [p for p in self.children if p.returncode is None]
         for key, old in list(self.active.items()):
             try:
                 self.collect_one(key, old)
@@ -354,6 +460,8 @@ class Worker:
             info = old
         if 'pid' not in old and 'pid' in info:
             withdrawn = 'request' not in old
+            if info.get('backfill') and not withdrawn:
+                self.live.tasks[key] = old
             self.active[key] = old = info
             if withdrawn and not info.get('finished'):
                 self.cancel(key, 'withdrawn')
@@ -366,6 +474,21 @@ class Worker:
             row = recover(result_path(self.root, old))
         except FileNotFoundError:
             if not alive and 'pid' in old:
+                if old.get('backfill') and 'returning' in old:
+                    if group_usage({old['pgid']}):
+                        return
+                    name = old.get('scratch', '')
+                    if name.startswith('rpe-extra-') and Path(name).name == name:
+                        shutil.rmtree(self.local/name, ignore_errors=True)
+                    self.queue[key] = self.live.tasks.pop(key)
+                    del self.active[key]
+                    self.remove_marker(key)
+                    stats = self.live.stats
+                    stats['stopped'] += 1
+                    stats['stopped_cpu'] += old['returning']
+                    stats['cooldown'] = self.clock()+300
+                    self.next_beat = 0
+                    return
                 # A manual withdrawal only labels an already exited wrapper.
                 # Never send another signal or learn from a partial result.
                 if self.held_compile.get(key, {}).get('number') == old['number']:
@@ -380,6 +503,9 @@ class Worker:
         if 'difference' in info:
             row['difference'] = info['difference']
         self.accept(old, row)
+        if old.get('backfill'):
+            self.live.tasks.pop(key, None)
+            self.live.stats['finished'] += 1
         del self.active[key]
         self.remove_marker(key)
         self.next_beat = 0
@@ -429,11 +555,21 @@ class Worker:
                 self.cancel(key, 'stopped')
         cap = ops['nodes'][self.node]
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
-        mem = min(self.memory(), cap['memory'] - sum(v['memory'] for v in self.active.values()))
+        enabled = ops.get('live_memory_backfill') is True
+        extra = 0
+        available = cap['memory']
+        try:
+            available = self.memory()
+            extra = self.live.budget(self, available, enabled and state == 'running')
+        except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError) as exc:
+            print('backfill unavailable:', exc, file=sys.stderr)
+        mem = min(available, cap['memory'] - sum(v['memory'] for v in self.active.values()
+                                                if not v.get('backfill')))
         if state == 'running':
             self.check_stalls()
             required = ops.get('disk_reserve', 0)
             reserved = sum(info.get('disk', 0) for info in self.active.values())
+            more = []
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
@@ -457,6 +593,9 @@ class Worker:
                     self.report(task, 'disk')
                     continue
                 if task['memory'] > mem and self.active:
+                    if (task['memory'] <= min(extra, 16*GIB) and task['seconds'] <= 1800
+                            and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
+                        more.append((key, task, disk, free_disk))
                     # A preloaded job can wait for this node's own allocations.
                     self.queue[key] = task
                     continue
@@ -472,10 +611,27 @@ class Worker:
                 cpu = round(cpu - task['cpu'], 1)
                 mem -= task['memory']
                 self.next_beat = 0
+            # Leave the normal pass untouched, including its CPU and disk order.
+            for key, task, disk, free_disk in more:
+                if (task['cpu'] > cpu or task['memory'] > extra
+                        or free_disk < required + reserved + disk):
+                    continue
+                try:
+                    self.start(dict(task, backfill=True), ops)
+                except (OSError, ValueError, KeyError) as exc:
+                    print(key, exc, file=sys.stderr)
+                    continue
+                self.live.tasks[key] = self.queue.pop(key)
+                self.live.stats['started'] += 1
+                extra -= task['memory']
+                reserved += disk
+                cpu = round(cpu-task['cpu'], 1)
+                self.next_beat = 0
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
                 running=list(self.active), received=self.received,
+                backfill=self.live.stats,
                 stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,
                 overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()
                          if 'deadline' in v and self.clock() >= v['deadline']},
