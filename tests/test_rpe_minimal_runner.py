@@ -1710,3 +1710,34 @@ def test_add_and_remove_worker_without_planner_restart(tmp_path, monkeypatch):
     p.tick()
     b.receive()
     assert not b.queue and len(p.assigned) == 4 and all(n == 'a' for n,_ in p.assigned.values())
+
+
+def test_checks_fill_memory_gap_without_extending_lookahead(tmp_path):
+    fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    p.ops['nodes']['a'].update(cpu=4, memory=32)
+    def offer(stage, name, memory, priority):
+        req = dict(route={}, preparation=dict(stage=stage, outputs=[name], inputs={}))
+        return p.answers.offer(req, cpu=1, seconds=4000, memory=memory, priority=[priority])
+
+    big = offer('compile', 'big', 25, 8)
+    path = p.inbox('a').with_name('heartbeat.json')
+    path.parent.mkdir(parents=True)
+    h = dict(state='running', cpu=3, memory=12, running=['other'], queued=[])
+    replace(path, dict(h, seq=1))
+    p.distribute()
+    assert list(p.assigned) == [big]  # This alone fills the 900 second window.
+    small = offer('compile', 'small', 7, 9)
+    checks = [offer('determination', str(i), 2, 13+i) for i in range(3)]
+    replace(path, dict(h, seq=2, received=1, queued=[big]))
+    p.distribute()
+    assert list(p.assigned) == [big, small, *checks[:2]]
+    # Neither an unread batch nor a heartbeat with the same queue frees more slots.
+    p.distribute()
+    replace(path, dict(h, seq=3, received=4, queued=list(p.assigned)))
+    p.distribute()
+    assert list(p.assigned) == [big, small, *checks[:2]]
+    # With one extra CPU but only one byte free, memory still limits the checks.
+    replace(path, dict(h, seq=4, cpu=4, received=4, queued=list(p.assigned)))
+    p.distribute()
+    assert checks[-1] not in p.assigned

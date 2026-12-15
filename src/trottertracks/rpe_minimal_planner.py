@@ -331,6 +331,7 @@ class Planner:
         beats = {n: self.heartbeat(n) for n in nodes}
         withdrawals, batches = collections.defaultdict(list), collections.defaultdict(list)
         load = collections.Counter()
+        queued_keys = collections.defaultdict(list)
         skipped = set()
         failures = collections.defaultdict(dict)
         updates = collections.defaultdict(list)
@@ -452,8 +453,7 @@ class Planner:
                 updates[node].append(dict(task, priority=pending[key]['priority']))
             if node in live and key not in hb['running'] and committed(node, task):
                 load[node] += seconds(task)
-                for i, name in enumerate(('cpu','memory')):
-                    free[node][i] = max(0, round(free[node][i]-task[name], 1))
+                queued_keys[node].append(key)
 
         # Commit withdrawals before reusing a key on another node.
         refill = False
@@ -500,6 +500,17 @@ class Planner:
         def fits(n, t):
             return t['cpu'] <= free[n][0] and t['memory'] <= free[n][1]
 
+        def reserve(n, t):
+            free[n][0] = round(free[n][0] - t['cpu'], 1)
+            free[n][1] -= t['memory']
+
+        # All queued work contributes to lookahead. Only jobs the worker
+        # can start in priority order consume the current heartbeat's free space.
+        for node, keys in queued_keys.items():
+            for task in sorted((self.assigned[k][1] for k in keys), key=ordering):
+                if fits(node, task):
+                    reserve(node, task)
+
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
         planned = self.issued.copy()
         for task in tasks:
@@ -525,8 +536,7 @@ class Planner:
             if queued:
                 load[node] += seconds(task)
             else:
-                free[node][0] = round(free[node][0] - task['cpu'], 1)
-                free[node][1] -= task['memory']
+                reserve(node, task)
             if task.get('standby'):
                 task['priority'] = [2**63-1]
             batches[node].append(task)
