@@ -714,3 +714,45 @@ def test_pending_pr_queue_uses_only_matched_layer_and_releases_without_width():
         assert close.defer_queued(item) is held
         assert not close.defer_queued(dict(item,priority=[-2]))
         assert bool(w.width(c['rounds'][0])) == (verdict=='合格')
+
+
+def test_provisional_pr_upper_is_independent_of_unmeasured_closure():
+    s,c,_ = pr_fixture()
+    s.pr_widths.configure(s.loop)
+    s.refresh(set())
+    assert s.upper == {'PR_DF/4th':(505,True,'winner')}
+    v = s.status['leaders']['PR_DF/4th']
+    assert v['price_upper'] == v['upper'] == '505'
+    assert v['closure']['unmeasured'] == 1 and not s.strict(c)
+    assert not s.wanted
+
+
+def test_initial_grid_restores_gc_settings_on_failure():
+    import gc
+    from trottertracks.rpe_minimal_selector import IncrementalSearch
+    grid = IncrementalSearch()
+    thresholds = gc.get_threshold()
+    def fail(planner):
+        assert gc.get_threshold()[:2] == thresholds[:2]
+        raise OSError('unavailable index')
+    grid._select = fail
+    with pytest.raises(OSError):
+        grid(NS(run=dict(h68_hold=True),answers=NS(rows=range(100000))))
+    assert gc.get_threshold() == thresholds
+
+
+def test_new_price_ceiling_does_not_reorder_precision_heads():
+    from trottertracks.rpe_minimal_precision import Precision
+    c = case('winner',1)
+    stage = setup(c)
+    loop = stage.loop
+    loop.stage1 = stage
+    loop.all_failed = set()
+    screen = loop.search.price_screen = NS(leaders={},intervals={('winner','X'):(1,2)})
+    precision = Precision(loop,{})
+    precision.heads['winner']=(dict(job='j',cost=200,N_X=[1],N_Y=[2]),None)
+    assert list(precision.ordered()) == [('j',None)]
+    assert precision.bands == {2:1}
+    screen.leaders['PR_DF/2nd']=(150,True,'winner')
+    assert list(precision.ordered()) == [('j',None)]
+    assert precision.bands == {2:1}

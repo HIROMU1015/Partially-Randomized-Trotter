@@ -295,7 +295,9 @@ class Precision:
             rounds = [x['id'] for x in case['rounds']]
             cost = a.get('cost')
             near = cost is not None and group in best and cost*100 <= best[group]*105
-            if screen and group in screen.leaders:
+            # The H6/H8 price ceiling screens competitors, not the V2 order.
+            # Keep its pre-ceiling 5% point-cost ranking for open heads.
+            if not self.grid_only and screen and group in screen.leaders:
                 evidence = [(screen.intervals.get((pid,axis)),n)
                             for pid,x,y in zip(rounds,a['N_X'],a['N_Y'],strict=True)
                             for axis,n in (('X',x),('Y',y))]

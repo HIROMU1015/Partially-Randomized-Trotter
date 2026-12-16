@@ -75,6 +75,19 @@ class IncrementalSearch:
         self.price_screen = None
 
     def __call__(self, planner):
+        if self.started or not getattr(planner, 'run', {}).get('h68_hold'):
+            return self._select(planner)
+        # Build the H6/H8 grid in one batch. Keep young collections enabled
+        # and let StageOne.defer collect the old generation at first dispatch.
+        import gc
+        thresholds = gc.get_threshold()
+        try:
+            gc.set_threshold(*thresholds[:2], max(thresholds[2], len(planner.answers.rows)))
+            return self._select(planner)
+        finally:
+            gc.set_threshold(*thresholds)
+
+    def _select(self, planner):
         state = planner.state
         if 'problem' not in state:
             planner.answers.dirty.clear()

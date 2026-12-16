@@ -141,6 +141,7 @@ class H68Closing(Closing):
             return
         screen = l.search.price_screen
         explicit = screen.cases.get(cid) if screen else None
+        eligible = explicit and screen._eligible(explicit)
         for cell in case['rounds']:
             pid = cell['id']
             direct = {}
@@ -168,7 +169,7 @@ class H68Closing(Closing):
                         w.quotes[pid] = points
                     if base and cell['q']>w.layer(cell)[4]:
                         self.pr_above[comparison_group(case)].add(pid)
-                    other = screen._lower(explicit,cell,axis,cell) if explicit and screen._eligible(explicit) else 0
+                    other = screen._lower(explicit,cell,axis,cell) if eligible else 0
                     yield base,max(0,other-base),point,False
 
     def update(self,sized):

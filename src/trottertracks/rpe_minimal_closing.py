@@ -211,6 +211,8 @@ class Closing:
                 tests=thresholds(info,cid,a,first,second,cuts)
                 blockers=[]
                 for name,cut in tests:
+                    if name=='main' and lo>cut:
+                        counts['price_excluded']+=1
                     if lo<=cut:
                         counts[name]+=1
                         blockers.append(name)
@@ -287,6 +289,8 @@ class Closing:
              assumed=counts['assumption'],held=len(held),waiting_families=pending_family,
              over_third=len(restricted))
 
+        if l.stage1 and group.startswith('PR_DF/'):
+            self.report[group]['price_excluded'] = counts['price_excluded']
         if l.stage1 and group in self.market.widths.rows:
             self.report[group]['width_removed'] = counts['width_removed']
 
