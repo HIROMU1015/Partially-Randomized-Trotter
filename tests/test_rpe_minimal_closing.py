@@ -226,14 +226,19 @@ def test_reference_precision_not_offered_in_band_without_a_pass():
     assert not list(p.ordered())
 
 
-def test_yoshida_open_minimum_uses_same_price_rule_in_kappa(monkeypatch):
+def test_fourth_open_minimum_uses_same_price_rule_in_kappa(monkeypatch):
+    for formula in ('4th', '4th(m5_best)'):
+        check_fourth_price_deferral(monkeypatch, formula)
+
+
+def check_fourth_price_deferral(monkeypatch, formula):
     import test_rpe_kappa_price_screen as fake
     from trottertracks.rpe_minimal_screen import WaveScreen
     from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
-    monkeypatch.setattr(fake, 'FORM', '4th')
+    monkeypatch.setattr(fake, 'FORM', formula)
     s = fake.scenario('H4')
     screen = WaveScreen(s.plan, s.cases, [s.winner], s.current, layers=[s.layer])
-    group = 'PR_DF/4th'
+    group = 'PR_DF/' + formula
     screen.leaders[group] = (1, False, 'other')
     c = s.seed[0]
     row = dict(configuration_id=c['id'], minimum_status='NO_CONFIRMED_GRID_POINT',

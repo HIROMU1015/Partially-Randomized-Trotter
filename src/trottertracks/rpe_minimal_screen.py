@@ -34,7 +34,7 @@ class WaveScreen(KappaPriceScreen):
         # An unresolved MSE can block the ordinary minimum, even though
         # SameR already rejected every surviving shot vector on price.
         if (projected is not row or self.system != 'H4' or not case
-                or comparison_group(case) != 'PR_DF/4th'
+                or comparison_group(case) not in ('PR_DF/4th', 'PR_DF/4th(m5_best)')
                 or row.get('minimum_status') not in ('PROVISIONAL_EVALUATED_MINIMUM',
                     'MSE_PASS_COST_UNAVAILABLE', 'NO_CONFIRMED_GRID_POINT')
                 or row.get('determination_kappa') or not row.get('allocations')
