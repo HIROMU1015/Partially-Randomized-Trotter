@@ -2407,3 +2407,31 @@ def test_h4_large_planner_after_normal_pass(tmp_path):
     extra=[t for n,t in p.assigned.values() if t.get('backfill_only')]
     assert len(extra)==2
     assert all(t['memory']==42*GIB and t['seconds']==4333 for t in extra)
+
+
+def test_h4_large_lookahead_preserves_short_candidates(tmp_path):
+    from trottertracks.rpe_minimal_worker import GIB
+    node = 'cpucluster017'
+    fixture(tmp_path, [.1]*8, nodes=(node,))
+    cfg = dict(read(tmp_path/'RUN.json'), molecule='H4')
+    for i,t in enumerate(cfg['tasks']):
+        t.update(memory=(42 if i < 4 else 2)*GIB, seconds=4333 if i < 4 else 120)
+    cfg['tasks'][0]['seconds'] = 120000
+    replace(tmp_path/'RUN.json',cfg)
+    replace(tmp_path/'OPS.json',dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+            live_cpu_backfill=True, h4_large_backfill=True, nodes={node:dict(cpu=96,memory=340*GIB)}))
+    p = Planner(tmp_path)
+    hb = p.inbox(node).with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    beat_data = dict(seq=1,state='running',cpu=0,memory=0,running=[],queued=[],received=0,actual_cpu=86)
+    replace(hb,beat_data)
+    p.distribute()
+    def assigned():
+        return [(t['request']['case'],t['number'],bool(t.get('backfill_only'))) for n,t in p.assigned.values()]
+    first = assigned()
+    assert first == [(0,1,False),(1,2,True),(2,3,True),(4,4,True),(5,5,True)]
+    p.distribute()  # Still in transit.
+    assert assigned() == first
+    replace(hb,dict(beat_data,seq=2,queued=list(p.assigned),received=5))
+    p.distribute()
+    assert assigned() == first
