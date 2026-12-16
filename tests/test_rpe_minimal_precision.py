@@ -209,3 +209,23 @@ def test_upper_memory_and_seconds_use_first_ten_and_update_peak():
     data=[(80,i) for i in range(1,11)]
     assert m.upper_estimate(data)==(100,6)
     assert m.upper_estimate(data+[(100,50)])==(125,6)
+
+
+def test_closure_uses_only_accepted_precision_for_this_source_and_allocation():
+    from trottertracks.rpe_minimal_loop import Round
+    loop, precision, result = setup()
+    loop.precision = precision
+    row = loop.answers.rows['1']
+    action = dict(kind='STRICT_CLOSURE', allocation=result['allocation'])
+    assert Round.decision_status(loop, action, '1', row) == 'INCONCLUSIVE'
+    precision.accept(result)
+    assert Round.decision_status(loop, action, '1', row) == m.PASS
+    assert row['outcome_status'] == 'INCONCLUSIVE'
+    for kind in ('MSE', 'TERMINAL', 'PRICE'):
+        assert Round.decision_status(loop, dict(action, kind=kind), '1', row) == 'INCONCLUSIVE'
+    other = loop.answers.rows['2']
+    assert Round.decision_status(loop, action, '2', other) == 'INCONCLUSIVE'
+    with pytest.raises(ValueError, match='Different refined closure'):
+        Round.decision_status(loop, action, '1', other)
+    with pytest.raises(ValueError, match='Different refined closure'):
+        Round.decision_status(loop, dict(action, allocation=m.allocation_id(other)), '1', other)

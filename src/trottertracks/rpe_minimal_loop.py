@@ -1011,6 +1011,20 @@ class Round:
             self.answers.pending.pop(key, None)
         self.checks = offered
 
+    def decision_status(self, action, source, request):
+        # Selection already uses Precision.accept's validated verdict. Keep the
+        # original Q3 receipt immutable and bind the refinement to this closure.
+        from .rpe_phase2_decision import PASS, allocation_id
+        status = self.answers.rows[source]['outcome_status']
+        if (action['kind'] == 'STRICT_CLOSURE' and status == 'INCONCLUSIVE'
+                and self.precision and self.precision.overrides.get(source) == PASS):
+            binding = self.precision.first[source]['precision']
+            if (binding['job'] != source or binding['allocation'] != action['allocation']
+                    or allocation_id(request) != action['allocation']):
+                raise ValueError('Different refined closure allocation')
+            return PASS
+        return status
+
     def decision(self, action, source, rank, *, diagnostic_bounds=None):
         from types import SimpleNamespace
         from rpe_hchain_auto_screen import ScreenBackend
@@ -1044,7 +1058,7 @@ class Round:
         request['request_id'] = source
         request['expected'].pop('signal_source', None)
         route.pop('interpreter', None)
-        prior = dict(request_id=source, identity=identity, status=row['outcome_status'])
+        prior = dict(request_id=source, identity=identity, status=self.decision_status(action, source, request))
         if action['kind'] == 'TERMINAL':
             prior['MSE_upper'] = terminal_upper(row)
         if action['kind'] == 'MSE':
