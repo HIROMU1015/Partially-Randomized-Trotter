@@ -237,6 +237,9 @@ class Monitor:
         large = s.waiting - manual
         held = pending.keys() - tasks.keys() - assigned - manual - large
         deferred = {k for k in held if pending[k].get('price_deferred')}
+        if s.widths.blocked:
+            deferred.update(k for k in held if pending[k]['kind']=='PREPARATION:compile'
+                            and self.loop.closing.suppressed(pending[k]))
         exhausted = {k for k in held if p.exhausted(k)}
         parked = {k for k in assigned-running if p.assigned[k][1].get('price_deferred')}
         deferred.update(parked)
@@ -480,6 +483,10 @@ class Monitor:
         for (pid,i),(level,c,_,_) in s.wanted.items():
             if comparison_group(c)!=group:
                 continue
+            # Leader demand survives a width hold. Leave calibration anchors
+            # eligible and let other open heads surface during the hold.
+            if level == -3 and pid in s.widths.blocked:
+                continue
             name = f'prices/{pid}-{i}.json'
             if ((pid,i) not in l.paid and s.paths.get((pid,i)) not in l.answers.pending
                     and s.ordinary.get(name) not in l.answers.pending
@@ -575,6 +582,8 @@ class Monitor:
             raise ValueError('already accepted')
         if any(name==v['output'] for v in p.run.get('held_compile',{}).values()):
             raise ValueError('manual hold')
+        if kind != 'calibration' and pid in stage.widths.blocked:
+            raise ValueError('leader price deferred by width')
         if any(name in t['request'].get('preparation',{}).get('outputs',())
                for t in list(p.answers.pending.values())+[t for n,t in p.assigned.values()]):
             raise ValueError('already waiting or running')

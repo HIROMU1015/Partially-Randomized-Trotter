@@ -18,7 +18,7 @@ def mon(tmp_path):
     p = NS(root=tmp_path, run={}, state={'dependencies':{'c':['sig']}}, answers=Answers(),
            assigned={}, ops=dict(nodes={'n':dict(cpu=96,memory=340*GIB)}),exhausted=lambda k:False)
     s = NS(cohorts={'FULL_PF/2nd':{'c'}},status={'leaders':{}},seed={'c'}, waiting=set(), unresolved=set(), consumers={},memory=NS(cells={}),
-           floor_excluded=set(),wanted={},ordinary={},paths={})
+           floor_excluded=set(),wanted={},ordinary={},paths={},widths=NS(blocked=set()))
     template = dict(method='FULL_PF',configuration_id='c',route=dict(kind='fixed',plan='fixed'))
     search = NS(ready={('FULL_PF','c'):(None,template)},heads={'c':dict(AXES,origin='fixed')},
                 offered=defaultdict(set))
@@ -158,6 +158,27 @@ def test_price_paths(mon,level,kind,pr):
     assert add(mon,target)['state']=='waiting'
     assert mon.p.answers.pending['k']['priority']==[level]
     assert add(mon,target,rid='duplicate')['state']=='refused'
+
+
+def test_held_leader_does_not_mask_open_precision(mon):
+    l=mon.loop
+    l.search.heads.clear()
+    l.precision=NS(heads={'c':(dict(AXES,job='job'),None)},available=True,holds={},cached={})
+    s=l.stage1
+    s.wanted['x',0]=-3,CASE,None,dict(id='x')
+    target=dict(kind='compile',physical_id='x',path=0)
+    s.widths.blocked.add('x')
+    assert mon.missing('FULL_PF/2nd') == dict(TARGET,kind='precision')
+    assert add(mon,target)['reason']=='leader price deferred by width'
+    assert not l.answers.pending
+    l.closing=NS(suppressed=lambda t: True)
+    l.answers.pending['a']=dict(key='a',kind='PREPARATION:compile',compile_shape=('FULL','2nd',0),
+                                request=dict(preparation=dict(stage='compile',outputs=['prices/x-0.json'])))
+    mon.account({}, {}, set())
+    assert mon.bucket['price_deferred']=={'a'} and not mon.bucket['dependency']
+    l.answers.pending.clear()
+    s.widths.blocked.clear()
+    assert mon.missing('FULL_PF/2nd') == target
 
 
 def test_precision_current_stage_only(mon):
