@@ -594,3 +594,85 @@ def test_partial_publication_pending_is_not_a_failed_width():
         w.configure(l)
         w.index(s,c)
         assert w.rows and not w.errors and not w.pending and len(w.checked)==1
+
+
+def pr_fixture():
+    from trottertracks.rpe_minimal_pr_width import PRWidths
+    c = case('winner',3)
+    cell, = c['rounds']
+    c['formula'] = cell['formula'] = '4th'
+    cell['system'] = 'H6'
+    s = setup(c)
+    s.pr_widths = PRWidths('H6')
+    l = s.loop
+    l.planner.run.update(molecule='H6',fixed_plan_sha256='plan')
+    l.worker = NS(__name__='h6_scope_worker',price=NS(__name__='price'))
+    l.plan = dict(compiler='c',binding=dict(system='H6',compiler='c'),
+                  pr_df_price_lowering='CONTROLLED_ZZ_CX_CRZ_CX_V1')
+    route = dict(compiler='c',control='symmetric_directional',price_function='h6_scope_worker.price',
+                 lowering=l.plan['pr_df_price_lowering'])
+    row = dict(route,molecule='H6',method='PR_DF',K=2,formula='4th',band='minimum',r_min=3,r_max=3,
+               calibration_paths=[8,8,24],calibration_q=[1,2,4],fixed_plan_sha256='plan',
+               status='complete',verdict='合格',delta='1/100',q_max=64)
+    l.planner.ops['pr_width'] = dict(route,version='v001',sha256='published',sections=[row])
+    s.probes[h.target_key(c,cell)] = [dict(cell,id='p'+str(q),q=q) for q in (1,2,4)]
+    for q,n in zip((1,2,4),(8,8,24)):
+        for i in range(n):
+            l.paid.add(('p'+str(q),i))
+            s.samples['p'+str(q),i] = dict(X=100,Y=200)
+    return s,c,row
+
+
+@pytest.mark.parametrize('key,value', [('fixed_plan_sha256','other'),('compiler','other'),
+    ('price_function','other'),('lowering','other'),('control','other'),('calibration_paths',[32,32,96]),
+    ('status','pending'),('verdict','幅なし'),('molecule','H8')])
+def test_pr_table_replaces_initial_rows_and_requires_same_route(key,value):
+    s,c,row = pr_fixture()
+    assert s.pr_widths.width(c['rounds'][0])
+    row[key] = value
+    assert s.pr_widths.configure(s.loop)
+    assert not s.pr_widths.width(c['rounds'][0])
+    wanted = {}
+    assert s.pr_upper(c,s.loop.search.results['PR_DF','winner'],wanted,{})[0] is None
+    assert len(wanted)==8 and all(v[0]==-3 for v in wanted.values())
+
+
+def test_pr_direct_and_provisional_mix_then_invalidate_one_layer():
+    s,c,row = pr_fixture()
+    l,w = s.loop,s.pr_widths
+    l.planner.ops['pr_width']['sections'].append(dict(row,formula='2nd',r_min=1,r_max=1,delta='9/100'))
+    w.configure(l)
+    paid = dict(c['rounds'][0],id='direct')
+    c['rounds'].append(paid)
+    for i in range(8):
+        l.paid.add(('direct',i))
+        s.samples['direct',i]=dict(X=100,Y=200)
+    best = dict(N_X=[1,3],N_Y=[2,4])
+    wanted = {}
+    assert s.pr_upper(c,best,wanted,{})==(1605,{'winner'})
+    assert not wanted
+    assert list(w.lower(c,[0]*4,l.paid))==[99,198,0,0]
+    w.observe(s,{'winner'},set())
+    assert len(w.checked)==1 and not w.invalid
+    for i in range(8):
+        l.paid.add(('winner',i))
+        s.samples['winner',i]=dict(X=100,Y=210)
+    assert w.observe(s,set(),{'winner'})=={'PR_DF/4th'}
+    assert w.invalid['4th/minimum']['axis']=='Y'
+    assert w.summary()['active']==['2nd/minimum']
+    assert s.pr_upper(c,best,wanted,{})==(1620,set())
+    assert not wanted
+
+
+def test_queued_direct_only_with_matching_row():
+    s,c,t = width_fixture()
+    l = s.loop
+    l.planner.ops.update(det_width=t,defer_compile_keys=['rte'])
+    s.widths.configure(l)
+    item = dict(key='x',priority=[-3],compile_shape=('FULL','2nd',28),
+                request=dict(preparation=dict(outputs=['prices/x-0.json'])))
+    assert l.closing.defer_queued(item)
+    assert not l.closing.defer_queued(dict(item,priority=[-2]))
+    assert l.closing.defer_queued(dict(item,key='rte',priority=[8]))
+    s.widths.rows.clear()
+    assert not l.closing.defer_queued(item)

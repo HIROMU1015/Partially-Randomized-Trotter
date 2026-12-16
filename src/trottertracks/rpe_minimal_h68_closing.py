@@ -1,13 +1,11 @@
 """Connect the H6/H8 stage-one frontier to the width and closing selectors."""
 from collections import defaultdict
-from fractions import Fraction
 
-from .rpe_hchain_price_wave import shot_weights
 from .rpe_minimal_cancellation import Neighbors, LIMIT
 from .rpe_minimal_closing import Closing
 from .rpe_minimal_leaders import LeaderPrices
 from .rpe_minimal_screen import comparison_group
-from .rpe_price_policy import fraction, model_interval
+from .rpe_price_policy import fraction
 
 
 class Frontier(LeaderPrices):
@@ -30,12 +28,9 @@ class Frontier(LeaderPrices):
             if missing and case['id'] in s.widths.provisional:
                 info.update(upper=str(s.widths.provisional[case['id']][0]),provisional=True)
         elif case['prefix']:
-            intervals = {}
-            missing = {c['id'] for c in case['rounds'] if s.require(wanted,case,None,c,8,-3)}
-            if not missing:
-                for c in case['rounds']:
-                    s.direct(c,intervals)
-                cost = sum(n*intervals[k]['hi'] for k,n in shot_weights(case,win) if n)
+            cost,missing = s.pr_upper(case,win,wanted,{})
+            if missing and cost is not None:
+                info.update(upper=str(cost),provisional=True)
         else:
             return  # The pure RTE track has no price upper endpoint.
         info['missing'] = len(missing)
@@ -74,14 +69,6 @@ class Frontier(LeaderPrices):
                     upper[g] = fraction(info['defer_upper']),model,info['cid']
                 else:
                     del upper[g]
-
-
-def validated(cell, point):
-    if cell['system']=='H6' and cell['method']=='PR' and cell['K']==2:
-        width = {('2nd',1):9, ('4th',3):1}.get((cell['formula'],cell['R_outer']))
-        if width:
-            return model_interval(point,Fraction(width,100))[0]
-    return 0
 
 
 class H68Closing(Closing):
@@ -176,8 +163,12 @@ class H68Closing(Closing):
                     yield q['lo'],0,q['point'],True
                 else:
                     point = points and points[axis]
-                    base = validated(cell,point) if point else 0
-                    if base and cell['q']>64:
+                    w = s.pr_widths
+                    delta = w.width(cell) if point and case['prefix'] else None
+                    base = point*(1-delta) if delta else 0
+                    if base:
+                        w.quotes[pid] = points
+                    if base and cell['q']>w.layer(cell)[4]:
                         self.pr_above[comparison_group(case)].add(pid)
                     other = screen._lower(explicit,cell,axis,cell) if explicit and screen._eligible(explicit) else 0
                     yield base,max(0,other-base),point,False
@@ -237,16 +228,37 @@ class H68Closing(Closing):
                      and (w.config is None or comparison_group(case) in w.rows or comparison_group(case) in w.pending)}
         for info in self.prices.status.values():
             for win in (info,info.get('ordinary',{})):
-                if win.get('provisional'):
+                if win.get('cid') in s.pr_widths.provisional:
+                    w.blocked.update(s.pr_widths.provisional[win['cid']])
+                elif win.get('provisional'):
                     w.blocked.update(w.provisional[win['cid']][1])
+
+    def defer_queued(self, task):
+        """Only mark already assigned leader work, or the named oversized RTE paths."""
+        from .rpe_minimal_h68 import price_id
+        s = self.market
+        if task['key'] in self.l.planner.ops.get('defer_compile_keys',()):
+            return True
+        if task['priority'][0] != -3:
+            return False
+        pid = price_id(task['request']['preparation'])
+        if pid in s.pr_widths.cells:
+            return bool(s.pr_widths.width(s.pr_widths.cells[pid][1]))
+        shape = task.get('compile_shape') or s.memory.cells.get(pid)
+        if shape and shape[0] in ('FULL','B0I'):
+            group = ('FULL_PF/' if shape[0]=='FULL' else 'TRUNCATED_PF/') + shape[1]
+            return group in s.widths.rows
+        return False
 
     def suppressed(self, task):
         from .rpe_minimal_h68 import price_id
         pid = price_id(task['request']['preparation'])
-        return pid in self.market.widths.blocked
+        # A calibration anchor may also be a physical leader cell.
+        return pid in self.market.widths.blocked and not (
+            pid in self.market.pr_widths.cells and task['priority'][0] == -2)
 
     def issue(self):
-        self.prices.pending.update((pid,0) for pid in self.market.widths.blocked)
+        self.prices.pending.update((pid,i) for pid in self.market.widths.blocked for i in range(8))
         super().issue()
 
     def reports(self):

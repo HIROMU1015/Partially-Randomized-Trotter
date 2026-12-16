@@ -63,6 +63,7 @@ class Monitor:
         self.signals = set()
         self.counts = defaultdict(Counter)
         self.members = {}
+        self.pr_cells = defaultdict(Counter)
         self.summary = defaultdict(Counter)
         self.bucket = {}
         self.tags = {}
@@ -167,6 +168,12 @@ class Monitor:
                 self.counts[group].subtract(previous)
                 self.counts[group].update(new)
                 self.members[cid] = new
+                if group.startswith('PR_DF/') and ('competitor' in previous) != ('competitor' in new):
+                    cells = self.pr_cells[group]
+                    for c in l.cases[cid]['rounds']:
+                        cells[c['id']] += 1 if 'competitor' in new else -1
+                        if not cells[c['id']]:
+                            del cells[c['id']]
         dirty.clear()
         s.monitor_bounds.clear()
         self.prev_upper = s.upper.copy()
@@ -218,7 +225,11 @@ class Monitor:
         held = pending.keys() - tasks.keys() - assigned - manual - large
         deferred = {k for k in held if pending[k].get('price_deferred')}
         exhausted = {k for k in held if p.exhausted(k)}
-        buckets = dict(running=running,queued=assigned-running,waiting=waiting,
+        parked = {k for k in assigned-running if p.assigned[k][1].get('price_deferred')}
+        deferred.update(parked)
+        if getattr(s,'pr_widths',None):
+            s.status['queue_deferred'] = {k:p.assigned[k][1]['memory'] for k in parked}
+        buckets = dict(running=running,queued=assigned-running-parked,waiting=waiting,
                        oversized=oversized-assigned,manual=manual,unresolved_large=large,
                        price_deferred=deferred,technical=exhausted-deferred,
                        dependency=held-deferred-exhausted)
@@ -252,6 +263,9 @@ class Monitor:
         p, l = self.p, self.loop
         s = l.stage1
         self.refresh()
+        pr = getattr(s,'pr_widths',None)
+        if pr:
+            s.status['pr_width'] = pr.summary()
         running = self.account(tasks,beats,oversized)
         head = {}
         def choose(t, reason):
@@ -263,7 +277,8 @@ class Monitor:
                                 memory=t.get('memory'),cpu=t.get('cpu'),seconds=t.get('seconds'))
                     head[group] = info
         # Priority order is the planner's own order. Do not rank a second time.
-        for t in sorted((v for k,(n,v) in p.assigned.items() if k not in running),key=ordering):
+        for t in sorted((v for k,(n,v) in p.assigned.items()
+                         if k not in running and not v.get('price_deferred')),key=ordering):
             choose(t,'worker_queue')
         needed = {g for (g,kind),n in self.summary['waiting'].items() if n and
                   g not in head}
@@ -319,6 +334,15 @@ class Monitor:
                                               issued=report['accepted'] + outstanding[group])
                     tab.update(state='within_eta' if report['state']=='許容幅の中' else 'range',
                                competitors=report['competitors'])
+            if pr and group.startswith('PR_DF/'):
+                info = tab.get('cancellation') or {}
+                leaders = {c['id'] for win in (leader or {},info.get('ordinary',{}))
+                           if (cid := win.get('configuration_id',win.get('cid')))
+                           for c in l.cases[cid]['rounds']}
+                cells = dict(leader=pr.counts(leaders,l.paid),
+                             competitor=pr.counts(self.pr_cells[group].keys()-leaders,l.paid))
+                tab['pr_cells'] = cells
+                s.status['pr_width'].setdefault('groups',{})[group] = cells
             if self.last.get(group) != tab:
                 self.changed[group] = now
                 self.last[group] = tab
@@ -392,6 +416,9 @@ class Monitor:
             differences=len(status['differences']),precision=status.get('precision'),
             price_hold=s.status.get('hold'),failures=status['preparation_failures'][:5])
         if getattr(l,'closing',None):
+            if pr:
+                result['pr_width'] = s.status['pr_width']
+                result['queue_deferred'] = s.status['queue_deferred']
             if 'det_width' in s.status:
                 result['det_width'] = s.status['det_width']
             result['closing_errors'] = [str(k)[:24]+' '+v[:130] for k,v in list(l.closing.errors.items())[:4]]

@@ -537,11 +537,13 @@ class Planner:
                 task.pop('standby')
                 self.prefetched.discard(key)
             needed = (key in pending and ready(pending[key])) or (standby and key in tasks)
-            # An existing assignment belongs to the worker, including its
-            # queue. A new price bound must not revoke or park that work.
-            keep = (closing and widths and task['kind']=='PREPARATION:compile'
-                    and ((blocked_cells and closing.suppressed(task))
-                         or (not needed and task.get('contender') in widths.rows)))
+            # The existing same-number update is ignored if the worker has
+            # already started the key. A withdrawal could cancel a live wrapper.
+            price = closing and widths and task['kind']=='PREPARATION:compile'
+            park = price and closing.defer_queued(task)
+            keep = (price and (park or task.get('price_deferred')
+                    or (blocked_cells and closing.suppressed(task))
+                    or (not needed and task.get('contender') in widths.rows)))
             needed = needed or keep
             if lost or (node, key) in skipped or not needed or key in rows:
                 if key not in rows or (hb and key in hb['running']):
@@ -549,6 +551,16 @@ class Planner:
                 else:
                     del self.assigned[key]
                 continue
+            if keep and hb and key in hb.get('queued', ()):
+                if bool(park) != bool(task.get('price_deferred')):
+                    revised = task.copy()
+                    if park:
+                        revised['price_deferred'] = True
+                    else:
+                        revised.pop('price_deferred')
+                    updates[node].append(revised)
+                if park:
+                    continue
             if (not keep and hb and key in hb.get('queued', ()) and key in pending and not standby
                     and task['priority'] != [2**63-1]):
                 # The worker accepts a same-number refresh only while still queued.

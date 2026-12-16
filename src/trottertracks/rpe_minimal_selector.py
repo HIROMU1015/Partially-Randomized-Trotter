@@ -91,6 +91,8 @@ class IncrementalSearch:
             self.loop = Round(planner, self)
         stage = getattr(self.loop,'stage1',None)
         widths_changed = stage and getattr(self.loop,'closing',None) and stage.widths.configure(self.loop)
+        if stage and getattr(self.loop,'closing',None):
+            widths_changed = stage.pr_widths.configure(self.loop) or widths_changed
         if widths_changed:
             stage.retry = True
         if not widths_changed and not answers.dirty and self.loop is not None and self.loop.started:

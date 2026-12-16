@@ -12,6 +12,7 @@ from .rpe_hchain_determination import FAIL
 from .rpe_hchain_matched_price import prediction_weights
 from .rpe_hchain_price_wave import PASS, shot_weights
 from .rpe_minimal_det_width import Widths
+from .rpe_minimal_pr_width import PRWidths, PATHS
 from .rpe_minimal_memory import CompileMemory, shape
 from .rpe_minimal_samer import PREFETCH_BYTES, PricePaths
 from .rpe_minimal_screen import comparison_group
@@ -109,6 +110,7 @@ class StageOne(PricePaths):
         self.allowed_methods = ('FULL_PF', 'TRUNCATED_PF')
         self.exact = {}
         self.widths = Widths()
+        self.pr_widths = PRWidths(loop.planner.run.get('molecule'))
         self.ranking = {}
         self.updated = set()
         self.cohorts = defaultdict(set)
@@ -454,7 +456,7 @@ class StageOne(PricePaths):
             if key not in self.probes:
                 self.probes[key] = samer_designs([case], pid, self.loop.worker)[0]['anchors']
             anchors = self.probes[key]
-            work = [(p,n) for p,n in zip(anchors, (8,8,24), strict=True)]
+            work = [(p,n) for p,n in zip(anchors, PATHS, strict=True)]
             for p,n in work:
                 pending |= self.require(wanted, case, pid, p, n, -2)
             campaigns.append((work, missing))
@@ -466,7 +468,57 @@ class StageOne(PricePaths):
                       for a in 'XY'} for p,n in work]
             for _,target in missing:
                 points[target['id']] = fit(target['q'], means)
+                if self.pr_widths.width(target):
+                    self.pr_widths.quotes[target['id']] = points[target['id']]
         return points
+
+    def prediction(self, case, cell, wanted=None):
+        """Use the same fitted point for both endpoints and the P4 comparison."""
+        pid = cell['id']
+        w = self.pr_widths
+        if pid in w.quotes:
+            return w.quotes[pid]
+        key = target_key(case,cell)
+        if key not in self.probes:
+            self.probes[key] = samer_designs([case],pid,self.loop.worker)[0]['anchors']
+        work = list(zip(self.probes[key],PATHS,strict=True))
+        pending = False
+        for probe,n in work:
+            if wanted is not None:
+                pending |= self.require(wanted,case,pid,probe,n,-2)
+            if not all((probe['id'],i) in self.loop.paid for i in range(n)):
+                pending = True
+                w.dependents[probe['id']].add(pid)
+        if not pending:
+            means = [{a:sum(fraction(self.sample(p['id'],i)[a]) for i in range(n))/n
+                      for a in 'XY'} for p,n in work]
+            w.quotes[pid] = fit(cell['q'],means)
+            return w.quotes[pid]
+
+    def pr_upper(self, case, best, wanted, intervals):
+        w = self.pr_widths
+        need, covered, upper = set(), set(), {}
+        for cell in case['rounds']:
+            pid = cell['id']
+            if self.direct(cell,intervals):
+                for a in 'XY':
+                    upper[pid,a] = intervals[pid,a]['hi']
+                continue
+            need.add(pid)
+            delta = w.width(cell)
+            if not delta:
+                self.require(wanted,case,None,cell,8,-3)
+                continue
+            covered.add(pid)
+            point = self.prediction(case,cell,wanted)
+            if point:
+                for a in 'XY':
+                    upper[pid,a] = point[a]*(1+delta)
+        w.provisional[case['id']] = covered
+        weights = [(k,n) for k,n in shot_weights(case,best) if n]
+        if need == covered and all(k in upper for k,n in weights):
+            return sum(n*upper[k] for k,n in weights),need
+        return None,need
 
     def strict(self, case):
         from rpe_hchain_q3 import verify_signal_input
@@ -572,13 +624,9 @@ class StageOne(PricePaths):
         need = set()
         high = None
         if ready and pr:
-            for cell in case['rounds']:
-                if self.require(wanted,case,None,cell,8,-3):
-                    need.add(cell['id'])
-            if not need:
-                high = sum(n*intervals[k]['hi'] for k,n in shot_weights(case,best) if n)
-                if self.strict(case):
-                    upper[group] = high, False, cid
+            high,need = self.pr_upper(case,best,wanted,intervals)
+            if high is not None and self.strict(case):
+                upper[group] = high, bool(need), cid
         elif not pr:
             price, need = self.deterministic(case,best,wanted,True)
             if not need or cid in self.widths.provisional:
@@ -590,7 +638,7 @@ class StageOne(PricePaths):
                 self.changes[group] += 1
             self.previous[group] = cid
         return dict(configuration_id=cid, M=m, cost=str(price), families=len(families),
-                    **({'provisional':True} if not pr and cid in self.widths.provisional else {}),
+                    **({'provisional':True} if (pr and need and high is not None) or (not pr and cid in self.widths.provisional) else {}),
                     ready=ready, direct_missing=len(need) if ready else None,
                     price_upper=str(high) if high is not None else None,
                     upper=str(high) if group in upper else None, changes=self.changes[group])
@@ -618,6 +666,11 @@ class StageOne(PricePaths):
                         widths.receive(self,pid)
         revised_width = widths.changed.copy()
         widths.changed.clear()
+        if getattr(loop,'closing',None):
+            arrivals = {price_id(loop.answers.rows.get(k,{})) for kind,k in changed
+                        if kind.startswith('PREPARATION:')}
+            arrivals.discard(None)
+            revised_width.update(self.pr_widths.observe(self,touched,arrivals))
         if revised_width:
             self.retry = True
             for g in revised_width:
@@ -717,6 +770,9 @@ class StageOne(PricePaths):
                 prices = screen._prices(explicit,explicit)
             else:
                 prices = (self.intervals.get((c['id'],a),{}).get('lo',0) for c in case['rounds'] for a in 'XY')
+            w = self.pr_widths
+            if case['prefix'] and w.quotes:
+                prices = w.lower(case,prices,self.loop.paid)
         return sum(n*p for n,p in zip(vector,prices,strict=True))
 
     def allocation(self, cid, vector):

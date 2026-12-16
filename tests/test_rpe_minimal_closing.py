@@ -27,9 +27,12 @@ def test_componentwise_and_intervals():
 
 @pytest.mark.parametrize("molecule",["H6","H8"])
 def test_h68_closure_limits_and_verified_layers(molecule):
-    from trottertracks.rpe_minimal_h68_closing import validated
+    from trottertracks.rpe_minimal_pr_width import PRWidths
     from trottertracks.rpe_minimal_planner import contender_fits
     cell = dict(system=molecule,method='PR',formula='2nd',K=2,actual_step=F(1,3),q=64,R_outer=1)
+    def validated(value,point):
+        delta = PRWidths(molecule).width(dict(value,id='c',prefix=1))
+        return point*(1-delta) if delta else 0
     assert validated(cell,100)==(91 if molecule=='H6' else 0)
     assert validated(dict(cell,formula='4th',R_outer=3),100)==(99 if molecule=='H6' else 0)
     for fields in [dict(R_outer=2),dict(formula="4th(m5_best)"),dict(K=1)]:

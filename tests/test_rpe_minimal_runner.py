@@ -2334,9 +2334,9 @@ def test_width_leaves_queue_and_running_intact_and_blocks_new_assignments(tmp_pa
                                     nodes=dict(a=dict(cpu=14,memory=2**30))))
     p = Planner(tmp_path)
     widths = NS(blocked=set(),rows={})
-    stage = NS(widths=widths,status={})
-    closing = NS(market=stage,update=lambda sized:None)
-    closing.suppressed = lambda t:H68Closing.suppressed(closing,t)
+    stage = NS(widths=widths,status={},pr_widths=NS(cells={}))
+    closing = H68Closing.__new__(H68Closing)
+    closing.l,closing.market,closing.update = NS(planner=p),stage,lambda sized:None
     p.selector = NS(loop=NS(stage1=stage,closing=closing,precision=None))
     for task in p.answers.pending.values():
         i = task['request']['case']
@@ -2356,3 +2356,39 @@ def test_width_leaves_queue_and_running_intact_and_blocks_new_assignments(tmp_pa
     assert json.dumps({k:p.assigned[k] for k in [running,queued]},sort_keys=True)==before
     assert [t['request']['case'] for n,t in p.assigned.values()]==[0,1,4]
     assert bool(list(p.assigned.values())[-1][1].get('backfill_only')) == (free_memory==0)
+
+
+def test_h68_queue_deferral_ignores_start_race_and_releases_on_invalidation(tmp_path):
+    from types import SimpleNamespace as Obj
+    from trottertracks.rpe_minimal_h68_closing import H68Closing
+    cfg = fixture(tmp_path, [])
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    keys = [p.answers.offer(dict(route={}, preparation=dict(stage='compile',
+             inputs={'PLAN.json':'p'},source={'commit':'fixed'},outputs=[f'prices/c{i}-0.json'])),
+             priority=[-3],compile_shape=('B0I','4th',11)) for i in range(3)]
+    p.distribute()
+    w.receive()
+    live,race,park = keys
+    assert set(keys)==w.queue.keys()
+    original = w.queue.copy()
+    w.active.update((k,w.queue.pop(k)) for k in (live,race))
+    replace(w.heartbeat,dict(beat(tmp_path),seq=2,received=3,running=[live],queued=[race,park]))
+    stage = Obj(widths=Obj(rows={'TRUNCATED_PF/4th':1},blocked=set()),status={},pr_widths=Obj(cells={}))
+    closing = H68Closing.__new__(H68Closing)
+    closing.update = lambda sized: None
+    loop = Obj(planner=p,stage1=stage,precision=None,closing=closing)
+    closing.l,closing.market = loop,stage
+    p.selector = Obj(loop=loop)
+    p.distribute()
+    w.receive()
+    assert w.active=={k:original[k] for k in (live,race)}
+    assert w.queue[park]==dict(original[park],price_deferred=True)
+    assert Planner(tmp_path).assigned[park][1]==w.queue[park]
+    replace(w.heartbeat,dict(beat(tmp_path),seq=3,received=3,running=[live,race],queued=[park]))
+    stage.widths.rows.clear()
+    p.distribute()
+    w.receive()
+    assert w.queue[park]==original[park] and not w.errors
+    assert p.issued['preparation']==3
