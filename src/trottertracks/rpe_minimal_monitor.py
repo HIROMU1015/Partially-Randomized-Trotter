@@ -108,8 +108,8 @@ class Monitor:
             else:
                 for g,items in self.closing.wanted.items():
                     if pair in items:
-                        band,cid,cell=items[pair]
-                        if cell and task_type==('P4' if band==2 else 'compile'):
+                        paths,cid,cell=items[pair]
+                        if cell and task_type==('P4' if paths==8 else 'compile'):
                             break
                 else:
                     raise ValueError('not requested by current closing rules')
@@ -118,7 +118,7 @@ class Monitor:
                 def build():
                     key=market.offer(case,pid,cell,i,leader=l.leader_prices.adapter)
                     self.closing.pending[pair]=key
-                    self.closing.promote[key]=g,band
+                    self.closing.promote[key]=g,(-self.closing.values[g][pair],*pair)
                     self.closing.priorities()
                     return key
             if memory>self.closing.capacity:
@@ -339,10 +339,10 @@ class Monitor:
                     stage=self.closing.wanted[g][waiting]
                     row['next']=dict(physical_id=waiting[0],path=waiting[1],reason='dependency',
                                      kind='calibration' if stage[2] is None else
-                                          'P4' if stage[0]==2 else 'compile')
+                                          'P4' if stage[0]==8 else 'compile')
                 elif row['state'] in ('許容幅の中','規則の中で全敗'):
                     row['next']=dict(reason='規則上なし')
-                elif row['held'] or row['undecided'] or g.startswith(('RTE/','PR_DF/4th')):
+                elif row['held'] or row['undecided'] or g.startswith('RTE/'):
                     row['next']=dict(reason='判断待ち')
                 else:
                     row['next']=dict(reason='dependency')

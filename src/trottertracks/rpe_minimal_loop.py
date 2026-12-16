@@ -949,17 +949,30 @@ class Round:
                 break
             offered.add(key)
         exhausted = set()
-        if self.precision and self.precision.available:
-            begin = time.monotonic()
-            try:
-                self.precision.offer(slots, offered)
-                if self.closing:
-                    self.precision.offer_upper(slots, offered)
-                self.planner.issues.pop(('precision_queue','retry'),None)
-            except Exception as exc:
-                self.planner.issue('precision_queue','retry',exc)
-            self.precision.seconds += time.monotonic()-begin
-        for rank, (source, action) in enumerate(self.actions):
+
+        def checks_in_order():
+            # Reserve slots for cheap terminal exclusions before refining MSE.
+            if self.closing:
+                for rank, item in enumerate(self.actions):
+                    if item[1]['kind'] == 'TERMINAL':
+                        yield rank, item
+            if len(offered) >= slots:
+                return
+            if self.precision and self.precision.available:
+                begin = time.monotonic()
+                try:
+                    self.precision.offer(slots, offered)
+                    if self.closing:
+                        self.precision.offer_upper(slots, offered)
+                    self.planner.issues.pop(('precision_queue','retry'),None)
+                except Exception as exc:
+                    self.planner.issue('precision_queue','retry',exc)
+                self.precision.seconds += time.monotonic()-begin
+            for rank, item in enumerate(self.actions):
+                if not self.closing or item[1]['kind'] != 'TERMINAL':
+                    yield rank, item
+
+        for rank, (source, action) in checks_in_order():
             if len(offered) >= slots:
                 break
             try:
@@ -1053,4 +1066,6 @@ class Round:
                                           precision_adapter=adapter,cpu=1,memory=10*2**30,seconds=1800)
             return self.answers.offer(spec, priority=(2,rank), dependencies=[source],
                     precision_adapter=adapter, cpu=1, memory=config['memory'], seconds=config['seconds'])
-        return self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])
+        priority = ((0, 0, 0, rank) if self.closing and action['kind']=='TERMINAL'
+                    else (self.plan['scope']['M']+1, rank))
+        return self.answers.offer(spec, priority=priority, dependencies=[source])

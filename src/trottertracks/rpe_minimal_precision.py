@@ -287,7 +287,7 @@ class Precision:
                 band = -1  # Restore existing evidence before spending CPU on more heads.
             elif near:
                 band = 0
-            elif group not in best and pr and not group.startswith('RTE/2nd'):
+            elif group not in best and pr:
                 band = 1
             else:
                 band = 2 if pr else 3

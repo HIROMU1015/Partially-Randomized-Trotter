@@ -234,8 +234,11 @@ class IncrementalSearch:
                 if template and (head := result['pending_request']):
                     self.ready[key] = candidate, template
                     request = allocation_request(template, head)
+                    rank = state.get('priorities', {}).get(cid, [0])
+                    if getattr(self.loop, 'closing', None):
+                        rank = [0, 0, 1, *rank]  # Q3 before contender prices, after leader U
                     self.offered[key].add(answers.offer(
-                        request, priority=state.get('priorities', {}).get(cid, [0]),
+                        request, priority=rank,
                         dependencies=state.get('dependencies', {}).get(cid, ())))
                 planner.issues.pop(('series', key), None)
             except Exception as exc:

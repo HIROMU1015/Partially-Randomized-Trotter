@@ -15,12 +15,17 @@ from .rpe_phase2_decision import allocation_id
 from .rpe_minimal_store import read
 
 
-def priority(group):
+def paths_per_cell(group):
     if group.startswith(('FULL_PF/', 'TRUNCATED_PF/')):
-        return 1 if group.endswith('/2nd') else 4
-    if group == 'PR_DF/2nd':
-        return 2
-    return None
+        return 1
+    if group.startswith('PR_DF/'):
+        return 8
+    return 0  # RTE retains its one-sided test.
+
+
+def measurement_value(gain, gap, cpu_seconds):
+    """Fraction of a competitor's remaining gap per CPU second, for order only."""
+    return (1. if gain >= gap else float(gain/gap)) / max(1, cpu_seconds)
 
 
 def remaining(cid, row, proofs):
@@ -98,6 +103,7 @@ class Closing:
         self.report={}
         self.targets={}
         self.wanted={}
+        self.values={}
         self.pending={}
         self.completed=defaultdict(dict)
         self.errors={}
@@ -170,7 +176,13 @@ class Closing:
         first=l.search.leaders.get(group,{}).get('key')
         ordinary=info.get('ordinary',{}).get('cid')
         second=l.search.results[l.cases[ordinary]['method'],ordinary]['evidence'] if ordinary else None
-        band=priority(group)
+        paths=paths_per_cell(group)
+        values=Counter()
+        budgets={}
+        def budget(case,cell):
+            if cell['id'] not in budgets:
+                budgets[cell['id']]=self.budgets(case,cell)
+            return budgets[cell['id']]
         counts=Counter()
         lower=None
         may_refine=[]
@@ -204,9 +216,12 @@ class Closing:
                     if blockers or (not info.get('upper') and group in ('RTE/2nd','RTE/4th(m5_best)')):
                         may_refine.append((lo,key))
                 head=False
-                if not blockers or not band:
+                if not blockers or not paths:
                     continue
                 if missing:
+                    # Price a shared prerequisite once. Split the credit among
+                    # the missing inputs needed to obtain this allocation's point.
+                    count=sum(len(l.samer.missing.get(case['rounds'][i]['id'],())) for i in missing)
                     for i in sorted(missing):
                         pid=case['rounds'][i]['id']
                         pairs=l.samer.missing.get(pid,())
@@ -216,29 +231,38 @@ class Closing:
                             if pair in l.samer.deferred:
                                 held.add(cid)
                             else:
-                                wanted.setdefault(pair,(band,cid,None))
+                                wanted.setdefault(pair,(paths,cid,None))
+                                if pair in l.samer.needed:
+                                    _,cost=budget(case,l.samer.needed[pair][2])
+                                    values[pair]+=1/(count*max(1,cost))
                     continue
                 # Only the next physical cell per competitor. Re-rank after reception.
+                gap=max(tests[name] for name in blockers)-lo
                 best=None
                 for j,gain in gains.items():
                     if gain<=0:
                         continue
                     cell=case['rounds'][j]
                     pid=cell['id']
-                    memory,cost=self.budgets(case,cell)
+                    memory,cost=budget(case,cell)
                     if memory>self.capacity:
                         held.add(pid)
                         nodes.add(pid)
                         continue
-                    score=gain/cost if band==2 else gain
+                    todo=[(pid,i) for i in range(paths)
+                          if (pid,i) not in l.paid and (pid,i) not in l.samer.p4_paths]
+                    if not todo:
+                        continue
+                    # Preserve the choice within each allocation. Only the order
+                    # across the selected cells uses shared savings per CPU second.
+                    score=gain/cost if paths==8 else gain
                     if best is None or score>best[0]:
-                        best=score,cell
+                        best=score,cell,todo,measurement_value(gain,gap,cost*len(todo))
                 if best:
-                    cell=best[1]
-                    for i in range(8 if band==2 else 1):
-                        pair=cell['id'],i
-                        if pair not in l.paid and pair not in l.samer.p4_paths:
-                            wanted.setdefault(pair,(band,cid,cell))
+                    _,cell,todo,value=best
+                    for pair in todo:
+                        wanted.setdefault(pair,(paths,cid,cell))
+                        values[pair]+=value
                 elif not gains or not any(gains.values()):
                     held.add(cid)
         pending_family=self.family_open.get(group,0)
@@ -251,9 +275,10 @@ class Closing:
         else:
             state='許容幅の中'
         self.hold_nodes[group]=len(nodes)
-        self.targets[group]=[(not group.endswith('/2nd'),group,lo,k) for lo,k in may_refine
+        self.targets[group]=[(lo,k) for lo,k in may_refine
                              if info.get('upper') or lo==lower]
         self.wanted[group]=wanted
+        self.values[group]=values
         self.report[group]=dict(state=state,leader=info.get('cid'),upper=info.get('upper'),
              ordinary_upper=info.get('ordinary',{}).get('upper'),lower=str(lower) if lower is not None else None,
              competitors=counts['main'],ordinary=counts['ordinary'],undecided=counts['undecided'],
@@ -304,19 +329,25 @@ class Closing:
         l=self.l
         market=l.samer
         active={}
-        for group in sorted(self.wanted,key=lambda g:priority(g) or 10):
+        values=Counter()
+        for group in self.wanted:
             for pair,data in self.wanted[group].items():
                 if pair in l.paid or pair in market.p4_paths or pair in l.leader_prices.pending:
                     continue
                 active.setdefault(pair,(group,*data))
+                values[pair]+=self.values[group][pair]
         for pair,key in list(self.pending.items()):
             if pair not in active:
-                if key not in l.planner.assigned:
+                if l.leader_prices.pending.get(pair)==key:
+                    # The same packet is now needed for U. Keep its leader rank.
+                    if key in l.answers.pending:
+                        l.answers.pending[key].pop('contender',None)
+                elif key not in l.planner.assigned:
                     l.answers.pending.pop(key,None)
                 del self.pending[pair]
         for key,prior in self.base_priority.items():
             task=l.answers.pending.get(key)
-            if task and key in self.promote and task['priority'][:2]==[0,self.promote[key][1]]:
+            if task and key in self.promote and task['priority'][:2]==[0,4]:
                 task['priority']=prior
                 task.pop('contender',None)
         self.base_priority={}
@@ -324,9 +355,9 @@ class Closing:
         offers=Counter()
         # Keep large wave construction outside the planner's critical path.
         built=0
-        # Avoid letting an entire calibration backlog precede all direct requests.
-        for pair,(g,band,cid,cell) in sorted(active.items(),key=lambda entry:
-                (entry[1][1]==2 and entry[1][3] is None,entry[1][1])):
+        # Build and dispatch in the same order, including all paths of each cell.
+        for pair in sorted(active,key=lambda p:(-values[p],p)):
+            g,_,cid,cell=active[pair]
             try:
                 key=self.pending.get(pair) or market.jobs.get(pair)
                 if key not in l.answers.pending:
@@ -347,7 +378,7 @@ class Closing:
                     continue
                 if cell is not None:
                     self.pending[pair]=key
-                self.promote[key]=g,band
+                self.promote[key]=g,(-values[pair],*pair)
                 offers[g]+=1
                 self.errors.pop(pair,None)
             except (KeyError,TypeError,ValueError,ArithmeticError,OSError) as exc:
@@ -357,10 +388,9 @@ class Closing:
             r.update(issued=len(done)+offers[g],accepted=len(done),cpu_seconds=round(sum(done.values()),3))
 
     def priorities(self):
-        for key,(g,band) in self.promote.items():
+        for key,(g,rank) in self.promote.items():
             t=self.l.answers.pending.get(key)
             if t is not None:
-                if t.get('contender')!=g or t['priority'][:2]!=[0,band]:
+                if key not in self.base_priority:
                     self.base_priority[key]=t['priority']
-                    t['priority']=[0,band,*t['priority']]
-                t['contender']=g
+                t.update(priority=[0,4,*rank],contender=g)

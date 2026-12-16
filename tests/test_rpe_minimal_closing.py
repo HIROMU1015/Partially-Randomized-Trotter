@@ -2,7 +2,7 @@ from fractions import Fraction as F
 from types import SimpleNamespace as Obj
 import json
 
-from trottertracks.rpe_minimal_closing import remaining, thresholds, bounds, priority, PASS, FAIL
+from trottertracks.rpe_minimal_closing import remaining, thresholds, bounds, paths_per_cell, measurement_value, Closing, PASS, FAIL
 from trottertracks.rpe_minimal_memory import CompileMemory
 from trottertracks.rpe_minimal_monitor import Monitor
 
@@ -12,8 +12,32 @@ def test_limits_and_order():
     assert dict(thresholds(leader,'c',dict(status=PASS),1,2))==dict(main=100,ordinary=200)
     assert dict(thresholds(leader,'a',dict(job=1,status=PASS),1,2))=={}
     assert dict(thresholds(leader,'a',dict(job=3,status='INCONCLUSIVE'),1,2))['ordinary']==200
-    assert priority('FULL_PF/2nd')<priority('PR_DF/2nd')<3<priority('TRUNCATED_PF/4th')
-    assert priority('PR_DF/4th') is priority('RTE/2nd') is None
+    for formula in ('2nd','4th','4th(m5_best)'):
+        assert paths_per_cell('FULL_PF/'+formula)==paths_per_cell('TRUNCATED_PF/'+formula)==1
+        assert paths_per_cell('PR_DF/'+formula)==8
+        assert paths_per_cell('RTE/'+formula)==0
+
+
+def test_closing_shared_fourth_measurement_stops_at_the_same_cut():
+    group='PR_DF/4th'
+    cell={'id':'shared'}
+    market=Obj(p4_paths={('shared',2):'old'},jobs={})
+    live=Obj(planner=None, paid={('shared',1)}, samer=market,
+             cases={cid:{'rounds':[cell]} for cid in ('a','b')},
+             search=Obj(leaders={}), precision=Obj(first={}))
+    cl=Closing(live)
+    cl.capacity=100
+    cl.family_open={group:0}
+    cl.budgets=lambda case,c:(50,10)
+    info=dict(cid='winner',upper='105')
+    for cid in live.cases:
+        cl.groups[group][cid]=[(dict(job=cid,status=PASS),(98,98,set(),{0:4}))]
+    cl.scan(group,info)
+    assert set(cl.wanted[group])=={('shared',i) for i in (0,3,4,5,6,7)}
+    assert cl.values[group]['shared',0]==2*measurement_value(4,2,60)
+    assert measurement_value(4,2,60)>measurement_value(4,2,120)>measurement_value(1,2,120)
+    cl.scan(group,dict(info,upper='100'))
+    assert not cl.wanted[group] and not cl.values[group]
 
 
 def test_componentwise_and_intervals():
@@ -106,3 +130,68 @@ def test_worker_actual_cpu_delta(monkeypatch,tmp_path):
     sample,actual=worker.cpu_sample(None,p)
     assert sample==(2.,171) and actual is None
     assert worker.cpu_sample((1.,21),p)[1]==1.5
+
+
+def test_closing_same_priority_for_shared_work_across_orders():
+    market=Obj(p4_paths={},jobs={})
+    live=Obj(planner=Obj(assigned={},exhausted=lambda k:False), paid=set(), samer=market,
+             answers=Obj(pending={}), leader_prices=Obj(pending={},adapter=True),
+             cases={},search=Obj(leaders={}),precision=Obj(first={}))
+    def offer(case,pid,cell,i,leader):
+        assert leader
+        live.answers.pending[pid,i]=dict(priority=[0,-1])
+        return pid,i
+    market.offer=offer
+    cl=Closing(live)
+    cl.capacity=100
+    cl.family_open={}
+    cl.budgets=lambda case,c:(50,c['seconds'])
+    for formula,cost in [('2nd',20),('4th',10),('4th(m5_best)',10)]:
+        group='PR_DF/'+formula
+        cell=dict(id=formula,seconds=cost)
+        live.cases[formula]=dict(rounds=[cell])
+        cl.groups[group][formula]=[(dict(job=formula,status=PASS),(98,98,set(),{0:4}))]
+        cl.scan(group,dict(cid='winner',upper='105'))
+    for _ in range(2):
+        cl.issue()
+        cl.priorities()
+    tasks=live.answers.pending
+    assert len(tasks)==24
+    assert all(tasks[f,i]['contender']=='PR_DF/'+f for f,i in tasks)
+    assert tasks['4th',0]['priority'][:3]==tasks['4th(m5_best)',0]['priority'][:3]
+    assert [0,-1]<[0,0,0]<[0,3,1]<tasks['4th',7]['priority']<tasks['2nd',0]['priority']
+    cl.scan('PR_DF/4th',dict(cid='winner',upper='100'))
+    cl.issue()
+    assert len(tasks)==16 and all(f!='4th' for f,i in tasks)
+    pair=('4th(m5_best)',0)
+    live.leader_prices.pending[pair]=pair
+    tasks[pair]['priority']=[0,-1]
+    cl.issue()
+    cl.priorities()
+    assert tasks[pair]==dict(priority=[0,-1]) and pair not in cl.pending
+
+
+def test_cheap_terminal_gets_the_last_slot_before_precision():
+    from trottertracks.rpe_minimal_loop import Round
+    loop=Round.__new__(Round)
+    loop.closing=True
+    loop.planner=Obj(run=dict(screen_files={}),ops=dict(nodes={'here':dict(cpu=1)}),
+                     assigned={},issues={},exhausted=lambda k:False)
+    loop.answers=Obj(rows={},pending={})
+    loop.state=dict(policy={})
+    loop.checks=set()
+    loop.actions=[('a',dict(kind='PRICE')),('b',dict(kind='TERMINAL'))]
+    calls=[]
+    loop.precision=Obj(available=True,seconds=0,
+        offer=lambda slots,offered:calls.append('precision'),
+        offer_upper=lambda slots,offered:calls.append('upper'))
+    def decision(action,source,rank):
+        calls.append((action['kind'],rank))
+        loop.answers.pending[source]=dict(dependencies=[])
+        return source
+    loop.decision=decision
+    loop.fill_checks(cpu_wait=False)
+    assert loop.checks=={'b'} and calls==[('TERMINAL',1)]
+    loop.actions.pop()
+    loop.fill_checks(cpu_wait=False)
+    assert calls[1:]==['precision','upper',('PRICE',0)]
