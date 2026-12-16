@@ -42,6 +42,10 @@ BACKFILL_MEMORY = 16 * GIB
 BACKFILL_SECONDS = 1800
 
 
+def large_backfill(ops, node):
+    return node == 'cpucluster017' and ops.get('h4_large_backfill') is True
+
+
 def backfill_size(task):
     return task['memory'] <= BACKFILL_MEMORY and task['seconds'] <= BACKFILL_SECONDS
 
@@ -82,7 +86,7 @@ class LiveMemory:
                           reclaim=False, minimum=None, regular_signal9=0)
         self.stats.update(previous)
 
-    def budget(self, worker, available, enabled):
+    def budget(self, worker, available, enabled, *, headroom=FLOOR):
         if not enabled:
             self.history.clear()
             self.stats['reclaim'] = False
@@ -134,7 +138,7 @@ class LiveMemory:
         if any(v['pgid'] not in usage or usage[v['pgid']][0] <= 0 for v in extra):
             return 0
         growth = sum(max(0, v['memory']-usage[v['pgid']][0]) for v in extra)
-        return max(0, available-FLOOR-drop-growth)
+        return max(0, available-headroom-drop-growth)
 
 
 def kill_group(pgid):
@@ -554,6 +558,7 @@ class Worker:
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
         initial_cpu = cpu
         enabled = ops.get('live_memory_backfill') is True
+        expanded = self.h4 and enabled and large_backfill(ops, self.node)
         use_actual = self.h4 and enabled and ops.get('live_cpu_backfill') is True
         extra = 0
         measured = None
@@ -561,7 +566,9 @@ class Worker:
         try:
             available = self.memory()
             measured = available
-            extra = self.live.budget(self, available, enabled and state == 'running')
+            # Only admission changes. Pressure still uses LOW and FLOOR.
+            extra = self.live.budget(self, available, enabled and state == 'running',
+                                     headroom=80*GIB if expanded else FLOOR)
         except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError) as exc:
             print('backfill unavailable:', exc, file=sys.stderr)
         mem = min(available, cap['memory'] - sum(v['memory'] for v in self.active.values()
@@ -587,7 +594,7 @@ class Worker:
                 if task['memory'] > mem:
                     memory_blocked = True
                 cpu_blocked = task['cpu'] > cpu
-                if cpu_blocked and not (use_actual and backfill_size(task)):
+                if cpu_blocked and not (use_actual and (expanded or backfill_size(task))):
                     continue
                 try:
                     free_disk = shutil.disk_usage(self.local).free
@@ -604,7 +611,7 @@ class Worker:
                     continue
                 # Do not let extra deliveries consume normal memory ahead of a blocked job.
                 if cpu_blocked or (task['memory'] > mem and self.active) or blocked_for_backfill:
-                    if (task['memory'] <= extra and backfill_size(task)
+                    if (task['memory'] <= extra and (expanded or backfill_size(task))
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
                     # A preloaded job can wait for this node's own allocations.
@@ -638,6 +645,11 @@ class Worker:
                     continue
                 self.live.tasks[key] = self.queue.pop(key)
                 self.live.stats['started'] += 1
+                if expanded and not backfill_size(task):
+                    stats = self.live.stats
+                    stats['expanded_started'] = stats.get('expanded_started', 0) + 1
+                    if task['memory'] > BACKFILL_MEMORY:
+                        stats['large_started'] = stats.get('large_started', 0) + 1
                 budget -= task['cpu']
                 extra -= task['memory']
                 reserved += disk

@@ -2344,3 +2344,66 @@ def test_worker_rolling_cpu_uses_existing_heartbeat_ticks(tmp_path, monkeypatch)
         w.next_beat = 0
         w.tick(cfg)
         assert beat(tmp_path)['actual_cpu_30m'] == average
+
+
+def test_h4_large_backfill_admission_and_rollback(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    node, G = 'cpucluster017', mod.GIB
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H4'))
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               h4_large_backfill=True, nodes={node:dict(cpu=96, memory=340*G)})
+    assert not mod.large_backfill(ops, 'cpucluster019')
+    replace(tmp_path/'OPS.json', ops)
+    now, mem = [0.], [148]
+    w = Worker(tmp_path,node,1,clock=lambda:now[0],memory=lambda:mem[0]*G)
+    w.active['normal'] = dict(memory=340*G,cpu=96,key='normal')
+    w.active['old'] = dict(memory=16*G,cpu=1,key='old',backfill=True,pgid=1)
+    monkeypatch.setattr(mod,'group_usage',lambda ids:{i:(6*G,3) for i in ids})
+    monkeypatch.setattr(w,'start',lambda t,ops:w.active.update({t['key']:dict(t, pgid=t['number'])}))
+    w.tick(cfg)
+    for i in (2,3):
+        w.queue[i]=dict(key=i,number=i,memory=42*G,cpu=1,seconds=4333,priority=[i])
+    # At 60 s the spendable memory is 139 - 80 - 9 - (16 - 6) = 40 GiB.
+    now[0]=60
+    mem[0]=139
+    w.extra_cpu_left=8
+    w.tick(cfg)
+    assert list(w.queue)==[2,3]
+    now[0]=120
+    mem[0]=132
+    w.extra_cpu_left=8
+    w.tick(cfg)
+    assert list(w.queue)==[2,3]
+    now[0]=180
+    w.extra_cpu_left=8
+    w.tick(cfg)
+    assert w.active[2]['backfill'] and list(w.queue)==[3]
+    assert w.live.stats['large_started']==w.live.stats['expanded_started']==1
+    replace(tmp_path/'OPS.json',dict(ops,h4_large_backfill=False))
+    mem[0]=300
+    w.extra_cpu_left=8
+    w.tick(cfg)
+    assert list(w.queue)==[3] and w.active[2]['backfill'] and 'old' in w.active
+
+
+def test_h4_large_planner_after_normal_pass(tmp_path):
+    from trottertracks.rpe_minimal_worker import GIB
+    node='cpucluster017'
+    fixture(tmp_path,[.1]*4,nodes=(node,))
+    cfg=dict(read(tmp_path/'RUN.json'),molecule='H4')
+    for t in cfg['tasks']:
+        t.update(cpu=1,memory=42*GIB,seconds=4333)
+    cfg['tasks'][0]['seconds']=120000
+    replace(tmp_path/'RUN.json',cfg)
+    ops=dict(read(tmp_path/'OPS.json'),live_memory_backfill=True,live_cpu_backfill=True,
+             h4_large_backfill=True,nodes={node:dict(cpu=96,memory=340*GIB)})
+    replace(tmp_path/'OPS.json',ops)
+    p=Planner(tmp_path)
+    hb=p.inbox(node).with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    replace(hb,dict(seq=1,state='running',cpu=0,memory=0,running=[],queued=[],received=0,actual_cpu=86))
+    p.distribute()
+    extra=[t for n,t in p.assigned.values() if t.get('backfill_only')]
+    assert len(extra)==2
+    assert all(t['memory']==42*GIB and t['seconds']==4333 for t in extra)

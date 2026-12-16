@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
-from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, backfill_size, extra_cpu, ordering
+from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, backfill_size, extra_cpu, large_backfill, ordering
 
 
 class Answers:
@@ -669,10 +669,13 @@ class Planner:
             room = {n: (extra_cpu(nodes[n]['cpu'], b.get('actual_cpu')) if measured
                         else b['cpu'] - BACKFILL_CPU_RESERVE) for n,b in live.items()
                     if ('inbox', n) not in self.issues}
+            def allowed_extra(n, task):
+                return large_backfill(self.ops, n) or backfill_size(task)
+
             for n,t in self.assigned.values():
                 # A queued estimate can grow beyond the worker's backfill limit.
                 # Keep its assignment, but count only runnable backfill here.
-                if (n in room and t.get('backfill_only') and backfill_size(t)
+                if (n in room and t.get('backfill_only') and allowed_extra(n, t)
                         and t['key'] not in live[n]['running'] and committed(n, t)):
                     room[n] = round(room[n] - t['cpu'], 2)
             extra = collections.defaultdict(list)
@@ -681,7 +684,7 @@ class Planner:
                 if not room or max(room.values()) < 1:
                     break
                 key = task['key']
-                if (key in normal or key in self.assigned or not backfill_size(task)
+                if (key in normal or key in self.assigned
                         or key in self.run.get('held_compile', {}) or task.get('price_deferred')):
                     continue
                 kind = category(task)
@@ -689,7 +692,8 @@ class Planner:
                     continue
                 if task.get('upper_stage') and upper_bytes+task['memory']>self.ops.get('upper_memory',0):
                     continue
-                node = max((n for n in room if task['cpu'] <= room[n] and eligible(n, task)),
+                node = max((n for n in room if task['cpu'] <= room[n]
+                            and allowed_extra(n, task) and eligible(n, task)),
                            key=room.get, default=None)
                 if node is None:
                     continue
