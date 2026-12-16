@@ -51,7 +51,41 @@ def price_id(spec):
         return outputs[0][7:].rsplit('-', 1)[0]
 
 
+class CompileBands:
+    """Use only the measured size bands selected for this RUN, with no rolling window."""
+    def __init__(self, enabled):
+        self.enabled = {role: set(bounds) for role, bounds in enabled.items()}
+        self.history = {}
+
+    def band(self, task):
+        role = 'direct' if task.get('leader_price') else 'sameR' if task.get('compile_shape') else 'base'
+        units = task['price_units']
+        low = 1 << (units.bit_length()-1)
+        if low in self.enabled.get(role, ()):
+            return role, low
+
+    def observe(self, row):
+        key = self.band(row)
+        if not key:
+            return
+        count, sizes, peak = self.history.setdefault(key, (0, set(), 0))
+        if row.get('outcome_status') == 'PREPARATION_COMPLETE':
+            sizes.add(row['price_units'])
+            count += 1
+        self.history[key] = count, sizes, max(peak, row['peak_tree_bytes'])
+
+    def reservation(self, task, physical, margin):
+        old = task['memory']
+        band = self.history.get(self.band(task))
+        if not band or band[0] < 20 or task['price_units'] not in band[1]:
+            return old
+        high = max(band[2], physical)
+        return min(old, max(math.ceil(4.08*2**30), math.ceil(high*max(1.25,margin))))
+
+
 class StageOne(PricePaths):
+    bands = None
+
     def __init__(self, loop, adapter):
         self.loop, self.spec = loop, dict(adapter=adapter)
         self.seed = set(loop.state['adaptive']['seed_ids'])
@@ -67,10 +101,13 @@ class StageOne(PricePaths):
         self.compile_templates = {}
         self.physical_peaks = {}
         self.predictions = {}
+        bands = (loop.planner.run.get('precision') or {}).get('reservation_bands')
+        self.bands = CompileBands(bands) if bands else None
         self.first_dispatch = True
         self.shots = self.grid.policy
         self.allowed_methods = ('FULL_PF', 'TRUNCATED_PF')
         self.exact = {}
+        self.ranking = {}
         self.updated = set()
         self.cohorts = defaultdict(set)
         for cid,c in loop.cases.items():
@@ -138,6 +175,8 @@ class StageOne(PricePaths):
             units, peak = row.get('price_units'), row.get('peak_tree_bytes')
             if not (units and peak) or row.get('serial_axes'):
                 continue
+            if self.bands and row.get('kind') == 'PREPARATION:compile':
+                self.bands.observe(row)
             self.predictions.clear()
             pid = price_id(row)
             if pid:
@@ -165,6 +204,20 @@ class StageOne(PricePaths):
         # Both axes still run in parallel. Do not apply H4's serial discount.
         task['memory'] = max(task['memory'], math.ceil(4.08*2**30),
                              math.ceil(peak*max(margin, 1.25)))
+
+    def refine(self, task, margin):
+        if task['kind'] != 'PREPARATION:compile' or not task.get('price_units'):
+            return
+        planner = self.loop.planner
+        key = task['key']
+        if (key in planner.retry_memory or key in planner.run.get('held_compile', {})
+                or task.get('contender') or task.get('serial_axes')):
+            return
+        pid = price_id(task['request']['preparation'])
+        if pid:
+            reduced = self.bands.reservation(task, self.physical_peaks.get(pid, 0), margin)
+            if reduced < task['memory']:
+                task.update(memory=reduced, banded=True)
 
     def reserve(self, task):
         shape = tuple(task['compile_shape'])
@@ -482,6 +535,7 @@ class StageOne(PricePaths):
                     costs[cid] = price
             else:
                 price, _ = self.deterministic(case,best,wanted)
+                self.ranking[cid] = price
             ranked.append((price,best['M'],cid))
         if pr and not ready:
             # No partial reordering of a family while other endpoints lack prices.
@@ -567,6 +621,14 @@ class StageOne(PricePaths):
                 costs.update(points)
                 intervals.update(direct)
                 upper.update(bounds)
+            if getattr(loop,'closing',None):
+                try:
+                    loop.closing.connect(leaders,wanted,costs,upper,groups)
+                    loop.planner.issues.pop(('closing','leaders'),None)
+                except Exception as exc:
+                    loop.planner.issue('closing','leaders',exc)
+                    loop.closing.prices.status.clear()
+                    self.retry = True
             self.started = True
             loop.planner.issues.pop(('h68','selection'),None)
         except Exception as exc:
@@ -698,6 +760,7 @@ class StageOne(PricePaths):
                     continue
             if key in pending:
                 item = pending[key]
+                item.pop('contender', None)
                 if self.paths.get(pair) == key:
                     item['priority'][0] = level
                 else:
@@ -707,5 +770,7 @@ class StageOne(PricePaths):
                         item['priority'].insert(0,level)
                 counts['direct' if level == -3 else 'calibration'] += 1
         self.status.update(direct=counts['direct'],calibration=counts['calibration'])
+        if getattr(loop,'closing',None):
+            return
         for g,(high,_,_) in self.upper.items():
             self.status['leaders'][g]['closed_eta_5'] = self.closed(g,high)

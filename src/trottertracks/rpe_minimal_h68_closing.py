@@ -1,0 +1,208 @@
+"""Connect the H6/H8 stage-one frontier to the width and closing selectors."""
+from collections import defaultdict
+from fractions import Fraction
+
+from .rpe_hchain_price_wave import shot_weights
+from .rpe_minimal_cancellation import Neighbors, LIMIT
+from .rpe_minimal_closing import Closing
+from .rpe_minimal_leaders import LeaderPrices
+from .rpe_minimal_screen import comparison_group
+from .rpe_price_policy import fraction, model_interval
+
+
+class Frontier(LeaderPrices):
+    def __init__(self, loop):
+        self.loop = loop
+        self.adapter = loop.stage1.spec['adapter']
+        self.neighbors = Neighbors(loop)
+        self.status, self.pending = {}, {}
+        self.owners = defaultdict(set)
+
+    def ready(self, case):
+        return not case['prefix'] or case['method'] != 'PR_DF' or self.loop.stage1.strict(case)
+
+    def price(self, group, case, win, info, wanted, *, measure=True):
+        s = self.loop.stage1
+        info.update(cid=case['id'], point=str(s.costs.get(case['id'],win['cost'])), upper=None)
+        if case['method'] != 'PR_DF':
+            cost, missing = s.deterministic(case,win,wanted,True)
+            info['point'] = str(cost)
+        elif case['prefix']:
+            intervals = {}
+            missing = {c['id'] for c in case['rounds'] if s.require(wanted,case,None,c,8,-3)}
+            if not missing:
+                for c in case['rounds']:
+                    s.direct(c,intervals)
+                cost = sum(n*intervals[k]['hi'] for k,n in shot_weights(case,win) if n)
+        else:
+            return  # The pure RTE track has no price upper endpoint.
+        info['missing'] = len(missing)
+        if not missing:
+            info['upper'] = str(cost)
+
+    def connect(self, leaders, ranks, wanted, upper, dirty):
+        l = self.loop
+        self.neighbors.index_cases()
+        self.neighbors.consulted.clear()
+        for g in sorted(dirty):
+            if not ranks.get(g):
+                self.status.pop(g,None)
+                continue
+            leader = leaders.get(g)
+            cid = leader['configuration_id'] if leader else min(ranks[g])[2]
+            case = l.cases[cid]
+            win = l.search.results[case['method'],cid]
+            info = dict(cid=cid, key=win['evidence'], point=leader['cost'] if leader else str(win['cost']),
+                        upper=leader and leader['upper'], classification='pending')
+            self.status[g] = info
+            try:
+                info.update(self.neighbors.assess(case,win))
+                if info['classification']=='cancellation':
+                    self.second(g,info,wanted[g],ranks[g])
+                info['group_close_ready'] = (info['classification']=='ordinary' or bool(info.get('defer_upper')))
+            except Exception as exc:
+                info.update(error=str(exc)[:160],group_close_ready=False)
+        # U1 remains visible even where the reversible price screen must be disabled.
+        for g,info in self.status.items():
+            if info['classification']=='cancellation' and g in upper:
+                if info.get('defer_upper'):
+                    upper[g] = fraction(info['defer_upper']),False,info['cid']
+                else:
+                    del upper[g]
+
+
+def validated(cell, point):
+    if (cell['system']=='H6' and cell['method']=='PR' and cell['K']==2 and 5<=cell['q']<=64
+            and Fraction(1,10)<=fraction(cell['actual_step'])<=2):
+        width = {('2nd',1):9, ('4th',3):1}.get((cell['formula'],cell['R_outer']))
+        if width:
+            return model_interval(point,Fraction(width,100))[0]
+    return 0
+
+
+class H68Closing(Closing):
+    def __init__(self,loop):
+        if fraction(loop.state['problem']['accuracy']['epsilon_E_decimal']) != LIMIT:
+            raise ValueError('Different fixed Q3 energy tolerance')
+        super().__init__(loop)
+        self.prices = Frontier(loop)
+        self.neighbors = self.prices.neighbors
+        self.market = loop.stage1
+        self.market.jobs, self.market.missing = {}, {}
+        self.market.needed, self.market.deferred = {}, set()
+        self.active = set()
+        self.extra = {}
+        self.ranks = {}
+
+    def connect(self,leaders,wanted,costs,upper,groups):
+        l = self.l
+        ranks = defaultdict(list)
+        for g,members in groups.items():
+            for case,best in members:
+                cid = case['id']
+                ranks[g].append((costs.get(cid,self.market.ranking.get(cid,best['cost'])),best['M'],cid))
+        for (method,cid),win in l.search.results.items():
+            if win and method=='PR_DF' and not l.cases[cid]['prefix']:
+                ranks[comparison_group(l.cases[cid])].append((win['cost'],win['M'],cid))
+        dirty = {g for g in set(ranks)|set(self.ranks) if ranks[g]!=self.ranks.get(g)}
+        for g,info in self.prices.status.items():
+            leader = leaders.get(g,{})
+            if (info['upper']!=leader.get('upper') or info['cid']!=leader.get('configuration_id',info['cid'])
+                    or info['classification']=='pending' or info.get('waiting') or info.get('error')
+                    or info.get('ordinary',{}).get('missing') or any(v.get('reading') or v.get('request')
+                         for v in info.get('neighbors',())) or info.get('key') in self.neighbors.reads):
+                dirty.add(g)
+        self.ranks = ranks
+        for g in dirty:
+            self.extra[g] = {}
+        self.prices.connect(leaders,ranks,self.extra,upper,dirty)
+        for g in ranks:
+            for pair,data in self.extra.get(g,{}).items():
+                if pair not in wanted or wanted[pair][0]>data[0]:
+                    wanted[pair] = data
+
+    def axes(self,case):
+        s = self.market
+        l = self.l
+        cid = case['id']
+        for cell in case['rounds']:
+            self.prices.owners[cell['id']].add((case['method'],cid))
+        if case['method']!='PR_DF':
+            rec = l.state['prices'].get(cid,{}).get('methods',{})
+            axes = next(iter(rec.values()))['axes'] if rec else []
+            values = {(a['physical_id'],a['axis']):a for a in axes}
+            for cell in case['rounds']:
+                pid = cell['id']
+                for axis in 'XY':
+                    a = values.get((pid,axis))
+                    if (pid,0) in l.paid:
+                        point = s.sample(pid,0)[axis]
+                        yield point,0,point,True
+                    elif a and a['kind']=='DIRECT_COMPILED_RZ':
+                        point = fraction(a['unit_price_RZ'])
+                        yield point,0,point,True
+                    else:
+                        # An old quote may rank a measurement, never contribute to L.
+                        yield 0,0,fraction(a['unit_price_RZ']) if a else None,False
+            return
+        screen = l.search.price_screen
+        explicit = screen.cases.get(cid) if screen else None
+        for cell in case['rounds']:
+            pid = cell['id']
+            direct = {}
+            points = s.direct(cell,direct)
+            if not points:
+                missing = {}
+                points = s.calibrate([(dict(case,rounds=[cell]),dict(N_X=[1],N_Y=[1]))],missing,{})
+                points = points.get(pid)
+                s.missing[pid] = list(missing)
+                for pair,(_,_,target,probe) in missing.items():
+                    self.prices.owners[pair[0]].add((case['method'],cid))
+                    s.needed[pair] = case,target,probe,pair[1]
+            for axis in 'XY':
+                if direct:
+                    q = direct[pid,axis]
+                    yield q['lo'],0,q['point'],True
+                else:
+                    point = points and points[axis]
+                    base = validated(cell,point) if point else 0
+                    other = screen._lower(explicit,cell,axis,cell) if explicit and screen._eligible(explicit) else 0
+                    yield base,max(0,other-base),point,False
+
+    def update(self,sized):
+        s = self.market
+        active = {g for g,info in self.prices.status.items() if info.get('upper')}
+        for g in self.active-active:
+            self.report.pop(g,None)
+            self.wanted.pop(g,None)
+            self.signatures.pop(g,None)
+        self.active = active
+        for g in active:
+            if g not in self.signatures or len(self.neighbors.groups[g])!=getattr(self,'sizes',{}).get(g):
+                self.dirty.update(self.neighbors.groups[g])
+        self.sizes = {g:len(self.neighbors.groups[g]) for g in active}
+        self.prices.pending = set(s.wanted)
+        # The manual holds bind all adapters of a given physical path.
+        for h in self.l.planner.run.get('held_compile',{}).values():
+            pid,i = h['output'][7:-5].rsplit('-',1)
+            self.prices.pending.add((pid,int(i)))
+        self.prices.pending.update((name[7:].rsplit('-',1)[0],int(name.rsplit('-',1)[1][:-5]))
+                                   for _,t in self.l.planner.assigned.values()
+                                   for name in t['request'].get('preparation',{}).get('outputs',())
+                                   if name.startswith('prices/') and name.endswith('.json') and not t.get('contender'))
+        super().update(sized)
+        for g,leader in s.status['leaders'].items():
+            leader['closed_eta_5'] = self.report.get(g,{}).get('state')=='許容幅の中'
+        for key,(group,band) in self.promote.items():
+            task = self.l.answers.pending[key]
+            task.update(contender=group,priority=[2**60,band,task['price_units'],key])
+            if task['request']['preparation']['outputs'][0][7:].rsplit('-',1)[0] not in s.pass_cells:
+                s.unresolved.add(key)
+        for g,row in self.report.items():
+            row['ノードに入らない'] = self.hold_nodes[g]
+            other = self.prices.status[g].get('ordinary')
+            if other and other.get('missing'):
+                case = self.l.cases[other['cid']]
+                row['U2_ノードに入らない'] = sum(
+                    self.budgets(case,cell)[0] > self.capacity for cell in case['rounds']
+                    if (cell['id'],0) in self.extra[g])

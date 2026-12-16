@@ -60,7 +60,7 @@ def original(packet):
             try:
                 item['json'] = (Path(packet['inputs'])/sha[:2]/sha).read_text()
             except FileNotFoundError:
-                item['json'] = (Path(b['run'])/'results/inputs'/sha).read_text()
+                item['json'] = (Path(b.get('run') or packet['run'])/'results/inputs'/sha).read_text()
     return req, prior
 
 
@@ -70,7 +70,7 @@ def execute(packet, view, output):
     import run_rpe_phase2_resolution as res
     from .rpe_method_optimizer import frac
     a, plan, case = (packet[k] for k in ('action','plan','case'))
-    proof = a['terminal']
+    proof = a.get('terminal')
     if proof is None:
         if plan['binding']['system'] not in ('H6','H8'):
             raise ValueError('Expected a terminal check')
@@ -80,6 +80,9 @@ def execute(packet, view, output):
     req['route']['view'] = str(view)
     name, rows, shots, h, target, source, identity = q3.request_inputs(req, expected_compiler=plan['compiler'])
     b = a['binding']
+    if a.get('diagnostic'):
+        return diagnostic(dict(packet,request=req,outcome=prior), view, output,
+                          (name,rows,shots,source,1,h,target), identity)
     expected = binding(b['run'], b['plan'], req['request_id'], case, req, proof, target)
     if (b != expected or a['id'] != digest(expected) or a['allocation'] != b['allocation']
             or a['evaluator'] != VERSION or prior['request_id'] != req['request_id']
@@ -119,6 +122,41 @@ def execute(packet, view, output):
     return dict(request_id=a['id'], allocation=b['allocation'], evaluator=VERSION, precision=b,
                 MSE_lower=z['MSE_lower'], MSE_upper=z['MSE_upper'], status=status,
                 pilot=bool(a.get('pilot')))
+
+
+def diagnostic(packet, view, output, job, identity):
+    import rpe_hchain_q3 as q3
+    import run_rpe_phase2_resolution as res
+    from .rpe_method_optimizer import frac
+    a, req, plan, case = (packet[k] for k in ('action','request','plan','case'))
+    prior, b = packet['outcome'], a['binding']
+    _, rows, shots, source, _, h,target = job
+    original = dict(source,evaluator='RPE_FINITE_SUPPORT_MSE_V1',
+                    q3_evaluation_policy='ADAPTIVE_BOUNDED_COUNT_SUPPORT_V2')
+    if (a['id'] != digest(b) or b != diagnostic_binding(req['request_id'],req,case,original)
+            or prior['request_id'] != b['job'] or prior['identity'] != identity
+            or req['route']['binding'] != plan['binding'] or target != plan['target']
+            or source['source_job'] != plan['owner'] or source['view_commit'] != q3.RISK_COMMIT
+            or [r['candidate'] for r in rows] != case['rounds']):
+        raise ValueError('Different diagnostic inputs')
+    with res.fixed(req):
+        result = q3.compute((*job[:3],dict(original,evaluator='RPE_COUNT_DP'),*job[4:]))
+    output.mkdir(parents=True, exist_ok=True)
+    res.write(output/'MSE_PROOF.json.gz',dict(binding=b,result=result))
+    data = result.get('result',{}).get('moments',{})
+    answer = dict(request_id=a['id'],allocation=b['allocation'],diagnostic=b)
+    if not data:
+        return dict(answer,reason='missing diagnostic moments')
+    try:
+        intersect([(frac(x['MSE_lower']),frac(x['MSE_upper'])) for x in (prior,result)])
+    except ValueError:
+        return dict(answer,reason='disjoint diagnostic MSE')
+    return dict(answer,moments={k:data[k] for k in ('mean_energy','bias','variance')})
+
+
+def diagnostic_binding(key, row, case, source):
+    return dict(job=key,allocation=allocation_id(row),source=source,mode='fixed_q3_moments',
+                rounds=[x['id'] for x in case['rounds']])
 
 
 class Precision:
@@ -334,7 +372,7 @@ class Precision:
             return
         begin = time.monotonic()
         assigned = {k for k, (_,t) in l.planner.assigned.items()
-                    if t.get('precision_adapter') and k not in l.answers.rows}
+                    if t.get('precision_adapter') and not t.get('diagnostic') and k not in l.answers.rows}
         for k in assigned:
             l.answers.pending.setdefault(k, l.planner.assigned[k][1].copy())
         offered = set()

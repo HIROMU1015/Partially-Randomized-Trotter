@@ -63,7 +63,7 @@ def componentwise_cost_dominates(lower,higher):
     return len(a)==len(b) and all(x<=y for x,y in zip(a,b)) and any(x<y for x,y in zip(a,b))
 
 
-def classify(allocations,cases,prices,closure, *, checked_model_cells=()):
+def classify(allocations,cases,prices,closure, *, checked_model_cells=(), ceilings=None):
     """Classify each saved allocation once, using only eligible evidence.
 
     checked_model_cells are explicitly qualified P4 spot-checks for the
@@ -87,6 +87,8 @@ def classify(allocations,cases,prices,closure, *, checked_model_cells=()):
     for g,rows in groups.items():
         leader=incumbents.get(g)
         upper=None if leader is None else leader['cost']['direct_upper']
+        if ceilings and g in ceilings:
+            upper=ceilings[g]
         passes=defaultdict(list)
         for a in rows:
             if a['mse']==PASS and closure.get(a['configuration_id'])=='PASS':

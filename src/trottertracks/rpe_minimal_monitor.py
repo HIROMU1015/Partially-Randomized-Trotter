@@ -26,6 +26,13 @@ def output_id(name):
 def work(loop, task):
     req = task['request']
     stage = loop.stage1
+    if task.get('contender'):
+        return 'contender',(task['contender'],)
+    if task.get('diagnostic') or task.get('neighbor'):
+        cid = (loop.answers.rows[task['diagnostic']]['configuration_id'] if task.get('diagnostic')
+               else req['configuration_id'])
+        case = loop.cases.get(cid) or loop.closing.neighbors.extra.get(cid)
+        return ('diagnostic' if task.get('diagnostic') else 'neighbor_q3'), ((comparison_group(case),) if case else ())
     if task.get('precision_adapter'):
         cid = loop.answers.rows[task['dependencies'][0]]['configuration_id']
         return 'precision', (comparison_group(loop.cases[cid]),)
@@ -261,6 +268,17 @@ class Monitor:
                 state = 'no_pass'
             tab = dict(state=state,leader=leader,upper=upper,competitors=count['competitor'],
                        undecided=count['undecided'])
+            if getattr(l,'closing',None):
+                closing = l.closing
+                info = closing.prices.status.get(group)
+                report = closing.report.get(group)
+                names = dict(within_eta='許容幅の中',range='範囲',unbounded='上限なし',
+                             all_failed='規則の中で全敗',no_pass='合格未発見')
+                tab['cancellation'] = info
+                tab['closing'] = dict(report) if report else dict(state=names[state])
+                if report:
+                    tab.update(state='within_eta' if report['state']=='許容幅の中' else 'range',
+                               competitors=report['competitors'])
             if self.last.get(group) != tab:
                 self.changed[group] = now
                 self.last[group] = tab
@@ -333,6 +351,8 @@ class Monitor:
             issues=status['issue_count'],stalled=status['stalled'],
             differences=len(status['differences']),precision=status.get('precision'),
             price_hold=s.status.get('hold'),failures=status['preparation_failures'][:5])
+        if getattr(l,'closing',None):
+            result['closing_errors'] = [str(k)[:24]+' '+v[:130] for k,v in list(l.closing.errors.items())[:4]]
         self.durations(groups, result['nodes'], now)
         if len(json.dumps(result,separators=(',',':')).encode()) > 100000:
             raise ValueError('oversized monitor')
@@ -541,7 +561,7 @@ class Monitor:
         def boost(key):
             t = tasks.get(key)
             if (not t or key in running or key in stage.waiting or key in p.run.get('held_compile',{})
-                    or t['memory']>capacity or t.get('price_deferred') or t.get('standby')
+                    or t.get('contender') or t['memory']>capacity or t.get('price_deferred') or t.get('standby')
                     or manual.intersection(t['request'].get('preparation',{}).get('outputs',()))):
                 return False
             if key not in keys:

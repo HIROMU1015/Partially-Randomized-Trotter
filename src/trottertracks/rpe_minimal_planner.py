@@ -11,6 +11,10 @@ from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_
 from .rpe_minimal_worker import archived_compile, ordering
 
 
+def contender_fits(task, used, capacity):
+    return not task.get('contender') or 3*(used+task['memory']) <= capacity
+
+
 class Answers:
     """Ingestion never adopts a point. The selector controls the order of adoption."""
     def __init__(self):
@@ -332,7 +336,7 @@ class Planner:
                                 self.last_q3[path.stem] = row['ended']
                         if self.compile_memory and row['kind'] == 'PREPARATION:compile':
                             self.compile_memory.ingest(row)
-                        if row.get('serial_axes') or row.get('precision'):
+                        if row.get('serial_axes') or row.get('precision') or row.get('diagnostic'):
                             continue  # Never mix axis modes in the parallel estimates.
                         self.samples.append((row['kind'], row['ended']-row['started'],
                                              row['cpu_seconds'], row.get('peak_tree_bytes') or row['peak_bytes'],
@@ -459,6 +463,16 @@ class Planner:
                 self.issues.pop(('precision_queue','retry'),None)
             except Exception as exc:
                 self.issue('precision_queue','retry',exc)
+        closing = getattr(loop,'closing',None)
+        if stage and closing:
+            try:
+                closing.update(sized)
+                self.issues.pop(('closing','retry'),None)
+            except Exception as exc:
+                self.issue('closing','retry',exc)
+                closing.signatures.clear()
+                closing.active.clear()
+                closing.report.clear()
         if monitor and requests:
             monitor.add(requests, sized, ready, capacity)
         tasks = {k: sized(v) for k,v in pending.items()
@@ -535,12 +549,14 @@ class Planner:
                 else:
                     revised.pop('price_deferred', None)
                 fresh = tasks.get(key, {})
-                if fresh.get('compile_shape'):
+                if fresh.get('compile_shape') and not task.get('contender'):
                     for field in ('cpu', 'memory', 'serial_axes', 'compile_shape'):
                         if field in fresh:
                             revised[field] = fresh[field]
-                elif stage and fresh.get('price_units') and fresh['kind'] == 'PREPARATION:compile':
+                elif stage and fresh.get('price_units') and fresh['kind'] == 'PREPARATION:compile' and not task.get('contender'):
                     revised.update(memory=fresh['memory'], price_units=fresh['price_units'])
+                if stage and task.get('banded') and stage.bands and fresh:
+                    stage.refine(revised, margin)
                 if revised != task:
                     updates[node].append(revised)
             if key in pending and pending[key].get('price_deferred'):
@@ -610,8 +626,14 @@ class Planner:
                     key = task['key']
                     self.assigned[key] = node, task
 
+        reserved = collections.Counter()
+        for node,task in self.assigned.values():
+            if task.get('contender'):
+                reserved[node] += task['memory']
+
         def eligible(n, t):
-            return ((n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
+            return (contender_fits(t, reserved[n], nodes[n]['memory'])
+                    and (n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
                     and t['memory'] <= nodes[n]['memory']
                     and time.time()+t['seconds'] <= nodes[n].get('end', math.inf))
 
@@ -631,6 +653,11 @@ class Planner:
 
         if stage and self.run.get('h68_hold'):
             stage.manual_prices(tasks)
+        # Admission holds use the original estimate. Only new assignments may shrink.
+        if stage and getattr(stage, 'bands', None):
+            for k, task in tasks.items():
+                if k not in self.assigned:
+                    stage.refine(task, margin)
         visible = tasks
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
         planned = self.issued.copy()
@@ -660,6 +687,8 @@ class Planner:
             if planned[kind] >= self.run.get('limits', {}).get(kind, math.inf):
                 continue
             planned[kind] += 1
+            if task.get('contender'):
+                reserved[node] += task['memory']
             if queued:
                 load[node] += seconds(task)
             else:
@@ -728,6 +757,9 @@ class Planner:
         if getattr(loop, 'leader_prices', None):
             status['leader_prices'] = loop.leader_prices.status
             status['leader_price_seconds'] = loop.leader_prices.seconds
+            if flags := getattr(loop.leader_prices,'neighbors',None):
+                status['neighbor_q3'] = dict(requested=len(flags.requests),
+                    accepted=sum(k in rows for k in flags.requests), reading=len(flags.reads))
         if getattr(loop, 'samer', None):
             status['samer_price'] = loop.samer.status
             if self.compile_memory:

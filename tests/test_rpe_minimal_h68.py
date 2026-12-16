@@ -376,3 +376,22 @@ def test_oversized_manual_hold_blocks_other_packet_until_explicit_pass():
     assert submit() == {'old':dict(task, memory=30*2**30)}
     record['source'] = 'different'
     assert not submit()
+
+
+def test_compile_bands_preserve_rare_peaks_and_unknown_sizes():
+    gb = 2**30
+    model = h.CompileBands({'base':[16]})
+    row = dict(memory=20*gb,price_units=22,peak_tree_bytes=3*gb,
+               outcome_status='PREPARATION_COMPLETE')
+    for _ in range(19):
+        model.observe(row)
+    assert model.reservation(row,0,1.25)==20*gb
+    model.observe(row)
+    assert model.reservation(row,0,1.25)==h.math.ceil(4.08*gb)
+    assert model.reservation(row,8*gb,1.1)==10*gb
+    for fields in (dict(leader_price=True),dict(compile_shape=['PR','2nd',1]),dict(price_units=23)):
+        assert model.reservation(dict(row,**fields),0,1.25)==20*gb
+    model.observe(dict(row,price_units=20,peak_tree_bytes=10*gb,outcome_status='PREPARATION_FAILED'))
+    for _ in range(300):
+        model.observe(row)
+    assert model.reservation(row,0,1.5)==15*gb

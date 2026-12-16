@@ -1,4 +1,4 @@
-"""Direct prices for the eight closed H4 point winners, before final P4 selection."""
+"""Direct prices and width diagnostics for closed H4 point winners."""
 from collections import Counter, defaultdict
 from fractions import Fraction
 import time
@@ -47,6 +47,11 @@ class LeaderPrices:
         self.observed = 0
         self.requested = defaultdict(set)
         self.seconds = 0.
+        self.neighbors = None
+        self.ceilings = {}
+        if getattr(loop,'terminal_allfail',None):
+            from .rpe_minimal_cancellation import Neighbors
+            self.neighbors = Neighbors(loop)
         for cid,record in loop.state['prices'].items():
             case = loop.cases.get(cid)
             if case and case['method'] in ('FULL_PF','TRUNCATED_PF'):
@@ -80,6 +85,55 @@ class LeaderPrices:
         return all(self.closed.get(cell['id'],entries.get(str(m),{}).get('status'))=='WITHIN_STRICT_TOLERANCE'
                    for m,cell in enumerate(case['rounds']))
 
+    def price(self, group, case, win, info, wanted, *, measure=True):
+        l = self.loop
+        cid = case['id']
+        info.update(cid=cid,point=str(win['cost']),upper=None)
+        if not self.ready(case):
+            info['closure_pending'] = True
+            return
+        if self.previous.setdefault(group,cid) != cid:
+            self.changes[group] += 1
+            self.previous[group] = cid
+        axes = next(iter(l.state['prices'][cid]['methods'].values()))['axes']
+        need, u = plan_prices(case,win,{(a['physical_id'],a['axis']):a for a in self.axes(axes)},l.samer)
+        n = 8 if case['method']=='PR_DF' else 1
+        if measure:
+            for pid, cell in need.items():
+                for i in range(n):
+                    if (pid,i) not in l.paid and (pid,i) not in l.samer.p4_paths:
+                        wanted.setdefault((pid,i),(group,case,cell))
+                        self.requested[group].add((pid,i))
+        paths = self.requested[group]
+        info.update(upper=str(u) if u is not None else None, missing=len(need),
+                    circuits=len({p for p,i in paths}), paths=len(paths),
+                    accepted=sum(p in l.paid for p in paths), changes=self.changes[group])
+
+    def second(self, group, first, wanted, ranked=None):
+        l = self.loop
+        skipped = first['isolated'] = [first['cid']]
+        for _,_,cid in sorted(l.search.ranked[group] if ranked is None else ranked):
+            case = l.cases[cid]
+            if cid==first['cid'] or not self.ready(case):
+                continue
+            win = l.search.results[case['method'],cid]
+            flag = self.neighbors.assess(case,win)
+            if flag['classification']=='pending':
+                first['waiting'] = dict(flag,cid=cid)
+                return
+            if flag['classification']=='cancellation':
+                skipped.append(cid)
+                continue
+            other = first['ordinary'] = flag.copy()
+            self.price(group+'/ordinary',case,win,other,wanted)
+            first['point_ratio'] = float(win['cost']/fraction(first['point']))
+            if first['upper'] and other['upper']:
+                hi, hi2 = fraction(first['upper']),fraction(other['upper'])
+                first['upper_ratio'] = float(hi2/hi)
+                first['defer_upper'] = str(max(hi,hi2))
+                return max(hi,hi2)
+            return
+
     def update(self):
         start = time.monotonic()
         l = self.loop
@@ -87,31 +141,42 @@ class LeaderPrices:
             for row in d.get('rounds',{}).values():
                 self.closed[row['physical_id']] = recorded_closure(row)['status']
         self.observed = len(l.state['decisions'])
-        wanted = {}
-        status = {}
-        for group in sorted(GROUPS & l.search.leaders.keys()):
+        wanted, status, ceilings = {}, {}, {}
+        if self.neighbors:
+            self.neighbors.consulted = set()
+        for group in sorted(l.search.leaders):
+            if not self.neighbors and group not in GROUPS:
+                continue
             cid = l.search.leaders[group]['configuration_id']
             case = l.cases[cid]
             win = l.search.results[case['method'],cid]
             info = status[group] = dict(cid=cid,point=str(win['cost']),upper=None)
-            if not self.ready(case):
-                info['closure_pending'] = True
-                continue
-            if self.previous.setdefault(group,cid) != cid:
-                self.changes[group] += 1
-                self.previous[group] = cid
-            axes = next(iter(l.state['prices'][cid]['methods'].values()))['axes']
-            need, u = plan_prices(case,win,{(a['physical_id'],a['axis']):a for a in self.axes(axes)},l.samer)
-            n = 8 if case['method']=='PR_DF' else 1
-            for pid, cell in need.items():
-                for i in range(n):
-                    if (pid,i) not in l.paid and (pid,i) not in l.samer.p4_paths:
-                        wanted.setdefault((pid,i),(group,case,cell))
-                        self.requested[group].add((pid,i))
-            paths = self.requested[group]
-            info.update(upper=str(u) if u is not None else None, missing=len(need),
-                        circuits=len({p for p,i in paths}), paths=len(paths),
-                        accepted=sum(p in l.paid for p in paths), changes=self.changes[group])
+            try:
+                if self.neighbors:
+                    try:
+                        info.update(self.neighbors.assess(case,win))
+                    except Exception as exc:
+                        info.update(classification='pending',reason=str(exc)[:180])
+                if info.get('classification')=='cancellation':
+                    ceilings[group] = None
+                self.price(group,case,win,info,wanted,measure=group in GROUPS)
+                if group in ceilings:
+                    ceilings[group] = self.second(group,info,wanted)
+            except Exception as exc:
+                info.setdefault('classification','pending')
+                info['error'] = str(exc)[:180]
+        self.ceilings = ceilings
+        for group,info in status.items():
+            if self.neighbors:
+                info['group_close_ready'] = False
+                if 'ordinary' in info and ceilings.get(group) is not None:
+                    try:
+                        info['group_close_ready'] = self.neighbors.can_close(group,info)
+                    except Exception as exc:
+                        info['close_error'] = str(exc)[:150]
+                elif info['classification']=='ordinary' and not info.get('closure_pending'):
+                    # Ordinary groups keep their original closure requirements.
+                    info.pop('group_close_ready')
         for pair,key in list(self.pending.items()):
             if pair not in wanted:
                 if key not in l.planner.assigned:

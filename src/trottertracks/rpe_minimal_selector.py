@@ -90,7 +90,17 @@ class IncrementalSearch:
             from .rpe_minimal_loop import Round
             self.loop = Round(planner, self)
         if not answers.dirty and self.loop is not None and self.loop.started:
-            return
+            direct = getattr(self.loop,'leader_prices',None)
+            if getattr(self.loop,'stage1',None) and getattr(self.loop,'closing',None):
+                if not self.loop.closing.neighbors.received():
+                    return
+                self.loop.stage1.retry = True
+            else:
+                if not getattr(direct,'neighbors',None) or not direct.neighbors.received():
+                    return
+                self.update_leaders(planner)
+                if not answers.dirty:
+                    return
         self.refresh(planner)
         if self.loop:
             while True:
@@ -118,13 +128,25 @@ class IncrementalSearch:
                 except Exception as exc:
                     planner.issue('h68','schedule',exc)
             if getattr(self.loop, 'leader_prices', None):
-                try:
-                    self.loop.leader_prices.update()
-                    planner.issues.pop(('leader_selection','retry'),None)
-                except Exception as exc:
-                    planner.issue('leader_selection','retry',exc)
+                self.update_leaders(planner)
         else:
             answers.dirty.clear()
+
+    def update_leaders(self, planner):
+        direct = self.loop.leader_prices
+        previous = direct.ceilings
+        try:
+            direct.update()
+            planner.issues.pop(('leader_selection','retry'),None)
+        except Exception as exc:
+            planner.issue('leader_selection','retry',exc)
+            return
+        for group in previous.keys() | direct.ceilings.keys():
+            if (group.startswith(('PR_DF/','RTE/')) and
+                    previous.get(group,False) != direct.ceilings.get(group,False)):
+                self.loop.rebuild = True
+                self.loop.samer.reprice = True
+                planner.answers.dirty.update(('PR_DF',cid) for _,_,cid in self.ranked.get(group,()))
 
     def screening(self, planner, template):
         if self.price_screen is None or template is None:
@@ -167,6 +189,8 @@ class IncrementalSearch:
             try:
                 self.heads.pop(cid, None)
                 rows = self.series[key]
+                if self.loop and cid not in self.loop.cases and rows and all(r.get('neighbor') for r in rows.values()):
+                    continue
                 for k in list(rows):
                     if k not in answers.rows:
                         del rows[k]
@@ -207,12 +231,17 @@ class IncrementalSearch:
                 changed.add(method)
                 if state.get('cases'):
                     self.allocations[cid] = result['by_configuration'][0]
+                    if getattr(self.loop,'closing',None):
+                        self.loop.closing.dirty.add(cid)
                 if not template and self.loop and rows and result['pending_request']:
                     # An inherited allocation may expose a new head after a price revision.
                     # Only open the accepted input when the selector actually asks for it.
                     self.loop.inherit_route(next(iter(rows.values())))
                     template = state['routes'][cid]
                 # Retain the unscreened rows for the next price revision.
+                if getattr(self.loop,'closing',None):
+                    self.deferred.pop(cid,None)
+                    self.screened.pop(cid,None)
                 if options := self.screening(planner, template):
                     result = ordinary(**options)
                     projected = result['by_configuration'][0]
@@ -246,13 +275,16 @@ class IncrementalSearch:
         if changed:
             # A bare selector (without a PLAN) has no formula or prefix.
             winners = {}
+            ranked = defaultdict(list)
             for (method, cid), result in self.results.items():
                 if result:
                     group = (comparison_group(self.loop.cases[cid])
                              if self.loop and not getattr(self.loop,'incremental',False) else method)
                     rank = result['cost'], result['M'], cid
+                    ranked[group].append(rank)
                     if group not in winners or rank < winners[group][0]:
                         winners[group] = rank, result
+            self.ranked = ranked
             self.leaders = {group:dict(configuration_id=r['configuration_id'], M=r['M'],
                                        cost=str(r['cost']), key=r['evidence'])
                             for group, (_, r) in winners.items()}

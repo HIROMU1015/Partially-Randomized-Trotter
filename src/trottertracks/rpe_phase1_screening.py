@@ -153,7 +153,7 @@ def terminal_failed(proof, status, upper, threshold):
 
 
 def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
-                model=None, p4_mode='LEGACY', p4_min_affected=None, price_cohorts=None, cohort=None):
+                model=None, p4_mode='LEGACY', p4_min_affected=None, price_cohorts=None, cohort=None, ceilings=None):
     """Rebuild decisions from accepted observations. Prices never change MSE."""
     scoped, allocations, pending, closure = {}, [], {}, {}
     terminal, measured = {}, {}
@@ -205,7 +205,7 @@ def plan_checks(cases, rows, prices, completed, *, actions, paths, threshold,
                                     N_Y=a['N_Y'], registered=a.get('cost'), job=a.get('job')))
     direct = {k: p if p['stage'] == 'P4' else dict(stage='P1', point=p.get('point'))
               for k, p in prices.items()}
-    result = classify(allocations, scoped, direct, closure)
+    result = classify(allocations, scoped, direct, closure, ceilings=ceilings)
     if model:
         from .rpe_phase1_model import narrow
         narrow(result, {cid: cases[cid] for cid in scoped}, direct, closure, model)

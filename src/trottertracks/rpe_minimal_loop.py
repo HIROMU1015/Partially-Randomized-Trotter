@@ -70,6 +70,7 @@ class Round:
     stage1 = None
     terminal_allfail = None
     precision = None
+    closing = None
     leader_prices = None
     all_failed = frozenset()
 
@@ -160,6 +161,12 @@ class Round:
                     from .rpe_minimal_precision import Precision
                     self.precision = Precision(self, planner.run['precision'])
                     self.precision.restore()
+                    if 'diagnostic_adapter' in planner.run['precision']:
+                        try:
+                            from .rpe_minimal_h68_closing import H68Closing
+                            self.closing = H68Closing(self)
+                        except Exception as exc:
+                            planner.issue('closing','initial',exc)
         if planner.run.get('samer_price') and planner.run['molecule'] == 'H4':
             from .rpe_minimal_samer import SameR
             from .rpe_scaled_shots import EPSILON
@@ -179,6 +186,9 @@ class Round:
                 from .rpe_minimal_precision import Precision
                 self.precision = Precision(self, planner.run['precision'])
                 self.precision.restore()
+                if self.precision.config.get('closing') and self.leader_prices:
+                    from .rpe_minimal_closing import Closing
+                    self.closing = Closing(self)
 
     def index(self, rows):
         for row in rows:
@@ -545,6 +555,10 @@ class Round:
         start = time.monotonic()
         updates = [self.answers.rows[k] for kind,k in changed
                    if kind.startswith('PREPARATION:') and k in self.answers.rows]
+        if self.stage1 and self.closing:
+            if any(not kind.startswith('PREPARATION:') and cid not in self.cases for kind,cid in changed):
+                self.stage1.retry = True
+            changed = {(kind,cid) for kind,cid in changed if kind.startswith('PREPARATION:') or cid in self.cases}
         if self.started:
             self.index(updates)
         else:
@@ -557,6 +571,13 @@ class Round:
         decisions = {r['request_id'] for r in self.state['decisions']}
         additions, direct = [], []
         for row in updates:
+            if self.closing:
+                try:
+                    self.closing.collect(row)
+                except Exception as exc:
+                    self.closing.errors[row['key']] = str(exc)[:160]
+            if row.get('diagnostic'):
+                continue
             if row.get('screen'):
                 try:
                     decision = read(Path(row['directory'])/'artifacts/DECISION_RESULT.json')
@@ -601,6 +622,9 @@ class Round:
                 self.planner.issue('terminal_projection', 'retry', exc)
             if affected:
                 self.samer.reprice = True
+        if self.closing:
+            self.closing.dirty.update(affected)
+            self.closing.dirty.update(d['source']['configuration_id'] for d in additions if 'terminal_version' in d)
         if self.precision:
             begin = time.monotonic()
             try:
@@ -618,6 +642,9 @@ class Round:
             except Exception as exc:
                 self.planner.issue('price_memory', 'mapper', exc)
             self.stage1.observe(updates)
+            if self.closing and (self.closing.neighbors.received() or any(
+                    r.get('diagnostic') or r.get('contender') for r in updates)):
+                self.stage1.retry = True
         revised = self.stage1.refresh(changed) if self.stage1 else set()
         scientific = not self.started or any(not kind.startswith('PREPARATION:') for kind,k in changed)
         refined_only = (self.precision and self.samer and self.started and not self.rebuild and updates
@@ -655,6 +682,8 @@ class Round:
                                             {**current, **self.samer.current})
                 except (OSError, KeyError, ValueError, TypeError, ArithmeticError):
                     snapshot = None
+                if snapshot and self.leader_prices:
+                    snapshot.dual_prices(self.leader_prices.ceilings)
                 self.samer.reconsider(snapshot)
             return
         from .rpe_df_closure_screening import recorded_closure
@@ -731,6 +760,8 @@ class Round:
                                                         if self.samer else current)
                 if self.stage1:
                     self.stage1.bind(self.search.price_screen)
+                if self.leader_prices:
+                    self.search.price_screen.dual_prices(self.leader_prices.ceilings)
                 self.rebuild = False
                 if self.state.get('routes'):
                     ids = None
@@ -855,7 +886,7 @@ class Round:
             self.artifact_cache.publish()
         self.planner.record(routes={row['configuration_id']:template})
 
-    def route(self, case, names):
+    def route_inputs(self, case, names):
         import rpe_hchain_q3 as q3
         from .rpe_preparation_artifacts import reference_hchain_q3
         for name in names:
@@ -869,6 +900,11 @@ class Round:
             execution_profile=dict(self.state['round']['executor'], dp_workers=None))
         request = reference_hchain_q3(template, self.artifact_cache)
         self.artifact_cache.publish()
+        return request, entry
+
+    def route(self, case, names):
+        cid = case['id']
+        request, entry = self.route_inputs(case,names)
         self.planner.record(routes={cid:request}, entries={cid:entry},
             terminal_minima={cid:entry.get('terminal_shot_minimum', 1)},
             dependencies={cid:list(dict.fromkeys(self.outputs[name]['key'] for name in names))})
@@ -945,9 +981,14 @@ class Round:
                                      for key in self.adaptive.families), all_failed=self.all_failed)
 
         options = dict(refined=self.precision.refined) if self.precision else {}
+        if self.leader_prices and self.leader_prices.ceilings:
+            options['ceilings'] = self.leader_prices.ceilings
         self.actions, result, _ = screen(self.cases, rows, self.state, self.plan['scope']['price_paths'],
                                          self.upper, allowed, **options)
         finalists = {g:v for g,v in self.finalists.items() if allowed is None or g in allowed}
+        if self.leader_prices:
+            finalists = {g:v for g,v in finalists.items()
+                         if self.leader_prices.status.get(g,{}).get('group_close_ready',True)}
         if finalists:
             from .rpe_phase1_screening import check_action
             from .rpe_phase2_decision import allocation_id
@@ -1026,17 +1067,24 @@ class Round:
             except Exception as exc:
                 self.planner.issue('decision', action.get('configuration_id', rank), exc)
         for key in set(self.checks) - offered - exhausted:
+            if self.answers.pending.get(key,{}).get('diagnostic'):
+                continue
             self.answers.pending.pop(key, None)
         self.checks = offered
 
-    def decision(self, action, source, rank):
+    def decision(self, action, source, rank, *, diagnostic_bounds=None):
         from rpe_hchain_phase2_backend import decision_packet
         if self.stage1 and action['kind'] == 'MSE':
             row = self.answers.rows[source]
             run = self.planner.run
             plan = {k:self.plan[k] for k in ('binding','compiler','owner','target','provider_contract')}
-            packet = dict(plan=plan, case=self.cases[row['configuration_id']], action=action,
+            case = self.cases.get(row['configuration_id'])
+            if case is None and action.get('diagnostic'):
+                case = self.closing.neighbors.extra[row['configuration_id']]
+            packet = dict(plan=plan, case=case, action=action,
                           original=row['directory'], inputs=run['inputs'] if 'ended' in row else run['inherited_inputs'])
+            if action.get('diagnostic'):
+                packet['run'] = str(self.root)
             return self.dispatch_check(packet, source, rank)
         row = self.answers.rows[source]
         directory = Path(row['directory'])
@@ -1074,7 +1122,7 @@ class Round:
             from .rpe_method_optimizer import frac
             prior['MSE_lower'], prior['MSE_upper'] = [
                 dict(numerator=hex(x.numerator), denominator=hex(x.denominator))
-                for x in (frac(interval(row)[0]),self.upper(source))]
+                for x in (map(frac,diagnostic_bounds) if diagnostic_bounds else (frac(interval(row)[0]),self.upper(source)))]
         packet = decision_packet(self.state['plan'], self.cases[cid], action, request, prior, [])
         if action['kind'] == 'PRICE':
             packet['indices'] = [i for i in range(self.plan['scope']['price_paths'])
@@ -1092,7 +1140,7 @@ class Round:
         backend.screen_files = self.planner.run['screen_files']
         if action['kind'] == 'MSE':
             config = self.precision.config
-            adapter = config['adapter']
+            adapter = config['diagnostic_adapter' if action.get('diagnostic') else 'adapter']
             backend.screen_files = dict(backend.screen_files or {}, MSE=adapter['preparation_adapter_manifest']['files'])
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
@@ -1102,6 +1150,9 @@ class Round:
         self.artifact_cache.put({sha:base64.b64encode(raw).decode()})
         self.artifact_cache.publish()
         if action['kind'] == 'MSE':
+            if action.get('diagnostic'):
+                return self.answers.offer(spec, priority=(0,-.5), dependencies=[source],diagnostic=source,
+                                          precision_adapter=adapter,cpu=1,memory=10*2**30,seconds=1800)
             return self.answers.offer(spec, priority=(2,rank), dependencies=[source],
                     precision_adapter=adapter, cpu=1, memory=config['memory'], seconds=config['seconds'])
         return self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])

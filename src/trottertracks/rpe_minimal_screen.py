@@ -27,6 +27,26 @@ def configured_layers(plan):
 class WaveScreen(KappaPriceScreen):
     leader_key = staticmethod(comparison_group)
 
+    def dual_prices(self, ceilings):
+        # Preserve the actual winner and its shots for final P4 confirmation.
+        if not hasattr(self,'original'):
+            self.original = self.leaders.copy()
+        self.leaders = self.original.copy()
+        for group, upper in ceilings.items():
+            if group not in self.leaders:
+                continue
+            if upper is None:
+                del self.leaders[group]
+            else:
+                _,model,cid = self.leaders[group]
+                self.leaders[group] = upper,model,cid
+
+    def finalists(self):
+        from copy import copy
+        original = copy(self)
+        original.leaders = getattr(self,'original',self.leaders)
+        return KappaPriceScreen.finalists(original)
+
     def defer_span(self, case, ordered):
         if not super().defer_span(case, ordered):
             return False
