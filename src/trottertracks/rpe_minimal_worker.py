@@ -22,6 +22,18 @@ def available_memory(path='/proc/meminfo'):
         return next(int(line.split()[1])*1024 for line in f if line.startswith('MemAvailable:'))
 
 
+def cpu_sample(previous, path='/proc/stat'):
+    """Busy CPU equivalents, excluding idle, iowait and double-counted guest ticks."""
+    with open(path) as f:
+        fields = list(map(int, f.readline().split()[1:9]))
+    busy = sum(fields)-fields[3]-fields[4]
+    now = time.monotonic()
+    value = None
+    if previous and now > previous[0] and busy >= previous[1]:
+        value = round((busy-previous[1])/os.sysconf('SC_CLK_TCK')/(now-previous[0]), 2)
+    return (now, busy), value
+
+
 GIB = 1 << 30
 FLOOR = 40 * GIB
 LOW = 24 * GIB
@@ -526,9 +538,11 @@ class Worker:
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
         enabled = ops.get('live_memory_backfill') is True
         extra = 0
+        measured = None
         available = cap['memory']
         try:
             available = self.memory()
+            measured = available
             extra = self.live.budget(self, available, enabled and state == 'running')
         except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError) as exc:
             print('backfill unavailable:', exc, file=sys.stderr)
@@ -596,7 +610,12 @@ class Worker:
                 self.next_beat = 0
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
+            try:
+                self.prev_cpu, actual = cpu_sample(getattr(self, 'prev_cpu', None))
+            except (OSError, ValueError, IndexError):
+                self.prev_cpu, actual = None, None
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
+                actual_cpu=actual, mem_available=measured, sampled_at=time.time(),
                 running=list(self.active), received=self.received,
                 backfill=self.live.stats,
                 stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,

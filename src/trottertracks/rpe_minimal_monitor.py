@@ -30,7 +30,10 @@ class Monitor:
         self.l=closing.l
         self.p=self.l.planner
         self.handled={}
-        closing.raised=set()
+        self.raised={}
+        self.stalled={}
+        self.idle={}
+        self.flow={}
         self.previous={}
         self.baseline={}
         self.rev=None
@@ -167,36 +170,65 @@ class Monitor:
                             return 1800,lambda:l.leader_prices.neighbors.request(case,win)['request']
         raise ValueError('not a current grid or precision request')
 
+    def restore(self):
+        # Undo only our overlay, before normal ranking or a change of consumer.
+        for k,(task,prior) in self.raised.items():
+            if self.l.answers.pending.get(k) is task and task['priority']==[-1]:
+                task['priority']=prior
+        self.raised.clear()
+
+    def promote(self,name,target,running,sized):
+        pending=self.l.answers.pending
+        group=target.get('group')
+        key=target.get('key')
+        report=getattr(self.closing,'report',{})
+        if bool(group)==bool(key) or (group and group not in report):
+            raise ValueError('unknown target')
+        previous=self.handled.get(name,{})
+        if group and report[group]['state'] in ('許容幅の中','規則の中で全敗'):
+            self.handled[name]=dict(state='済み',group=group)
+            return
+        if key and (key in running or key in getattr(self.l.answers,'rows',{})):
+            if previous.get('state')=='適用中':
+                self.handled[name]=dict(state='済み',key=key)
+                return
+            raise ValueError('already running or accepted')
+        keys=[]
+        for k,t in pending.items():
+            if k in running or t.get('price_deferred') or self.p.exhausted(k):
+                continue
+            if (k==key if key else group in self.groups(t)):
+                if key:
+                    owners=set(self.groups(t))
+                    if owners and all(report.get(g,{}).get('state') in ('許容幅の中','規則の中で全敗') for g in owners):
+                        self.handled[name]=dict(state='済み',key=key)
+                        return
+                if sized(t)['memory']<=self.closing.capacity:
+                    keys.append(k)
+        if key and not keys:
+            raise ValueError('no eligible waiting task')
+        for k in keys:
+            t=pending[k]
+            self.raised.setdefault(k,(t,t['priority']))
+            t['priority']=[-1]
+        self.handled[name]=dict(state='適用中',count=len(keys),group=group,key=key)
+
     def requests(self,beats,sized):
         running={k for b in beats.values() if b for k in b['running']}
-        self.closing.raised.intersection_update(self.l.answers.pending)
-        self.closing.raised.difference_update(running)
-        for key in self.closing.raised:
-            self.l.answers.pending[key]['priority']=[-1]
         remaining=192*3600
         for req in self.read():
             if not isinstance(req,dict) or not isinstance(req.get('id'),str):
                 continue
             name=req['id']
-            if name in self.handled:
+            if name in self.handled and self.handled[name]['state']!='適用中':
                 continue
             try:
                 target=req['target']
                 if not req.get('reason') or not req.get('time'):
                     raise ValueError('missing time or reason')
                 if req['kind']=='raise':
-                    keys=[]
-                    for key,t in self.l.answers.pending.items():
-                        if key in running or t.get('price_deferred') or self.p.exhausted(key):
-                            continue
-                        if target.get('key')==key or target.get('group') in self.groups(t):
-                            if sized(t)['memory']<=self.closing.capacity:
-                                keys.append(key)
-                    if not keys:
-                        raise ValueError('no eligible waiting task')
-                    for k in keys:
-                        self.l.answers.pending[k]['priority']=[-1]
-                    self.closing.raised.update(keys)
+                    self.promote(name,target,running,sized)
+                    continue
                 elif req['kind']=='add':
                     cost,build=self.resolve(target,sized)
                     if not 0<cost<=remaining:
@@ -211,6 +243,28 @@ class Monitor:
                 self.handled[name]=dict(state='出した',count=len(keys),key=keys[0])
             except (ValueError,KeyError,OSError,TypeError,AttributeError,StopIteration) as exc:
                 self.handled[name]=dict(state='拒否',reason=str(exc)[:150] or 'not eligible')
+
+    def intervals(self,groups,nodes,beats,now):
+        for g,row in groups.items():
+            if (row['state'] not in ('許容幅の中','規則の中で全敗') and not row['running']
+                    and not row['waiting'] and row['next']['reason'] not in ('規則上なし','判断待ち')):
+                row['stalled_since']=self.stalled.setdefault(g,now)
+                self.flow.pop(g,None)
+            else:
+                self.stalled.pop(g,None)
+                row['flow_since']=self.flow.setdefault(g,now)
+        for node,b in beats.items():
+            if not b:
+                self.idle.pop(node,None)
+                continue
+            cpu,mem,stamp=b.get('actual_cpu'),b.get('mem_available'),b.get('sampled_at')
+            rec=nodes[node]
+            rec.update(actual_cpu=cpu,mem_available=mem,sampled_at=stamp)
+            if (cpu is not None and cpu<80 and mem is not None and mem>=100*2**30
+                    and stamp is not None and abs(now-stamp)<60):
+                rec['idle_since']=self.idle.setdefault(node,min(stamp,now))
+            else:
+                self.idle.pop(node,None)
 
     def publish(self,beats,sized,status):
         l=self.l
@@ -293,6 +347,7 @@ class Monitor:
             if not previous or previous[0]!=row:
                 self.previous[g]=row.copy(),now
             row['changed']=self.previous[g][1]
+        self.intervals(groups,nodes,beats,now)
         self.p.receipts=recent=[t for t in self.p.receipts if t>=now-14400]
         current=sum(t>=now-7200 for t in recent)
         value=dict(time=now,nodes=nodes,groups=groups,requests=self.handled,

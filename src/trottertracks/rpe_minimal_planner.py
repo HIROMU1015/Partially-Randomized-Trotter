@@ -412,6 +412,7 @@ class Planner:
         closing = getattr(loop,'closing',None)
         if closing:
             try:
+                closing.monitor.restore()
                 closing.update(sized)
                 self.issues.pop(('closing','retry'),None)
             except (ValueError,OSError,ArithmeticError,TypeError,KeyError,IndexError) as exc:
