@@ -264,13 +264,16 @@ class Monitor:
             cpu,mem,stamp=b.get('actual_cpu'),b.get('mem_available'),b.get('sampled_at')
             rec=nodes[node]
             rec.update(actual_cpu=cpu,mem_available=mem,sampled_at=stamp)
-            if (cpu is not None and cpu<80 and mem is not None and mem>=100*2**30
-                    and stamp is not None and abs(now-stamp)<60):
+            avg=b.get('actual_cpu_30m')
+            rec['actual_cpu_30m']=avg
+            minimum=rec.get('min_wait_bytes')
+            fits=rec.get('short_wait') or (minimum and mem is not None and minimum<=mem-40*2**30)
+            if fits and avg is not None and avg<88 and stamp is not None and abs(now-stamp)<60:
                 rec['idle_since']=self.idle.setdefault(node,min(stamp,now))
             else:
                 self.idle.pop(node,None)
 
-    def publish(self,beats,sized,status):
+    def publish(self,beats,sized,status,ready=()):
         l=self.l
         market=l.samer
         running={k for b in beats.values() if b for k in b['running']}
@@ -356,6 +359,14 @@ class Monitor:
             if not previous or previous[0]!=row:
                 self.previous[g]=row.copy(),now
             row['changed']=self.previous[g][1]
+        # Include ready work behind a large first choice and the worker queue.
+        from .rpe_minimal_worker import backfill_size
+        for n,rec in nodes.items():
+            queued=(self.p.assigned[k][1] for k in beats[n]['queued'] if k in self.p.assigned)
+            waiting=[t for batch in (ready,queued) for t in batch
+                     if not t.get('price_deferred') and t['memory']<=self.closing.capacity]
+            rec.update(min_wait_bytes=min((t['memory'] for t in waiting),default=None),
+                       short_wait=any(map(backfill_size,waiting)))
         self.intervals(groups,nodes,beats,now)
         self.p.receipts=recent=[t for t in self.p.receipts if t>=now-14400]
         current=sum(t>=now-7200 for t in recent)

@@ -2272,3 +2272,75 @@ def test_h4_prior_queue_holds_pure_rte_until_planner_withdraws(tmp_path, monkeyp
     w.active['running']['memory']=GIB
     w.tick(cfg)
     assert set(w.queue)=={'rte'} and 'running' in w.active
+
+
+def test_h4_extra_uses_measured_cpu_only_for_short_jobs(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import GIB, extra_cpu
+    assert extra_cpu(96, None) == extra_cpu(96, 88) == 0
+    assert extra_cpu(96, 86.2) == 1.8
+    cfg = fixture(tmp_path)
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H4'))
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes=dict(a=dict(cpu=96, memory=340*GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path,'a',1,memory=lambda: 150*GIB)
+    monkeypatch.setattr(w,'start',lambda t,ops:w.active.update({t['key']:t}))
+    w.active['full'] = dict(memory=339*GIB,cpu=96,key='full')
+    w.extra_cpu_left = extra_cpu(96, 84.4)
+    for i,(size,seconds) in enumerate([(17,1),(1,1801),(16,1800),(1,1),(1,1)]):
+        w.queue[i] = dict(key=i, memory=size*GIB, cpu=1.8, seconds=seconds, priority=[i], number=i+1)
+    w.tick(cfg)
+    assert set(w.active)=={'full',2,3} and w.active[2]['backfill'] and w.active[3]['backfill']
+    assert beat(tmp_path)['cpu']==0
+    w.extra_cpu_left = 0
+    w.tick(cfg)
+    assert 4 in w.queue
+    replace(tmp_path/'OPS.json', dict(ops,live_cpu_backfill=False))
+    w.extra_cpu_left = 8
+    w.tick(cfg)
+    assert 4 in w.queue and w.active[2]['backfill']
+
+
+def test_h4_measured_cpu_planner_and_band_refresh(tmp_path):
+    from trottertracks.rpe_minimal_worker import GIB
+    from types import SimpleNamespace
+    fixture(tmp_path,[.1]*5)
+    cfg = dict(read(tmp_path/'RUN.json'), molecule='H4')
+    for t in cfg['tasks']:
+        t.update(cpu=1.8, compile_shape=['PR','2nd',2],price_units=90)
+    cfg['tasks'][0].update(seconds=120000)
+    replace(tmp_path/'RUN.json', cfg)
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes=dict(a=dict(cpu=96, memory=340*GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    p=Planner(tmp_path)
+    p.compile_memory=SimpleNamespace(reservation=lambda *a,**kw:(4*GIB,False))
+    hb=p.inbox('a').with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    b=dict(state='running',cpu=0,memory=0,running=[],queued=[],received=0,actual_cpu=84.4)
+    replace(hb,dict(b,seq=1))
+    p.distribute()
+    assert sum(bool(t.get('backfill_only')) for n,t in p.assigned.values())==2
+    keys=list(p.assigned)
+    numbers={k:p.assigned[k][1]['number']for k in keys}
+    p.ops['compile_cpu_bands']={'PR/2nd/2/64':1.4}
+    replace(hb,dict(b,seq=2,received=max(numbers.values()),running=keys[:1],
+                    queued=keys[1:],actual_cpu=88))
+    p.distribute()
+    assert p.assigned[keys[0]][1]['cpu']==1.8
+    for k in keys[1:]:
+        assert p.assigned[k][1]['number']==numbers[k] and p.assigned[k][1]['cpu']==1.4
+
+
+def test_worker_rolling_cpu_uses_existing_heartbeat_ticks(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as worker
+    cfg = fixture(tmp_path)
+    w = Worker(tmp_path, 'a', 1)
+    hz = os.sysconf('SC_CLK_TCK')
+    readings = iter([((1, 0), None), ((601, 600*hz), 1),
+                     ((1801, 3000*hz), 2), ((2401, 3600*hz), 1)])
+    monkeypatch.setattr(worker, 'cpu_sample', lambda previous: next(readings))
+    for average in (None, 1, 1.67, 1.67):
+        w.next_beat = 0
+        w.tick(cfg)
+        assert beat(tmp_path)['actual_cpu_30m'] == average

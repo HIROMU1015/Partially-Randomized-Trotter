@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
-from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, backfill_size, ordering
+from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, backfill_size, extra_cpu, ordering
 
 
 class Answers:
@@ -371,6 +371,8 @@ class Planner:
         capacity = max((n['memory'] for n in nodes.values()), default=0)
         margin = self.ops.get('margin', 1.25)
 
+        cpu_bands = self.ops.get('compile_cpu_bands', {})
+
         def sized(item):
             kind = item['kind']
             estimate = learned.get(kind, {}).copy()
@@ -392,6 +394,12 @@ class Planner:
                         margin, capacity, item.get('serial_probe', False),
                         bands=self.ops.get('compile_band_floor', False))
                     task['cpu'] = 1 if task['serial_axes'] else estimate.get('cpu', task['cpu'])
+                    # Keep hypothetical costs for scientific selection unchanged.
+                    if cpu_bands and 'key' in item and not task['serial_axes']:
+                        # Static overrides from completed jobs in this RUN, by circuit size.
+                        band = 1 << (int(units).bit_length() - 1)
+                        name = '/'.join(map(str, (*item['compile_shape'], band)))
+                        task['cpu'] = min(task['cpu'], cpu_bands.get(name, task['cpu']))
                 elif rate:
                     task['memory'] = max(task['memory'], math.ceil(rate*units),
                                          estimate.get('memory', 0))
@@ -657,14 +665,16 @@ class Planner:
         if self.run.get('molecule') == 'H4' and self.ops.get('live_memory_backfill') is True:
             # Include deliveries not yet acknowledged by a heartbeat. Running
             # work already reduced the CPU reported by the worker.
-            room = {n: b['cpu'] - BACKFILL_CPU_RESERVE for n,b in live.items()
+            measured = self.ops.get('live_cpu_backfill') is True
+            room = {n: (extra_cpu(nodes[n]['cpu'], b.get('actual_cpu')) if measured
+                        else b['cpu'] - BACKFILL_CPU_RESERVE) for n,b in live.items()
                     if ('inbox', n) not in self.issues}
             for n,t in self.assigned.values():
                 # A queued estimate can grow beyond the worker's backfill limit.
                 # Keep its assignment, but count only runnable backfill here.
                 if (n in room and t.get('backfill_only') and backfill_size(t)
                         and t['key'] not in live[n]['running'] and committed(n, t)):
-                    room[n] = round(room[n] - t['cpu'], 1)
+                    room[n] = round(room[n] - t['cpu'], 2)
             extra = collections.defaultdict(list)
             normal = {t['key'] for batch in batches.values() for t in batch}
             for task in tasks:  # same ready, sized, ordered snapshot as the normal pass
@@ -686,7 +696,7 @@ class Planner:
                 planned[kind] += 1
                 if task.get('upper_stage'):
                     upper_bytes += task['memory']
-                room[node] = round(room[node] - task['cpu'], 1)
+                room[node] = round(room[node] - task['cpu'], 2)
                 extra[node].append(dict(task, backfill_only=True))
             dispatch(extra)
         cutoff = time.time()-3600
@@ -747,7 +757,7 @@ class Planner:
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
         if closing:
             try:
-                closing.monitor.publish(beats,sized,status)
+                closing.monitor.publish(beats,sized,status,tasks)
                 self.issues.pop(('monitor','summary'),None)
             except Exception as exc:
                 self.issue('monitor','summary',exc)

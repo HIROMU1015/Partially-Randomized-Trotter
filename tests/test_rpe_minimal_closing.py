@@ -107,14 +107,14 @@ def test_intervals_end_at_recovery():
     monitor=Monitor(Obj(l=Obj(planner=None)))
     def update(t,cpu=79.9,reason='dependency',waiting=None):
         row=dict(state='範囲',waiting=waiting or {},running={},next=dict(reason=reason))
-        nodes={'n':{}}
-        beat=dict(actual_cpu=cpu,mem_available=100*2**30,sampled_at=t)
+        nodes={'n':dict(min_wait_bytes=2**30)}
+        beat=dict(actual_cpu=cpu,actual_cpu_30m=cpu,mem_available=100*2**30,sampled_at=t)
         monitor.intervals({'g':row},nodes,{'n':beat},t)
         return row,nodes['n']
     update(1)
     row,node=update(2001)
     assert row['stalled_since']==node['idle_since']==1
-    row,node=update(2002,cpu=80,waiting={'compile':1})
+    row,node=update(2002,cpu=88,waiting={'compile':1})
     assert 'stalled_since' not in row and 'idle_since' not in node
     assert update(2003,reason='判断待ち')[0]['flow_since']==2002
     assert update(2004)[0]['stalled_since']==2004

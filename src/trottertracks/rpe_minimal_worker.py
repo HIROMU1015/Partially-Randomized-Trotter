@@ -46,6 +46,12 @@ def backfill_size(task):
     return task['memory'] <= BACKFILL_MEMORY and task['seconds'] <= BACKFILL_SECONDS
 
 
+def extra_cpu(capacity, actual):
+    if actual is None:
+        return 0
+    return max(0, round(capacity - actual - BACKFILL_CPU_RESERVE, 2))
+
+
 def group_usage(groups):
     """One /proc pass for just the wrapper sessions that can be reclaimed."""
     totals = {}
@@ -546,7 +552,9 @@ class Worker:
                 self.cancel(key, 'stopped')
         cap = ops['nodes'][self.node]
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
+        initial_cpu = cpu
         enabled = ops.get('live_memory_backfill') is True
+        use_actual = self.h4 and enabled and ops.get('live_cpu_backfill') is True
         extra = 0
         measured = None
         available = cap['memory']
@@ -578,7 +586,8 @@ class Worker:
                 blocked_for_backfill = memory_blocked and task.get('backfill_only')
                 if task['memory'] > mem:
                     memory_blocked = True
-                if task['cpu'] > cpu:
+                cpu_blocked = task['cpu'] > cpu
+                if cpu_blocked and not (use_actual and backfill_size(task)):
                     continue
                 try:
                     free_disk = shutil.disk_usage(self.local).free
@@ -594,7 +603,7 @@ class Worker:
                     self.report(task, 'disk')
                     continue
                 # Do not let extra deliveries consume normal memory ahead of a blocked job.
-                if (task['memory'] > mem and self.active) or blocked_for_backfill:
+                if cpu_blocked or (task['memory'] > mem and self.active) or blocked_for_backfill:
                     if (task['memory'] <= extra and backfill_size(task)
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
@@ -614,8 +623,11 @@ class Worker:
                 mem -= task['memory']
                 self.next_beat = 0
             # Leave the normal pass untouched, including its CPU and disk order.
+            # Spend each heartbeat's spare cores once, including normal starts.
+            budget = (getattr(self, 'extra_cpu_left', 0) - (initial_cpu - cpu) if use_actual
+                      else cpu - (BACKFILL_CPU_RESERVE if self.h4 else 0))
             for key, task, disk, free_disk in more:
-                if (task['cpu'] > cpu - (BACKFILL_CPU_RESERVE if self.h4 else 0)
+                if (task['cpu'] > round(budget, 2)
                         or task['memory'] > extra
                         or free_disk < required + reserved + disk):
                     continue
@@ -626,18 +638,34 @@ class Worker:
                     continue
                 self.live.tasks[key] = self.queue.pop(key)
                 self.live.stats['started'] += 1
+                budget -= task['cpu']
                 extra -= task['memory']
                 reserved += disk
                 cpu = round(cpu-task['cpu'], 1)
                 self.next_beat = 0
+            if use_actual:
+                self.extra_cpu_left = max(0, budget)
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
             try:
                 self.prev_cpu, actual = cpu_sample(getattr(self, 'prev_cpu', None))
             except (OSError, ValueError, IndexError):
                 self.prev_cpu, actual = None, None
+            # Starts in this tick have not contributed their full CPU to this sample.
+            self.extra_cpu_left = max(0, extra_cpu(cap['cpu'], actual) - (initial_cpu - cpu))
+            if not hasattr(self, 'cpu_history'):
+                self.cpu_history = deque()
+            if self.prev_cpu is not None:
+                now, busy = self.prev_cpu
+                self.cpu_history.append((now, busy))
+                while len(self.cpu_history)>1 and self.cpu_history[0][0] < now-1800:
+                    self.cpu_history.popleft()
+            average = actual
+            if actual is not None and len(self.cpu_history)>1:
+                first, count = self.cpu_history[0]
+                average = round((busy-count)/os.sysconf('SC_CLK_TCK')/(now-first), 2)
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
-                actual_cpu=actual, mem_available=measured, sampled_at=time.time(),
+                actual_cpu=actual, actual_cpu_30m=average, mem_available=measured, sampled_at=time.time(),
                 running=list(self.active), received=self.received,
                 backfill=self.live.stats,
                 stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,
