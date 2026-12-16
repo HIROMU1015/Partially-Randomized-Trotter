@@ -2392,3 +2392,49 @@ def test_h68_queue_deferral_ignores_start_race_and_releases_on_invalidation(tmp_
     w.receive()
     assert w.queue[park]==original[park] and not w.errors
     assert p.issued['preparation']==3
+
+
+def test_pure_rte_filter_keeps_running_and_parks_assigned_only(tmp_path):
+    from types import SimpleNamespace as Obj
+    from trottertracks.rpe_minimal_h68 import StageOne
+    cfg = fixture(tmp_path,[.1]*4)
+    replace(tmp_path/'RUN.json',dict(read(tmp_path/'RUN.json'),molecule='H8'))
+    ops = dict(read(tmp_path/'OPS.json'),live_memory_backfill=True,nodes=dict(a=dict(cpu=32,memory=2**30)))
+    replace(tmp_path/'OPS.json',ops)
+    w = Worker(tmp_path,'a',1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    keys = list(p.answers.pending)
+    cases = {}
+    for i,(k,t) in enumerate(p.answers.pending.items()):
+        t['request']['configuration_id'] = k
+        cases[k] = dict(method='PR_DF',prefix=int(i==3),formula='4th')
+    p.run['limits'] = dict(q3=2)
+    p.distribute()
+    w.receive()
+    live,waiting,not_sent,pr = keys
+    w.active[live] = w.queue.pop(live)
+    replace(w.heartbeat,dict(beat(tmp_path),seq=2,running=[live],queued=[waiting],received=2))
+    stage = StageOne.__new__(StageOne)
+    stage.seed,stage.status = set(),{}
+    stage.loop = Obj(stage1=stage,precision=None,cases=cases,planner=p)
+    p.selector = Obj(loop=stage.loop)
+    p.run['limits'] = {}
+    p.answers.pending.pop(waiting)
+    p.answers.pending.pop(live)
+    p.distribute()
+    w.receive()
+    assert not w.errors and list(w.active)==[live]
+    assert w.queue[waiting]['price_deferred'] and not_sent not in w.queue and pr in w.queue
+    assert stage.excluded_task(dict(request=dict(configuration_id=waiting),key='q3'))
+    stage.loop.answers = Obj(rows={'source':dict(configuration_id=waiting)})
+    assert stage.excluded_task(dict(request={},precision_adapter=True,dependencies=['source'],key='v2'))
+    stage.memory = Obj(cells={'x':('PR','2nd',0),'y':('PR','2nd',2)})
+    stage.consumers = {}
+    for stage_name in ('compile','audit','signal'):
+        name = 'signals/x.json' if stage_name=='signal' else 'prices/x-0.json'
+        outputs = [name]
+        task = dict(request=dict(preparation=dict(outputs=outputs,stage=stage_name)),key='old')
+        assert stage.excluded_task(task)
+        outputs.append('prices/y-0.json')
+        assert not stage.excluded_task(task)

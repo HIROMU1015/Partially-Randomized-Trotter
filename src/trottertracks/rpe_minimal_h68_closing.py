@@ -93,9 +93,6 @@ class H68Closing(Closing):
             for case,best in members:
                 cid = case['id']
                 ranks[g].append((costs.get(cid,self.market.ranking.get(cid,best['cost'])),best['M'],cid))
-        for (method,cid),win in l.search.results.items():
-            if win and method=='PR_DF' and not l.cases[cid]['prefix']:
-                ranks[comparison_group(l.cases[cid])].append((win['cost'],win['M'],cid))
         dirty = {g for g in set(ranks)|set(self.ranks) if ranks[g]!=self.ranks.get(g)}
         for g,info in self.prices.status.items():
             leader = leaders.get(g,{})

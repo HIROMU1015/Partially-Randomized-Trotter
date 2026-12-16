@@ -477,8 +477,10 @@ class Planner:
             monitor.add(requests, sized, ready, capacity)
         widths = getattr(stage,'widths',None)
         blocked_cells = widths and widths.blocked
+        excluded = getattr(stage,'excluded_task',None) if getattr(stage,'loop',None) else None
         tasks = {k: sized(v) for k,v in pending.items()
                  if not v.get('price_deferred') and not self.exhausted(k) and ready(v)
+                 and not (excluded and excluded(v))
                  and not (blocked_cells and v['kind']=='PREPARATION:compile'
                           and k not in self.assigned and closing.suppressed(v))}
         if stage and self.run.get('h68_hold'):
@@ -504,6 +506,8 @@ class Planner:
         if (self.ops.get('prefetch', False) and supply < demand-occupied
                 and hasattr(self.selector, 'prefetch_standby')):
             for item in self.selector.prefetch_standby(self):
+                if excluded and excluded(item):
+                    continue
                 k = item['key']
                 if k not in rows and k not in pending and ready(item) and (k in self.assigned or not self.exhausted(k)):
                     tasks[k] = dict(sized(item), standby=True, priority=[math.inf])
@@ -540,8 +544,9 @@ class Planner:
             # The existing same-number update is ignored if the worker has
             # already started the key. A withdrawal could cancel a live wrapper.
             price = closing and widths and task['kind']=='PREPARATION:compile'
-            park = price and closing.defer_queued(task)
-            keep = (price and (park or task.get('price_deferred')
+            reference = excluded and excluded(task)
+            park = reference or (price and closing.defer_queued(task))
+            keep = reference or (price and (park or task.get('price_deferred')
                     or (blocked_cells and closing.suppressed(task))
                     or (not needed and task.get('contender') in widths.rows)))
             needed = needed or keep
@@ -656,7 +661,8 @@ class Planner:
                 reserved[node] += task['memory']
 
         def eligible(n, t):
-            return (contender_fits(t, reserved[n], nodes[n]['memory'])
+            return (not (excluded and (t.get('standby') or t['key'] not in visible) and excluded(t))
+                    and contender_fits(t, reserved[n], nodes[n]['memory'])
                     and (n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
                     and t['memory'] <= nodes[n]['memory']
                     and time.time()+t['seconds'] <= nodes[n].get('end', math.inf))
@@ -750,7 +756,7 @@ class Planner:
             room = {n: b['cpu'] - BACKFILL_CPU_RESERVE for n,b in live.items()
                     if ('inbox', n) not in self.issues}
             for n,t in self.assigned.values():
-                if (n in room and t.get('backfill_only') and t['key'] not in live[n]['running']
+                if (n in room and t.get('backfill_only') and not t.get('price_deferred') and t['key'] not in live[n]['running']
                         and committed(n, t)):
                     room[n] = round(room[n] - t['cpu'], 1)
             extra = collections.defaultdict(list)

@@ -59,6 +59,13 @@ class Monitor:
         self.loop, self.p = loop, loop.planner
         self.reports, self.last, self.changed = {}, {}, {}
         self.rte = defaultdict(dict)
+        self.reference = {}
+        if getattr(getattr(loop,'stage1',None),'reference',None):
+            try:
+                previous = read(self.p.root/'monitor.json')['groups']
+                self.reference = {g:v for g,v in previous.items() if g.startswith('RTE/')}
+            except (OSError,ValueError,KeyError,AttributeError,TypeError):
+                pass
         self.unowned = Counter()
         self.signals = set()
         self.counts = defaultdict(Counter)
@@ -366,6 +373,14 @@ class Monitor:
                 unlock[g].append(t)
         for g, data in groups.items():
             work = data['work']
+            if g.startswith('RTE/') and getattr(s,'reference',None):
+                previous = self.reference.setdefault(g, data.copy())
+                last = {k:previous[k] for k in ('leader','upper','competitors','undecided','cases','changed')
+                        if k in previous}
+                data.update(last,state='reference',closing=dict(state='対象外（参考）'),
+                            next=dict(reason='no_rule_work'))
+                s.status.setdefault('reference',{})[g] = dict(last,state='対象外（参考）')
+                continue
             if s.withdrawn[g]:
                 work['all_failed_only'] = dict(price=s.withdrawn[g])
             if unlock[g]:
@@ -431,7 +446,7 @@ class Monitor:
         # All durations are on the planner clock, including for remote workers.
         for g, data in groups.items():
             work = data['work']
-            open_group = data['state'] not in ('within_eta','all_failed')
+            open_group = data['state'] not in ('within_eta','all_failed','reference')
             waiting = any(count for k in ('running','queued','waiting')
                           for kind,count in work.get(k,{}).items() if kind!='signal')
             if open_group and not waiting and data['next']['reason'] not in ('user_decision','no_rule_work'):
@@ -590,6 +605,8 @@ class Monitor:
                 if key in p.answers.rows or key in p.assigned:
                     raise ValueError('already accepted or assigned')
                 t = sized(p.answers.pending[key])
+                if getattr(l.stage1,'excluded_task',None) and l.stage1.excluded_task(t):
+                    raise ValueError('RTE reference only')
                 if p.exhausted(key) or not ready(t) or t.get('price_deferred'):
                     raise ValueError('failed, dependency or price hold')
                 if key in l.stage1.unresolved and t['memory']>16*2**30 and t['priority'][0]>=0:
@@ -624,6 +641,8 @@ class Monitor:
         self.promotions.clear()
         by_group = defaultdict(list)
         def closed(g):
+            if getattr(stage,'reference',None) and g.startswith('RTE/'):
+                return True
             leader = getattr(stage,'status',{}).get('leaders',{}).get(g,{})
             counts = self.counts.get(g,{})
             return leader.get('closed_eta_5') or (counts.get('all_failed') and not counts.get('eligible'))

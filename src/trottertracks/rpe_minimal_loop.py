@@ -420,6 +420,9 @@ class Round:
         if self.stage1:
             eligible.difference_update(self.all_failed)
             winners.difference_update(self.all_failed)
+            references = {cid for cid in eligible | winners if self.stage1.reference(self.cases[cid])}
+            eligible.difference_update(references)
+            winners.difference_update(references)
             self.stage1.prepare(eligible | winners)
         selected = [c for cid,c in self.cases.items() if cid in eligible or cid in winners]
         if self.samer:
@@ -831,6 +834,7 @@ class Round:
     def signal_wave(self, signals=()):
         from .rpe_minimal_wave import prepare
         pending = [c for c in self.adaptive.seed if c['id'] not in self.adaptive.aliases
+                   and not (self.stage1 and self.stage1.reference(c))
                    and any(f"signals/{cell['id']}.json" not in self.outputs for cell in c['rounds'])]
         self.dependencies = ()
         if self.stage1 and self.planner.run.get('monitor_version'):
@@ -847,7 +851,12 @@ class Round:
                 prepare(self.planner, plan, [((0, 1), batch, ())], cache=self.artifact_cache,
                         adapter_root=self.adapters.get("signal"))
         ranks = {}
-        rnd.submit_adaptive_signals(self, self.plan, self.adaptive, self.root, self.worker, self.settings,
+        adaptive = self.adaptive
+        if self.stage1:
+            from copy import copy
+            adaptive = copy(adaptive)
+            adaptive.waves = [[c for c in wave if not self.stage1.reference(c)] for wave in adaptive.waves]
+        rnd.submit_adaptive_signals(self, self.plan, adaptive, self.root, self.worker, self.settings,
                                     self.budgets, set(), set(), {}, dynamic_ranks=ranks, outputs=self.outputs)
         for key, rank in ranks.items():
             if key in self.answers.pending:
@@ -857,7 +866,9 @@ class Round:
         from itertools import chain
         seed = (c for c in self.adaptive.seed if signals and any(
                 f"signals/{cell['id']}.json" in signals for cell in c['rounds']))
-        for case in chain(seed, self.unstarted_seeds(), *self.adaptive.waves):
+        for case in chain(seed, self.unstarted_seeds(), *adaptive.waves):
+            if self.stage1 and self.stage1.reference(case):
+                continue
             cid = case['id']
             if (cid in self.adaptive.aliases or cid in self.adaptive.retired_ids
                     or cid in self.state.get('routes', {}) or cid in self.state['terminal_minima']):

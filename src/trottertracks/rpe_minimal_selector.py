@@ -239,7 +239,9 @@ class IncrementalSearch:
                     self.allocations[cid] = result['by_configuration'][0]
                     if getattr(self.loop,'closing',None):
                         self.loop.closing.dirty.add(cid)
-                if not template and self.loop and rows and result['pending_request']:
+                stage = getattr(self.loop,'stage1',None)
+                reference = stage and stage.reference(self.loop.cases[cid])
+                if not reference and not template and self.loop and rows and result['pending_request']:
                     # An inherited allocation may expose a new head after a price revision.
                     # Only open the accepted input when the selector actually asks for it.
                     self.loop.inherit_route(next(iter(rows.values())))
@@ -259,7 +261,7 @@ class IncrementalSearch:
                 self.ready.pop(key, None)
                 for previous in self.offered.pop(key, ()):
                     answers.pending.pop(previous, None)
-                if template and (head := result['pending_request']):
+                if not reference and template and (head := result['pending_request']):
                     self.ready[key] = candidate, template
                     if planner.run.get('monitor_version'):
                         self.heads[cid] = head

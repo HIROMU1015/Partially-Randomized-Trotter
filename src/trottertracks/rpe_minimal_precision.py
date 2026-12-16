@@ -288,6 +288,8 @@ class Precision:
                 continue
             case = l.cases[cid]
             group = comparison_group(case)
+            if getattr(l,'stage1',None) and group.startswith('RTE/'):
+                continue
             pr = case['method']=='PR_DF'
             family = family_key(case) if pr else None
             rounds = [x['id'] for x in case['rounds']]

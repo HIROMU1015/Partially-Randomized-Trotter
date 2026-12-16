@@ -86,6 +86,20 @@ class CompileBands:
 
 
 class StageOne(PricePaths):
+    def reference(self, case):
+        return case['method']=='PR_DF' and case['prefix']==0
+
+    def excluded_task(self, task):
+        # Use the same physical owners as monitor.json, including old-model
+        # probes and V2 jobs whose source is an accepted Q3.
+        from .rpe_minimal_monitor import work
+        monitor = getattr(self.loop.planner,'monitor',None)
+        if monitor:
+            _,groups = monitor.describe(task['key'],task)
+        else:
+            _,groups = work(self.loop,task)
+        return bool(groups) and all(g.startswith('RTE/') for g in groups)
+
     bands = None
 
     def __init__(self, loop, adapter):
