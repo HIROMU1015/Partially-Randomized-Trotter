@@ -38,10 +38,23 @@ def _step(value):
     return fraction(value)
 
 
-def applicable(data, cell):
-    if not data or (cell['system'], cell['method'], cell['K']) != ('H4', 'PR', 2) or cell['q'] <= 4:
-        return None
+def in_validation_range(layer, cell):
+    """Recorded coverage of the validation samples, independent of the fit."""
+    q = cell['q']
+    if not layer['q'][0] <= q <= layer['q'][1] or ('q_values' in layer and q not in layer['q_values']):
+        return False
     step = _step(cell['actual_step'])
+    if 'steps' in layer:
+        return step in map(_step, layer['steps'])
+    low, high = layer['step_range']
+    return _step(low) <= step <= _step(high)
+
+
+def applicable(data, cell, *, production=False):
+    if not data or (cell['system'], cell['method'], cell['K']) != ('H4', 'PR', 2):
+        return None
+    # Retain the original scope for historical shadow comparisons and pure RTE.
+    extend = production and cell['prefix'] >= 1
     matches = []
     for layer in data['layers']:
         if layer.get('delta') is None or layer.get('status') != 'VALIDATED':
@@ -50,14 +63,7 @@ def applicable(data, cell):
             continue
         if not layer['R'][0] <= cell['R_outer'] <= layer['R'][1]:
             continue
-        if not layer['q'][0] <= cell['q'] <= layer['q'][1]:
-            continue
-        if 'q_values' in layer and cell['q'] not in layer['q_values']:
-            continue
-        if 'steps' in layer:
-            if step not in map(_step, layer['steps']):
-                continue
-        elif not _step(layer['step_range'][0]) <= step <= _step(layer['step_range'][1]):
+        if not extend and (cell['q'] <= 4 or not in_validation_range(layer, cell)):
             continue
         if 0 <= fraction(layer['delta']) < 1:
             matches.append(layer)
@@ -81,7 +87,7 @@ def quote(data, sha256, cell, sample, direct_paths, *, production=False, availab
     def direct():
         return {}, [('compile', cell, i) for i in range(direct_paths) if sample(cell['id'], i) is None]
 
-    layer = applicable(data, cell)
+    layer = applicable(data, cell, production=production)
     if production:
         rows = ([sample(cell['id'], i) for i in range(direct_paths)]
                 if available is None or all((cell['id'],i) in available for i in range(direct_paths)) else [])
@@ -129,6 +135,8 @@ def quote(data, sha256, cell, sample, direct_paths, *, production=False, availab
         basis = dict(delta=str(fraction(layer['delta'])), q=cell['q'], validated_q=layer['q'][1],
                      layer=layer['id'], conditions=layer, validation_version=data['validation_version'],
                      sha256=sha256, model=MODEL, calibration=ids, fixed_plan_sha256=data['fixed_plan_sha256'])
+        if production and cell['prefix'] >= 1 and not in_validation_range(layer, cell):
+            basis['outside_validation'] = True
         records[cell['id'], axis] = dict(stage='P3', mode='APPLY' if production else 'SHADOW',
             state='ADMITTED' if production else 'SHADOW', policy=RULE,
             physical_id=cell['id'], axis=axis, basis=basis, point=str(point), lo=str(lo), hi=str(hi))

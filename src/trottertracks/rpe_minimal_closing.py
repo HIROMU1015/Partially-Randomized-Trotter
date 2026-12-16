@@ -410,6 +410,9 @@ class Closing:
                 self.errors[pair]=str(exc)
         for g,r in self.report.items():
             done=self.completed[g]
+            if not g.startswith('RTE/'):
+                r['outside_validation_cells']=getattr(market,'status',{}).get(
+                    'outside_validation_by_group',{}).get(g,0)
             r.update(issued=len(done)+offers[g],accepted=len(done),cpu_seconds=round(sum(done.values()),3))
 
     def priorities(self):

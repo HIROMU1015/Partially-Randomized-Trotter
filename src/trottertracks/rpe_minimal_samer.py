@@ -498,6 +498,7 @@ class SameR:
                          for i,e in enumerate(rec.get('evidence', ()))}
         available = loop.paid | self.p4_paths.keys()
         current, missing, invalid, failed = {}, {}, set(), set()
+        outside = Counter()
         needed = {}
         holds = Counter()
         waiting = 0
@@ -533,6 +534,9 @@ class SameR:
                                     missing[pid].append(pair)
                                 continue
                             current.update(records)
+                            # Each physical cell is quoted once, even across shared rounds.
+                            if records[pid, 'X']['basis'].get('outside_validation'):
+                                outside['PR_DF/' + cell['formula']] += 1
                     except NonpositivePrice:
                         invalid.add(pid)
                         reason = 'nonpositive'
@@ -636,5 +640,6 @@ class SameR:
             configurations=len(self.active), waiting=waiting, preparation_hold=dict(holds),
             nonpositive_cells=len(invalid), missing_paths=len(needed), failed_paths=failed_paths, price_seconds=round(elapsed, 3),
             wave_seconds=round(time.monotonic()-start, 3),
+            outside_validation_by_group=dict(outside),
             cells=dict(Counter('direct' if r['stage']=='P4' else 'interval' if r['hi'] is not None else 'point'
                                for (_,a),r in current.items() if a=='X')))

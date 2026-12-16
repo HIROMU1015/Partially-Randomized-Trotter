@@ -130,8 +130,11 @@ def test_production_direct_wait_point_and_table(tmp_path):
     samples[last] = v
     for q in (3, 65, 1366):
         rows, jobs = lookup(dict(c, q=q))
-        assert not jobs and rows['target','X']['point'] == 100+10*q
-        assert _interval(rows['target','X']) is None
+        point = 100 + 10*q
+        assert not jobs and Fraction(rows['target','X']['point']) == point
+        assert _interval(rows['target','X']) == (point*Fraction(9,10), point*Fraction(11,10))
+        assert rows['target','X']['basis']['outside_validation']
+    assert 'outside_validation' not in lookup(c)[0]['target','X']['basis']
     assert _interval(lookup(c)[0]['target','X']) == (162,198)
     data['layers'][0]['delta'] = '1/20'
     data['validation_version'] = 'mock-v2'
@@ -278,14 +281,16 @@ def test_samer_family_order_across_windows(tmp_path, monkeypatch):
     assert not any(market.backlog.values())
 
 
-def test_fourth_minimum_width_at_q65_and_q512():
+def test_production_width_uses_formula_r_and_ld_only():
     from pathlib import Path
-    scripts = Path(__file__).parents[1]/'scripts'
-    data = read(scripts/'rpe_minimal_h4_samer_layers_20261216_1.json')
-    cell = dict(system='H4', method='PR', K=2, formula='4th', prefix=1,
-                R_outer=3, actual_step=Fraction(0.2))
-    for q in (65,512):
-        assert price.applicable(data, dict(cell, q=q))['delta']=='3/100'
+    data = read(Path(__file__).parents[1]/'scripts/rpe_minimal_h4_samer_layers_20261216_1.json')
+    for layer in data['layers']:
+        cell = dict(system='H4', method='PR', K=2, formula=layer['formula'],
+                    prefix=max(layer['LD']), R_outer=layer['R'][0], q=2048, actual_step=Fraction(3))
+        for c in (cell, dict(cell,q=8), dict(cell,actual_step=1)):
+            assert price.applicable(data,c,production=True) == layer
+            assert not price.in_validation_range(layer,c)
+        assert price.applicable(data,dict(cell,prefix=0),production=True) is None
 
 
 def test_large_m5_table_boundaries():
@@ -296,12 +301,11 @@ def test_large_m5_table_boundaries():
                 R_outer=614, q=5, actual_step=Fraction(0.2))
     high = Fraction(3602879701896397, 1811995162574848)
     for c in (cell, dict(cell, prefix=3, R_outer=1387, q=16, actual_step=high)):
-        assert price.applicable(data, c)['delta'] == '1/25'
-    for field, values in dict(prefix=[0,4], R_outer=[613,1388], q=[4,17],
-                              actual_step=[Fraction(1,5),high+Fraction(1,10**20)],
+        assert price.applicable(data, c, production=True)['delta'] == '1/25'
+    for field, values in dict(prefix=[0,4], R_outer=[613,1388],
                               formula=['2nd','4th']).items():
         for x in values:
-            assert price.applicable(data, dict(cell, **{field:x})) is None
+            assert price.applicable(data, dict(cell, **{field:x}), production=True) is None
 
 
 def test_samer_retries_offer_and_preserves_input_hold(tmp_path, monkeypatch):
