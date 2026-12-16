@@ -534,24 +534,37 @@ class StageOne(PricePaths):
             return sum(n*upper[k] for k,n in weights),need
         return None,need
 
-    def strict(self, case):
-        from rpe_hchain_q3 import verify_signal_input
+    def closure_statuses(self, case):
         entries = self.loop.state.get('entries', {}).get(case['id'], {}).get('signal_closure', {})
-        plan = self.loop.plan
         for i,cell in enumerate(case['rounds']):
             pid = cell['id']
-            status = entries.get(str(i), {}).get('status')
-            if not status and pid not in self.closure:
+            status = entries.get(str(i), {}).get('status') or self.closure.get(pid)
+            if not status:
                 name = 'signals/'+pid+'.json'
-                row = self.loop.outputs.get(name)
-                if not row:
-                    return False
-                raw = json.loads((Path(row['directory'])/'artifacts'/name).read_bytes())
-                _, record = verify_signal_input(raw, cell, plan['owner'], plan.get('provider_contract'), case['method'])
-                self.closure[pid] = record['status']
-            if (status or self.closure.get(pid)) != 'WITHIN_STRICT_TOLERANCE':
-                return False
-        return True
+                row = getattr(self.loop,'outputs',{}).get(name)
+                if row:
+                    from rpe_hchain_q3 import verify_signal_input
+                    plan = self.loop.plan
+                    raw = json.loads((Path(row['directory'])/'artifacts'/name).read_bytes())
+                    _, record = verify_signal_input(raw, cell, plan['owner'], plan.get('provider_contract'), case['method'])
+                    status = self.closure[pid] = record['status']
+            yield status or 'UNMEASURED'
+
+    def strict(self, case):
+        return all(s == 'WITHIN_STRICT_TOLERANCE' for s in self.closure_statuses(case))
+
+    def closure_summary(self, case):
+        # Reporting only. A read failure cannot affect the selected price.
+        counts = Counter()
+        try:
+            counts.update(self.closure_statuses(case))
+        except (OSError, KeyError, ValueError, TypeError, ArithmeticError) as exc:
+            return dict(cid=case['id'],rounds=len(case['rounds']),strict=counts['WITHIN_STRICT_TOLERANCE'],
+                        unmeasured=counts['UNMEASURED'],unread=len(case['rounds'])-sum(counts.values()),
+                        error=str(exc)[:120])
+        return dict(cid=case['id'],rounds=len(case['rounds']),strict=counts['WITHIN_STRICT_TOLERANCE'],
+                    unmeasured=counts['UNMEASURED'],exploratory=counts['WITHIN_EXPLORATORY_TOLERANCE'],
+                    outside=counts['OUTSIDE_TOLERANCE'])
 
     def deterministic(self, case, best, wanted, leader=False):
         record = self.loop.state['prices'][case['id']]
@@ -639,7 +652,7 @@ class StageOne(PricePaths):
         high = None
         if ready and pr:
             high,need = self.pr_upper(case,best,wanted,intervals)
-            if high is not None and self.strict(case):
+            if high is not None:
                 upper[group] = high, bool(need), cid
         elif not pr:
             price, need = self.deterministic(case,best,wanted,True)
@@ -653,6 +666,7 @@ class StageOne(PricePaths):
             self.previous[group] = cid
         return dict(configuration_id=cid, M=m, cost=str(price), families=len(families),
                     **({'provisional':True} if (pr and need and high is not None) or (not pr and cid in self.widths.provisional) else {}),
+                    **({'closure':self.closure_summary(case)} if pr else {}),
                     ready=ready, direct_missing=len(need) if ready else None,
                     price_upper=str(high) if high is not None else None,
                     upper=str(high) if group in upper else None, changes=self.changes[group])

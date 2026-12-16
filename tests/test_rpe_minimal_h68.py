@@ -72,7 +72,6 @@ def test_same_r_then_winner_only_and_switch(monkeypatch):
         for i in range(n):
             stage.loop.paid.add((pid,i))
             stage.samples[pid,i] = dict(X=v,Y=2*v)
-    stage.strict = lambda c: True
     stage.refresh(set())
     assert len(stage.wanted) == 80
     assert {p[0] for p in stage.wanted} == {f'{x}-{q}' for x in 'ab' for q in (1,2,4)}
@@ -91,9 +90,29 @@ def test_same_r_then_winner_only_and_switch(monkeypatch):
     stage.refresh(set())
     assert stage.upper == {'PR_DF/2nd':(85,False,'b')}
     assert stage.changes['PR_DF/2nd'] == 1
-    stage.strict = lambda c: False
+    assert not stage.strict(b)
+    leader = stage.status['leaders']['PR_DF/2nd']
+    assert leader['upper'] == leader['price_upper'] == '85'
+    assert leader['closure']['unmeasured'] == 1
+    stage.closure['b'] = 'WITHIN_STRICT_TOLERANCE'
     stage.refresh({('PR_DF','b')})
-    assert not stage.upper
+    assert stage.strict(b) and stage.upper == {'PR_DF/2nd':(85,False,'b')}
+    assert stage.status['leaders']['PR_DF/2nd']['closure']['strict'] == 1
+
+
+def test_pr_closure_summary_keeps_strict_threshold_separate():
+    from trottertracks.rpe_minimal_h68_closing import Frontier
+    c = case('a',1)
+    c['rounds'] += [case(pid,1)['rounds'][0] for pid in 'bcd']
+    stage = setup(c)
+    stage.loop.state['entries']['a'] = dict(signal_closure={'0':dict(status='WITHIN_STRICT_TOLERANCE')})
+    stage.closure.update(b='WITHIN_EXPLORATORY_TOLERANCE',c='OUTSIDE_TOLERANCE')
+    assert stage.closure_summary(c)==dict(cid='a',rounds=4,strict=1,unmeasured=1,exploratory=1,outside=1)
+    assert not stage.strict(c)
+    assert Frontier.ready(None,c)
+    assert not Frontier.ready(None,case('pure',1,prefix=0))
+    stage.closure.update({pid:'WITHIN_STRICT_TOLERANCE' for pid in 'bcd'})
+    assert stage.strict(c)
 
 
 def test_only_short_q_and_worker_path_numbers():

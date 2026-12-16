@@ -17,7 +17,7 @@ class Frontier(LeaderPrices):
         self.owners = defaultdict(set)
 
     def ready(self, case):
-        return not case['prefix'] or case['method'] != 'PR_DF' or self.loop.stage1.strict(case)
+        return case['method'] != 'PR_DF' or bool(case['prefix'])
 
     def price(self, group, case, win, info, wanted, *, measure=True):
         s = self.loop.stage1
@@ -28,6 +28,7 @@ class Frontier(LeaderPrices):
             if missing and case['id'] in s.widths.provisional:
                 info.update(upper=str(s.widths.provisional[case['id']][0]),provisional=True)
         elif case['prefix']:
+            info['closure'] = s.closure_summary(case)
             cost,missing = s.pr_upper(case,win,wanted,{})
             if missing and cost is not None:
                 info.update(upper=str(cost),provisional=True)
