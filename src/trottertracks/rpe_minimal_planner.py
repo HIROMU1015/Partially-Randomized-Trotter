@@ -835,7 +835,6 @@ class Planner:
                 self.price_rule_shadow = shadow_status(self, sized)
             status['price_rule_shadow'] = self.price_rule_shadow
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
-        replace(self.root/'status.json', status)
         if monitor:
             try:
                 large = {t['key'] for t in tasks if t['memory'] > capacity}
@@ -843,6 +842,8 @@ class Planner:
             except Exception as exc:
                 print('monitor summary:', exc, flush=True)
                 self.monitor = None
+        # report() adds the reference groups, PR cells and deferred queue to stage1.
+        replace(self.root/'status.json', status)
         return status
 
     def tick(self, *, paused=False):

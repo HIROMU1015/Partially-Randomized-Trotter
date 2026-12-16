@@ -10,7 +10,7 @@ INITIAL = (('2nd', 'minimum', 1, 1, Fraction(9,100), 64),
            ('4th', 'minimum', 3, 3, Fraction(1,100), 64))
 
 
-def sections(table, run, plan, worker):
+def sections(table, run, plan, worker, pending=None):
     system = run['molecule']
     binding = plan['binding']
     route = worker.__name__ + '.' + worker.price.__name__
@@ -38,6 +38,8 @@ def sections(table, run, plan, worker):
             delta = Fraction(r['delta'])
             if not 0 < delta < 1:
                 raise ValueError('invalid PR width')
+        if pending is not None and r['status']=='pending':
+            pending.add(formula+'/'+band)
         rows.append((formula,band,lo,hi,delta,r['q_max']))
     return rows
 
@@ -49,6 +51,7 @@ class PRWidths:
         self.invalid, self.errors, self.checked = {}, {}, {}
         self.cells, self.dependents = {}, defaultdict(set)
         self.provisional = {}
+        self.pending = set()
         self.changed = set()
         self.load(INITIAL if system == 'H6' else ())
 
@@ -66,11 +69,13 @@ class PRWidths:
             return False
         self.config = cfg
         self.errors.clear()
+        self.pending.clear()
         groups = set(self.rows)
         try:
             rows = (INITIAL if self.system=='H6' else ()) if cfg is None else sections(
-                cfg, loop.planner.run, loop.plan, loop.worker)
+                cfg, loop.planner.run, loop.plan, loop.worker, self.pending)
         except (KeyError,TypeError,ValueError,AttributeError,ArithmeticError) as exc:
+            self.pending.clear()
             rows = ()
             self.errors['table'] = str(exc)[:140]
         self.load(rows)

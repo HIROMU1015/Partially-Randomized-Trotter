@@ -2358,7 +2358,8 @@ def test_width_leaves_queue_and_running_intact_and_blocks_new_assignments(tmp_pa
     assert bool(list(p.assigned.values())[-1][1].get('backfill_only')) == (free_memory==0)
 
 
-def test_h68_queue_deferral_ignores_start_race_and_releases_on_invalidation(tmp_path):
+@pytest.mark.parametrize('decision', ['合格', '幅なし'])
+def test_h68_queue_deferral_ignores_start_race_and_releases_on_invalidation(tmp_path,decision):
     from types import SimpleNamespace as Obj
     from trottertracks.rpe_minimal_h68_closing import H68Closing
     cfg = fixture(tmp_path, [])
@@ -2375,7 +2376,8 @@ def test_h68_queue_deferral_ignores_start_race_and_releases_on_invalidation(tmp_
     original = w.queue.copy()
     w.active.update((k,w.queue.pop(k)) for k in (live,race))
     replace(w.heartbeat,dict(beat(tmp_path),seq=2,received=3,running=[live],queued=[race,park]))
-    stage = Obj(widths=Obj(rows={'TRUNCATED_PF/4th':1},blocked=set()),status={},pr_widths=Obj(cells={}))
+    stage = Obj(widths=Obj(rows={},pending={'TRUNCATED_PF/4th'},invalid={},blocked=set()),
+                status={},pr_widths=Obj(cells={}))
     closing = H68Closing.__new__(H68Closing)
     closing.update = lambda sized: None
     loop = Obj(planner=p,stage1=stage,precision=None,closing=closing)
@@ -2387,7 +2389,15 @@ def test_h68_queue_deferral_ignores_start_race_and_releases_on_invalidation(tmp_
     assert w.queue[park]==dict(original[park],price_deferred=True)
     assert Planner(tmp_path).assigned[park][1]==w.queue[park]
     replace(w.heartbeat,dict(beat(tmp_path),seq=3,received=3,running=[live,race],queued=[park]))
-    stage.widths.rows.clear()
+    stage.widths.pending.clear()
+    if decision=='合格':
+        stage.widths.rows['TRUNCATED_PF/4th'] = 1
+        p.distribute()
+        w.receive()
+        assert w.queue[park]==dict(original[park],price_deferred=True)
+        stage.widths.rows.clear()
+        stage.widths.invalid['TRUNCATED_PF/4th'] = True
+        replace(w.heartbeat,dict(beat(tmp_path),seq=4))
     p.distribute()
     w.receive()
     assert w.queue[park]==original[park] and not w.errors
@@ -2438,3 +2448,27 @@ def test_pure_rte_filter_keeps_running_and_parks_assigned_only(tmp_path):
         assert stage.excluded_task(task)
         outputs.append('prices/y-0.json')
         assert not stage.excluded_task(task)
+
+
+def test_status_includes_monitor_fields_and_survives_optional_report_failure(tmp_path):
+    from types import SimpleNamespace as Obj
+    fixture(tmp_path, [.1])
+    p = Planner(tmp_path)
+    stage = Obj(status={})
+    loop = Obj(stage1=stage, precision=Obj(dispatch=lambda *_: None, report=lambda: {}))
+    p.selector = Obj(loop=loop)
+    p.run['monitor_version'] = 1
+    fields = dict(reference={'RTE/2nd': {'state': '対象外（参考）'}},
+                  pr_width={'groups': {}}, queue_deferred={})
+    def report(*args):
+        stage.status.update(fields)
+    p.monitor = Obj(requests=lambda: [], add=lambda *_: None, refresh=lambda: None,
+                    promote=lambda *_: set(), report=report)
+    p.distribute()
+    assert read(tmp_path/'status.json')['h68_stage1'] == fields
+    def broken(*args):
+        raise OSError('monitor unavailable')
+    p.monitor.report = broken
+    stage.status = {'direct': 4}
+    p.distribute()
+    assert read(tmp_path/'status.json')['h68_stage1'] == stage.status

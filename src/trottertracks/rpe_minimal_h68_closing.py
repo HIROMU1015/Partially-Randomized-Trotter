@@ -240,11 +240,16 @@ class H68Closing(Closing):
             return False
         pid = price_id(task['request']['preparation'])
         if pid in s.pr_widths.cells:
-            return bool(s.pr_widths.width(s.pr_widths.cells[pid][1]))
+            w = s.pr_widths
+            cell = w.cells[pid][1]
+            layer = w.layer(cell)
+            return bool(w.width(cell) or (layer and layer[2] in w.pending
+                        and layer[2] not in w.invalid and layer[2] not in w.errors))
         shape = task.get('compile_shape') or s.memory.cells.get(pid)
         if shape and shape[0] in ('FULL','B0I'):
             group = ('FULL_PF/' if shape[0]=='FULL' else 'TRUNCATED_PF/') + shape[1]
-            return group in s.widths.rows
+            return group in s.widths.rows or (
+                group in s.widths.pending and group not in s.widths.invalid)
         return False
 
     def suppressed(self, task):

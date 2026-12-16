@@ -676,3 +676,22 @@ def test_queued_direct_only_with_matching_row():
     assert l.closing.defer_queued(dict(item,key='rte',priority=[8]))
     s.widths.rows.clear()
     assert not l.closing.defer_queued(item)
+
+
+def test_pending_pr_queue_uses_only_matched_layer_and_releases_without_width():
+    from trottertracks.rpe_minimal_h68_closing import H68Closing
+    s,c,row = pr_fixture()
+    l,w = s.loop,s.pr_widths
+    close = H68Closing.__new__(H68Closing)
+    close.l,close.market = l,s
+    w.cells['winner'] = c,c['rounds'][0]
+    item = dict(key='x',priority=[-3],request=dict(preparation=dict(outputs=['prices/winner-0.json'])))
+    for verdict,held in [('pending',True),('幅なし',False),('合格',True)]:
+        cfg = l.planner.ops['pr_width']
+        cfg = dict(cfg,sections=[dict(row,status='pending' if verdict=='pending' else 'complete',
+                                      verdict=verdict)])
+        l.planner.ops['pr_width'] = cfg
+        assert w.configure(l)
+        assert close.defer_queued(item) is held
+        assert not close.defer_queued(dict(item,priority=[-2]))
+        assert bool(w.width(c['rounds'][0])) == (verdict=='合格')
