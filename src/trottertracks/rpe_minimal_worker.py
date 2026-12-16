@@ -30,6 +30,12 @@ BACKFILL_MEMORY = 16 * GIB
 BACKFILL_SECONDS = 1800
 
 
+def measured_room(cores, used):
+    if used is None:
+        return 0
+    return max(0, cores - BACKFILL_CPU_RESERVE - used)
+
+
 def backfill_size(task, *, h6=False):
     long_pf = (h6 and task.get('precision_adapter') and not task.get('diagnostic')
                and task.get('pf_backfill', '').startswith(('FULL_PF/', 'TRUNCATED_PF/')))
@@ -297,6 +303,8 @@ class Worker:
         self.index = root/'index'/(node+'.jsonl')
         self.version, self.memory = version, memory
         self.h68 = self.h6 = False
+        self.cpu_since_sample = 0
+        self.actual_cpu = None
         with contextlib.suppress(FileNotFoundError):
             molecule = read(root/'RUN.json').get('molecule')
             self.h68 = molecule in ('H6','H8')
@@ -576,12 +584,13 @@ class Worker:
             if start is None or now-start[0] >= 10:
                 busy, total = self.cpu_ticks()
                 self.usage_start = now,busy,total
+                self.cpu_since_sample = 0
                 self.actual_cpu = None
                 if start and total>start[2] and busy>=start[1]:
                     self.actual_cpu = round(cores*(busy-start[1])/(total-start[2]),3)
             return dict(actual_cpu=self.actual_cpu, mem_available=available)
         except (OSError, ValueError, IndexError):
-            self.usage_start = None
+            self.usage_start = self.actual_cpu = None
             return dict(actual_cpu=None, mem_available=available)
 
     def sample_node(self):
@@ -624,6 +633,8 @@ class Worker:
         cap = ops['nodes'][self.node]
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
         enabled = ops.get('live_memory_backfill') is True
+        measured = enabled and self.h68 and ops.get('live_cpu_backfill') is True
+        before_starts = cpu
         extra = 0
         available = cap['memory']
         observed = None
@@ -651,7 +662,9 @@ class Worker:
                             task['kind'] == 'PREPARATION:compile' and task.get('price_units'))):
                     continue  # queued reservation can shrink on a later refresh
                 if task['cpu'] > cpu:
-                    continue
+                    if not measured or not backfill_size(task, h6=self.h6):
+                        continue
+                    blocked_for_backfill = True
                 try:
                     free_disk = shutil.disk_usage(self.local).free
                 except OSError:
@@ -684,11 +697,15 @@ class Worker:
                     continue
                 reserved += disk
                 cpu = round(cpu - task['cpu'], 1)
+                self.cpu_since_sample += task['cpu']
                 mem -= task['memory']
                 self.next_beat = 0
             # Leave the normal pass untouched, including its CPU and disk order.
+            # Spend each measured gap once, even across several polling ticks.
+            room = (measured_room(cap['cpu'], self.actual_cpu) - self.cpu_since_sample
+                    if measured else cpu - (BACKFILL_CPU_RESERVE if self.h68 else 0))
             for key, task, disk, free_disk in more:
-                if (task['cpu'] > cpu - (BACKFILL_CPU_RESERVE if self.h68 else 0)
+                if (task['cpu'] > round(room, 6)
                         or task['memory'] > extra
                         or free_disk < required + reserved + disk):
                     continue
@@ -701,13 +718,19 @@ class Worker:
                 if task.get('pf_backfill'):
                     self.live.stats['pf_started'] = self.live.stats.get('pf_started', 0) + 1
                 self.live.stats['started'] += 1
+                room -= task['cpu']
+                self.cpu_since_sample += task['cpu']
                 extra -= task['memory']
                 reserved += disk
                 cpu = round(cpu-task['cpu'], 1)
                 self.next_beat = 0
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
+            previous_sample = getattr(self, 'usage_start', None)
             usage = self.heartbeat_usage(cap['cpu'], observed) if control.get('h68_stage1') else {}
+            if measured and previous_sample != getattr(self, 'usage_start', None):
+                # The interval just sampled barely includes launches in this tick.
+                self.cpu_since_sample = before_starts - cpu
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem), **usage,
                 running=list(self.active), received=self.received,
                 backfill=self.live.stats, wall=time.time(), sample=getattr(self,'sample',None),

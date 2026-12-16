@@ -741,13 +741,15 @@ def test_initial_grid_restores_gc_settings_on_failure():
     assert gc.get_threshold() == thresholds
 
 
-def test_new_price_ceiling_does_not_reorder_precision_heads():
+@pytest.mark.parametrize('molecule,band',[('H6',2), ('H8',0)])
+def test_price_ceiling_preserves_each_molecules_precision_order(molecule,band):
     from trottertracks.rpe_minimal_precision import Precision
     c = case('winner',1)
     stage = setup(c)
     loop = stage.loop
     loop.stage1 = stage
     loop.all_failed = set()
+    loop.planner.run['molecule'] = molecule
     screen = loop.search.price_screen = NS(leaders={},intervals={('winner','X'):(1,2)})
     precision = Precision(loop,{})
     precision.heads['winner']=(dict(job='j',cost=200,N_X=[1],N_Y=[2]),None)
@@ -755,7 +757,7 @@ def test_new_price_ceiling_does_not_reorder_precision_heads():
     assert precision.bands == {2:1}
     screen.leaders['PR_DF/2nd']=(150,True,'winner')
     assert list(precision.ordered()) == [('j',None)]
-    assert precision.bands == {2:1}
+    assert precision.bands == {band:1}
 
 
 def m5_widths(system='H6'):

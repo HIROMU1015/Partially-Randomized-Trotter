@@ -281,6 +281,9 @@ class Precision:
                 if case['method']=='PR_DF':
                     families.add(family_key(case))
         screen = l.search.price_screen
+        # Preserve each live run's V2 ordering. H6 uses point costs, while
+        # H8 retained the interval-based ranking for its PR frontier.
+        use_intervals = not self.grid_only or (screen and l.planner.run.get('molecule') == 'H8')
         todo = []
         bands = Counter()
         for cid,(a,proof) in self.heads.items():
@@ -295,9 +298,7 @@ class Precision:
             rounds = [x['id'] for x in case['rounds']]
             cost = a.get('cost')
             near = cost is not None and group in best and cost*100 <= best[group]*105
-            # The H6/H8 price ceiling screens competitors, not the V2 order.
-            # Keep its pre-ceiling 5% point-cost ranking for open heads.
-            if not self.grid_only and screen and group in screen.leaders:
+            if use_intervals and screen and group in screen.leaders:
                 evidence = [(screen.intervals.get((pid,axis)),n)
                             for pid,x,y in zip(rounds,a['N_X'],a['N_Y'],strict=True)
                             for axis,n in (('X',x),('Y',y))]

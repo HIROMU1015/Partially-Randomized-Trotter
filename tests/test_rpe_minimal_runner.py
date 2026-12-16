@@ -2498,3 +2498,78 @@ def test_h6_long_pf_extra_keeps_limits_and_only_runs_as_backfill(tmp_path, monke
     assert w.active['pf']['backfill'] and 'full' in w.queue
     assert w.live.stats['pf_started']==1 and beat(tmp_path)['cpu']==8
     assert beat(tmp_path)['memory']==70*GIB
+
+
+@pytest.mark.parametrize('molecule', ['H6','H8'])
+def test_planner_uses_measured_cpu_only_for_small_extras(tmp_path, molecule):
+    from trottertracks.rpe_minimal_worker import GIB
+    fixture(tmp_path, [.1]*8)
+    cfg = dict(read(tmp_path/'RUN.json'), molecule=molecule)
+    cfg['tasks'][0].update(memory=80*GIB, seconds=200000)
+    cfg['tasks'][1].update(memory=17*GIB)
+    cfg['tasks'][2].update(seconds=1801)
+    replace(tmp_path/'RUN.json', cfg)
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes=dict(a=dict(cpu=96, memory=340*GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    p = Planner(tmp_path)
+    hb = p.inbox('a').with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    data = dict(state='running', cpu=0, memory=0, running=[], queued=[], received=0)
+    for seq, used, count in [(1,None,1), (2,87.01,1), (3,86,3), (4,86,3)]:
+        replace(hb, dict(data, seq=seq, actual_cpu=used))
+        p.distribute()
+        assert len(p.assigned)==count
+    assert [(t['request']['case'],t.get('backfill_only', False)) for _,t in p.assigned.values()] == [
+        (0,False),(3,True),(4,True)]
+
+
+def test_worker_measured_cpu_gap_is_spent_once_and_can_be_disabled(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import GIB
+    cfg = fixture(tmp_path)
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes=dict(a=dict(cpu=96,memory=340*GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path,'a',1,memory=lambda: 100*GIB)
+    w.active['other']=dict(cpu=96,memory=310*GIB)
+    monkeypatch.setattr(w,'collect',lambda:None)
+    monkeypatch.setattr(w,'start',lambda t,ops:w.active.update({t['key']:t}))
+    monkeypatch.setattr(w.live,'budget',lambda *args: 40*GIB)
+    for k in range(6):
+        w.queue[k]=dict(key=k,priority=[k],cpu=1.6,seconds=1800,memory=(17 if k==0 else 16)*GIB)
+    w.tick(cfg)
+    assert len(w.active)==1
+    w.actual_cpu=84.8
+    w.tick(cfg)
+    assert all(w.active[k]['backfill'] for k in [1,2])
+    w.tick(cfg)
+    assert set(w.queue)=={0,3,4,5}
+    w.actual_cpu=90
+    w.tick(cfg)
+    assert set(w.queue)=={0,3,4,5}
+    w.actual_cpu=10
+    replace(tmp_path/'OPS.json',dict(ops,live_cpu_backfill=False))
+    w.tick(cfg)
+    assert set(w.queue)=={0,3,4,5}
+
+
+def test_cpu_heartbeat_does_not_reuse_gap_on_launch(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import GIB
+    cfg = dict(fixture(tmp_path), h68_stage1=True, planner='a')
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H6'))
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+            live_cpu_backfill=True,nodes=dict(a=dict(cpu=96, memory=340*GIB))))
+    w = Worker(tmp_path,'a',1,memory=lambda:100*GIB)
+    monkeypatch.setattr(w,'collect',lambda:None)
+    monkeypatch.setattr(w,'start',lambda t,ops:w.active.update({t['key']:t}))
+    monkeypatch.setattr(w.live,'budget',lambda *args:50*GIB)
+    monkeypatch.setattr(w,'cpu_ticks',lambda:(87,96))
+    w.usage_start=(w.clock()-12,0,0)
+    w.actual_cpu=87
+    w.active['running']=dict(cpu=96,memory=330*GIB)
+    for i in range(2):
+        w.queue[i]=dict(key=i,priority=[i],cpu=1,memory=12*GIB,seconds=70)
+    w.tick(cfg)
+    w.tick(cfg)
+    assert w.actual_cpu==87 and list(w.queue)==[1]
