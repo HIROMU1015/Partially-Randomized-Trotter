@@ -27,6 +27,27 @@ def configured_layers(plan):
 class WaveScreen(KappaPriceScreen):
     leader_key = staticmethod(comparison_group)
 
+    def _exploratory_row(self, row):
+        projected = super()._exploratory_row(row)
+        cid = row['configuration_id']
+        case = self.cases.get(cid)
+        # An unresolved MSE can block the ordinary minimum, even though
+        # SameR already rejected every surviving shot vector on price.
+        if (projected is not row or self.system != 'H4' or not case
+                or comparison_group(case) != 'PR_DF/4th'
+                or row.get('minimum_status') not in ('PROVISIONAL_EVALUATED_MINIMUM',
+                    'MSE_PASS_COST_UNAVAILABLE', 'NO_CONFIRMED_GRID_POINT')
+                or row.get('determination_kappa') or not row.get('allocations')
+                or (row.get('adaptive_shots') or {}).get('wait')
+                or not self._eligible(case) or cid == self.leaders[self.leader_key(case)][2]):
+            return projected
+        from .rpe_minimal_samer import price_deferral
+        decision = price_deferral(self, row)
+        if not decision:
+            return row
+        return dict(row, determination_kappa=dict(status='PRICE_RULE_DEFERRED',
+                    closure_screening_cost=None, price_estimate=decision))
+
     def dual_prices(self, ceilings):
         # Preserve the actual winner and its shots for final P4 confirmation.
         if not hasattr(self,'original'):

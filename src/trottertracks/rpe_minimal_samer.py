@@ -22,6 +22,10 @@ PREFETCH_BYTES = 16 * 2**30
 
 
 def above_leader(screen, row):
+    return bool(price_deferral(screen, row))
+
+
+def price_deferral(screen, row):
     """The first surviving vector minimizes every nonnegative price dot product."""
     cid = row['configuration_id']
     case = screen.cases.get(cid)
@@ -37,7 +41,7 @@ def above_leader(screen, row):
             failed.add(tuple(a['vector']))
     # Unreported vectors remain undecided, including old cost cutoffs.
     vector = next((v for v in screen._grid(case['M']) if v not in failed), None)
-    return vector is not None and bool(screen.allocation(cid, vector))
+    return screen.allocation(cid, vector) if vector is not None else None
 
 
 

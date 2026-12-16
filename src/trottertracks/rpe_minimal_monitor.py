@@ -351,8 +351,10 @@ class Monitor:
                                           'P4' if stage[0]==8 else 'compile')
                 elif row['state'] in ('許容幅の中','規則の中で全敗','対象外（参考）'):
                     row['next']=dict(reason='規則上なし')
+                elif row.get('waiting_families'):
+                    row['next']=dict(reason='family_open')
                 elif row['held'] or row['undecided']:
-                    row['next']=dict(reason='判断待ち')
+                    row['next']=dict(reason='held' if row['held'] else 'undecided')
                 else:
                     row['next']=dict(reason='dependency')
             previous=self.previous.get(g)

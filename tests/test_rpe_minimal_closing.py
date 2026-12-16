@@ -224,3 +224,33 @@ def test_reference_precision_not_offered_in_band_without_a_pass():
     p.heads={'ref':(dict(job='ref-job'),{})}
     p.loop=Obj(reference_ids={'ref'},search=Obj(results={},price_screen=None),all_failed=set())
     assert not list(p.ordered())
+
+
+def test_yoshida_open_minimum_uses_same_price_rule_in_kappa(monkeypatch):
+    import test_rpe_kappa_price_screen as fake
+    from trottertracks.rpe_minimal_screen import WaveScreen
+    from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
+    monkeypatch.setattr(fake, 'FORM', '4th')
+    s = fake.scenario('H4')
+    screen = WaveScreen(s.plan, s.cases, [s.winner], s.current, layers=[s.layer])
+    group = 'PR_DF/4th'
+    screen.leaders[group] = (1, False, 'other')
+    c = s.seed[0]
+    row = dict(configuration_id=c['id'], minimum_status='NO_CONFIRMED_GRID_POINT',
+               unresolved_competitors=1, allocations=[dict(status='INCONCLUSIVE')])
+    original = dict(PR_DF=dict(by_configuration=[row]))
+    aliases = {v['id']: c['id'] for v in s.seed[1:]}
+    def frontier():
+        result = screen.exploratory_results(original)
+        return kappa_frontier(s.seed, result, aliases, relative_percent=5)[0]
+    for status in ('NO_CONFIRMED_GRID_POINT', 'MSE_PASS_COST_UNAVAILABLE',
+                   'PROVISIONAL_EVALUATED_MINIMUM'):
+        row['minimum_status'] = status
+        assert frontier()['status'] == 'CLOSED_BY_PRICE_RULE'
+        assert 'determination_kappa' not in row
+    assert screen._exploratory_row(dict(row,execution_hold=True)).get('determination_kappa') is None
+    screen.leaders[group] = (1, False, c['id'])
+    assert frontier()['status'] == 'WAITING_FOR_POINT'
+    lower = sum(x*y for x,y in zip(screen._grid(0)[0], screen._prices(c,c)))
+    screen.leaders[group] = (lower, False, 'other')
+    assert frontier()['status'] == 'WAITING_FOR_POINT'
