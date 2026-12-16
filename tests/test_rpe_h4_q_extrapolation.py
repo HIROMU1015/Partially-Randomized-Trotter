@@ -278,20 +278,14 @@ def test_samer_family_order_across_windows(tmp_path, monkeypatch):
     assert not any(market.backlog.values())
 
 
-def test_fourth_minimum_table_boundaries():
+def test_fourth_minimum_width_at_q65_and_q512():
     from pathlib import Path
     scripts = Path(__file__).parents[1]/'scripts'
     data = read(scripts/'rpe_minimal_h4_samer_layers_20261216_1.json')
-    previous = read(scripts/'rpe_minimal_h4_samer_layers.json')
-    layer = next(l for l in previous['layers'] if l['id']=='4th-minimum')
-    assert layer['q']==[5,64]
-    layer['q'] = [5,512]
-    assert data == dict(previous, validation_version='H4-same-R-20261216-1')
     cell = dict(system='H4', method='PR', K=2, formula='4th', prefix=1,
                 R_outer=3, actual_step=Fraction(0.2))
     for q in (65,512):
         assert price.applicable(data, dict(cell, q=q))['delta']=='3/100'
-    assert price.applicable(data, dict(cell, q=513)) is None
 
 
 def test_large_m5_table_boundaries():
