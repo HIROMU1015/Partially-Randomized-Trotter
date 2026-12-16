@@ -348,7 +348,17 @@ class Precision:
         l = self.loop
         if len(offered) >= slots:
             return
-        for rank,(key,proof) in enumerate(self.ordered()):
+        candidates = enumerate(self.ordered())
+        groups = getattr(getattr(l.planner,'monitor',None),'raised_groups',())
+        if groups and self.grid_only:
+            # A group outside the materialized window would never reach promote().
+            # Keep native ranks within each set, restoring pilot evidence first.
+            raised = {self.heads[cid][0]['job'] for g in groups
+                      for cid in l.stage1.cohorts[g] if cid in self.heads}
+            if raised:
+                candidates = sorted(candidates, key=lambda row: (
+                    row[1][0] not in self.pilot_jobs, row[1][0] not in raised))
+        for rank,(key,proof) in candidates:
             try:
                 if key not in self.cached:
                     self.cached[key] = l.decision(self.action(key,proof), key, rank)

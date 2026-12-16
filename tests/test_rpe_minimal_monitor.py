@@ -276,3 +276,37 @@ def test_new_pr_wave_visible_before_pricing_observes_its_first_q3(mon):
     assert report()['PR_DF/2nd']['pr_cells']['competitor']['outside']==1
     l.paid.update(('unseen',i) for i in range(8))
     assert report()['PR_DF/2nd']['pr_cells']['competitor']['outside']==0
+
+
+def test_raise_applies_before_precision_window(mon):
+    from trottertracks.rpe_minimal_precision import Precision
+    l=mon.loop
+    mon.p.monitor=mon
+    prec=Precision(l,{})
+    prec.heads={'c':(dict(job='last'),None)}
+    jobs=['pilot','first','last']
+    prec.pilot_jobs={'pilot'}
+    prec.ordered=lambda: ((k,None) for k in jobs)
+    prec.cached={k:k for k in jobs}
+    l.planner.exhausted=lambda k:False
+    path=mon.p.root/'ops/requests.json'
+    path.parent.mkdir()
+    group='FULL_PF/2nd'
+    def window():
+        mon.requests()
+        l.answers.pending.update({k:dict(priority=[]) for k in jobs})
+        offered=set()
+        prec.offer(2,offered)
+        return offered
+    assert window()=={'pilot','first'}
+    path.write_text(json.dumps([dict(id='r',target=dict(group=group),kind='raise',reason='inactive',time=1)]))
+    assert window()=={'pilot','last'}
+    jobs.append('new')
+    prec.cached['new']='new'
+    prec.heads['c']=(dict(job='new'),None)
+    assert window()=={'pilot','new'}
+    l.stage1.status['leaders'][group]=dict(closed_eta_5=True)
+    assert window()=={'pilot','first'}
+    l.stage1.status['leaders'].clear()
+    path.unlink()
+    assert window()=={'pilot','first'}

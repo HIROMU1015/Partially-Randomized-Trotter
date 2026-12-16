@@ -81,6 +81,7 @@ class Monitor:
         self.done = {}
         self.inactive, self.idle, self.moving = {}, {}, {}
         self.promotions = {}
+        self.raised_groups = set()
         self.prev_upper = {}
         self.start = True
         self.now = time.time
@@ -506,7 +507,16 @@ class Monitor:
                 if a['job'] not in l.precision.holds and l.precision.cached.get(a['job']) not in l.answers.pending:
                     return dict(kind='precision',configuration_id=cid,N_X=a['N_X'],N_Y=a['N_Y'])
 
+    def closed(self, group):
+        stage = self.loop.stage1
+        if getattr(stage,'reference',None) and group.startswith('RTE/'):
+            return True
+        leader = getattr(stage,'status',{}).get('leaders',{}).get(group,{})
+        counts = self.counts.get(group,{})
+        return leader.get('closed_eta_5') or (counts.get('all_failed') and not counts.get('eligible'))
+
     def requests(self):
+        self.raised_groups.clear()
         try:
             rows = read(self.p.root/'ops/requests.json')
         except FileNotFoundError:
@@ -524,6 +534,13 @@ class Monitor:
             active[rid] = r
         for rid in self.done.keys()-active.keys():
             del self.done[rid]
+        for rid,r in active.items():
+            target = r.get('target')
+            if rid in self.done or r.get('kind') != 'raise' or target.get('key'):
+                continue
+            group = target.get('group')
+            if isinstance(group,str) and group in self.loop.stage1.cohorts and not self.closed(group):
+                self.raised_groups.add(group)
         return active
 
     def build(self, target):
@@ -656,12 +673,6 @@ class Monitor:
         keys = set()
         self.promotions.clear()
         by_group = defaultdict(list)
-        def closed(g):
-            if getattr(stage,'reference',None) and g.startswith('RTE/'):
-                return True
-            leader = getattr(stage,'status',{}).get('leaders',{}).get(g,{})
-            counts = self.counts.get(g,{})
-            return leader.get('closed_eta_5') or (counts.get('all_failed') and not counts.get('eligible'))
         def boost(key):
             t = tasks.get(key)
             if (not t or key in running or key in stage.waiting or key in p.run.get('held_compile',{})
@@ -683,7 +694,7 @@ class Monitor:
                     group = target['group']
                     if group not in self.counts and group not in getattr(stage,'cohorts',{}):
                         raise ValueError('unknown group')
-                    if closed(group):
+                    if self.closed(group):
                         self.done[rid] = dict(state='done',reason='closed',group=group)
                     else:
                         by_group[group].append(rid)
@@ -695,7 +706,7 @@ class Monitor:
                 if k not in tasks and k not in p.answers.pending:
                     raise ValueError('not in current frontier')
                 groups = self.describe(k,tasks.get(k) or p.answers.pending[k])[1]
-                if groups and all(closed(g) for g in groups):
+                if groups and all(self.closed(g) for g in groups):
                     self.done[rid] = dict(state='done',reason='closed',key=k)
                 elif boost(k):
                     self.promotions[rid] = dict(state='waiting',key=k)
