@@ -756,3 +756,39 @@ def test_new_price_ceiling_does_not_reorder_precision_heads():
     screen.leaders['PR_DF/2nd']=(150,True,'winner')
     assert list(precision.ordered()) == [('j',None)]
     assert precision.bands == {2:1}
+
+
+def m5_widths(system='H6'):
+    from trottertracks.rpe_minimal_pr_width import PRWidths
+    stage,c,row = pr_fixture()
+    loop = stage.loop
+    loop.planner.run['molecule'] = loop.plan['binding']['system'] = system
+    ops = loop.planner.ops
+    ops['pr_width_fallback'] = {'H6': {'4th(m5_best)': '3/50'}}
+    ops['pr_width']['sections'] = [
+        dict(row, molecule=system, formula='4th(m5_best)', band=band, r_min=low, r_max=high, delta=d)
+        for band,low,high,d in [('minimum',11,11,'1/20'), ('mid',60,180,'3/50'), ('large',600,1397,'1/50')]]
+    widths = PRWidths(system)
+    widths.configure(loop)
+    return widths, dict(c['rounds'][0], system=system, formula='4th(m5_best)')
+
+
+def test_h6_m5_outside_width():
+    widths,cell = m5_widths()
+    cells = {r:dict(cell,id=r,R_outer=r) for r in (24,400,10**12)}
+    assert all(widths.width(c) == Fraction(3,50) for c in cells.values())
+    assert widths.counts(cells,set(),cells) == dict(covered=0,fallback=3,no_width=0,outside=0)
+
+
+def test_h6_m5_measured_widths():
+    widths,cell = m5_widths()
+    assert [widths.width(dict(cell,id=r,R_outer=r)) for r in (11,100,1000)] == [
+        Fraction(1,20), Fraction(3,50), Fraction(1,50)]
+
+
+def test_m5_fallback_excludes_other_formulas_and_h8():
+    widths,cell = m5_widths()
+    for formula in ('2nd','4th'):
+        assert widths.width(dict(cell,id=formula,formula=formula,R_outer=24)) is None
+    widths,cell = m5_widths('H8')
+    assert widths.width(dict(cell,R_outer=24)) is None
