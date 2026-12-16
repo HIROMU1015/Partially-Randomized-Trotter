@@ -542,19 +542,38 @@ class Worker:
             except (OSError, IndexError, KeyError, TypeError, ValueError):
                 self.sleeping.pop(key, None)
 
+    @staticmethod
+    def cpu_ticks():
+        fields = list(map(int, Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+        return sum(fields)-fields[3]-fields[4], sum(fields)
+
+    def heartbeat_usage(self, cores, available):
+        # Heartbeats can also be triggered by individual job completions.
+        # Accumulate at least ten seconds, without delaying the heartbeat.
+        try:
+            now = self.clock()
+            start = getattr(self, 'usage_start', None)
+            if start is None or now-start[0] >= 10:
+                busy, total = self.cpu_ticks()
+                self.usage_start = now,busy,total
+                self.actual_cpu = None
+                if start and total>start[2] and busy>=start[1]:
+                    self.actual_cpu = round(cores*(busy-start[1])/(total-start[2]),3)
+            return dict(actual_cpu=self.actual_cpu, mem_available=available)
+        except (OSError, ValueError, IndexError):
+            self.usage_start = None
+            return dict(actual_cpu=None, mem_available=available)
+
     def sample_node(self):
         # A secondary worker need not be reachable by SSH. Only this thread
         # runs at nice 19. Neither sampling nor its timer blocks dispatch.
         import threading
         try:
             os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
-            def cpu():
-                fields = list(map(int, Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
-                return sum(fields)-fields[3]-fields[4], sum(fields)
             while True:
-                a, b = cpu()
+                a, b = self.cpu_ticks()
                 time.sleep(10)
-                x, y = cpu()
+                x, y = self.cpu_ticks()
                 oom = next(int(v.split()[1]) for v in Path('/proc/vmstat').read_text().splitlines()
                            if v.startswith('oom_kill '))
                 self.sample = dict(time=time.time(), cpu=round(96*(x-a)/(y-b),2),
@@ -587,8 +606,9 @@ class Worker:
         enabled = ops.get('live_memory_backfill') is True
         extra = 0
         available = cap['memory']
+        observed = None
         try:
-            available = self.memory()
+            observed = available = self.memory()
             extra = self.live.budget(self, available, enabled and state == 'running')
         except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError) as exc:
             print('backfill unavailable:', exc, file=sys.stderr)
@@ -658,7 +678,8 @@ class Worker:
                 self.next_beat = 0
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
-            replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
+            usage = self.heartbeat_usage(cap['cpu'], observed) if control.get('h68_stage1') else {}
+            replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem), **usage,
                 running=list(self.active), received=self.received,
                 backfill=self.live.stats, wall=time.time(), sample=getattr(self,'sample',None),
                 stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,

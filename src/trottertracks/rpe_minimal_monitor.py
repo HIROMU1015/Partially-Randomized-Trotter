@@ -60,7 +60,8 @@ class Monitor:
         self.bucket = {}
         self.tags = {}
         self.done = {}
-        self.pinned = {}
+        self.inactive, self.idle, self.moving = {}, {}, {}
+        self.promotions = {}
         self.prev_upper = {}
         self.start = True
         self.now = time.time
@@ -318,12 +319,13 @@ class Monitor:
                     previous += n
                 elif minute < end:
                     last += n
-        result = dict(version=p.run['monitor_version'],time=now,groups=groups,unmapped=+self.unowned,
+        result = dict(version=p.run['monitor_version'],duration_version=1,time=now,groups=groups,unmapped=+self.unowned,
             recent_2h=last, previous_2h=previous,
             nodes={n:dict(cpu=b['cpu'],GiB=round(b['memory']/2**30,3),version=b['version'],
                           errors=len(b.get('errors',{})),backfill=b.get('backfill'),
                           running=len(b['running']),queued=len(b['queued']),
-                          sample=b.get('sample'),wall=b.get('wall'))
+                          sample=b.get('sample'),wall=b.get('wall'),actual_cpu=b.get('actual_cpu'),
+                          mem_available=b.get('mem_available'))
                    for n,b in beats.items() if b},
             requests=self.results(requests),accepted=p.monitor_counts,latest_q3=p.last_q3,
             overlaps=[k for k,v in owners.items() if v>1][:10],
@@ -331,9 +333,35 @@ class Monitor:
             issues=status['issue_count'],stalled=status['stalled'],
             differences=len(status['differences']),precision=status.get('precision'),
             price_hold=s.status.get('hold'),failures=status['preparation_failures'][:5])
+        self.durations(groups, result['nodes'], now)
         if len(json.dumps(result,separators=(',',':')).encode()) > 100000:
             raise ValueError('oversized monitor')
         replace(p.root/'monitor.json',result)
+
+    def durations(self, groups, nodes, now):
+        # All durations are on the planner clock, including for remote workers.
+        for g, data in groups.items():
+            work = data['work']
+            open_group = data['state'] not in ('within_eta','all_failed')
+            waiting = any(count for k in ('running','queued','waiting')
+                          for kind,count in work.get(k,{}).items() if kind!='signal')
+            if open_group and not waiting and data['next']['reason'] not in ('user_decision','no_rule_work'):
+                data['inactive_since'] = self.inactive.setdefault(g,now)
+            else:
+                self.inactive.pop(g,None)
+            if waiting and open_group:
+                data['moving_since'] = self.moving.setdefault(g,now)
+            else:
+                self.moving.pop(g,None)
+        for n in self.idle.keys()-nodes.keys():
+            del self.idle[n]
+        for n,b in nodes.items():
+            cpu, mem = b['actual_cpu'],b['mem_available']
+            if (cpu is not None and cpu<80 and mem is not None and mem>=100*2**30
+                    and self.p.clock()-self.p.beats[n][1] < 90):
+                b['idle_since'] = self.idle.setdefault(n,now)
+            else:
+                self.idle.pop(n,None)
 
     def missing(self, group):
         l = self.loop
@@ -378,8 +406,6 @@ class Monitor:
             active[rid] = r
         for rid in self.done.keys()-active.keys():
             del self.done[rid]
-        for rid in self.pinned.keys()-active.keys():
-            del self.pinned[rid]
         return active
 
     def build(self, target):
@@ -506,44 +532,74 @@ class Monitor:
         running = {k for h in beats.values() if h for k in h['running']}
         manual = {a['output'] for a in p.run.get('held_compile',{}).values()}
         keys = set()
+        self.promotions.clear()
+        by_group = defaultdict(list)
+        def closed(g):
+            leader = getattr(stage,'status',{}).get('leaders',{}).get(g,{})
+            counts = self.counts.get(g,{})
+            return leader.get('closed_eta_5') or (counts.get('all_failed') and not counts.get('eligible'))
+        def boost(key):
+            t = tasks.get(key)
+            if (not t or key in running or key in stage.waiting or key in p.run.get('held_compile',{})
+                    or t['memory']>capacity or t.get('price_deferred') or t.get('standby')
+                    or manual.intersection(t['request'].get('preparation',{}).get('outputs',()))):
+                return False
+            if key not in keys:
+                keys.add(key)
+                if t['priority'][:1] != [-4]:
+                    t['priority'] = [-4,*t['priority']]
+            return True
         for rid,r in requests.items():
             if rid in self.done or r.get('kind')!='raise':
                 continue
             try:
                 target = r['target']
-                k = self.pinned.get(rid) or target.get('key')
+                k = target.get('key')
                 if not k:
                     group = target['group']
-                    k = min((t for key,t in tasks.items() if key not in running and t['memory']<=capacity
-                             and group in self.describe(key,t)[1]),key=ordering)['key']
+                    if group not in self.counts and group not in getattr(stage,'cohorts',{}):
+                        raise ValueError('unknown group')
+                    if closed(group):
+                        self.done[rid] = dict(state='done',reason='closed',group=group)
+                    else:
+                        by_group[group].append(rid)
+                        self.promotions[rid] = dict(state='active',group=group,raised=0)
+                    continue
                 if k in running or k in p.answers.rows:
-                    if rid in self.pinned:
-                        self.done[rid] = dict(state='issued',key=k)
-                        continue
-                    raise ValueError('already running or accepted')
-                if k not in tasks or k in stage.waiting or k in p.run.get('held_compile',{}):
-                    raise ValueError('not waiting or held')
-                t = tasks[k]
-                if (t['memory']>capacity or t.get('price_deferred') or t.get('standby')
-                        or manual.intersection(t['request'].get('preparation',{}).get('outputs',()))):
-                    raise ValueError('incompatible node or hold')
-                self.pinned[rid] = k
-                if k not in keys:
-                    keys.add(k)
-                    t['priority'] = [-4,*t['priority']]
+                    self.promotions[rid] = dict(state='issued',key=k)
+                    continue
+                if k not in tasks and k not in p.answers.pending:
+                    raise ValueError('not in current frontier')
+                groups = self.describe(k,tasks.get(k) or p.answers.pending[k])[1]
+                if groups and all(closed(g) for g in groups):
+                    self.done[rid] = dict(state='done',reason='closed',key=k)
+                elif boost(k):
+                    self.promotions[rid] = dict(state='waiting',key=k)
+                else:
+                    self.promotions[rid] = dict(state='held',key=k,reason='reservation or hold')
             except Exception as exc:
                 self.done[rid] = dict(state='refused',reason=str(exc)[:120])
+        if by_group:
+            for k,t in tasks.items():
+                if k in running:
+                    continue
+                try:
+                    groups = self.describe(k,t)[1]
+                except (KeyError, ValueError, TypeError, IndexError):
+                    continue
+                for g in groups:
+                    if g in by_group and boost(k):
+                        for rid in by_group[g]:
+                            self.promotions[rid]['raised'] += 1
         return keys
 
     def results(self, requests):
         statuses = {}
         p = self.p
         for rid in requests:
-            v = self.done.get(rid)
-            if not v:
-                v = dict(state='waiting',key=self.pinned.get(rid))
+            v = self.done.get(rid) or self.promotions.get(rid) or dict(state='waiting')
             key = v.get('key')
-            if v['state']=='waiting' and rid not in self.pinned:
+            if v['state']=='waiting' and rid not in self.promotions:
                 if key in p.assigned or key in p.answers.rows:
                     v = self.done[rid] = dict(v,state='issued')
                 elif key not in p.answers.pending:

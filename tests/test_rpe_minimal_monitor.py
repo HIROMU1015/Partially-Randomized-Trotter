@@ -17,7 +17,7 @@ TARGET = dict(kind='q3',configuration_id='c',**AXES)
 def mon(tmp_path):
     p = NS(root=tmp_path, run={}, state={'dependencies':{'c':['sig']}}, answers=Answers(),
            assigned={}, ops=dict(nodes={'n':dict(cpu=96,memory=340*GIB)}),exhausted=lambda k:False)
-    s = NS(seed={'c'}, waiting=set(), unresolved=set(), consumers={},memory=NS(cells={}),
+    s = NS(cohorts={'FULL_PF/2nd':{'c'}},status={'leaders':{}},seed={'c'}, waiting=set(), unresolved=set(), consumers={},memory=NS(cells={}),
            floor_excluded=set(),wanted={},ordinary={},paths={})
     template = dict(method='FULL_PF',configuration_id='c',route=dict(kind='fixed',plan='fixed'))
     search = NS(ready={('FULL_PF','c'):(None,template)},heads={'c':dict(AXES,origin='fixed')},
@@ -82,12 +82,12 @@ def test_raise_waiting_only(mon):
     assert mon.promote(req,tasks,{},2*GIB)=={k}
     assert t['priority'][0]==-4 and mon.p.answers.pending[k]['priority']==[0]
     mon.p.assigned[k]='n',t
-    assert mon.results(req)['p']['state']=='waiting'
+    assert mon.results(req)['p']['state']=='active'
     assert not mon.promote(req,tasks,{'n':dict(running=[k])},2*GIB)
-    assert mon.results(req)['p']['state']=='issued'
+    assert mon.results(req)['p']['raised']==0
     mon.loop.stage1.waiting.add(k)
     assert not mon.promote({'held':dict(kind='raise',target=dict(key=k))},tasks,{},2*GIB)
-    assert mon.done['held']['state']=='refused'
+    assert mon.results({'held':{}})['held']['state']=='held'
 
 
 @pytest.mark.parametrize('level,kind,pr',[(-3,'compile',False),(-3,'P4',True),(-2,'calibration',True)])
@@ -132,3 +132,49 @@ def test_shared_signal(mon):
     l.stage1.consumers['sig']={'b','c'}
     task=dict(request=dict(preparation=dict(stage='signal',outputs=['signals/sig.json'])))
     assert work(l,task)==('signal',('FULL_PF/2nd','TRUNCATED_PF/2nd'))
+
+
+def test_continuous_group_raise(mon):
+    k=add(mon)['key']
+    task=mon.p.answers.pending[k]
+    req={'p':dict(kind='raise',target={'group':'FULL_PF/2nd'})}
+    for key in (k,'new'):
+        tasks={key:dict(task,key=key,memory=1)}
+        assert mon.promote(req,tasks,{},GIB)=={key}
+        assert tasks[key]['priority']==[-4,0]
+    assert mon.results(req)['p']['raised']==1
+    mon.loop.stage1.status['leaders']['FULL_PF/2nd']=dict(closed_eta_5=True)
+    assert not mon.promote(req,{k:dict(task,memory=1)}, {},GIB)
+    assert mon.results(req)['p']['state']=='done'
+
+
+def test_duration_transitions(mon):
+    mon.p.clock=lambda:5
+    mon.p.beats={'n':(1,0,{})}
+    group=dict(work={},state='range',next={'reason':'reservation'})
+    node=dict(actual_cpu=79,mem_available=100*GIB)
+    for stamp in (12,2500):
+        g,n=group.copy(),node.copy()
+        mon.durations({'g':g},{'n':n},stamp)
+        assert g['inactive_since']==n['idle_since']==12
+    g=dict(group,work=dict(queued=dict(compile=1)))
+    n=dict(node,actual_cpu=80)
+    mon.durations({'g':g},{'n':n},2600)
+    assert 'inactive_since' not in g and 'idle_since' not in n
+    assert g['moving_since']==2600
+    mon.durations({'g':group},{'n':node},2700)
+    assert group['inactive_since']==node['idle_since']==2700
+    for reason in ('no_rule_work','user_decision'):
+        g=dict(work={},state='range',next=dict(reason=reason))
+        mon.durations({'g':g},{},2800)
+        assert 'inactive_since' not in g
+
+
+def test_heartbeat_delta():
+    from trottertracks.rpe_minimal_worker import Worker
+    worker=Worker.__new__(Worker)
+    worker.cpu_ticks=iter([(120,400),(150,460)]).__next__
+    worker.clock=iter([0,12,15]).__next__
+    assert worker.heartbeat_usage(96,GIB)['actual_cpu'] is None
+    assert worker.heartbeat_usage(96,GIB)['actual_cpu']==48
+    assert worker.heartbeat_usage(96,2*GIB)==dict(actual_cpu=48,mem_available=2*GIB)

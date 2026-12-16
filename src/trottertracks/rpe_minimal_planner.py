@@ -492,7 +492,11 @@ class Planner:
 
         promoted = set()
         if monitor and requests:
-            promoted = monitor.promote(requests, tasks, beats, capacity)
+            try:
+                monitor.refresh()
+                promoted = monitor.promote(requests, tasks, beats, capacity)
+            except Exception as exc:
+                print('monitor promotion:', exc, flush=True)
         for key, (node, task) in list(self.assigned.items()):
             hb = beats.get(node)
             failed = (hb or {}).get('errors', {}).get(key)
