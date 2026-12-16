@@ -302,7 +302,7 @@ def test_large_m5_table_boundaries():
     high = Fraction(3602879701896397, 1811995162574848)
     for c in (cell, dict(cell, prefix=3, R_outer=1387, q=16, actual_step=high)):
         assert price.applicable(data, c, production=True)['delta'] == '1/25'
-    for field, values in dict(prefix=[0,4], R_outer=[613,1388],
+    for field, values in dict(R_outer=[613,1388],
                               formula=['2nd','4th']).items():
         for x in values:
             assert price.applicable(data, dict(cell, **{field:x}), production=True) is None
@@ -414,3 +414,66 @@ def test_passed_grid_promotes_shared_path_on_late_pass_only(tmp_path):
         (pr,p) for p,pr in now.items())
     rows.clear()
     assert ranks() == old
+
+
+def m5_table():
+    from pathlib import Path
+    return read(Path(__file__).parents[1]/'scripts/rpe_minimal_h4_samer_layers_20261216_2.json')
+
+
+def test_m5_gap_price_and_transferred_lower(tmp_path):
+    from trottertracks.rpe_kappa_price_screen import KappaPriceScreen, _key
+    data = m5_table()
+    cell = dict(fixture(tmp_path)[0], formula='4th(m5_best)', prefix=1, R_outer=365, m=0)
+    for r in (12, 59, 181, 613, 1388, 10**9):
+        for ld in (1,5,9):
+            assert price.applicable(data, dict(cell, R_outer=r, prefix=ld),
+                                    production=True)['delta'] == '3/50'
+    rows, jobs = price.quote(data, 'mock', cell,
+        lambda p,i: None if p=='target' else dict(X=100, Y=200), 8, production=True)
+    key = ('target','X')
+    assert not jobs and _interval(rows[key]) == (94,106) and rows[key]['basis']['outside_r']
+    case = dict(formula=cell['formula'], prefix=1, K=2, M=0, width_over_h=1)
+    screen = KappaPriceScreen.__new__(KappaPriceScreen)
+    screen.system, screen.blocked = 'H4', set()
+    screen.model_layers = {screen._layer(case)}
+    ref = ('smaller','X')
+    screen.models = {ref,key}
+    screen.outside_r = {key}
+    screen._index = {_key(case,cell,'X'): ([92,365], {92:ref,365:key})}
+    for small,low in [(100,99),(90,94)]:
+        screen.intervals = {ref:(small,110), key:_interval(rows[key])}
+        assert screen._lower(case,cell,'X',cell) == low
+        assert screen.intervals[key] == (94,106)
+
+
+def test_m5_in_layer_keeps_width():
+    data = m5_table()
+    for r, ld, delta in [(11,1,'1/100'),(60,3,'3/50'),(614,3,'1/25')]:
+        cell = dict(system='H4', method='PR', K=2, formula='4th(m5_best)',
+                    prefix=ld, R_outer=r, q=128, actual_step=Fraction(3))
+        assert (price.applicable(data, cell, production=True) or {}).get('delta') == delta
+
+
+def test_no_gap_width_for_other_formulas():
+    for formula in ('2nd','4th'):
+        cell = dict(system='H4', method='PR', K=2, formula=formula,
+                    prefix=1, R_outer=365, q=128, actual_step=Fraction(3))
+        assert price.applicable(m5_table(), cell, production=True) is None
+
+
+def test_production_ld_is_validation_metadata():
+    for formula,r,ld,delta in [('4th(m5_best)',100,5,'3/50'),('4th(m5_best)',900,6,'1/25'),
+                               ('2nd',1,1,'1/50')]:
+        c = dict(system='H4', method='PR', K=2, formula=formula,
+                 prefix=ld, R_outer=r, q=8, actual_step=Fraction(1,2))
+        layer = price.applicable(m5_table(), c, production=True)
+        assert ld not in layer['LD'] and layer['delta']==delta
+
+
+def test_pure_rte_keeps_recorded_scope():
+    for formula,r,expected in [('4th(m5_best)',100,'3/50'), ('4th(m5_best)',365,None),
+                               ('4th(m5_best)',900,None), ('4th',3,None), ('2nd',1,None)]:
+        c = dict(system='H4', method='PR', K=2, formula=formula,
+                 prefix=0, R_outer=r, q=8, actual_step=Fraction(1,2))
+        assert (price.applicable(m5_table(), c, production=True) or {}).get('delta')==expected

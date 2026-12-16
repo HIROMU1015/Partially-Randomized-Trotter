@@ -40,7 +40,7 @@ def _interval(record):
     if record['stage'] == 'P4' and basis.get('paths', 0) >= 8:
         return lo, hi
     if (record['stage'] in ('P2', 'P3') and basis.get('delta') is not None
-            and record.get('point') is not None and basis.get('validated_q')
+            and record.get('point') is not None and (basis.get('validated_q') or basis.get('outside_r'))
             and (lo, hi) == model_interval(record['point'], basis['delta'])):
         return lo, hi
     return None
@@ -75,6 +75,7 @@ class KappaPriceScreen:
                       and all(r['system'] == self.system for r in c['rounds'])}
         self.intervals = {}
         self.models = set()
+        self.outside_r = set()
         self.blocked = set()
         self.leaders = {}
         self._winning_shots = {}
@@ -102,6 +103,8 @@ class KappaPriceScreen:
             self.intervals[key] = bounds
             if record['stage'] != 'P4':
                 self.models.add(key)
+                if record.get('basis', {}).get('outside_r'):
+                    self.outside_r.add(key)
         if fixed_model is not None:
             from .rpe_phase1_model import estimates
             estimates_by_axis, sources = estimates(self.cases, valid, fixed_model)
@@ -184,7 +187,16 @@ class KappaPriceScreen:
             if _key(case, cell, axis) != _key(case, end, axis) or end['R_outer'] < r:
                 return 0
             if end['id'] == cell['id'] and key in self.intervals:
-                return self.intervals[key][0]
+                own = self.intervals[key][0]
+                if key not in self.outside_r or self._layer(case) not in self.model_layers:
+                    return own
+                # For a point with the fallback width, also use the nearest
+                # strictly smaller R. Never propagate an already carried lower.
+                grid, by_r = self._index.get(_key(case, cell, axis), ([], {}))
+                j = bisect_left(grid, r) - 1
+                if j < 0 or by_r[grid[j]] in self.blocked:
+                    return own
+                return max(own, R_FACTOR * self.intervals[by_r[grid[j]]][0])
         if r <= FORMULAS[case['formula']]:
             return 0
         grid, by_r = self._index.get(_key(case, cell, axis), ([], {}))

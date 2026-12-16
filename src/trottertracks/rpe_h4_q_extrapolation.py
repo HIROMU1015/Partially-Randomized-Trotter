@@ -56,17 +56,25 @@ def applicable(data, cell, *, production=False):
     # Retain the original scope for historical shadow comparisons and pure RTE.
     extend = production and cell['prefix'] >= 1
     matches = []
+    in_layer = False
     for layer in data['layers']:
         if layer.get('delta') is None or layer.get('status') != 'VALIDATED':
             continue
-        if layer['formula'] != cell['formula'] or cell['prefix'] not in layer['LD']:
+        if layer['formula'] != cell['formula']:
             continue
         if not layer['R'][0] <= cell['R_outer'] <= layer['R'][1]:
+            continue
+        in_layer = True
+        if not extend and cell['prefix'] not in layer['LD']:
             continue
         if not extend and (cell['q'] <= 4 or not in_validation_range(layer, cell)):
             continue
         if 0 <= fraction(layer['delta']) < 1:
             matches.append(layer)
+    if extend and not in_layer and cell['formula'] == '4th(m5_best)' and cell['R_outer'] > 11:
+        fallback = data.get('fallback', {}).get(cell['formula'])
+        if fallback and cell['prefix'] in fallback['LD'] and fraction(fallback['delta']) == Fraction(3, 50):
+            return fallback
     return matches[0] if len(matches) == 1 else None
 
 
@@ -132,11 +140,17 @@ def quote(data, sha256, cell, sample, direct_paths, *, production=False, availab
                 basis=dict(calibration=ids, sha256=sha256))
             continue
         lo, hi = model_interval(point, layer['delta'])
-        basis = dict(delta=str(fraction(layer['delta'])), q=cell['q'], validated_q=layer['q'][1],
+        basis = dict(delta=str(fraction(layer['delta'])), q=cell['q'],
                      layer=layer['id'], conditions=layer, validation_version=data['validation_version'],
                      sha256=sha256, model=MODEL, calibration=ids, fixed_plan_sha256=data['fixed_plan_sha256'])
-        if production and cell['prefix'] >= 1 and not in_validation_range(layer, cell):
-            basis['outside_validation'] = True
+        if layer is data.get('fallback', {}).get(cell['formula']):
+            basis['outside_r'] = True
+        else:
+            basis['validated_q'] = layer['q'][1]
+            if production and cell['prefix'] not in layer['LD']:
+                basis['outside_ld'] = True
+            if production and cell['prefix'] >= 1 and not in_validation_range(layer, cell):
+                basis['outside_validation'] = True
         records[cell['id'], axis] = dict(stage='P3', mode='APPLY' if production else 'SHADOW',
             state='ADMITTED' if production else 'SHADOW', policy=RULE,
             physical_id=cell['id'], axis=axis, basis=basis, point=str(point), lo=str(lo), hi=str(hi))

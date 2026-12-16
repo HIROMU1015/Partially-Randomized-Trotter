@@ -63,7 +63,12 @@ def price_axes(l, case):
             bound=_interval(rec) if rec else None
             point=fraction(rec['point']) if rec and rec.get('point') is not None else None
             if bound:
-                yield bound[0],0,point,rec['stage']=='P4'
+                extra = 0
+                if rec.get('basis',{}).get('outside_r') and screen:
+                    c=screen.cases.get(cid)
+                    if c and screen._eligible(c):
+                        extra = max(0,screen._lower(c,cell,axis,cell)-bound[0])
+                yield bound[0],extra,point,rec['stage']=='P4'
             else:
                 c=screen.cases.get(cid) if screen else None
                 borrowed=screen._lower(c,cell,axis,cell) if c and screen._eligible(c) else 0
@@ -183,6 +188,8 @@ class Closing:
             self.report[group]=dict(self.reference[group],state='対象外（参考）',held=0,waiting_families=0)
             return
         cases=self.groups[group]
+        pr=group.startswith('PR_DF/')
+        contenders=set()
         first=l.search.leaders.get(group,{}).get('key')
         ordinary=info.get('ordinary',{}).get('cid')
         second=l.search.results[l.cases[ordinary]['method'],ordinary]['evidence'] if ordinary else None
@@ -216,6 +223,8 @@ class Closing:
                 for name,cut in tests.items():
                     if lo<=cut:
                         counts[name]+=1
+                        if pr:
+                            contenders.update(c['id'] for c in case['rounds'])
                         blockers.append(name)
                     elif base<=cut:
                         counts['assumption']+=1
@@ -297,6 +306,13 @@ class Closing:
              ordinary_upper=info.get('ordinary',{}).get('upper'),lower=str(lower) if lower is not None else None,
              competitors=counts['main'],ordinary=counts['ordinary'],undecided=counts['undecided'],
              assumed=counts['assumption'],held=len(held),waiting_families=pending_family)
+        if pr:
+            leader={c['id'] for c in l.cases.get(info.get('cid'),{}).get('rounds',())}
+            for field in ('outside_r','outside_ld'):
+                ids=getattr(l.samer,field,{}).get(group,set())
+                self.report[group][field+'_cells']=len(ids)
+                self.report[group][field+'_leader']=len(ids & leader)
+                self.report[group][field+'_contenders']=len(ids & contenders)
         if group.startswith('RTE/'):
             self.reference[group]=self.report[group]
 

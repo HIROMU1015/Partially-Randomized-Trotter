@@ -499,6 +499,8 @@ class SameR:
         available = loop.paid | self.p4_paths.keys()
         current, missing, invalid, failed = {}, {}, set(), set()
         outside = Counter()
+        self.outside_r = defaultdict(set)
+        self.outside_ld = defaultdict(set)
         needed = {}
         holds = Counter()
         waiting = 0
@@ -535,7 +537,12 @@ class SameR:
                                 continue
                             current.update(records)
                             # Each physical cell is quoted once, even across shared rounds.
-                            if records[pid, 'X']['basis'].get('outside_validation'):
+                            rec = records[pid, 'X']
+                            if rec['basis'].get('outside_r'):
+                                self.outside_r['PR_DF/' + cell['formula']].add(pid)
+                            elif rec['basis'].get('outside_ld'):
+                                self.outside_ld['PR_DF/' + cell['formula']].add(pid)
+                            if rec['basis'].get('outside_validation'):
                                 outside['PR_DF/' + cell['formula']] += 1
                     except NonpositivePrice:
                         invalid.add(pid)
