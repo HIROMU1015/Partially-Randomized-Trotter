@@ -231,7 +231,8 @@ class IncrementalSearch:
                 self.ready.pop(key, None)
                 for previous in self.offered.pop(key, ()):
                     answers.pending.pop(previous, None)
-                if template and (head := result['pending_request']):
+                if (template and cid not in getattr(self.loop, 'reference_ids', ())
+                        and (head := result['pending_request'])):
                     self.ready[key] = candidate, template
                     request = allocation_request(template, head)
                     rank = state.get('priorities', {}).get(cid, [0])

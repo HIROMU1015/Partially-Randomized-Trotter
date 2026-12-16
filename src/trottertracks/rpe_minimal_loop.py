@@ -70,6 +70,7 @@ class Round:
     terminal_allfail = None
     precision = None
     closing = None
+    reference_ids = frozenset()
     leader_prices = None
     all_failed = frozenset()
 
@@ -170,6 +171,8 @@ class Round:
                 self.precision.restore()
                 if self.precision.config.get('closing') and self.leader_prices:
                     from .rpe_minimal_closing import Closing
+                    self.reference_ids = {cid for cid,c in self.cases.items()
+                                          if comparison_group(c).startswith('RTE/')}
                     self.closing = Closing(self)
 
     def index(self, rows):
@@ -709,6 +712,8 @@ class Round:
                 boundary = dict(PR_DF=dict(by_configuration=[
                     r if r['configuration_id'] in self.all_failed else self.search.screened.get(r['configuration_id'], r)
                     for r in projected]))
+        if self.reference_ids:
+            updated_ids = (indexed.keys() if updated_ids is None else updated_ids) - self.reference_ids
         added = self.adaptive.advance(boundary, updated_ids=updated_ids, **options)
         if options:
             screen = self.search.price_screen
@@ -753,6 +758,7 @@ class Round:
     def signal_wave(self, signals=()):
         from .rpe_minimal_wave import prepare
         pending = [c for c in self.adaptive.seed if c['id'] not in self.adaptive.aliases
+                   and c['id'] not in self.reference_ids
                    and any(f"signals/{cell['id']}.json" not in self.outputs for cell in c['rounds'])]
         self.dependencies = ()
         if pending:
@@ -764,7 +770,13 @@ class Round:
                 prepare(self.planner, plan, [((0, 1), batch, ())], cache=self.artifact_cache,
                         adapter_root=self.adapters.get("signal"))
         ranks = {}
-        rnd.submit_adaptive_signals(self, self.plan, self.adaptive, self.root, self.worker, self.settings,
+        adaptive = self.adaptive
+        if self.reference_ids:
+            from copy import copy
+            adaptive = copy(adaptive)
+            adaptive.waves = [[c for c in wave if c['id'] not in self.reference_ids]
+                              for wave in adaptive.waves]
+        rnd.submit_adaptive_signals(self, self.plan, adaptive, self.root, self.worker, self.settings,
                                     self.budgets, set(), set(), {}, dynamic_ranks=ranks, outputs=self.outputs)
         for key, rank in ranks.items():
             if key in self.answers.pending:
@@ -776,7 +788,7 @@ class Round:
                 f"signals/{cell['id']}.json" in signals for cell in c['rounds']))
         for case in chain(seed, self.unstarted_seeds(), *self.adaptive.waves):
             cid = case['id']
-            if (cid in self.adaptive.aliases or cid in self.adaptive.retired_ids
+            if (cid in self.reference_ids or cid in self.adaptive.aliases or cid in self.adaptive.retired_ids
                     or cid in self.state.get('routes', {}) or cid in self.state['terminal_minima']):
                 continue
             names = [f"signals/{cell['id']}.json" for cell in case['rounds']]
@@ -912,7 +924,7 @@ class Round:
                                           stage='P4', physical_id=pid)
                     self.actions.append((group, action))
         self.actions = [(result['details'].get(action.get('allocation'), {}).get('job'), action)
-                        for _, action in self.actions]
+                        for _, action in self.actions if action.get('configuration_id') not in self.reference_ids]
         if allowed is None:
             self.fill_checks()
         else:

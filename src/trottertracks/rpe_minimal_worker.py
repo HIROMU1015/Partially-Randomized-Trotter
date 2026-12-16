@@ -565,6 +565,12 @@ class Worker:
             more = []
             memory_blocked = False
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
+                # The new worker can see the previous queue before the first
+                # planner refresh. Hold H4's old RTE packets until withdrawal.
+                family = task.get('compile_shape')
+                if (self.h4 and control.get('precision',{}).get('closing') and family
+                        and family[0]=='PR' and family[2]==0):
+                    task['price_deferred'] = True
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
                 if task.get('compile_shape') and task['memory'] > cap['memory']:

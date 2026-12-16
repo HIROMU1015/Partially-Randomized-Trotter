@@ -98,6 +98,8 @@ class Monitor:
                 raise ValueError('already active')
             if task_type=='calibration' and pair in market.needed:
                 case,target_id,cell,i=market.needed[pair]
+                if case.get('id') in getattr(l,'reference_ids',()):
+                    raise ValueError('reference only')
                 memory,cpu=self.closing.budgets(case,cell)
                 if pair not in market.passed_m and memory>16*2**30:
                     raise ValueError('undecided memory hold')
@@ -125,6 +127,8 @@ class Monitor:
                 raise ValueError('node memory')
             return cpu,build
         cid=target['configuration_id']
+        if cid in getattr(l,'reference_ids',()):
+            raise ValueError('reference only')
         case=l.cases[cid]
         aid=target['allocation']
         if task_type in ('precision','8192','65536'):
@@ -185,7 +189,7 @@ class Monitor:
         if bool(group)==bool(key) or (group and group not in report):
             raise ValueError('unknown target')
         previous=self.handled.get(name,{})
-        if group and report[group]['state'] in ('許容幅の中','規則の中で全敗'):
+        if group and report[group]['state'] in ('許容幅の中','規則の中で全敗','対象外（参考）'):
             self.handled[name]=dict(state='済み',group=group)
             return
         if key and (key in running or key in getattr(self.l.answers,'rows',{})):
@@ -200,7 +204,7 @@ class Monitor:
             if (k==key if key else group in self.groups(t)):
                 if key:
                     owners=set(self.groups(t))
-                    if owners and all(report.get(g,{}).get('state') in ('許容幅の中','規則の中で全敗') for g in owners):
+                    if owners and all(report.get(g,{}).get('state') in ('許容幅の中','規則の中で全敗','対象外（参考）') for g in owners):
                         self.handled[name]=dict(state='済み',key=key)
                         return
                 if sized(t)['memory']<=self.closing.capacity:
@@ -246,7 +250,7 @@ class Monitor:
 
     def intervals(self,groups,nodes,beats,now):
         for g,row in groups.items():
-            if (row['state'] not in ('許容幅の中','規則の中で全敗') and not row['running']
+            if (row['state'] not in ('許容幅の中','規則の中で全敗','対象外（参考）') and not row['running']
                     and not row['waiting'] and row['next']['reason'] not in ('規則上なし','判断待ち')):
                 row['stalled_since']=self.stalled.setdefault(g,now)
                 self.flow.pop(g,None)
@@ -281,6 +285,8 @@ class Monitor:
             sizes={}
             for pair,(case,pid,probe,index) in market.needed.items():
                 g=comparison_group(case)
+                if g.startswith('RTE/'):
+                    continue
                 if pair in market.allfail_paths:
                     reason='all_failed'
                 elif pair in market.deferred:
@@ -340,9 +346,9 @@ class Monitor:
                     row['next']=dict(physical_id=waiting[0],path=waiting[1],reason='dependency',
                                      kind='calibration' if stage[2] is None else
                                           'P4' if stage[0]==8 else 'compile')
-                elif row['state'] in ('許容幅の中','規則の中で全敗'):
+                elif row['state'] in ('許容幅の中','規則の中で全敗','対象外（参考）'):
                     row['next']=dict(reason='規則上なし')
-                elif row['held'] or row['undecided'] or g.startswith('RTE/'):
+                elif row['held'] or row['undecided']:
                     row['next']=dict(reason='判断待ち')
                 else:
                     row['next']=dict(reason='dependency')

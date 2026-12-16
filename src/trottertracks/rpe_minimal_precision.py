@@ -268,7 +268,7 @@ class Precision:
         screen = l.search.price_screen
         todo = []
         for cid,(a,proof) in self.heads.items():
-            if cid in l.all_failed or a['job'] in self.holds:
+            if cid in getattr(l,'reference_ids',()) or cid in l.all_failed or a['job'] in self.holds:
                 continue
             case = l.cases[cid]
             group = comparison_group(case)

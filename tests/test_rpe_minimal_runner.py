@@ -2241,3 +2241,26 @@ def test_h4_backfill_after_normal_dispatch(tmp_path):
     replace(hb, dict(beat_data, seq=3, received=3, queued=list(p.assigned), cpu=11))
     p.distribute()
     assert len(p.assigned)==4 and list(p.assigned.values())[-1][1]['request']['case']==5
+
+
+def test_h4_prior_queue_holds_pure_rte_until_planner_withdraws(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import GIB
+    cfg = fixture(tmp_path)
+    cfg['precision'] = dict(closing=True)
+    ops = read(tmp_path/'OPS.json')
+    ops.update(live_memory_backfill=True, nodes=dict(a=dict(cpu=10, memory=340*GIB)))
+    replace(tmp_path/'OPS.json',ops)
+    w = Worker(tmp_path,'a',1,memory=lambda:200*GIB)
+    w.h4 = True
+    w.active['running'] = dict(memory=339*GIB,cpu=1,key='running',compile_shape=['PR','2nd',0])
+    monkeypatch.setattr(w,'start',lambda task,ops:w.active.update({task['key']:task}))
+    for key,prefix in [('rte',0),('pr',1)]:
+        w.queue[key]=dict(key=key,memory=2*GIB,cpu=1,seconds=60,priority=[prefix],
+                          compile_shape=['PR','2nd',prefix],number=prefix+1)
+    w.tick(cfg)
+    assert set(w.active)=={'running','pr'} and w.active['pr']['backfill']
+    assert w.queue['rte']['price_deferred']
+    w.memory=lambda:300*GIB
+    w.active['running']['memory']=GIB
+    w.tick(cfg)
+    assert set(w.queue)=={'rte'} and 'running' in w.active

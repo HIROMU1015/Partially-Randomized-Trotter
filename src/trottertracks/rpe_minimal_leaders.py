@@ -148,6 +148,9 @@ class LeaderPrices:
             if not self.neighbors and group not in GROUPS:
                 continue
             cid = l.search.leaders[group]['configuration_id']
+            if cid in getattr(l,'reference_ids',()):
+                status[group] = dict(cid=cid,point=l.search.leaders[group]['cost'],upper=None,classification='対象外（参考）')
+                continue
             case = l.cases[cid]
             win = l.search.results[case['method'],cid]
             info = status[group] = dict(cid=cid,point=str(win['cost']),upper=None)

@@ -20,7 +20,7 @@ def paths_per_cell(group):
         return 1
     if group.startswith('PR_DF/'):
         return 8
-    return 0  # RTE retains its one-sided test.
+    return 0  # Reference only.
 
 
 def measurement_value(gain, gap, cpu_seconds):
@@ -101,6 +101,13 @@ class Closing:
         self.dirty=set()
         self.initial=True
         self.report={}
+        self.reference={}
+        if getattr(l,'reference_ids',()):
+            try:
+                previous=read(l.planner.root/'status.json')['closing']
+                self.reference={g:row for g,row in previous.items() if g.startswith('RTE/')}
+            except (KeyError,ValueError,OSError,TypeError):
+                pass  # Reconstruct the reference from accepted results if needed.
         self.targets={}
         self.wanted={}
         self.values={}
@@ -172,6 +179,9 @@ class Closing:
 
     def scan(self, group, info):
         l=self.l
+        if group in self.reference:
+            self.report[group]=dict(self.reference[group],state='対象外（参考）',held=0,waiting_families=0)
+            return
         cases=self.groups[group]
         first=l.search.leaders.get(group,{}).get('key')
         ordinary=info.get('ordinary',{}).get('cid')
@@ -213,7 +223,7 @@ class Closing:
                     counts['main']+=1
                 if (head and key in l.precision.first and l.precision.first[key]['status']=='INCONCLUSIVE'
                         and key not in l.precision.upper_done):
-                    if blockers or (not info.get('upper') and group in ('RTE/2nd','RTE/4th(m5_best)')):
+                    if blockers:
                         may_refine.append((lo,key))
                 head=False
                 if not blockers or not paths:
@@ -274,6 +284,10 @@ class Closing:
             state='範囲'
         else:
             state='許容幅の中'
+        if group.startswith('RTE/'):
+            state='対象外（参考）'
+            held.clear()
+            pending_family=0
         self.hold_nodes[group]=len(nodes)
         self.targets[group]=[(lo,k) for lo,k in may_refine
                              if info.get('upper') or lo==lower]
@@ -283,6 +297,8 @@ class Closing:
              ordinary_upper=info.get('ordinary',{}).get('upper'),lower=str(lower) if lower is not None else None,
              competitors=counts['main'],ordinary=counts['ordinary'],undecided=counts['undecided'],
              assumed=counts['assumption'],held=len(held),waiting_families=pending_family)
+        if group.startswith('RTE/'):
+            self.reference[group]=self.report[group]
 
     def update(self, sized):
         start=time.monotonic()
@@ -301,7 +317,8 @@ class Closing:
             group=comparison_group(l.cases[cid])
             changed.add(group)
             try:
-                self.refresh(cid)
+                if group not in self.reference:
+                    self.refresh(cid)
             except (KeyError,TypeError,ValueError,ArithmeticError) as exc:
                 self.groups[group][cid]=None
                 self.errors[cid]=str(exc)
@@ -336,6 +353,14 @@ class Closing:
                     continue
                 active.setdefault(pair,(group,*data))
                 values[pair]+=self.values[group][pair]
+        # A restart must not drop still-needed packets just because the
+        # 12-new-request budget has not reached them yet.
+        for key,(_,task) in l.planner.assigned.items():
+            if task.get('contender') and task.get('leader_price'):
+                pair=tuple(task['leader_price'])
+                if pair in active and active[pair][3] is not None:
+                    self.pending[pair]=key
+                    l.answers.pending.setdefault(key,task.copy())
         for pair,key in list(self.pending.items()):
             if pair not in active:
                 if l.leader_prices.pending.get(pair)==key:

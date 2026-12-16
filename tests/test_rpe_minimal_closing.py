@@ -152,6 +152,12 @@ def test_closing_same_priority_for_shared_work_across_orders():
         live.cases[formula]=dict(rounds=[cell])
         cl.groups[group][formula]=[(dict(job=formula,status=PASS),(98,98,set(),{0:4}))]
         cl.scan(group,dict(cid='winner',upper='105'))
+    # The slow second-order packet is outside the first construction window.
+    inherited=('2nd',7)
+    live.planner.assigned[inherited]=('worker',dict(leader_price=list(inherited),
+        contender='PR_DF/2nd',priority=[0,4],number=23))
+    cl.issue()
+    assert live.answers.pending[inherited]['number']==23
     for _ in range(2):
         cl.issue()
         cl.priorities()
@@ -195,3 +201,26 @@ def test_cheap_terminal_gets_the_last_slot_before_precision():
     loop.actions.pop()
     loop.fill_checks(cpu_wait=False)
     assert calls[1:]==['precision','upper',('PRICE',0)]
+
+
+def test_rte_reference_keeps_last_numbers_without_measurement_or_stall(tmp_path):
+    group='RTE/2nd'
+    prior=dict(state='上限なし',leader='old',upper=None,lower='123',competitors=9,undecided=5)
+    (tmp_path/'status.json').write_text(json.dumps(dict(closing={group:prior})))
+    cl=Closing(Obj(reference_ids={'ref'},planner=Obj(root=tmp_path)))
+    cl.scan(group,dict(cid='changed'))
+    row=cl.report[group]
+    assert row['state']=='対象外（参考）' and group not in cl.targets and group not in cl.wanted
+    assert all(row[k]==prior[k] for k in ('leader','upper','lower','competitors','undecided'))
+    row.update(running={},waiting={},next=dict(reason='dependency'))
+    cl.monitor.intervals(cl.report,{},{},1000)
+    assert 'stalled_since' not in row
+
+
+def test_reference_precision_not_offered_in_band_without_a_pass():
+    from trottertracks.rpe_minimal_precision import Precision
+    p=Precision.__new__(Precision)
+    p.holds={}
+    p.heads={'ref':(dict(job='ref-job'),{})}
+    p.loop=Obj(reference_ids={'ref'},search=Obj(results={},price_screen=None),all_failed=set())
+    assert not list(p.ordered())

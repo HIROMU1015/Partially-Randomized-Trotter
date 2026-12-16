@@ -253,7 +253,8 @@ class SameR:
                     heapq.heapify(group)
             self.deferred = held
         self.bands = Counter(len(case['rounds']) - 1
-                             for pair, (case, *_) in self.needed.items() if pair not in held)
+                             for pair, (case, *_) in self.needed.items()
+                             if pair not in held and case.get('id') not in getattr(loop,'reference_ids',()))
         from .rpe_minimal_screen import comparison_group
         self.by_group = dict(Counter(comparison_group(self.needed[pair][0])
                                      for pair in held-self.allfail_paths))
@@ -292,6 +293,8 @@ class SameR:
 
     def enqueue(self, pair):
         case, _, probe, index = self.needed[pair]
+        if case.get('id') in getattr(self.loop,'reference_ids',()):
+            return
         priority = self.priority(case, probe, index)
         units = rnd.circuit_size(probe)[0]
         passed = pair in getattr(self, 'passed_m', {})
@@ -341,6 +344,10 @@ class SameR:
         running = {k for b in beats.values() if b for k in b.get('running', ())}
         waiting = getattr(self, 'bands', Counter()).copy()
         for pair, key in list(self.jobs.items()):
+            if pair in self.needed and self.needed[pair][0].get('id') in getattr(loop,'reference_ids',()):
+                if key not in running:
+                    pending.pop(key,None)
+                continue
             if key in running and pair in self.needed and pair not in deferred:
                 waiting[len(self.needed[pair][0]['rounds']) - 1] -= 1
             if key in loop.planner.assigned and key not in loop.answers.rows:
