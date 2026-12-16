@@ -71,6 +71,9 @@ class Monitor:
         self.counts = defaultdict(Counter)
         self.members = {}
         self.pr_cells = defaultdict(Counter)
+        # Newly scheduled waves are visible before the first Q3 receipt indexes
+        # their prices. Count those cells without registering them for pricing.
+        self.pr_rounds = {}
         self.summary = defaultdict(Counter)
         self.bucket = {}
         self.tags = {}
@@ -181,6 +184,9 @@ class Monitor:
                         cells[c['id']] += 1 if 'competitor' in new else -1
                         if not cells[c['id']]:
                             del cells[c['id']]
+                            self.pr_rounds.pop(c['id'],None)
+                        else:
+                            self.pr_rounds[c['id']] = c
         dirty.clear()
         s.monitor_bounds.clear()
         self.prev_upper = s.upper.copy()
@@ -343,11 +349,12 @@ class Monitor:
                                competitors=report['competitors'])
             if pr and group.startswith('PR_DF/'):
                 info = tab.get('cancellation') or {}
-                leaders = {c['id'] for win in (leader or {},info.get('ordinary',{}))
+                leaders = {c['id']:c for win in (leader or {},info.get('ordinary',{}))
                            if (cid := win.get('configuration_id',win.get('cid')))
                            for c in l.cases[cid]['rounds']}
-                cells = dict(leader=pr.counts(leaders,l.paid),
-                             competitor=pr.counts(self.pr_cells[group].keys()-leaders,l.paid))
+                cells = dict(leader=pr.counts(leaders,l.paid,leaders),
+                             competitor=pr.counts(self.pr_cells[group].keys()-leaders.keys(),
+                                                  l.paid,self.pr_rounds))
                 tab['pr_cells'] = cells
                 s.status['pr_width'].setdefault('groups',{})[group] = cells
             if self.last.get(group) != tab:

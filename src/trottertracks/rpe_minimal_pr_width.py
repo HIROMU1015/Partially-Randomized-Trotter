@@ -175,12 +175,12 @@ class PRWidths:
                     active=sorted(k for rows in self.rows.values() for _,_,k,d,_ in rows
                                   if d and k not in self.invalid and k not in self.errors))
 
-    def counts(self, ids, paid):
+    def counts(self, ids, paid, rounds):
         counts = dict(covered=0,no_width=0,outside=0)
         for pid in ids:
             if (pid,7) in paid and all((pid,i) in paid for i in range(7)):
                 continue
-            cell = self.cells[pid][1]
+            cell = rounds[pid]
             key = 'covered' if self.width(cell) else 'no_width' if self.layer(cell) else 'outside'
             counts[key] += 1
         return counts

@@ -226,3 +226,32 @@ def test_heartbeat_delta():
     assert worker.heartbeat_usage(96,GIB)['actual_cpu'] is None
     assert worker.heartbeat_usage(96,GIB)['actual_cpu']==48
     assert worker.heartbeat_usage(96,2*GIB)==dict(actual_cpu=48,mem_available=2*GIB)
+
+
+def test_new_pr_wave_visible_before_pricing_observes_its_first_q3(mon):
+    from trottertracks.rpe_minimal_pr_width import PRWidths
+    l, p = mon.loop, mon.p
+    l.closing = NS(promote={}, prices=NS(status={}), report={}, errors={})
+    l.cases.clear()
+    l.search.allocations = {}
+    s = l.stage1
+    s.monitor_dirty, s.monitor_bounds, s.upper = set(), set(), {}
+    s.withdrawn = defaultdict(int)
+    s.pr_widths = PRWidths('H8')
+    p.run['monitor_version'] = 1
+    p.by_minute, p.monitor_counts, p.last_q3, p.repeated = {}, {}, {}, {}
+    def report():
+        mon.report({}, {}, [], set(), {}, dict(issue_count=0,stalled=[],differences=[],preparation_failures=[]))
+        return json.loads((p.root/'monitor.json').read_text())['groups']
+    assert not report()
+    cell = dict(id='unseen', method='PR', formula='2nd', system='H8', prefix=9, K=2, R_outer=10)
+    for cid in ('a','b'):
+        l.cases[cid] = dict(id=cid,method='PR_DF',prefix=9,formula='2nd',rounds=[cell])
+        s.monitor_dirty.add(cid)
+    assert report()['PR_DF/2nd']['pr_cells']['competitor']['outside']==1
+    assert not s.pr_widths.cells
+    l.all_failed.add('a')
+    s.monitor_dirty.add('a')
+    assert report()['PR_DF/2nd']['pr_cells']['competitor']['outside']==1
+    l.paid.update(('unseen',i) for i in range(8))
+    assert report()['PR_DF/2nd']['pr_cells']['competitor']['outside']==0
