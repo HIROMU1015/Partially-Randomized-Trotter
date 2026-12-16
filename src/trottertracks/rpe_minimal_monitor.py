@@ -54,6 +54,21 @@ def work(loop, task):
     return spec['stage'], tuple(sorted(groups))
 
 
+def progress_values(group):
+    return (group.get('upper'), group.get('competitors'),
+            (group.get('closing') or {}).get('ordinary', 0), group.get('undecided'))
+
+
+def waiting_for(molecule, group, data, pending):
+    if data['state'] in ('within_eta','all_failed','reference'):
+        return None
+    if group in pending and data.get('upper') is None:
+        return f'008 {molecule} {group} 決定論の幅'
+    if (molecule == 'H6' and group == 'PR_DF/4th'
+            and data.get('pr_cells',{}).get('competitor',{}).get('outside')):
+        return '2次・吉田の層の外の幅'
+
+
 class Monitor:
     def __init__(self, loop):
         self.loop, self.p = loop, loop.planner
@@ -64,6 +79,9 @@ class Monitor:
             try:
                 previous = read(self.p.root/'monitor.json')['groups']
                 self.reference = {g:v for g,v in previous.items() if g.startswith('RTE/')}
+                for g,v in previous.items():
+                    if isinstance(v.get('changed'), (int,float)):
+                        self.last[g], self.changed[g] = progress_values(v),v['changed']
             except (OSError,ValueError,KeyError,AttributeError,TypeError):
                 pass
         self.unowned = Counter()
@@ -361,9 +379,10 @@ class Monitor:
                                                   l.paid,self.pr_rounds))
                 tab['pr_cells'] = cells
                 s.status['pr_width'].setdefault('groups',{})[group] = cells
-            if self.last.get(group) != tab:
+            values = progress_values(tab)
+            if self.last.get(group) != values:
                 self.changed[group] = now
-                self.last[group] = tab
+                self.last[group] = values
             groups[group] = dict(tab,changed=self.changed[group],cases=+count,
                                  families=self.families[group],work={})
         for reason, stats in self.summary.items():
@@ -400,6 +419,9 @@ class Monitor:
                                         cpu=t['cpu'],seconds=t['seconds'],
                                         reason='worker_queue' if t['key'] in p.assigned else 'reservation')
                                    for t in sorted(unlock[g],key=ordering)[:8]]
+            cause = waiting_for(p.run.get('molecule'),g,data,getattr(s.widths,'pending',()))
+            if cause:
+                data['wait_for'] = cause
             if g in head:
                 data['next'] = head[g]
             elif work.get('running'):
@@ -408,8 +430,15 @@ class Monitor:
                 data['next'] = dict(reason='no_rule_work')
             elif data['cases'].get('q3_head') or data['cases'].get('precision_head') or data['cases'].get('no_signal'):
                 data['next'] = dict(reason='no_dispatch')
+            elif cause:
+                data['next'] = dict(reason='publication' if cause.startswith('008 ') else 'user_decision',
+                                    name=cause)
+            elif data.get('closing',{}).get('waiting_families'):
+                data['next'] = dict(reason='no_family_work')
+            elif data.get('undecided'):
+                data['next'] = dict(reason='no_undecided_work')
             else:
-                data['next'] = dict(reason='user_decision')
+                data['next'] = dict(reason='no_dispatch')
             if not any(work.get(k) for k in ('running','queued','waiting')) and data['state'] not in (
                     'within_eta','all_failed') and (data['cases'].get('q3_head')
                     or data['cases'].get('precision_head') or s.wanted):
@@ -460,7 +489,7 @@ class Monitor:
             open_group = data['state'] not in ('within_eta','all_failed','reference')
             waiting = any(count for k in ('running','queued','waiting')
                           for kind,count in work.get(k,{}).items() if kind!='signal')
-            if open_group and not waiting and data['next']['reason'] not in ('user_decision','no_rule_work'):
+            if open_group and not waiting:
                 data['inactive_since'] = self.inactive.setdefault(g,now)
             else:
                 self.inactive.pop(g,None)

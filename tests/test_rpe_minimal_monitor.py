@@ -236,7 +236,7 @@ def test_duration_transitions(mon):
     for reason in ('no_rule_work','user_decision'):
         g=dict(work={},state='range',next=dict(reason=reason))
         mon.durations({'g':g},{},2800)
-        assert 'inactive_since' not in g
+        assert g['inactive_since']==2700
 
 
 def test_heartbeat_delta():
@@ -310,3 +310,16 @@ def test_raise_applies_before_precision_window(mon):
     l.stage1.status['leaders'].clear()
     path.unlink()
     assert window()=={'pilot','first'}
+
+
+def test_progress_counts_both_competitors_and_names_waits():
+    from trottertracks.rpe_minimal_monitor import progress_values, waiting_for
+    data = dict(state='range', upper=42, competitors=10, undecided=4, closing=dict(ordinary=7),
+                pr_cells=dict(competitor=dict(outside=2)))
+    assert progress_values(data) == progress_values(dict(data,work={'queued':2}))
+    assert progress_values(data) != progress_values(dict(data,closing=dict(ordinary=0)))
+    assert waiting_for('H6','PR_DF/4th',data,set())=='2次・吉田の層の外の幅'
+    assert not waiting_for('H8','PR_DF/4th',data,set())
+    g='FULL_PF/4th(m5_best)'
+    assert waiting_for('H8',g,dict(data,upper=None),{g})=='008 H8 '+g+' 決定論の幅'
+    assert not waiting_for('H8',g,dict(data,upper=None),set())
