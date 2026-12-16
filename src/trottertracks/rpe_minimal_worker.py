@@ -37,6 +37,13 @@ def cpu_sample(previous, path='/proc/stat'):
 GIB = 1 << 30
 FLOOR = 40 * GIB
 LOW = 24 * GIB
+BACKFILL_CPU_RESERVE = 8
+BACKFILL_MEMORY = 16 * GIB
+BACKFILL_SECONDS = 1800
+
+
+def backfill_size(task):
+    return task['memory'] <= BACKFILL_MEMORY and task['seconds'] <= BACKFILL_SECONDS
 
 
 def group_usage(groups):
@@ -279,6 +286,9 @@ class Worker:
         self.markers.mkdir(exist_ok=True, parents=True)
         self.index = root/'index'/(node+'.jsonl')
         self.version, self.memory = version, memory
+        self.h4 = False
+        with contextlib.suppress(FileNotFoundError):
+            self.h4 = read(root/'RUN.json').get('molecule') == 'H4'
         self.active, self.queue, self.errors = {}, {}, {}
         self.streams = Streams()
         self.heartbeat = self.directory/'heartbeat.json'
@@ -553,11 +563,15 @@ class Worker:
             required = ops.get('disk_reserve', 0)
             reserved = sum(info.get('disk', 0) for info in self.active.values())
             more = []
+            memory_blocked = False
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
                 if task.get('compile_shape') and task['memory'] > cap['memory']:
                     continue  # queued reservation can shrink on a later refresh
+                blocked_for_backfill = memory_blocked and task.get('backfill_only')
+                if task['memory'] > mem:
+                    memory_blocked = True
                 if task['cpu'] > cpu:
                     continue
                 try:
@@ -573,8 +587,9 @@ class Worker:
                         continue
                     self.report(task, 'disk')
                     continue
-                if task['memory'] > mem and self.active:
-                    if (task['memory'] <= min(extra, 16*GIB) and task['seconds'] <= 1800
+                # Do not let extra deliveries consume normal memory ahead of a blocked job.
+                if (task['memory'] > mem and self.active) or blocked_for_backfill:
+                    if (task['memory'] <= extra and backfill_size(task)
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
                     # A preloaded job can wait for this node's own allocations.
@@ -594,7 +609,8 @@ class Worker:
                 self.next_beat = 0
             # Leave the normal pass untouched, including its CPU and disk order.
             for key, task, disk, free_disk in more:
-                if (task['cpu'] > cpu or task['memory'] > extra
+                if (task['cpu'] > cpu - (BACKFILL_CPU_RESERVE if self.h4 else 0)
+                        or task['memory'] > extra
                         or free_disk < required + reserved + disk):
                     continue
                 try:

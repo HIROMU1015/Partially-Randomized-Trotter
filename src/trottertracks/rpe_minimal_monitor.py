@@ -324,7 +324,10 @@ class Monitor:
                     row['running' if active else 'waiting'][kind(t)]+=1
                 if not active and (g not in preferred or t['priority']<preferred[g]):
                     preferred[g]=t['priority']
-                    row['next']=dict(key=k,kind=kind(t),reason=reason or 'reservation')
+                    estimate=sized(t)
+                    row['next']=dict(key=k,kind=kind(t),reason=reason or 'reservation',
+                                     memory=estimate['memory'],GiB=round(estimate['memory']/2**30,3),
+                                     cpu=estimate['cpu'],seconds=estimate['seconds'])
         for g,row in groups.items():
             if self.closing.hold_nodes.get(g):
                 row['holds']['node']+=self.closing.hold_nodes[g]
