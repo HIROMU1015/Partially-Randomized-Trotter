@@ -216,6 +216,9 @@ class Closing:
                         blockers.append(name)
                     elif base<=cut:
                         counts['assumption']+=1
+                if l.stage1 and lo>base and not blockers and any(
+                        base<=cut for _,cut in thresholds(info,cid,a,first,second,cuts)):
+                    counts['width_removed']+=1
                 if not info.get('upper') and key!=first:
                     counts['main']+=1
                 if (not l.stage1 and head and key in l.precision.first and l.precision.first[key]['status']=='INCONCLUSIVE'
@@ -283,6 +286,9 @@ class Closing:
              competitors=counts['main'],ordinary=counts['ordinary'],undecided=counts['undecided'],
              assumed=counts['assumption'],held=len(held),waiting_families=pending_family,
              over_third=len(restricted))
+
+        if l.stage1 and group in self.market.widths.rows:
+            self.report[group]['width_removed'] = counts['width_removed']
 
     def update(self, sized):
         start=time.monotonic()

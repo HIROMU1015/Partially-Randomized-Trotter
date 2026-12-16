@@ -27,6 +27,8 @@ class Frontier(LeaderPrices):
         if case['method'] != 'PR_DF':
             cost, missing = s.deterministic(case,win,wanted,True)
             info['point'] = str(cost)
+            if missing and case['id'] in s.widths.provisional:
+                info.update(upper=str(s.widths.provisional[case['id']][0]),provisional=True)
         elif case['prefix']:
             intervals = {}
             missing = {c['id'] for c in case['rounds'] if s.require(wanted,case,None,c,8,-3)}
@@ -54,6 +56,8 @@ class Frontier(LeaderPrices):
             win = l.search.results[case['method'],cid]
             info = dict(cid=cid, key=win['evidence'], point=leader['cost'] if leader else str(win['cost']),
                         upper=leader and leader['upper'], classification='pending')
+            if leader and leader.get('provisional'):
+                info['provisional'] = True
             self.status[g] = info
             try:
                 info.update(self.neighbors.assess(case,win))
@@ -66,14 +70,14 @@ class Frontier(LeaderPrices):
         for g,info in self.status.items():
             if info['classification']=='cancellation' and g in upper:
                 if info.get('defer_upper'):
-                    upper[g] = fraction(info['defer_upper']),False,info['cid']
+                    model = bool(info.get('provisional') or info['ordinary'].get('provisional'))
+                    upper[g] = fraction(info['defer_upper']),model,info['cid']
                 else:
                     del upper[g]
 
 
 def validated(cell, point):
-    if (cell['system']=='H6' and cell['method']=='PR' and cell['K']==2 and 5<=cell['q']<=64
-            and Fraction(1,10)<=fraction(cell['actual_step'])<=2):
+    if cell['system']=='H6' and cell['method']=='PR' and cell['K']==2:
         width = {('2nd',1):9, ('4th',3):1}.get((cell['formula'],cell['R_outer']))
         if width:
             return model_interval(point,Fraction(width,100))[0]
@@ -93,6 +97,7 @@ class H68Closing(Closing):
         self.active = set()
         self.extra = {}
         self.ranks = {}
+        self.pr_above = defaultdict(set)
 
     def connect(self,leaders,wanted,costs,upper,groups):
         l = self.l
@@ -107,7 +112,8 @@ class H68Closing(Closing):
         dirty = {g for g in set(ranks)|set(self.ranks) if ranks[g]!=self.ranks.get(g)}
         for g,info in self.prices.status.items():
             leader = leaders.get(g,{})
-            if (info['upper']!=leader.get('upper') or info['cid']!=leader.get('configuration_id',info['cid'])
+            if (info.get('provisional')!=leader.get('provisional') or
+                    info['upper']!=leader.get('upper') or info['cid']!=leader.get('configuration_id',info['cid'])
                     or info['classification']=='pending' or info.get('waiting') or info.get('error')
                     or info.get('ordinary',{}).get('missing') or any(v.get('reading') or v.get('request')
                          for v in info.get('neighbors',())) or info.get('key') in self.neighbors.reads):
@@ -142,8 +148,11 @@ class H68Closing(Closing):
                         point = fraction(a['unit_price_RZ'])
                         yield point,0,point,True
                     else:
-                        # An old quote may rank a measurement, never contribute to L.
-                        yield 0,0,fraction(a['unit_price_RZ']) if a else None,False
+                        point = fraction(a['unit_price_RZ']) if a else None
+                        interval = (s.widths.bounds(comparison_group(case),pid,axis,point)
+                                    if s.widths.rows and a and a['kind']=='CONDITIONAL_COMPILED_PRICE_MODEL'
+                                    else None)
+                        yield 0,interval[0] if interval else 0,point,False
             return
         screen = l.search.price_screen
         explicit = screen.cases.get(cid) if screen else None
@@ -161,11 +170,15 @@ class H68Closing(Closing):
                     s.needed[pair] = case,target,probe,pair[1]
             for axis in 'XY':
                 if direct:
+                    if cell['system']=='H6':
+                        self.pr_above[comparison_group(case)].discard(pid)
                     q = direct[pid,axis]
                     yield q['lo'],0,q['point'],True
                 else:
                     point = points and points[axis]
                     base = validated(cell,point) if point else 0
+                    if base and cell['q']>64:
+                        self.pr_above[comparison_group(case)].add(pid)
                     other = screen._lower(explicit,cell,axis,cell) if explicit and screen._eligible(explicit) else 0
                     yield base,max(0,other-base),point,False
 
@@ -181,6 +194,8 @@ class H68Closing(Closing):
             if g not in self.signatures or len(self.neighbors.groups[g])!=getattr(self,'sizes',{}).get(g):
                 self.dirty.update(self.neighbors.groups[g])
         self.sizes = {g:len(self.neighbors.groups[g]) for g in active}
+        widths = s.widths
+        self.protect_leaders()
         self.prices.pending = set(s.wanted)
         # The manual holds bind all adapters of a given physical path.
         for h in self.l.planner.run.get('held_compile',{}).values():
@@ -191,6 +206,11 @@ class H68Closing(Closing):
                                    for name in t['request'].get('preparation',{}).get('outputs',())
                                    if name.startswith('prices/') and name.endswith('.json') and not t.get('contender'))
         super().update(sized)
+        if widths.config is not None or widths.invalid:
+            self.reports()
+        for g,pids in self.pr_above.items():
+            if g in s.status['leaders']:
+                s.status['leaders'][g]['above_verified_q'] = len(pids)
         for g,leader in s.status['leaders'].items():
             leader['closed_eta_5'] = self.report.get(g,{}).get('state')=='許容幅の中'
         for key,(group,band) in self.promote.items():
@@ -206,3 +226,64 @@ class H68Closing(Closing):
                 row['U2_ノードに入らない'] = sum(
                     self.budgets(case,cell)[0] > self.capacity for cell in case['rounds']
                     if (cell['id'],0) in self.extra[g])
+
+    def protect_leaders(self):
+        s = self.market
+        w = s.widths
+        # Before publication keep the same internal demand and priorities.
+        # Only the final handoff of new deterministic leader cells changes.
+        w.blocked = {pid for (pid,i),(level,case,_,_) in s.wanted.items()
+                     if i == 0 and level == -3 and case['method'] in s.allowed_methods
+                     and (w.config is None or comparison_group(case) in w.rows or comparison_group(case) in w.pending)}
+        for info in self.prices.status.values():
+            for win in (info,info.get('ordinary',{})):
+                if win.get('provisional'):
+                    w.blocked.update(w.provisional[win['cid']][1])
+
+    def suppressed(self, task):
+        from .rpe_minimal_h68 import price_id
+        pid = price_id(task['request']['preparation'])
+        return pid in self.market.widths.blocked
+
+    def issue(self):
+        self.prices.pending.update((pid,0) for pid in self.market.widths.blocked)
+        super().issue()
+
+    def reports(self):
+        from .rpe_minimal_h68 import price_id
+        s = self.market
+        w = s.widths
+        owned = {price_id(t['request']['preparation']) for _,t in self.l.planner.assigned.values()
+                 if t['kind']=='PREPARATION:compile'}
+        s.status['det_width'] = w.summary()
+        for g,leader in s.status['leaders'].items():
+            if g not in w.rows:
+                continue
+            row = self.report.get(g,{})
+            info = self.prices.status.get(g,{})
+            other = info.get('ordinary',{})
+            label = dict(width_version=w.config['version'],width_removed=row.get('width_removed',0),
+                         provisional=bool(info.get('provisional')),
+                         ordinary_provisional=bool(other.get('provisional')))
+            label['above_verified_q'] = len(w.above[g])
+            delayed = {}
+            for win in (info,other):
+                if not win.get('provisional'):
+                    continue
+                case = self.l.cases[win['cid']]
+                for cell in case['rounds']:
+                    pid = cell['id']
+                    if pid in w.blocked and pid not in owned:
+                        delayed[pid] = self.budgets(case,cell)[0]
+            # Compare the actual offers immediately before accepting this table.
+            # Never count every possible cell of an eliminated allocation as a job.
+            prior = w.previous.get(g,{})
+            removed = {}
+            for pair,(_,cid,cell) in prior.items():
+                if (cell and pair not in self.wanted.get(g,{}) and pair not in self.l.paid
+                        and pair not in self.prices.pending and pair[0] not in owned):
+                    removed[pair] = self.budgets(self.l.cases[cid],cell)[0]
+            label.update(delayed_leaders=len(delayed),delayed_bytes=sum(delayed.values()),
+                         removed_offers=len(removed),removed_bytes=sum(removed.values()))
+            leader.update(label)
+            row.update(label)

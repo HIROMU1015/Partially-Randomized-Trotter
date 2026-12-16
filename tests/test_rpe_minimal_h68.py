@@ -395,3 +395,202 @@ def test_compile_bands_preserve_rare_peaks_and_unknown_sizes():
     for _ in range(300):
         model.observe(row)
     assert model.reservation(row,0,1.5)==15*gb
+
+
+def width_fixture(q=64):
+    from trottertracks.rpe_minimal_h68_closing import H68Closing
+    c = case('x',None,q=q,method='FULL_PF')
+    c.update(kappa=None)
+    s = setup(c)
+    l = s.loop
+    l.stage1 = s
+    l.plan = dict(compiler='compiler',binding=dict(compiler='compiler',system='H8'))
+    l.worker = NS(__name__='h6_scope_worker',price=NS(__name__='price'))
+    l.planner.run.update(fixed_plan_sha256='plan')
+    l.state['problem']['accuracy'] = dict(epsilon_E_decimal='0.00159360010199040')
+    l.state.update(cases=[c],prices=dict(x=dict(compiler='compiler',methods=dict(p=dict(axes=[
+        dict(physical_id='x',axis=a,unit_price_RZ=100,kind='CONDITIONAL_COMPILED_PRICE_MODEL')
+        for a in 'XY'])))))
+    l.search.results['FULL_PF','x'].update(evidence='j')
+    l.samer = l.leader_prices = None
+    l.closing = H68Closing(l)
+    t = dict(version='1',sha256='digest',compiler='compiler',price_function='h6_scope_worker.price',
+             lowering='symmetric_directional',sections=[dict(molecule='H8',method='FULL_PF',formula='2nd',
+             fixed_plan_sha256='plan',q_min=3,q_max=64,delta='1/100',verdict='合格')])
+    return s,c,t
+
+
+def test_det_width_both_winners_and_reversible_defer():
+    s,c,t = width_fixture()
+    l = s.loop
+    win = l.search.results['FULL_PF','x']
+    assert not s.widths.configure(l)
+    assert s.deterministic(c,win,{},True)==(300,{'x'}) and not s.widths.provisional
+    l.planner.ops['det_width'] = t
+    assert s.widths.configure(l)
+    s.widths.index(s,c)
+    g = 'FULL_PF/2nd'
+    for ordinary in (False,True):
+        wanted,high,info = {},{},{}
+        if ordinary:
+            l.closing.prices.price(g,c,win,info,wanted)
+        else:
+            info = s.select(g,[(c,win)],wanted,{},{},high)
+        assert info['upper']=='303' and not wanted
+    assert s.lower(c,(1,2))==297
+    s.upper[g] = 303,True,'x'
+    assert s.allocation('x',(1,2))['model_upper']
+    l.planner.ops.clear()
+    assert s.widths.configure(l)
+    assert s.lower(c,(1,2))==0
+
+
+@pytest.mark.parametrize('key',['compiler','lowering','price_function','molecule','fixed_plan_sha256',
+                                'method','formula','verdict','delta','q_min'])
+def test_det_width_rejects_mismatch(key):
+    s,c,t = width_fixture()
+    (t if key in t else t['sections'][0])[key]='wrong'
+    s.loop.planner.ops['det_width']=t
+    s.widths.configure(s.loop)
+    assert not s.widths.rows
+
+
+@pytest.mark.parametrize('value,broken',[(98,True),(99,False),(101,False),(102,True)])
+def test_det_width_first_direct_checks_both_sides_once(value,broken):
+    s,c,t = width_fixture()
+    s.loop.planner.ops['det_width']=t
+    w = s.widths
+    w.configure(s.loop)
+    w.index(s,c)
+    s.loop.paid.add(('x',0))
+    samples = iter([dict(X=100,Y=value)])
+    s.sample=lambda *_:next(samples)
+    w.receive(s,'x')
+    w.receive(s,'x')
+    assert bool(w.invalid)==broken and bool(w.rows)!=broken
+    if broken:
+        assert w.invalid['FULL_PF/2nd']['axis']=='Y'
+
+
+def test_no_direct_compile_even_after_closing():
+    s,c,t = width_fixture()
+    l = s.loop
+    l.planner.ops['det_width']=t
+    w = s.widths
+    w.configure(l)
+    w.index(s,c)
+    g='FULL_PF/2nd'
+    s.status=dict(leaders={g:{}})
+    h68=l.closing
+    h68.capacity=340*2**30
+    h68.prices.status[g]=dict(cid='x',provisional=True)
+    w.provisional['x']=303,{'x'}
+    h68.report[g]=dict(state='範囲')
+    w.blocked = {'x'}
+    h68.budgets=lambda *_:(51*2**30,60)
+    for state in ('範囲','許容幅の中'):
+        h68.report[g]['state']=state
+        h68.reports()
+        assert s.status['leaders'][g]['delayed_leaders']==1 and not l.answers.pending
+        assert h68.suppressed(dict(request=dict(preparation=dict(outputs=['prices/x-0.json']))))
+
+
+def test_width_reload_with_mixed_direct_and_model():
+    s,c,t = width_fixture()
+    l = s.loop
+    c['rounds'].append(dict(c['rounds'][0],id='y',q=2))
+    axes = l.state['prices']['x']['methods']['p']['axes']
+    axes.extend([dict(physical_id='y',axis=a,unit_price_RZ=10,
+                      kind='CONDITIONAL_COMPILED_PRICE_MODEL') for a in 'XY'])
+    win = dict(N_X=[1,3],N_Y=[2,4])
+    l.planner.ops['det_width'] = t
+    s.widths.configure(l)
+    s.widths.index(s,c)
+    wanted = {}
+    s.deterministic(c,win,wanted,True)
+    assert not wanted and s.widths.provisional['x'][0]==Fraction(3737,10)
+    l.paid.add(('y',0))
+    s.samples['y',0] = dict(X=12,Y=16)
+    s.deterministic(c,win,{},True)
+    assert s.widths.provisional['x']==(403,{'x'})
+    section = dict(t['sections'][0],lowering='wrong')
+    l.planner.ops['det_width']=dict(t,version='2',sections=[section])
+    assert s.widths.configure(l) and not s.widths.rows and not s.widths.provisional
+    l.planner.ops['det_width']={'version':'3'}
+    assert s.widths.configure(l) and s.widths.errors and not s.widths.rows
+
+
+def test_width_refresh_violation_restores_direct_and_revokes_lower():
+    s,c,t = width_fixture()
+    l = s.loop
+    l.planner.ops['det_width']=t
+    l.closing.neighbors.assess=lambda *_:dict(classification='ordinary')
+    l.planner.issue=lambda *args:pytest.fail(str(args))
+    s.widths.configure(l)
+    s.refresh(set())
+    g='FULL_PF/2nd'
+    assert s.upper[g]==(303,True,'x') and not s.wanted
+    assert s.lower(c,(1,2))==297
+    l.paid.add(('x',0))
+    s.samples['x',0]=dict(X=103,Y=101)
+    l.answers.rows['direct']=dict(outputs=['prices/x-0.json'])
+    s.refresh({('PREPARATION:compile','direct')})
+    assert s.upper[g]==(305,False,'x')
+    assert s.widths.invalid[g]['version']=='1' and not s.widths.rows
+    assert s.lower(c,(1,2))==305 and not s.widths.provisional
+    l.planner.ops['det_width']=dict(t,version='2')
+    s.widths.configure(l)
+    assert g not in s.widths.rows
+
+
+def test_existing_receipt_checked_when_table_arrives():
+    s,c,t = width_fixture()
+    s.loop.paid.add(('x',0))
+    s.loop.planner.ops['det_width'] = t
+    samples = iter([dict(X=100,Y=103)])
+    s.sample = lambda *_: next(samples)
+    w = s.widths
+    w.configure(s.loop)
+    w.index(s,c)
+    w.receive(s,'x')
+    assert w.invalid['FULL_PF/2nd']['axis'] == 'Y' and not w.rows
+
+
+@pytest.mark.parametrize('state', ['unpublished','rejected','violated'])
+def test_det_leader_dispatch_unpublished_and_fallback(state):
+    s,c,t = width_fixture()
+    l = s.loop
+    if state != 'unpublished':
+        if state == 'rejected':
+            t['sections'][0]['verdict'] = '幅なし'
+        else:
+            s.widths.invalid['FULL_PF/2nd'] = dict(axis='X')
+        l.planner.ops['det_width'] = t
+        s.widths.configure(l)
+    s.deterministic(c,l.search.results['FULL_PF','x'],s.wanted,True)
+    s.wanted['pr',0] = -3,dict(method='PR_DF'),None,{}
+    l.closing.protect_leaders()
+    assert ('x',0) in s.wanted and not s.widths.provisional
+    assert s.widths.blocked == ({'x'} if state == 'unpublished' else set())
+
+
+def test_partial_publication_pending_is_not_a_failed_width():
+    s,c,t = width_fixture()
+    l = s.loop
+    w = s.widths
+    row = t['sections'][0]
+    s.deterministic(c,l.search.results['FULL_PF','x'],s.wanted,True)
+    for state,blocked in [('pending',{'x'}),('complete',set())]:
+        entry = dict(row,verdict='幅なし',status=state,delta=None,q_min=None,q_max=None)
+        l.planner.ops['det_width'] = dict(t,sections=[entry])
+        w.configure(l)
+        l.closing.protect_leaders()
+        assert not w.rows and w.blocked == blocked
+    l.paid.add(('x',0))
+    samples = iter([dict(X=100,Y=100)])
+    s.sample = lambda *_: next(samples)
+    for v in ('3','4'):
+        l.planner.ops['det_width'] = dict(t,version=v)
+        w.configure(l)
+        w.index(s,c)
+        assert w.rows and not w.errors and not w.pending and len(w.checked)==1

@@ -11,6 +11,7 @@ from .rpe_hchain_mapper import family_key
 from .rpe_hchain_determination import FAIL
 from .rpe_hchain_matched_price import prediction_weights
 from .rpe_hchain_price_wave import PASS, shot_weights
+from .rpe_minimal_det_width import Widths
 from .rpe_minimal_memory import CompileMemory, shape
 from .rpe_minimal_samer import PREFETCH_BYTES, PricePaths
 from .rpe_minimal_screen import comparison_group
@@ -107,6 +108,7 @@ class StageOne(PricePaths):
         self.shots = self.grid.policy
         self.allowed_methods = ('FULL_PF', 'TRUNCATED_PF')
         self.exact = {}
+        self.widths = Widths()
         self.ranking = {}
         self.updated = set()
         self.cohorts = defaultdict(set)
@@ -503,6 +505,11 @@ class StageOne(PricePaths):
                     need.add(pid)
             values[pid,axis] = value
         if leader:
+            high = self.widths.endpoint(case,shot_weights(case,best),values,need)
+            if high is not None:
+                self.widths.provisional[case['id']] = high,need
+                return sum(n*values[k] for k,n in shot_weights(case,best)), need
+            self.widths.provisional.pop(case['id'],None)
             for cell in case['rounds']:
                 if cell['id'] in need:
                     self.require(wanted,case,None,cell,1,-3)
@@ -574,15 +581,16 @@ class StageOne(PricePaths):
                     upper[group] = high, False, cid
         elif not pr:
             price, need = self.deterministic(case,best,wanted,True)
-            if not need:
-                high = price
-                upper[group] = high, False, cid
+            if not need or cid in self.widths.provisional:
+                high = self.widths.provisional[cid][0] if need else price
+                upper[group] = high, bool(need), cid
         if ready:
             initial = min((b['cost'],b['M'],c['id']) for c,b in members)[2]
             if self.previous.get(group,initial) != cid:
                 self.changes[group] += 1
             self.previous[group] = cid
         return dict(configuration_id=cid, M=m, cost=str(price), families=len(families),
+                    **({'provisional':True} if not pr and cid in self.widths.provisional else {}),
                     ready=ready, direct_missing=len(need) if ready else None,
                     price_upper=str(high) if high is not None else None,
                     upper=str(high) if group in upper else None, changes=self.changes[group])
@@ -592,6 +600,29 @@ class StageOne(PricePaths):
         touched = {cid for method,cid in changed if not method.startswith('PREPARATION:')}
         if not self.started:
             touched.update(loop.search.allocations)
+        widths = self.widths
+        if widths.rows:
+            index = touched.copy()
+            for g in widths.changed:
+                index.update(self.cohorts[g])
+            for cid in index:
+                case = loop.cases[cid]
+                if case['method'] in self.allowed_methods:
+                    widths.index(self,case)
+            for kind,key in changed:
+                if kind.startswith('PREPARATION:'):
+                    pid = price_id(loop.answers.rows.get(key,{}))
+                    if pid and (pid,0) in loop.paid:
+                        for _,cid in loop.closing.prices.owners.get(pid,()):
+                            widths.floors.pop(cid,None)
+                        widths.receive(self,pid)
+        revised_width = widths.changed.copy()
+        widths.changed.clear()
+        if revised_width:
+            self.retry = True
+            for g in revised_width:
+                loop.closing.signatures.pop(g,None)
+                loop.closing.ranks.pop(g,None)
         start = time.monotonic()
         try:
             self.monitor_dirty.update(touched)
@@ -640,6 +671,7 @@ class StageOne(PricePaths):
             wanted, intervals, upper, costs, leaders = {}, {}, {}, {}, {}
         revised = {cid for cid in self.costs.keys() | costs.keys() if self.costs.get(cid) != costs.get(cid)}
         changed_groups = {g for g in upper.keys() | self.upper.keys() if upper.get(g) != self.upper.get(g)}
+        changed_groups.update(revised_width)
         if intervals.keys() != self.intervals.keys():
             changed_groups.update(g for g in upper if g.startswith('PR_DF/'))
         self.monitor_bounds.update(changed_groups)
@@ -671,6 +703,12 @@ class StageOne(PricePaths):
 
     def lower(self, case, vector):
         if case['method'] != 'PR_DF':
+            if self.widths.rows and comparison_group(case) in self.widths.rows:
+                floors = self.widths.floors
+                cid = case['id']
+                if cid not in floors:
+                    floors[cid] = tuple(lo+extra for lo,extra,_,_ in self.loop.closing.axes(case))
+                return sum(n*lo for n,lo in zip(vector,floors[cid],strict=True))
             prices = (self.exact.get((c['id'],a),0) for c in case['rounds'] for a in 'XY')
         else:
             screen = self.loop.search.price_screen
@@ -685,11 +723,12 @@ class StageOne(PricePaths):
         case = self.loop.cases[cid]
         incumbent = self.upper.get(comparison_group(case))
         if incumbent:
-            high,_,winner = incumbent
+            high,model,winner = incumbent
             low = self.lower(case, vector)
-            if low > high:
+            use_width = comparison_group(case) in self.widths.rows
+            if (low*21 > high*20 if use_width else low > high):
                 return dict(lower=str(low),upper=str(high),leader=winner,
-                            model_upper=False,status='ESTIMATED_PRICE_DEFERRED')
+                            model_upper=model,status='ESTIMATED_PRICE_DEFERRED')
 
     def closed(self, group, high):
         # The grid is nested componentwise. Its first surviving vector gives

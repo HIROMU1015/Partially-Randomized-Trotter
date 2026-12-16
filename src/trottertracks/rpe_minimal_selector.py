@@ -89,7 +89,11 @@ class IncrementalSearch:
         if 'plan' in state and self.loop is None:
             from .rpe_minimal_loop import Round
             self.loop = Round(planner, self)
-        if not answers.dirty and self.loop is not None and self.loop.started:
+        stage = getattr(self.loop,'stage1',None)
+        widths_changed = stage and getattr(self.loop,'closing',None) and stage.widths.configure(self.loop)
+        if widths_changed:
+            stage.retry = True
+        if not widths_changed and not answers.dirty and self.loop is not None and self.loop.started:
             direct = getattr(self.loop,'leader_prices',None)
             if getattr(self.loop,'stage1',None) and getattr(self.loop,'closing',None):
                 if not self.loop.closing.neighbors.received():

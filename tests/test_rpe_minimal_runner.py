@@ -2322,3 +2322,37 @@ def test_h68_backfill_after_normal_dispatch(tmp_path, molecule):
     replace(hb, dict(beat_data, seq=3, received=3, queued=list(p.assigned), cpu=11))
     p.distribute()
     assert len(p.assigned)==4 and list(p.assigned.values())[-1][1]['request']['case']==5
+
+
+@pytest.mark.parametrize('free_memory',[0,2**30])
+def test_width_leaves_queue_and_running_intact_and_blocks_new_assignments(tmp_path,free_memory):
+    from types import SimpleNamespace as NS
+    from trottertracks.rpe_minimal_h68_closing import H68Closing
+    fixture(tmp_path,[.1]*5)
+    replace(tmp_path/'RUN.json',dict(read(tmp_path/'RUN.json'),molecule='H8'))
+    replace(tmp_path/'OPS.json',dict(read(tmp_path/'OPS.json'),live_memory_backfill=True,
+                                    nodes=dict(a=dict(cpu=14,memory=2**30))))
+    p = Planner(tmp_path)
+    widths = NS(blocked=set(),rows={})
+    stage = NS(widths=widths,status={})
+    closing = NS(market=stage,update=lambda sized:None)
+    closing.suppressed = lambda t:H68Closing.suppressed(closing,t)
+    p.selector = NS(loop=NS(stage1=stage,closing=closing,precision=None))
+    for task in p.answers.pending.values():
+        i = task['request']['case']
+        task.update(kind='PREPARATION:compile',seconds=30000 if i==0 else 30)
+        task['request']['preparation'] = dict(outputs=[f'prices/p{i}-0.json'])
+    hb = p.inbox('a').with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    row = dict(state='running',cpu=14,memory=free_memory,running=[],queued=[],received=0)
+    widths.blocked = {'p2','p3','p4'}
+    replace(hb,dict(row,seq=1))
+    p.distribute()
+    queued,running = p.assigned
+    before = json.dumps(p.assigned,sort_keys=True)
+    widths.blocked = {'p0','p1','p2','p3'}
+    replace(hb,dict(row,seq=2,running=[running],queued=[queued],received=2))
+    p.distribute()
+    assert json.dumps({k:p.assigned[k] for k in [running,queued]},sort_keys=True)==before
+    assert [t['request']['case'] for n,t in p.assigned.values()]==[0,1,4]
+    assert bool(list(p.assigned.values())[-1][1].get('backfill_only')) == (free_memory==0)

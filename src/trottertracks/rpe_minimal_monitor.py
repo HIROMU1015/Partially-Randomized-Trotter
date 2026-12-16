@@ -392,6 +392,8 @@ class Monitor:
             differences=len(status['differences']),precision=status.get('precision'),
             price_hold=s.status.get('hold'),failures=status['preparation_failures'][:5])
         if getattr(l,'closing',None):
+            if 'det_width' in s.status:
+                result['det_width'] = s.status['det_width']
             result['closing_errors'] = [str(k)[:24]+' '+v[:130] for k,v in list(l.closing.errors.items())[:4]]
         self.durations(groups, result['nodes'], now)
         if len(json.dumps(result,separators=(',',':')).encode()) > 100000:

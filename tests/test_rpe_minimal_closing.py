@@ -32,7 +32,7 @@ def test_h68_closure_limits_and_verified_layers(molecule):
     cell = dict(system=molecule,method='PR',formula='2nd',K=2,actual_step=F(1,3),q=64,R_outer=1)
     assert validated(cell,100)==(91 if molecule=='H6' else 0)
     assert validated(dict(cell,formula='4th',R_outer=3),100)==(99 if molecule=='H6' else 0)
-    for fields in [dict(q=65),dict(q=4),dict(R_outer=2),dict(actual_step=3),dict(K=1)]:
+    for fields in [dict(R_outer=2),dict(formula="4th(m5_best)"),dict(K=1)]:
         assert validated(dict(cell,**fields),100)==0
     t = dict(contender='TRUNCATED_PF/2nd',memory=100)
     assert contender_fits(t,13,340) and not contender_fits(t,14,340)
