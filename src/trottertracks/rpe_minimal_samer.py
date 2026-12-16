@@ -413,6 +413,8 @@ class SameR:
         heapq.heappop(group)
         if group:
             heapq.heappush(self.heads, (group[0], cpu, memory, group))
+        if pair in self.jobs and self.jobs[pair] in self.loop.answers.pending:
+            return self.jobs[pair]
         try:
             key = self.offer(*self.needed[pair])
         except (OSError, KeyError, ValueError, TypeError) as exc:
@@ -556,6 +558,13 @@ class SameR:
                 loop.rows[cid] = dict(prices=True, price_axes=axes, M=len(case['rounds'])-1)
             loop.answers.dirty.add(('PR_DF', cid))
         changed = self.current != current
+        if changed and getattr(loop,'closing',None):
+            # Also refresh partially quoted configurations with no aggregate price yet.
+            touched = {pid for pid,axis in self.current.keys()|current.keys()
+                       if self.current.get((pid,axis))!=current.get((pid,axis))}
+            for cid in self.active:
+                if any(c['id'] in touched for c in loop.cases[cid]['rounds']):
+                    loop.closing.dirty.add(cid)
         loop.rebuild |= changed
         self.reprice |= changed or len(self.active) != previous_count or self.unreadable != (failed | invalid)
         self.current = current

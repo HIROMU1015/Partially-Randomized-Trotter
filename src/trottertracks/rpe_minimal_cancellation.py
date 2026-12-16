@@ -54,6 +54,9 @@ def moments(loop, case, row):
         raise ValueError('different Q3 evidence')
     data = doc['result'].get('result',{}).get('moments',{})
     if not data:
+        certs = doc['result'].get('certificates',())
+        if certs and all(c.get('schema')=='RPE_FINITE_SUPPORT_MSE_V1' for c in certs):
+            return dict(finite=src,prior=[doc['result'][k]for k in ('MSE_lower','MSE_upper')])
         return {}
     result = {}
     for field in ('bias','variance'):
@@ -92,6 +95,7 @@ class Neighbors:
         self.groups = {}
         self.reads = {}
         self.consulted = set()
+        self.diagnostics, self.diagnostic_rows = {}, {}
         self.reader = ThreadPoolExecutor(max_workers=1)
         self.indexed = 0
         self.index_cases()
@@ -173,6 +177,25 @@ class Neighbors:
             self.saved[key] = self.reads.pop(key).result()
         return self.saved[key]
 
+    def supplement(self, case, row, data):
+        from .rpe_minimal_precision import diagnostic_binding
+        from .rpe_phase2_decision import digest
+        l = self.loop
+        source = row['key']
+        b = diagnostic_binding(source,row,case,data['finite'])
+        if source in self.diagnostic_rows:
+            result = self.diagnostic_rows[source]
+            if result.get('diagnostic')!=b or result.get('request_id')!=digest(b):
+                return dict(reason='diagnostic identity')
+            if result.get('reason'):
+                return result
+            return {k:tuple(map(fraction,v)) for k,v in result['moments'].items()}
+        if source not in self.diagnostics:
+            action = dict(kind='MSE',diagnostic=True,allocation=b['allocation'],configuration_id=case['id'],
+                          binding=b,id=digest(b))
+            self.diagnostics[source] = l.decision(action,source,0,diagnostic_bounds=data['prior'])
+        return dict(request=self.diagnostics[source])
+
     def assess(self, case, win):
         l = self.loop
         key = case['id'],win['evidence']
@@ -207,11 +230,19 @@ class Neighbors:
                     if data is None:
                         item['reading'] = True
                         complete = False
+                    if (data and data.get('finite') and getattr(l,'closing',None)
+                            and case['formula']=='2nd' and
+                            ((case['method']=='TRUNCATED_PF' and fraction(win['cost'])<241333620)
+                             or (case['prefix']==0 and case['id'].startswith('6b6ac0a1f2e3') and w==2))):
+                        data = self.supplement(c,row,data)
+                        if data.get('request'):
+                            item['request'] = data['request']
+                            complete = False
                     bias = (data or {}).get('bias')
                     if bias:
                         item['bias_mHa'] = [float(v*1000) for v in bias]
                     elif data is not None:
-                        item['reason'] = 'no moments'
+                        item['reason'] = data.get('reason','diagnostic pending' if 'request' in data else 'no moments')
             except Exception as exc:
                 item['reason'] = str(exc)[:180]
                 complete = False

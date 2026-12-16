@@ -69,6 +69,7 @@ class Round:
     samer = None
     terminal_allfail = None
     precision = None
+    closing = None
     leader_prices = None
     all_failed = frozenset()
 
@@ -167,6 +168,9 @@ class Round:
                 from .rpe_minimal_precision import Precision
                 self.precision = Precision(self, planner.run['precision'])
                 self.precision.restore()
+                if self.precision.config.get('closing') and self.leader_prices:
+                    from .rpe_minimal_closing import Closing
+                    self.closing = Closing(self)
 
     def index(self, rows):
         for row in rows:
@@ -525,6 +529,10 @@ class Round:
         decisions = {r['request_id'] for r in self.state['decisions']}
         additions, direct = [], []
         for row in updates:
+            if self.closing:
+                self.closing.collect(row)
+            if row.get('diagnostic'):
+                continue
             if row.get('screen'):
                 try:
                     decision = read(Path(row['directory'])/'artifacts/DECISION_RESULT.json')
@@ -569,6 +577,9 @@ class Round:
                 self.planner.issue('terminal_projection', 'retry', exc)
             if affected:
                 self.samer.reprice = True
+        if self.closing:
+            self.closing.dirty.update(affected)
+            self.closing.dirty.update(d['source']['configuration_id'] for d in additions if 'terminal_version' in d)
         if self.precision:
             begin = time.monotonic()
             try:
@@ -942,6 +953,8 @@ class Round:
             begin = time.monotonic()
             try:
                 self.precision.offer(slots, offered)
+                if self.closing:
+                    self.precision.offer_upper(slots, offered)
                 self.planner.issues.pop(('precision_queue','retry'),None)
             except Exception as exc:
                 self.planner.issue('precision_queue','retry',exc)
@@ -968,10 +981,12 @@ class Round:
             except Exception as exc:
                 self.planner.issue('decision', action.get('configuration_id', rank), exc)
         for key in set(self.checks) - offered - exhausted:
+            if self.answers.pending.get(key,{}).get('diagnostic'):
+                continue
             self.answers.pending.pop(key, None)
         self.checks = offered
 
-    def decision(self, action, source, rank):
+    def decision(self, action, source, rank, *, diagnostic_bounds=None):
         from types import SimpleNamespace
         from rpe_hchain_auto_screen import ScreenBackend
         from rpe_hchain_phase2_backend import decision_packet
@@ -1012,7 +1027,7 @@ class Round:
             from .rpe_method_optimizer import frac
             prior['MSE_lower'], prior['MSE_upper'] = [
                 dict(numerator=hex(x.numerator), denominator=hex(x.denominator))
-                for x in (frac(interval(row)[0]),self.upper(source))]
+                for x in (map(frac,diagnostic_bounds) if diagnostic_bounds else (frac(interval(row)[0]),self.upper(source)))]
         packet = decision_packet(self.state['plan'], self.cases[cid], action, request, prior, [])
         if action['kind'] == 'PRICE':
             packet['indices'] = [i for i in range(self.plan['scope']['price_paths'])
@@ -1033,6 +1048,9 @@ class Round:
         self.artifact_cache.put({sha:base64.b64encode(raw).decode()})
         self.artifact_cache.publish()
         if action['kind'] == 'MSE':
+            if diagnostic_bounds:
+                return self.answers.offer(spec, priority=(0,-.5), dependencies=[source],diagnostic=source,
+                                          precision_adapter=adapter,cpu=1,memory=10*2**30,seconds=1800)
             return self.answers.offer(spec, priority=(2,rank), dependencies=[source],
                     precision_adapter=adapter, cpu=1, memory=config['memory'], seconds=config['seconds'])
         return self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])

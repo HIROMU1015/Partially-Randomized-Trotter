@@ -211,7 +211,10 @@ def publish(root, task, work, metrics):
         req = task['request']
         if 'preparation' in req:
             row['outputs'] = req['preparation'].get('outputs', [])
-            if task.get('precision_adapter'):
+            for field in ('diagnostic','upper_stage','contender'):
+                if field in task:
+                    row[field] = task[field]
+            if task.get('precision_adapter') and not task.get('diagnostic'):
                 row['precision'] = task['dependencies'][0]
             if task.get('leader_price'):
                 row['leader_price'] = task['leader_price']

@@ -187,3 +187,25 @@ def test_promote_only_sharing_consumers():
     assert market.released=={('probe',0)}
     assert market.backlog[(*g,True)][0][0][:2]==[1,9]
     assert market.backlog[(*g,False)][0][1]==('unrelated',0)
+
+
+def test_only_undecided_goes_to_upper_and_no_third_step():
+    l,p,d=setup()
+    proof=p.heads['c'][1]
+    p.accept(dict(d,status='INCONCLUSIVE',MSE_upper='1'))
+    a=p.action('1',proof,True)
+    assert a['id']!=d['request_id'] and a['binding']['frontier']==65536
+    with pytest.raises(ValueError):
+        m.binding(l.root,'plan','1',l.cases['c'],l.answers.rows['1'],proof,0,524288)
+    upper=dict(d,precision=a['binding'],request_id=a['id'],pilot=False)
+    p.accept(upper)
+    assert p.upper_done=={'1':m.PASS} and p.overrides=={'1':m.PASS}
+    assert p.first['1']['status']=='INCONCLUSIVE'
+    assert p.report()['accepted']==1
+
+
+def test_upper_memory_and_seconds_use_first_ten_and_update_peak():
+    assert m.upper_estimate([])[0]==10*2**30
+    data=[(80,i) for i in range(1,11)]
+    assert m.upper_estimate(data)==(100,6)
+    assert m.upper_estimate(data+[(100,50)])==(125,6)

@@ -183,6 +183,8 @@ class Planner:
         self.preparation_failures = collections.Counter()
         self.signal_reissued = 0
         self.displaced = set()
+        self.receipts = []
+        self.failure_counts = collections.Counter()
         self.limits = self.run['max_assignments']
         for patch in self.streams.tail(self.events):
             self.apply(patch)
@@ -254,6 +256,7 @@ class Planner:
                                               for n in self.ops['nodes'].values()))
 
     def failure(self, key, kind, reason, memory):
+        self.failure_counts[key] += 1
         self.last_error[key] = reason[:200]
         match = SIGNAL.match(reason)
         if not match or not kind.startswith('PREPARATION:'):
@@ -310,6 +313,8 @@ class Planner:
                 if hasattr(self.selector, 'changed'):
                     self.selector.changed(row)
                 if 'ended' in row:
+                    if row['outcome_status']!='PREPARATION_FAILED' and row['ended']>=time.time()-14400:
+                        self.receipts.append(row['ended'])
                     if not row['kind'].startswith('PREPARATION:'):
                         self.recent.append(row['ended'])
                     if row['outcome_status'] != 'PREPARATION_FAILED':
@@ -384,7 +389,8 @@ class Planner:
                     floor = estimate.get('memory', self.ops['default']['memory'])
                     task['memory'], task['serial_axes'] = self.compile_memory.reservation(
                         tuple(item['compile_shape']), units, floor, max(floor, math.ceil(rate*units)),
-                        margin, capacity, item.get('serial_probe', False))
+                        margin, capacity, item.get('serial_probe', False),
+                        bands=self.ops.get('compile_band_floor', False))
                     task['cpu'] = 1 if task['serial_axes'] else estimate.get('cpu', task['cpu'])
                 elif rate:
                     task['memory'] = max(task['memory'], math.ceil(rate*units),
@@ -403,6 +409,13 @@ class Planner:
         loop = getattr(self.selector, 'loop', None)
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
+        closing = getattr(loop,'closing',None)
+        if closing:
+            try:
+                closing.update(sized)
+                self.issues.pop(('closing','retry'),None)
+            except (ValueError,OSError,ArithmeticError,TypeError,KeyError,IndexError) as exc:
+                self.issue('closing','retry',exc)
         if getattr(loop, 'samer', None):
             # Keep the preceding adapter on already running price work only.
             for key, (node, task) in self.assigned.items():
@@ -410,6 +423,13 @@ class Planner:
                         and key in (beats.get(node) or {}).get('running', ())):
                     pending.setdefault(key, task.copy())
             loop.samer.fill(sized, ahead, nodes, beats)
+        if closing:
+            closing.priorities()
+            try:
+                closing.monitor.requests(beats,sized)
+                self.issues.pop(('monitor','requests'),None)
+            except Exception as exc:
+                self.issue('monitor','requests',exc)
         if elastic:
             waiting = phase1_cpu_wait(((k, sized(t)) for k, t in pending.items()
                                        if not t.get('price_deferred') and not self.exhausted(k) and ready(t)), self.assigned, live)
@@ -576,7 +596,10 @@ class Planner:
             if getattr(loop, 'samer', None):
                 yield from loop.samer.fill_gaps(sized, free)
 
+        upper_bytes=sum(t['memory'] for _,t in self.assigned.values() if t.get('upper_stage'))
         for task in candidates():
+            if task.get('upper_stage') and upper_bytes+task['memory']>self.ops.get('upper_memory',0):
+                continue
             key = task['key']
             self.waiting.setdefault(key, now)
             options = []
@@ -596,6 +619,8 @@ class Planner:
             if planned[kind] >= self.run.get('limits', {}).get(kind, math.inf):
                 continue
             planned[kind] += 1
+            if task.get('upper_stage'):
+                upper_bytes+=task['memory']
             if queued:
                 load[node] += seconds(task)
             else:
@@ -674,7 +699,17 @@ class Planner:
                 from .rpe_h4_q_extrapolation import status as shadow_status
                 self.price_rule_shadow = shadow_status(self, sized)
             status['price_rule_shadow'] = self.price_rule_shadow
+        if closing:
+            status['closing']=closing.report
+            status['closing_seconds']=closing.last
+            status['closing_errors']=[(str(k)[:80],str(v)[:160]) for k,v in list(closing.errors.items())[:8]]
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
+        if closing:
+            try:
+                closing.monitor.publish(beats,sized,status)
+                self.issues.pop(('monitor','summary'),None)
+            except Exception as exc:
+                self.issue('monitor','summary',exc)
         replace(self.root/'status.json', status)
         return status
 

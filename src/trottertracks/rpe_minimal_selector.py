@@ -212,6 +212,8 @@ class IncrementalSearch:
                 changed.add(method)
                 if state.get('cases'):
                     self.allocations[cid] = result['by_configuration'][0]
+                    if getattr(self.loop,'closing',None):
+                        self.loop.closing.dirty.add(cid)
                 if not template and self.loop and rows and result['pending_request']:
                     # An inherited allocation may expose a new head after a price revision.
                     # Only open the accepted input when the selector actually asks for it.
