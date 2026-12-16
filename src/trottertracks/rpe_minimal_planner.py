@@ -11,6 +11,22 @@ from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_
 from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, measured_room, ordering
 
 
+def precision_band(loop, source):
+    case = loop.cases.get(loop.answers.rows.get(source, {}).get('configuration_id'), {})
+    if case.get('method') in ('FULL_PF', 'TRUNCATED_PF'):
+        return 'PF'
+    if case.get('method') == 'PR_DF':
+        return 'PR' if case.get('prefix') else 'RTE'
+
+
+def precision_memory(loop, source, peaks, margin, default):
+    # H6 V2 pilot maximum before the pure-RTE results raised the common estimate.
+    band = precision_band(loop, source)
+    if band not in ('PF', 'PR'):
+        return default
+    return math.ceil(max(1_949_753_344, peaks[band]) * margin)
+
+
 def contender_fits(task, used, capacity):
     return not task.get('contender') or 3*(used+task['memory']) <= capacity
 
@@ -186,6 +202,7 @@ class Planner:
         self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
         self.samples = Samples(self.run.get('samples', ()))
         self.last_error, self.retry_memory = {}, {}
+        self.precision_samples, self.precision_peaks = [], collections.Counter()
         self.monitor_counts, self.last_q3 = collections.Counter(), {}
         self.by_minute = collections.defaultdict(collections.Counter)
         self.repeated, self.monitor = set(), None
@@ -336,6 +353,10 @@ class Planner:
                                 self.last_q3[path.stem] = row['ended']
                         if self.compile_memory and row['kind'] == 'PREPARATION:compile':
                             self.compile_memory.ingest(row)
+                        if self.run.get('molecule') == 'H6' and row.get('precision') and not row.get('diagnostic'):
+                            peak = row.get('peak_tree_bytes') or row.get('peak_bytes')
+                            if peak:
+                                self.precision_samples.append((row['precision'], peak))
                         if row.get('serial_axes') or row.get('precision') or row.get('diagnostic'):
                             continue  # Never mix axis modes in the parallel estimates.
                         self.samples.append((row['kind'], row['ended']-row['started'],
@@ -417,7 +438,9 @@ class Planner:
                     loop.stage1.reserve_tree(task, margin)
             if h6 and item.get('precision_adapter') and not item.get('diagnostic'):
                 task.pop('pf_backfill', None)
-                if group := loop.precision.open_pf(item['dependencies'][0]):
+                source = item['dependencies'][0]
+                task['memory'] = precision_memory(loop, source, self.precision_peaks, margin, task['memory'])
+                if group := loop.precision.open_pf(source):
                     task['pf_backfill'] = group
             if task.get('key') in self.retry_memory:
                 task['memory'] = max(task['memory'], self.retry_memory[task['key']])
@@ -431,6 +454,13 @@ class Planner:
             return task['cpu'] * task['seconds']
 
         loop = getattr(self.selector, 'loop', None)
+        if h6 and self.precision_samples and getattr(loop, 'cases', None):
+            # Intake precedes case restoration. Resolve only new results and
+            # retain the maxima across the whole index, including on restart.
+            for source, peak in self.precision_samples:
+                band = precision_band(loop, source)
+                self.precision_peaks[band] = max(peak, self.precision_peaks[band])
+            self.precision_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
         if getattr(loop, 'stage1', None):
@@ -582,6 +612,8 @@ class Planner:
                     revised.pop('price_deferred', None)
                 fresh = tasks.get(key, {})
                 if h6 and task.get('precision_adapter') and not task.get('diagnostic'):
+                    if fresh.get('memory'):
+                        revised['memory'] = fresh['memory']
                     revised.pop('pf_backfill', None)
                     if fresh.get('pf_backfill'):
                         revised['pf_backfill'] = fresh['pf_backfill']

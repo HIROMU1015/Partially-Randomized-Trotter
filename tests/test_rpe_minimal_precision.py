@@ -187,3 +187,23 @@ def test_promote_only_sharing_consumers():
     assert market.released=={('probe',0)}
     assert market.backlog[(*g,True)][0][0][:2]==[1,9]
     assert market.backlog[(*g,False)][0][1]==('unrelated',0)
+
+
+def test_h6_v2_peak_bands_do_not_mix_pure_rte_and_active_precision():
+    from collections import Counter
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_planner import precision_band, precision_memory
+    cases = dict(f=dict(method='FULL_PF'), b=dict(method='TRUNCATED_PF'),
+                 p=dict(method='PR_DF', prefix=2), r=dict(method='PR_DF', prefix=0))
+    loop = SimpleNamespace(cases=cases, answers=SimpleNamespace(
+        rows={k: dict(configuration_id=k) for k in cases}))
+    gib = 2**30
+    peaks = Counter(RTE=12*gib, PR=3*gib)
+    def size(k):
+        return precision_memory(loop, k, peaks, 1.25, 14*gib)
+    assert precision_band(loop, 'r') == 'RTE'
+    assert size('f') == size('b') == 2_437_191_680
+    assert size('r') == size('unknown') == 14*gib
+    assert size('p') == 3.75*gib
+    peaks['PF'] = 4*gib + 1
+    assert size('b') == 5*gib + 2
