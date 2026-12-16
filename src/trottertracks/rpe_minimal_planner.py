@@ -660,8 +660,10 @@ class Planner:
             room = {n: b['cpu'] - BACKFILL_CPU_RESERVE for n,b in live.items()
                     if ('inbox', n) not in self.issues}
             for n,t in self.assigned.values():
-                if (n in room and t.get('backfill_only') and t['key'] not in live[n]['running']
-                        and committed(n, t)):
+                # A queued estimate can grow beyond the worker's backfill limit.
+                # Keep its assignment, but count only runnable backfill here.
+                if (n in room and t.get('backfill_only') and backfill_size(t)
+                        and t['key'] not in live[n]['running'] and committed(n, t)):
                     room[n] = round(room[n] - t['cpu'], 1)
             extra = collections.defaultdict(list)
             normal = {t['key'] for batch in batches.values() for t in batch}

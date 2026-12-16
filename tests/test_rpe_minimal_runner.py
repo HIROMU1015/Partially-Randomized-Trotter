@@ -2241,6 +2241,14 @@ def test_h4_backfill_after_normal_dispatch(tmp_path):
     replace(hb, dict(beat_data, seq=3, received=3, queued=list(p.assigned), cpu=11))
     p.distribute()
     assert len(p.assigned)==4 and list(p.assigned.values())[-1][1]['request']['case']==5
+    # Same assignment after a refresh, now too large for the extra window.
+    grown = list(p.assigned.values())[1][1]
+    grown['memory'] = 17*GIB
+    replace(hb, dict(beat_data, seq=4, received=4, queued=list(p.assigned), cpu=11))
+    p.distribute()
+    assert p.assigned[grown['key']][1]['number']==grown['number']
+    assert len(p.assigned)==5 and list(p.assigned.values())[-1][1]['request']['case']==6
+    assert list(p.assigned.values())[-1][1]['backfill_only']
 
 
 def test_h4_prior_queue_holds_pure_rte_until_planner_withdraws(tmp_path, monkeypatch):
