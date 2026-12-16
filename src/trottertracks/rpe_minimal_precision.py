@@ -346,13 +346,13 @@ class Precision:
                 except (ValueError,KeyError,TypeError,ArithmeticError) as e:
                     self.holds[d.get('allocation')] = str(e)
 
-    def offer(self, slots, offered):
+    def offer(self, slots, offered, *, spare=False):
         l = self.loop
         if len(offered) >= slots:
             return
-        candidates = enumerate(self.ordered())
+        candidates = self.spare_candidates if spare else enumerate(self.ordered())
         groups = getattr(getattr(l.planner,'monitor',None),'raised_groups',())
-        if groups and self.grid_only:
+        if groups and self.grid_only and not spare:
             # A group outside the materialized window would never reach promote().
             # Keep native ranks within each set, restoring pilot evidence first.
             raised = {self.heads[cid][0]['job'] for g in groups
@@ -360,8 +360,13 @@ class Precision:
             if raised:
                 candidates = sorted(candidates, key=lambda row: (
                     row[1][0] not in self.pilot_jobs, row[1][0] not in raised))
+        candidates = iter(candidates)
+        if not spare and self.grid_only:
+            self.spare_candidates = candidates
         for rank,(key,proof) in candidates:
             try:
+                if spare and (self.cached.get(key) in l.planner.assigned or not self.open_pf(key)):
+                    continue
                 if key not in self.cached:
                     self.cached[key] = l.decision(self.action(key,proof), key, rank)
                 task = self.cached[key]
@@ -378,12 +383,33 @@ class Precision:
             except (ValueError,KeyError,TypeError,OSError,ArithmeticError) as e:
                 self.holds[key] = str(e)
 
+    def open_pf(self, source):
+        from .rpe_minimal_screen import comparison_group
+        l = self.loop
+        if l.planner.run.get('molecule') != 'H6' or not l.planner.monitor:
+            return None
+        cid = l.answers.rows[source]['configuration_id']
+        case = l.cases[cid]
+        if case['method'] in ('FULL_PF','TRUNCATED_PF'):
+            group = comparison_group(case)
+            if not l.planner.monitor.closed(group):
+                return group
+
+    def spare_pf(self, slots):
+        # Continue the same ranking past the normal window, without changing it.
+        extra = set()
+        if self.available and slots and getattr(self, 'spare_candidates', None):
+            self.offer(slots, extra, spare=True)
+            self.loop.checks.update(extra)
+        return extra
+
     def dispatch(self, slots):
         # Materialize only the front of the queue. Never revoke an issued job.
         import time
         l = self.loop
         if not self.available:
             return
+        self.spare_candidates = None
         begin = time.monotonic()
         assigned = {k for k, (_,t) in l.planner.assigned.items()
                     if t.get('precision_adapter') and not t.get('diagnostic') and k not in l.answers.rows}

@@ -384,6 +384,7 @@ class Planner:
         effective = self.ops.get('effective_cores', True)
         ahead = min(1800, max(900, self.ops.get('ahead_seconds', 1200)))
 
+        h6 = self.run.get('molecule') == 'H6'
         capacity = max((n['memory'] for n in nodes.values()), default=0)
         margin = self.ops.get('margin', 1.25)
 
@@ -414,6 +415,10 @@ class Planner:
                                          estimate.get('memory', 0))
                 if getattr(loop, 'stage1', None) and kind == 'PREPARATION:compile':
                     loop.stage1.reserve_tree(task, margin)
+            if h6 and item.get('precision_adapter') and not item.get('diagnostic'):
+                task.pop('pf_backfill', None)
+                if group := loop.precision.open_pf(item['dependencies'][0]):
+                    task['pf_backfill'] = group
             if task.get('key') in self.retry_memory:
                 task['memory'] = max(task['memory'], self.retry_memory[task['key']])
             return task
@@ -576,6 +581,10 @@ class Planner:
                 else:
                     revised.pop('price_deferred', None)
                 fresh = tasks.get(key, {})
+                if h6 and task.get('precision_adapter') and not task.get('diagnostic'):
+                    revised.pop('pf_backfill', None)
+                    if fresh.get('pf_backfill'):
+                        revised['pf_backfill'] = fresh['pf_backfill']
                 if fresh.get('compile_shape') and not task.get('contender'):
                     for field in ('cpu', 'memory', 'serial_axes', 'compile_shape'):
                         if field in fresh:
@@ -756,16 +765,32 @@ class Planner:
             room = {n: b['cpu'] - BACKFILL_CPU_RESERVE for n,b in live.items()
                     if ('inbox', n) not in self.issues}
             for n,t in self.assigned.values():
-                if (n in room and t.get('backfill_only') and not t.get('price_deferred') and t['key'] not in live[n]['running']
+                if (n in room and t.get('backfill_only')
+                        and (not t.get('pf_spare') or backfill_size(t, h6=h6))
+                        and not t.get('price_deferred') and t['key'] not in live[n]['running']
                         and committed(n, t)):
                     room[n] = round(room[n] - t['cpu'], 1)
             extra = collections.defaultdict(list)
             normal = {t['key'] for batch in batches.values() for t in batch}
-            for task in tasks:  # same ready, sized, ordered snapshot as the normal pass
+            candidates_extra = tasks
+            slots = int(max(room.values(), default=0))
+            if h6 and monitor and slots > 0 and not self.issues.get(('precision_queue','retry')):
+                # These heads must never spend the normal queue's reservations.
+                spare = []
+                for k in loop.precision.spare_pf(slots):
+                    if k in visible or k in self.assigned or self.exhausted(k) or not ready(pending[k]):
+                        continue
+                    t = sized(pending[k])
+                    if t.get('pf_backfill'):
+                        visible[k] = t
+                        spare.append(dict(t, pf_spare=True))
+                if spare:
+                    candidates_extra = sorted(tasks + spare, key=ordering)
+            for task in candidates_extra:
                 if not room or max(room.values()) < 1:
                     break
                 key = task['key']
-                if (key in normal or key in self.assigned or not backfill_size(task)
+                if (key in normal or key in self.assigned or not backfill_size(task, h6=h6)
                         or key in self.run.get('held_compile', {}) or task.get('price_deferred')):
                     continue
                 kind = category(task)

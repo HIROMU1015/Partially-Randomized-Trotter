@@ -30,8 +30,12 @@ BACKFILL_MEMORY = 16 * GIB
 BACKFILL_SECONDS = 1800
 
 
-def backfill_size(task):
-    return task['memory'] <= BACKFILL_MEMORY and task['seconds'] <= BACKFILL_SECONDS
+def backfill_size(task, *, h6=False):
+    long_pf = (h6 and task.get('precision_adapter') and not task.get('diagnostic')
+               and task.get('pf_backfill', '').startswith(('FULL_PF/', 'TRUNCATED_PF/')))
+    if task.get('pf_spare') and not long_pf:
+        return False
+    return task['memory'] <= BACKFILL_MEMORY and (task['seconds'] <= BACKFILL_SECONDS or bool(long_pf))
 
 
 def group_usage(groups):
@@ -292,9 +296,11 @@ class Worker:
         self.markers.mkdir(exist_ok=True, parents=True)
         self.index = root/'index'/(node+'.jsonl')
         self.version, self.memory = version, memory
-        self.h68 = False
+        self.h68 = self.h6 = False
         with contextlib.suppress(FileNotFoundError):
-            self.h68 = read(root/'RUN.json').get('molecule') in ('H6','H8')
+            molecule = read(root/'RUN.json').get('molecule')
+            self.h68 = molecule in ('H6','H8')
+            self.h6 = molecule == 'H6'
         self.active, self.queue, self.errors = {}, {}, {}
         self.held_compile = held_compile or {}
         self.streams = Streams()
@@ -494,6 +500,8 @@ class Worker:
                     del self.active[key]
                     self.remove_marker(key)
                     stats = self.live.stats
+                    if self.queue[key].get('pf_backfill'):
+                        stats['pf_stopped'] = stats.get('pf_stopped', 0) + 1
                     stats['stopped'] += 1
                     stats['stopped_cpu'] += old['returning']
                     stats['cooldown'] = self.clock()+300
@@ -514,7 +522,9 @@ class Worker:
             row['difference'] = info['difference']
         self.accept(old, row)
         if old.get('backfill'):
-            self.live.tasks.pop(key, None)
+            task = self.live.tasks.pop(key, None)
+            if task and task.get('pf_backfill'):
+                self.live.stats['pf_finished'] = self.live.stats.get('pf_finished', 0) + 1
             self.live.stats['finished'] += 1
         del self.active[key]
         self.remove_marker(key)
@@ -633,7 +643,7 @@ class Worker:
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
-                blocked_for_backfill = memory_blocked and task.get('backfill_only')
+                blocked_for_backfill = task.get('pf_spare') or (memory_blocked and task.get('backfill_only'))
                 if task['memory'] > mem:
                     memory_blocked = True
                 if task['memory'] > cap['memory'] and (
@@ -658,7 +668,7 @@ class Worker:
                 # Marked work cannot consume normal memory ahead of an older
                 # blocked job, even when the small job would fit by itself.
                 if (task['memory'] > mem and self.active) or blocked_for_backfill:
-                    if (task['memory'] <= extra and backfill_size(task)
+                    if (task['memory'] <= extra and backfill_size(task, h6=self.h6)
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
                     # A preloaded job can wait for this node's own allocations.
@@ -688,6 +698,8 @@ class Worker:
                     print(key, exc, file=sys.stderr)
                     continue
                 self.live.tasks[key] = self.queue.pop(key)
+                if task.get('pf_backfill'):
+                    self.live.stats['pf_started'] = self.live.stats.get('pf_started', 0) + 1
                 self.live.stats['started'] += 1
                 extra -= task['memory']
                 reserved += disk

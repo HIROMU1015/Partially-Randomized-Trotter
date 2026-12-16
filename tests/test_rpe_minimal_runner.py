@@ -2472,3 +2472,29 @@ def test_status_includes_monitor_fields_and_survives_optional_report_failure(tmp
     stage.status = {'direct': 4}
     p.distribute()
     assert read(tmp_path/'status.json')['h68_stage1'] == stage.status
+
+
+def test_h6_long_pf_extra_keeps_limits_and_only_runs_as_backfill(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import GIB, backfill_size
+    cfg = fixture(tmp_path)
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H6'))
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+               nodes=dict(a=dict(cpu=10, memory=340*GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path, 'a', 1, memory=lambda: 100*GIB)
+    monkeypatch.setattr(w, 'collect', lambda: None)
+    w.active['other'] = dict(memory=270*GIB, cpu=1, key='other')
+    monkeypatch.setattr(w, 'start', lambda t, ops: w.active.update({t['key']:t}))
+    task = dict(key='pf', memory=14*GIB, seconds=4015, cpu=1, priority=[-.5,4853],
+                precision_adapter={'v':2}, pf_backfill='TRUNCATED_PF/2nd',
+                pf_spare=True, backfill_only=True, number=4)
+    assert backfill_size(task,h6=True) and not backfill_size(task)
+    for change in (dict(memory=16*GIB+1), dict(diagnostic='test'), dict(precision_adapter=None),
+                   dict(pf_backfill='PR_DF/2nd'), dict(pf_backfill='')):
+        assert not backfill_size(dict(task,**change),h6=True)
+    w.queue['pf'] = task
+    w.queue['full'] = dict(task, key='full',pf_backfill='FULL_PF/4th(m5_best)',priority=[-.5,4991])
+    w.tick(cfg)
+    assert w.active['pf']['backfill'] and 'full' in w.queue
+    assert w.live.stats['pf_started']==1 and beat(tmp_path)['cpu']==8
+    assert beat(tmp_path)['memory']==70*GIB

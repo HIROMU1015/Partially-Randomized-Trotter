@@ -792,3 +792,27 @@ def test_m5_fallback_excludes_other_formulas_and_h8():
         assert widths.width(dict(cell,id=formula,formula=formula,R_outer=24)) is None
     widths,cell = m5_widths('H8')
     assert widths.width(dict(cell,R_outer=24)) is None
+
+
+def test_h6_spare_precision_continues_rank_and_skips_closed_or_pr():
+    from trottertracks.rpe_minimal_precision import Precision
+    cases = [dict(id=str(i),method=method,formula=fmt,prefix=2) for i,(method,fmt) in
+             enumerate([('PR_DF','4th'),('PR_DF','2nd'),('FULL_PF','2nd'),('TRUNCATED_PF','4th')])]
+    rows = {c['id']:dict(configuration_id=c['id']) for c in cases}
+    l = NS(cases={c['id']:c for c in cases}, stage1=NS(), checks=set(),
+           answers=NS(rows=rows,pending={'t'+k:{} for k in rows}),
+           planner=NS(run={'molecule':'H6'},assigned={},exhausted=lambda k:False,
+                      monitor=NS(closed=lambda g:g=='FULL_PF/2nd',raised_groups=())))
+    p=Precision(l,{})
+    p.available=True
+    p.cached={k:'t'+k for k in rows}
+    p.ordered=lambda:((key,None)for key in rows)
+    normal=set()
+    p.offer(1,normal)
+    assert normal=={'t0'} and p.spare_pf(1)=={'t3'}
+    assert l.answers.pending['t3']['priority']==[-.5,3]
+    l.planner.monitor.closed=lambda g:True
+    assert not p.open_pf('3')
+    l.planner.run['molecule']='H8'
+    l.planner.monitor.closed=lambda g:False
+    assert not p.open_pf('3')
