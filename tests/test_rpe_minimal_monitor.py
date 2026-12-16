@@ -33,6 +33,54 @@ def add(mon, target=TARGET, rid='x', memory=GIB, seconds=1, ready=True):
     return mon.done[rid]
 
 
+def test_contender_reclassified_without_changing_physical_key(mon):
+    group = 'TRUNCATED_PF/2nd'
+    task = dict(key='k', kind='PREPARATION:compile', compile_shape=('B0I','2nd',10),
+                request=dict(preparation=dict(stage='compile', outputs=['prices/x-0.json'])))
+    mon.p.answers.pending['k'] = task
+    mon.loop.closing = NS(promote={})
+    def check(state, kind):
+        mon.account({'k':task}, {'n':dict(running=['k'] if state=='running' else [])}, set())
+        assert [(s,g,k,n) for s,c in mon.summary.items() for (g,k),n in c.items() if n] == [
+            (state,group,kind,1)]
+    check('waiting','compile')
+    mon.loop.closing.promote['k'] = group,1
+    task['contender'] = group
+    check('waiting','contender')
+    mon.loop.closing.promote.clear()
+    del task['contender']
+    mon.p.assigned['k'] = 'n', task.copy()
+    check('queued','compile')
+    task['contender'] = group
+    mon.loop.closing.promote['k'] = group,1
+    check('running','compile')
+    mon.p.assigned.clear()
+    check('waiting','contender')
+    mon.p.answers.pending.clear()
+    mon.loop.closing.promote.clear()
+    mon.account({}, {}, set())
+    assert not mon.contenders and not mon.tags and not any(map(any, (c.values() for c in mon.summary.values())))
+
+
+def test_closing_offers_are_not_assignments(mon):
+    g = 'FULL_PF/2nd'
+    report = dict(issued=5, accepted=1, state='範囲', competitors=3)
+    mon.loop.closing = NS(promote={}, prices=NS(status={}), report={g:report}, errors={})
+    mon.refresh = lambda: None
+    mon.counts[g]['eligible'] = 1
+    mon.loop.stage1.withdrawn = defaultdict(int)
+    p = mon.p
+    p.run['monitor_version'] = 1
+    p.by_minute, p.monitor_counts, p.last_q3, p.repeated = {}, {}, {}, {}
+    p.answers.rows['done'] = {}
+    p.assigned = {k:('n',dict(key=k, contender=g, request={})) for k in ('done','active')}
+    mon.report({}, {'n':dict(cpu=1,memory=GIB,version=1,running=['done','active'],queued=[])},
+               [],set(),{},dict(issue_count=0,stalled=[],differences=[],preparation_failures=[]))
+    data = json.loads((p.root/'monitor.json').read_text())['groups'][g]['closing']
+    assert (data['issued'],data['offered'],data['accepted']) == (2,5,1)
+    assert report['issued'] == 5
+
+
 def test_read_once_and_cleanup(mon):
     assert mon.requests()=={}
     path=mon.p.root/'ops/requests.json'

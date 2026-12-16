@@ -66,6 +66,7 @@ class Monitor:
         self.summary = defaultdict(Counter)
         self.bucket = {}
         self.tags = {}
+        self.contenders = set()
         self.done = {}
         self.inactive, self.idle, self.moving = {}, {}, {}
         self.promotions = {}
@@ -81,6 +82,8 @@ class Monitor:
             kind, groups = self.tags[key]
             if kind == 'signal':
                 self.signals.add(key)
+            if kind == 'contender':
+                self.contenders.add(key)
             if not groups:
                 self.unowned[kind] += 1
         return self.tags[key]
@@ -169,10 +172,44 @@ class Monitor:
         self.prev_upper = s.upper.copy()
         self.start = False
 
+    def forget(self, key):
+        kind, groups = self.tags.pop(key)
+        self.signals.discard(key)
+        self.contenders.discard(key)
+        if not groups:
+            self.unowned[kind] -= 1
+
+    def refresh_contenders(self, tasks):
+        # A physical cell can become a direct price without changing key or
+        # queue. An outstanding assignment keeps the role sent to the worker.
+        p = self.p
+        closing = getattr(self.loop, 'closing', None)
+        keys = self.contenders.union(getattr(closing, 'promote', {}))
+        keys.update(k for k, (_, t) in p.assigned.items() if t.get('contender'))
+        for k in keys:
+            if k not in self.tags:
+                continue
+            t = p.assigned[k][1] if k in p.assigned else p.answers.pending.get(k) or tasks.get(k)
+            if not t:
+                continue
+            kind, groups = self.tags[k]
+            old = groups[0] if kind == 'contender' else None
+            if old == t.get('contender'):
+                continue
+            self.forget(k)
+            new_kind, new_groups = self.describe(k, t)
+            for state, previous in self.bucket.items():
+                if k in previous:
+                    for g in groups:
+                        self.summary[state][g,kind] -= 1
+                    for g in new_groups:
+                        self.summary[state][g,new_kind] += 1
+
     def account(self, tasks, beats, oversized):
         """Only classify arrivals and state transitions. Reuse the dispatch sets."""
         p, s = self.p, self.loop.stage1
         pending = p.answers.pending
+        self.refresh_contenders(tasks)
         running = {k for h in beats.values() if h for k in h['running']}
         assigned = set(p.assigned)
         waiting = tasks.keys() - assigned - oversized
@@ -194,7 +231,7 @@ class Monitor:
                     for group in groups:
                         counter[group,kind] -= 1
             for k in keys-prev:
-                t = pending.get(k) or p.assigned.get(k,(None,None))[1] or tasks.get(k)
+                t = p.assigned[k][1] if k in assigned else pending.get(k) or tasks.get(k)
                 if t:
                     kind, groups = self.describe(k,t)
                 elif k in manual:
@@ -207,10 +244,7 @@ class Monitor:
                     counter[group,kind] += 1
             for k in prev-keys:
                 if k not in pending and k not in assigned and k not in manual and k in self.tags:
-                    kind, groups = self.tags.pop(k)
-                    self.signals.discard(k)
-                    if not groups:
-                        self.unowned[kind] -= 1
+                    self.forget(k)
         self.bucket = buckets
         return running
 
@@ -250,6 +284,8 @@ class Monitor:
                         choose(t,state)
         groups = {}
         now = self.now()
+        outstanding = Counter(t['contender'] for k, (_, t) in p.assigned.items()
+                              if t.get('contender') and k not in p.answers.rows)
         for group, count in self.counts.items():
             leader = s.status['leaders'].get(group)
             if not leader and self.rte.get(group):
@@ -277,6 +313,10 @@ class Monitor:
                 tab['cancellation'] = info
                 tab['closing'] = dict(report) if report else dict(state=names[state])
                 if report:
+                    # Closing counts offers, including cells still waiting for capacity.
+                    if 'issued' in report:
+                        tab['closing'].update(offered=report['issued'],
+                                              issued=report['accepted'] + outstanding[group])
                     tab.update(state='within_eta' if report['state']=='許容幅の中' else 'range',
                                competitors=report['competitors'])
             if self.last.get(group) != tab:
