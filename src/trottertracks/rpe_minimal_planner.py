@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
-from .rpe_minimal_worker import archived_compile, ordering
+from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, ordering
 
 
 def contender_fits(task, used, capacity):
@@ -562,6 +562,8 @@ class Planner:
             if key in pending and pending[key].get('price_deferred'):
                 continue
             if node in live and key not in hb['running'] and committed(node, task):
+                if task.get('backfill_only'):
+                    continue  # separate from the normal lookahead window
                 load[node] += seconds(task)
                 queued_keys[node].append(key)
 
@@ -696,26 +698,61 @@ class Planner:
             if task.get('standby'):
                 task['priority'] = [2**63-1]
             batches[node].append(task)
-        for node, batch in batches.items():
-            for i in range(0, len(batch), 64):
-                chunk = batch[i:i+64]
-                for number, task in enumerate(chunk, sum(self.issued.values())+1):
-                    task['number'] = number
-                message = dict(assign=chunk)
-                retries = sum(bool(SIGNAL.match(self.last_error.get(t['key'], ''))) for t in chunk)
-                if retries:
-                    message['signal_reissued'] = retries
-                if not send(node, message):
+
+        def dispatch(batches):
+            for node, batch in batches.items():
+                for i in range(0, len(batch), 64):
+                    chunk = batch[i:i+64]
+                    for number, task in enumerate(chunk, sum(self.issued.values())+1):
+                        task['number'] = number
+                    message = dict(assign=chunk)
+                    retries = sum(bool(SIGNAL.match(self.last_error.get(t['key'], ''))) for t in chunk)
+                    if retries:
+                        message['signal_reissued'] = retries
+                    if not send(node, message):
+                        break
+                    self.signal_reissued += retries
+                    for task in chunk:
+                        key = task['key']
+                        self.issued[category(task)] += 1
+                        self.count.setdefault(key, 0)
+                        self.assigned[key] = node, task
+                        if task.get('standby'):
+                            self.prefetch_counts['issued'] += 1
+                        self.waiting.pop(key, None)
+
+        dispatch(batches)
+        if self.run.get('molecule') == 'H8' and self.ops.get('live_memory_backfill') is True:
+            # Include deliveries not yet acknowledged by a heartbeat. Running
+            # work already reduced the CPU reported by the worker.
+            room = {n: b['cpu'] - BACKFILL_CPU_RESERVE for n,b in live.items()
+                    if ('inbox', n) not in self.issues}
+            for n,t in self.assigned.values():
+                if (n in room and t.get('backfill_only') and t['key'] not in live[n]['running']
+                        and committed(n, t)):
+                    room[n] = round(room[n] - t['cpu'], 1)
+            extra = collections.defaultdict(list)
+            normal = {t['key'] for batch in batches.values() for t in batch}
+            for task in tasks:  # same ready, sized, ordered snapshot as the normal pass
+                if not room or max(room.values()) < 1:
                     break
-                self.signal_reissued += retries
-                for task in chunk:
-                    key = task['key']
-                    self.issued[category(task)] += 1
-                    self.count.setdefault(key, 0)
-                    self.assigned[key] = node, task
-                    if task.get('standby'):
-                        self.prefetch_counts['issued'] += 1
-                    self.waiting.pop(key, None)
+                key = task['key']
+                if (key in normal or key in self.assigned or not backfill_size(task)
+                        or key in self.run.get('held_compile', {}) or task.get('price_deferred')):
+                    continue
+                kind = category(task)
+                if planned[kind] >= self.run.get('limits', {}).get(kind, math.inf):
+                    continue
+                node = max((n for n in room if task['cpu'] <= room[n] and eligible(n, task)),
+                           key=room.get, default=None)
+                if node is None:
+                    continue
+                planned[kind] += 1
+                if task.get('contender'):
+                    reserved[node] += task['memory']
+                room[node] = round(room[node] - task['cpu'], 1)
+                extra[node].append(dict(task, backfill_only=True))
+            dispatch(extra)
         cutoff = time.time()-3600
         self.recent = collections.deque(t for t in self.recent if t >= cutoff)
         self.waiting = {k:v for k,v in self.waiting.items() if k in pending}

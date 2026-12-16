@@ -2267,3 +2267,55 @@ def test_backfill_disabled_keeps_running_on_restart(tmp_path):
     assert not w.errors and len(log(tmp_path)) == 1
     for child in first.children:
         child.wait(timeout=3)
+
+
+def test_h8_marked_work_respects_blocked_memory_and_cpu_floor(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import GIB
+    cfg = fixture(tmp_path)
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+               nodes=dict(a=dict(cpu=10, memory=340*GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path, 'a', 1, memory=lambda: 100*GIB)
+    w.active['existing'] = dict(memory=330*GIB, cpu=1, key='existing')
+    monkeypatch.setattr(w, 'start', lambda t, ops: w.active.update({t['key']:t}))
+    for i, size in enumerate([60, 2, 3]):
+        w.queue[i] = dict(key=i, memory=size*GIB, seconds=10, cpu=1, priority=[i],
+                          number=i+1, backfill_only=i>0)
+    w.tick(cfg)
+    assert w.active[1]['backfill'] and list(w.queue) == [0, 2]
+    assert beat(tmp_path)['cpu'] == 8 and beat(tmp_path)['memory'] == 10*GIB
+    replace(tmp_path/'OPS.json', dict(ops, live_memory_backfill=False))
+    w.tick(cfg)
+    assert 2 in w.queue and w.active[1]['backfill']
+    del w.queue[0]
+    w.tick(cfg)
+    assert not w.active[2].get('backfill')  # normal admission when no longer blocked
+
+
+def test_h8_backfill_after_normal_dispatch(tmp_path):
+    from trottertracks.rpe_minimal_worker import GIB
+    fixture(tmp_path, [.1]*10)
+    cfg = dict(read(tmp_path/'RUN.json'), molecule='H8')
+    cfg['tasks'][0].update(memory=80*GIB, seconds=30000)
+    cfg['tasks'][1].update(memory=17*GIB)
+    cfg['tasks'][2].update(seconds=1801)
+    cfg['tasks'][3].update(memory=16*GIB, seconds=1800)
+    replace(tmp_path/'RUN.json', cfg)
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+               nodes=dict(a=dict(cpu=12, memory=340*GIB)))
+    replace(tmp_path/'OPS.json', ops)
+    p = Planner(tmp_path)
+    hb = p.inbox('a').with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    beat_data = dict(state='running', cpu=10, memory=0, running=[], queued=[], received=0)
+    replace(hb, dict(beat_data, seq=1))
+    p.distribute()
+    assert [(t['request']['case'], t.get('backfill_only',False)) for n,t in p.assigned.values()] == [
+        (0,False),(3,True),(4,True)]
+    replace(hb, dict(beat_data, seq=2))
+    p.distribute()
+    assert len(p.assigned)==3
+    replace(hb, dict(beat_data, seq=3, received=3, queued=list(p.assigned), cpu=11))
+    p.distribute()
+    assert len(p.assigned)==4 and list(p.assigned.values())[-1][1]['request']['case']==5
