@@ -1,0 +1,134 @@
+"""Synthetic requests only. No providers, simulating the planner dispatch boundary."""
+from collections import defaultdict
+from types import SimpleNamespace as NS
+import json
+
+import pytest
+from trottertracks.rpe_minimal_monitor import Monitor, work
+from trottertracks.rpe_minimal_planner import Answers
+
+GIB = 2**30
+AXES = dict(N_X=[2,4],N_Y=[2,4])
+CASE = dict(id='c',method='FULL_PF',formula='2nd')
+TARGET = dict(kind='q3',configuration_id='c',**AXES)
+
+
+@pytest.fixture
+def mon(tmp_path):
+    p = NS(root=tmp_path, run={}, state={'dependencies':{'c':['sig']}}, answers=Answers(),
+           assigned={}, ops=dict(nodes={'n':dict(cpu=96,memory=340*GIB)}),exhausted=lambda k:False)
+    s = NS(seed={'c'}, waiting=set(), unresolved=set(), consumers={},memory=NS(cells={}),
+           floor_excluded=set(),wanted={},ordinary={},paths={})
+    template = dict(method='FULL_PF',configuration_id='c',route=dict(kind='fixed',plan='fixed'))
+    search = NS(ready={('FULL_PF','c'):(None,template)},heads={'c':dict(AXES,origin='fixed')},
+                offered=defaultdict(set))
+    l = NS(planner=p, cases={'c':CASE}, answers=p.answers, stage1=s, search=search, excluded=set(),
+           adaptive=NS(aliases={},retired_ids=set()),all_failed=set(),paid=set(),outputs={},checks=set())
+    return Monitor(l)
+
+
+def add(mon, target=TARGET, rid='x', memory=GIB, seconds=1, ready=True):
+    mon.add({rid:dict(kind='add',target=target)},lambda t:dict(t,cpu=1,memory=memory,seconds=seconds),
+            lambda t:ready,340*GIB)
+    return mon.done[rid]
+
+
+def test_read_once_and_cleanup(mon):
+    assert mon.requests()=={}
+    path=mon.p.root/'ops/requests.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps([dict(id='bad'),dict(id='ok',reason='dependency',time=1,
+                                                    target=TARGET,kind='add')]))
+    rows=mon.requests()
+    mon.add(rows,lambda t:dict(t,cpu=1,memory=1,seconds=1),lambda t:True,GIB)
+    assert mon.done['bad']['state']=='refused'
+    assert mon.done['ok']['state']=='waiting'
+    path.write_text('[]')
+    assert not mon.requests() and not mon.done
+
+
+@pytest.mark.parametrize('target',[dict(TARGET,N_X=[2,3]),dict(TARGET,N_Y=[2,4.0]),
+                                    dict(TARGET,configuration_id='unknown'),dict(TARGET,kind='neighbor_q3'),
+                                    dict(kind='new_stage')])
+def test_reject_non_frontier(mon,target):
+    assert add(mon,target)['state']=='refused'
+    assert not mon.p.answers.pending
+
+
+def test_native_add_deduplicates_and_keeps_identity(mon):
+    k=add(mon)['key']
+    t=mon.p.answers.pending[k]
+    assert t['dependencies']==['sig'] and t['request']['route']['plan']=='fixed'
+    assert add(mon,rid='again')['state']=='refused'
+    assert mon.p.answers.pending[k]==t
+    mon.p.assigned[k]='n',t
+    assert mon.results({'x':{}})['x']['state']=='issued'
+    mon.p.answers.rows[k]={}
+    mon.p.answers.pending.clear()
+    assert add(mon,rid='accepted')['state']=='refused'
+
+
+@pytest.mark.parametrize('args',[dict(memory=341*GIB),dict(seconds=96*7200+1),dict(ready=False)])
+def test_no_dispatch(mon,args):
+    assert add(mon,**args)['state']=='refused'
+    assert not mon.p.answers.pending
+
+
+def test_raise_waiting_only(mon):
+    k=add(mon)['key']
+    t=dict(mon.p.answers.pending[k],memory=GIB,cpu=1,seconds=5)
+    tasks={k:t}
+    req={'p':dict(kind='raise',target=dict(group='FULL_PF/2nd'))}
+    assert mon.promote(req,tasks,{},2*GIB)=={k}
+    assert t['priority'][0]==-4 and mon.p.answers.pending[k]['priority']==[0]
+    mon.p.assigned[k]='n',t
+    assert mon.results(req)['p']['state']=='waiting'
+    assert not mon.promote(req,tasks,{'n':dict(running=[k])},2*GIB)
+    assert mon.results(req)['p']['state']=='issued'
+    mon.loop.stage1.waiting.add(k)
+    assert not mon.promote({'held':dict(kind='raise',target=dict(key=k))},tasks,{},2*GIB)
+    assert mon.done['held']['state']=='refused'
+
+
+@pytest.mark.parametrize('level,kind,pr',[(-3,'compile',False),(-3,'P4',True),(-2,'calibration',True)])
+def test_price_paths(mon,level,kind,pr):
+    s=mon.loop.stage1
+    c=dict(CASE,method='PR_DF',prefix=2) if pr else CASE
+    target=dict(kind=kind,physical_id='id',path=2)
+    s.wanted['id',2]=level,c,'id' if level==-2 else None,dict(id='id')
+    s.spec=dict(adapter='fixed')
+    def offer(case,cell,probe,i,leader):
+        assert case==c and probe['id']=='id' and i==2
+        mon.loop.answers.pending['k']=dict(key='k',priority=[0],samer_adapter='fixed',
+            request=dict(preparation=dict(stage='compile',outputs=['prices/id-2.json'])))
+        return 'k'
+    s.offer=offer
+    assert add(mon,dict(target,path=3),rid='unknown')['state']=='refused'
+    mon.p.run['held_compile']={'held':dict(output='prices/id-2.json')}
+    assert add(mon,target,rid='manual')['state']=='refused'
+    mon.p.run.clear()
+    assert add(mon,target)['state']=='waiting'
+    assert mon.p.answers.pending['k']['priority']==[level]
+    assert add(mon,target,rid='duplicate')['state']=='refused'
+
+
+def test_precision_current_stage_only(mon):
+    l=mon.loop
+    l.precision=NS(heads={'c':(dict(AXES,job='job'),None)},available=True,holds={},done=set(),
+                   cached={},ordered=lambda:[('job',None)],action=lambda key,proof:None)
+    def decision(packet,source,rank):
+        l.answers.pending['v2']=dict(key='v2',priority=[2],dependencies=[source],precision_adapter='v2')
+        return 'v2'
+    l.decision=decision
+    target=dict(TARGET,kind='precision')
+    assert add(mon,target)['key']=='v2'
+    assert l.checks=={'v2'} and l.answers.pending['v2']['priority']==[-0.5,0]
+    assert add(mon,target,rid='again')['state']=='refused'
+
+
+def test_shared_signal(mon):
+    l=mon.loop
+    l.cases['b']=dict(CASE,id='b',method='TRUNCATED_PF')
+    l.stage1.consumers['sig']={'b','c'}
+    task=dict(request=dict(preparation=dict(stage='signal',outputs=['signals/sig.json'])))
+    assert work(l,task)==('signal',('FULL_PF/2nd','TRUNCATED_PF/2nd'))

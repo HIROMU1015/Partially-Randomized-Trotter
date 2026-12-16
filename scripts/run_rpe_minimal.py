@@ -30,6 +30,7 @@ def main(role, control, node, root, version):
                         return 0
                     if cfg.get('h68_stage1') and service.run['molecule'] in ('H6','H8'):
                         service.run['h68_stage1'] = cfg['h68_stage1']
+                        service.run['monitor_version'] = version
                         service.run['h68_hold'] = cfg.get('h68_hold', False)
                         service.run['held_compile'] = cfg.get('held_compile', {})
                         if cfg.get('precision'):

@@ -513,6 +513,12 @@ class Round:
             self.stage1.stopped += sum(name not in self.stage1.ordinary and
                 name[7:].rsplit('-',1)[0] not in held for name in self.stage1.retiring)
             self.stage1.status['stopped'] = self.stage1.stopped
+            if self.planner.run.get('monitor_version'):
+                from .rpe_minimal_monitor import physical_group
+                for name in self.stage1.retiring - self.stage1.ordinary.keys():
+                    pid = name[7:].rsplit('-',1)[0]
+                    if pid not in held and pid in self.stage1.memory.cells:
+                        self.stage1.withdrawn[physical_group(self.stage1.memory.cells[pid])] += 1
         self.matched_pending = retained
         if changed:
             for case in selected:
@@ -754,6 +760,8 @@ class Round:
                                                                  self.search.deferred)
             self.rebuild = bool(added)
         self.cases.update((c['id'],c) for c in added)
+        if self.stage1:
+            self.stage1.monitor_dirty.update(c['id'] for c in added)
         self.indexed.update((c['id'],dict(c,M=len(c['rounds'])-1)) for c in added)
         signals = {name for r in updates if r['kind'] == 'PREPARATION:signal' for name in r.get('outputs', ())}
         if not self.started or added or signals:
@@ -786,12 +794,19 @@ class Round:
             candidate = dict(M=len(case['rounds'])-1, terminal_shot_minimum=floors.get(cid, 1))
             if policy.get('compare_paper') or fixed_grid_start(candidate, policy)[0] != float('inf'):
                 yield case
+            elif self.stage1 and self.planner.run.get('monitor_version'):
+                self.stage1.floor_excluded.add(cid)
 
     def signal_wave(self, signals=()):
         from .rpe_minimal_wave import prepare
         pending = [c for c in self.adaptive.seed if c['id'] not in self.adaptive.aliases
                    and any(f"signals/{cell['id']}.json" not in self.outputs for cell in c['rounds'])]
         self.dependencies = ()
+        if self.stage1 and self.planner.run.get('monitor_version'):
+            for c in pending:
+                for cell in c['rounds']:
+                    if f"signals/{cell['id']}.json" not in self.outputs:
+                        self.stage1.consumers[cell['id']].add(c['id'])
         if pending:
             plan = dict(self.plan, cases=pending, designs=[])
             batches = rnd.batches(plan, self.root, self.worker, self.settings['batch_sizes'],
@@ -817,6 +832,11 @@ class Round:
                     or cid in self.state.get('routes', {}) or cid in self.state['terminal_minima']):
                 continue
             names = [f"signals/{cell['id']}.json" for cell in case['rounds']]
+            if self.stage1 and self.planner.run.get('monitor_version'):
+                self.stage1.monitor_dirty.add(cid)
+                for name in names:
+                    if name not in self.outputs:
+                        self.stage1.consumers[name[8:-5]].add(cid)
             if all(name in self.outputs for name in names):
                 self.route(case, names)
 

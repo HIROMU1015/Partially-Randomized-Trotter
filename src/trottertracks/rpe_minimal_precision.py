@@ -339,6 +339,15 @@ class Precision:
             l.answers.pending.setdefault(k, l.planner.assigned[k][1].copy())
         offered = set()
         self.offer(slots, offered)
+        monitor = getattr(l.planner,'monitor',None)
+        if monitor:
+            for result in monitor.done.values():
+                key = result.get('key')
+                if result['state']=='waiting' and key in l.checks and key in l.answers.pending:
+                    source = l.answers.pending[key]['dependencies'][0]
+                    cid = l.answers.rows[source]['configuration_id']
+                    if cid in self.heads and self.heads[cid][0]['job']==source and source not in self.holds:
+                        offered.add(key)
         for key in set(l.checks) - offered - assigned:
             l.answers.pending.pop(key, None)
         l.checks = offered | assigned

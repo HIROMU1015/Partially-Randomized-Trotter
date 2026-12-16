@@ -65,6 +65,7 @@ class IncrementalSearch:
         self.offered = defaultdict(set)
         self.started = False
         self.ready = {}
+        self.heads = {}
         self.standby = {}
         self.allocations = {}
         self.leaders = {}
@@ -164,6 +165,7 @@ class IncrementalSearch:
                 continue
             key = method, cid
             try:
+                self.heads.pop(cid, None)
                 rows = self.series[key]
                 for k in list(rows):
                     if k not in answers.rows:
@@ -224,6 +226,8 @@ class IncrementalSearch:
                     answers.pending.pop(previous, None)
                 if template and (head := result['pending_request']):
                     self.ready[key] = candidate, template
+                    if planner.run.get('monitor_version'):
+                        self.heads[cid] = head
                     request = allocation_request(template, head)
                     self.offered[key].add(answers.offer(
                         request, priority=state.get('priorities', {}).get(cid, [0]),

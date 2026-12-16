@@ -61,6 +61,10 @@ class StageOne(PricePaths):
         self.memory = CompileMemory((), seed_h4=False)
         self.mapped = set()
         self.consumers = defaultdict(set)
+        self.monitor_dirty, self.monitor_bounds = set(), set()
+        self.floor_excluded = set()
+        self.withdrawn = Counter()
+        self.compile_templates = {}
         self.physical_peaks = {}
         self.predictions = {}
         self.first_dispatch = True
@@ -194,6 +198,7 @@ class StageOne(PricePaths):
                              if name.endswith('.json') and name[7:].rsplit('-',1)[0] in retired
                              and key not in loop.planner.assigned and key not in loop.answers.rows}
         self.ordinary.clear()
+        self.compile_templates.clear()
         self.unresolved = set()
         self.pass_cells = {r['id'] for cid in ids & self.passed for r in self.loop.cases[cid]['rounds']}
 
@@ -319,6 +324,8 @@ class StageOne(PricePaths):
         self.status.update(oversized_old=live, manual_hold=waiting)
 
     def rank(self, key, item):
+        if self.loop.planner.run.get('monitor_version') and item['kind']=='PREPARATION:compile':
+            self.compile_templates[key] = item
         for name in item['request']['preparation']['outputs']:
             self.ordinary[name] = key
             if name[7:].rsplit('-', 1)[0] in self.pass_cells and item['priority'][0] >= 0:
@@ -533,6 +540,7 @@ class StageOne(PricePaths):
             touched.update(loop.search.allocations)
         start = time.monotonic()
         try:
+            self.monitor_dirty.update(touched)
             self.classify(touched)
             for cid in touched:
                 self.cohorts[comparison_group(loop.cases[cid])].add(cid)
@@ -572,6 +580,7 @@ class StageOne(PricePaths):
         changed_groups = {g for g in upper.keys() | self.upper.keys() if upper.get(g) != self.upper.get(g)}
         if intervals.keys() != self.intervals.keys():
             changed_groups.update(g for g in upper if g.startswith('PR_DF/'))
+        self.monitor_bounds.update(changed_groups)
         self.updated.update(changed_groups)
         if changed_groups:
             loop.rebuild = True
@@ -623,27 +632,29 @@ class StageOne(PricePaths):
     def closed(self, group, high):
         # The grid is nested componentwise. Its first surviving vector gives
         # the cheapest possible competitor, including an unanswered point.
+        return not any(self.blocks(group, cid, high) for cid in self.cohorts[group])
+
+    def blocks(self, group, cid, high):
         from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
         loop = self.loop
         screen = loop.search.price_screen
-        for cid in self.cohorts[group]:
-            if cid in loop.all_failed or cid in loop.excluded or cid in loop.adaptive.aliases:
-                continue
-            case = loop.cases[cid]
-            row = loop.search.allocations.get(cid)
-            if not row or row.get('execution_hold') or row.get('technical_recovery_only'):
-                return False
-            if case['method'] == 'PR_DF':
-                progress = getattr(loop.adaptive,'family_progress',{})
-                if family_key(case) not in progress or progress[family_key(case)][0] not in KAPPA_FAMILY_CLOSED:
-                    return False
-            failed = {tuple(a['vector']) for a in row['allocations'] if a['status'] == FAIL
-                      and not a.get('conflicting_results')}
-            grid = screen._grid(len(case['rounds'])-1)
-            first = next((v for v in grid if v not in failed),None)
-            if first is None or self.lower(case,first)*21 <= high*20:
-                return False
-        return True
+        if cid in loop.all_failed or cid in loop.excluded or cid in loop.adaptive.aliases:
+            return False
+        case = loop.cases[cid]
+        row = loop.search.allocations.get(cid)
+        if not row or row.get('execution_hold') or row.get('technical_recovery_only'):
+            return True
+        if case['method'] == 'PR_DF':
+            progress = getattr(loop.adaptive,'family_progress',{})
+            if family_key(case) not in progress or progress[family_key(case)][0] not in KAPPA_FAMILY_CLOSED:
+                return True
+        failed = {tuple(a['vector']) for a in row['allocations'] if a['status'] == FAIL
+                  and not a.get('conflicting_results')}
+        grid = screen._grid(len(case['rounds'])-1)
+        first = next((v for v in grid if v not in failed),None)
+        if first is None or self.lower(case,first)*21 <= high*20:
+            return True
+        return False
 
     def bind(self, screen):
         # The ordinary screen indexes direct endpoints and never uses a fitted point.

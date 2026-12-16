@@ -542,10 +542,39 @@ class Worker:
             except (OSError, IndexError, KeyError, TypeError, ValueError):
                 self.sleeping.pop(key, None)
 
+    def sample_node(self):
+        # A secondary worker need not be reachable by SSH. Only this thread
+        # runs at nice 19. Neither sampling nor its timer blocks dispatch.
+        import threading
+        try:
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
+            def cpu():
+                fields = list(map(int, Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+                return sum(fields)-fields[3]-fields[4], sum(fields)
+            while True:
+                a, b = cpu()
+                time.sleep(10)
+                x, y = cpu()
+                oom = next(int(v.split()[1]) for v in Path('/proc/vmstat').read_text().splitlines()
+                           if v.startswith('oom_kill '))
+                self.sample = dict(time=time.time(), cpu=round(96*(x-a)/(y-b),2),
+                                   mem=round(available_memory()/GIB,2), oom=oom)
+                time.sleep(890)
+        except Exception as exc:
+            print('secondary node sample:', exc, file=sys.stderr)
+
     def tick(self, control):
         state = control['state'] if Path(control['run']) == self.root else 'stopped'
         if state != 'stopped' and control['version'] != self.version:
             return 75
+        if (control.get('h68_stage1') and control.get('planner') != self.node
+                and not hasattr(self,'sample')):
+            import threading
+            self.sample = None
+            try:
+                threading.Thread(target=self.sample_node, daemon=True).start()
+            except RuntimeError as exc:
+                print('secondary node sample:', exc, file=sys.stderr)
         ops = read(self.root/'OPS.json')
         self.held_compile = control.get('held_compile', {})
         self.collect()
@@ -631,7 +660,7 @@ class Worker:
             self.seq += 1
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
                 running=list(self.active), received=self.received,
-                backfill=self.live.stats,
+                backfill=self.live.stats, wall=time.time(), sample=getattr(self,'sample',None),
                 stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,
                 overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()
                          if 'deadline' in v and self.clock() >= v['deadline']},

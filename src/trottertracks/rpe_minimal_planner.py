@@ -182,6 +182,9 @@ class Planner:
         self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
         self.samples = Samples(self.run.get('samples', ()))
         self.last_error, self.retry_memory = {}, {}
+        self.monitor_counts, self.last_q3 = collections.Counter(), {}
+        self.by_minute = collections.defaultdict(collections.Counter)
+        self.repeated, self.monitor = set(), None
         self.preparation_failures = collections.Counter()
         self.signal_reissued = 0
         self.displaced = set()
@@ -256,6 +259,8 @@ class Planner:
                                               for n in self.ops['nodes'].values()))
 
     def failure(self, key, kind, reason, memory):
+        if key in self.last_error:
+            self.repeated.add(key)
         self.last_error[key] = reason[:200]
         match = SIGNAL.match(reason)
         if not match or not kind.startswith('PREPARATION:'):
@@ -319,6 +324,12 @@ class Planner:
                     if not row['kind'].startswith('PREPARATION:'):
                         self.recent.append(row['ended'])
                     if row['outcome_status'] != 'PREPARATION_FAILED':
+                        self.repeated.discard(key)
+                        if self.run.get('molecule') in ('H6','H8'):
+                            self.monitor_counts[category(row)] += 1
+                            self.by_minute[path.stem][int(row['ended']//60)] += 1
+                            if category(row) == 'q3':
+                                self.last_q3[path.stem] = row['ended']
                         if self.compile_memory and row['kind'] == 'PREPARATION:compile':
                             self.compile_memory.ingest(row)
                         if row.get('serial_axes') or row.get('precision'):
@@ -432,12 +443,24 @@ class Planner:
             self.screen_status.update(check_slots=loop.check_slots, phase1_cpu_wait=waiting)
 
         stage = getattr(loop, 'stage1', None)
+        monitor, requests = None, []
+        if stage and self.run.get('monitor_version') and loop.precision:
+            try:
+                from .rpe_minimal_monitor import Monitor
+                if self.monitor is None:
+                    self.monitor = Monitor(loop)
+                monitor = self.monitor
+                requests = monitor.requests()
+            except Exception as exc:
+                print('monitor requests:', exc, flush=True)
         if stage and loop.precision:
             try:
                 loop.precision.dispatch(sum(n['cpu'] for n in nodes.values()))
                 self.issues.pop(('precision_queue','retry'),None)
             except Exception as exc:
                 self.issue('precision_queue','retry',exc)
+        if monitor and requests:
+            monitor.add(requests, sized, ready, capacity)
         tasks = {k: sized(v) for k,v in pending.items()
                  if not v.get('price_deferred') and not self.exhausted(k) and ready(v)}
         if stage and self.run.get('h68_hold'):
@@ -467,6 +490,9 @@ class Planner:
                 if k not in rows and k not in pending and ready(item) and (k in self.assigned or not self.exhausted(k)):
                     tasks[k] = dict(sized(item), standby=True, priority=[math.inf])
 
+        promoted = set()
+        if monitor and requests:
+            promoted = monitor.promote(requests, tasks, beats, capacity)
         for key, (node, task) in list(self.assigned.items()):
             hb = beats.get(node)
             failed = (hb or {}).get('errors', {}).get(key)
@@ -498,7 +524,8 @@ class Planner:
             if (hb and key in hb.get('queued', ()) and key in pending and not standby
                     and task['priority'] != [2**63-1]):
                 # The worker accepts a same-number refresh only while still queued.
-                revised = dict(task, priority=pending[key]['priority'])
+                revised = dict(task, priority=tasks[key]['priority'] if key in promoted
+                               else pending[key]['priority'])
                 if pending[key].get('price_deferred'):
                     revised['price_deferred'] = True
                 else:
@@ -600,6 +627,7 @@ class Planner:
 
         if stage and self.run.get('h68_hold'):
             stage.manual_prices(tasks)
+        visible = tasks
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
         planned = self.issued.copy()
 
@@ -707,6 +735,13 @@ class Planner:
             status['price_rule_shadow'] = self.price_rule_shadow
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
         replace(self.root/'status.json', status)
+        if monitor:
+            try:
+                large = {t['key'] for t in tasks if t['memory'] > capacity}
+                monitor.report(visible, beats, tasks, large, requests, status)
+            except Exception as exc:
+                print('monitor summary:', exc, flush=True)
+                self.monitor = None
         return status
 
     def tick(self, *, paused=False):

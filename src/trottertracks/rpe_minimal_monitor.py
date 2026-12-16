@@ -1,0 +1,552 @@
+"""Read-only frontier summaries and narrowly targeted H6/H8 planner requests."""
+from collections import Counter, defaultdict
+import json
+import time
+
+from .rpe_minimal_screen import comparison_group, pr_group
+from .rpe_minimal_store import read, replace
+from .rpe_minimal_worker import ordering
+from .rpe_hchain_adaptive_scope import _kappa_grid_blockers
+
+
+def physical_group(shape):
+    method, formula, prefix = shape
+    if method == 'PR':
+        return pr_group(formula, prefix)
+    return {'B0I':'TRUNCATED_PF', 'FULL':'FULL_PF'}[method] + '/' + formula
+
+
+def output_id(name):
+    if name.startswith('signals/'):
+        return name[8:].split('.')[0]
+    if name.startswith('prices/'):
+        return name[7:].rsplit('-',1)[0]
+
+
+def work(loop, task):
+    req = task['request']
+    stage = loop.stage1
+    if task.get('precision_adapter'):
+        cid = loop.answers.rows[task['dependencies'][0]]['configuration_id']
+        return 'precision', (comparison_group(loop.cases[cid]),)
+    if 'preparation' not in req:
+        cid = req['configuration_id']
+        return ('seed_q3' if cid in stage.seed else 'neighbor_q3'), (comparison_group(loop.cases[cid]),)
+    spec = req['preparation']
+    groups = set()
+    for name in spec['outputs']:
+        pid = output_id(name)
+        if not pid:
+            continue
+        if pid in stage.consumers:
+            groups.update(comparison_group(loop.cases[c]) for c in stage.consumers[pid])
+        if pid in stage.memory.cells:
+            groups.add(physical_group(stage.memory.cells[pid]))
+    if task.get('compile_shape'):
+        groups.add(physical_group(task['compile_shape']))
+    return spec['stage'], tuple(sorted(groups))
+
+
+class Monitor:
+    def __init__(self, loop):
+        self.loop, self.p = loop, loop.planner
+        self.reports, self.last, self.changed = {}, {}, {}
+        self.rte = defaultdict(dict)
+        self.unowned = Counter()
+        self.signals = set()
+        self.counts = defaultdict(Counter)
+        self.members = {}
+        self.summary = defaultdict(Counter)
+        self.bucket = {}
+        self.tags = {}
+        self.done = {}
+        self.pinned = {}
+        self.prev_upper = {}
+        self.start = True
+        self.now = time.time
+        self.family_revision = None
+        self.families = defaultdict(Counter)
+
+    def describe(self, key, t):
+        if key not in self.tags:
+            self.tags[key] = work(self.loop, t)
+            kind, groups = self.tags[key]
+            if kind == 'signal':
+                self.signals.add(key)
+            if not groups:
+                self.unowned[kind] += 1
+        return self.tags[key]
+
+    def case_counts(self, cid, group):
+        l = self.loop
+        s = l.stage1
+        a = l.adaptive
+        if cid in a.aliases or cid in a.retired_ids:
+            return ('alias_or_retired',)
+        if cid in s.floor_excluded or cid in l.excluded:
+            return ('floor_excluded',)
+        if cid in l.all_failed:
+            return ('all_failed',)
+        c = l.cases[cid]
+        row = l.search.allocations.get(cid)
+        counts = ['eligible']
+        if group.startswith('RTE/'):
+            best = l.search.results.get((c['method'],cid))
+            if best:
+                self.rte[group][cid] = best['cost'],best['M'],cid
+            else:
+                self.rte[group].pop(cid,None)
+        if not row:
+            names = [f"signals/{x['id']}.json" for x in c['rounds']]
+            if any(n not in l.outputs for n in names):
+                counts.append('no_signal')
+            else:
+                counts.append('no_series')
+            return (*counts,'competitor')
+        current = l.search.screened.get(cid, row)
+        if cid in s.passed:
+            counts.append('passed')
+        if row['minimum_status']=='MSE_PASS_COST_UNAVAILABLE':
+            counts.append('pass_needs_price')
+        if row.get('execution_hold') or row.get('technical_recovery_only'):
+            counts.append('technical')
+        if _kappa_grid_blockers(current, ('INCONCLUSIVE',)):
+            counts.append('undecided')
+        if current.get('estimated_deferred'):
+            counts.append('price_deferred')
+        if (c['method'],cid) in l.search.ready:
+            counts.append('q3_head')
+        if cid in l.precision.heads:
+            counts.append('precision_head')
+        if group not in s.upper:
+            counts.append('competitor')
+        else:
+            high, _, incumbent = s.upper[group]
+            if cid != incumbent and s.blocks(group, cid, high):
+                counts.append('competitor')
+        return tuple(counts)
+
+    def refresh(self):
+        l, s = self.loop, self.loop.stage1
+        dirty = s.monitor_dirty
+        if self.start:
+            dirty.update(l.cases)
+        for group in self.prev_upper.keys() | s.upper.keys():
+            if self.prev_upper.get(group) != s.upper.get(group) or group in s.monitor_bounds:
+                dirty.update(s.cohorts[group])
+        progress = getattr(l.adaptive,'family_progress',{})
+        rev = getattr(l.adaptive,'progress_revision',0)
+        if self.family_revision != rev:
+            families = defaultdict(Counter)
+            for key, (state, *_) in progress.items():
+                group = pr_group(*key[:2])
+                families[group][state] += 1
+                if self.families and group in s.upper and self.progress.get(key) != state:
+                    dirty.update(c['id'] for c in l.adaptive.cases_by_family[key])
+            self.families = families
+            self.progress = {k:v[0] for k,v in progress.items()}
+            self.family_revision = rev
+        for cid in dirty:
+            if cid not in l.cases:
+                continue
+            group = comparison_group(l.cases[cid])
+            previous = self.members.get(cid, ())
+            new = self.case_counts(cid, group)
+            if previous != new:
+                self.counts[group].subtract(previous)
+                self.counts[group].update(new)
+                self.members[cid] = new
+        dirty.clear()
+        s.monitor_bounds.clear()
+        self.prev_upper = s.upper.copy()
+        self.start = False
+
+    def account(self, tasks, beats, oversized):
+        """Only classify arrivals and state transitions. Reuse the dispatch sets."""
+        p, s = self.p, self.loop.stage1
+        pending = p.answers.pending
+        running = {k for h in beats.values() if h for k in h['running']}
+        assigned = set(p.assigned)
+        waiting = tasks.keys() - assigned - oversized
+        manual = set(s.status.get('manual_hold',{}))
+        large = s.waiting - manual
+        held = pending.keys() - tasks.keys() - assigned - manual - large
+        deferred = {k for k in held if pending[k].get('price_deferred')}
+        exhausted = {k for k in held if p.exhausted(k)}
+        buckets = dict(running=running,queued=assigned-running,waiting=waiting,
+                       oversized=oversized-assigned,manual=manual,unresolved_large=large,
+                       price_deferred=deferred,technical=exhausted-deferred,
+                       dependency=held-deferred-exhausted)
+        for state, keys in buckets.items():
+            counter = self.summary[state]
+            prev = self.bucket.get(state,set())
+            for k in prev-keys:
+                if k in self.tags:
+                    kind, groups = self.tags[k]
+                    for group in groups:
+                        counter[group,kind] -= 1
+            for k in keys-prev:
+                t = pending.get(k) or p.assigned.get(k,(None,None))[1] or tasks.get(k)
+                if t:
+                    kind, groups = self.describe(k,t)
+                elif k in manual:
+                    name = s.status['manual_hold'][k]['output']
+                    kind, groups = self.tags[k] = work(self.loop,dict(request=dict(
+                        preparation=dict(stage='compile',outputs=[name]))))
+                else:
+                    continue
+                for group in groups:
+                    counter[group,kind] += 1
+            for k in prev-keys:
+                if k not in pending and k not in assigned and k not in manual and k in self.tags:
+                    kind, groups = self.tags.pop(k)
+                    self.signals.discard(k)
+                    if not groups:
+                        self.unowned[kind] -= 1
+        self.bucket = buckets
+        return running
+
+    def report(self, tasks, beats, ordered, oversized, requests, status):
+        p, l = self.p, self.loop
+        s = l.stage1
+        self.refresh()
+        running = self.account(tasks,beats,oversized)
+        head = {}
+        def choose(t, reason):
+            key = t['key']
+            kind, groups = self.describe(key,t)
+            for group in groups:
+                if group not in head:
+                    info = dict(key=key,kind=kind,reason=reason,priority=t['priority'][0],
+                                memory=t.get('memory'),cpu=t.get('cpu'),seconds=t.get('seconds'))
+                    head[group] = info
+        # Priority order is the planner's own order. Do not rank a second time.
+        for t in sorted((v for k,(n,v) in p.assigned.items() if k not in running),key=ordering):
+            choose(t,'worker_queue')
+        needed = {g for (g,kind),n in self.summary['waiting'].items() if n and
+                  g not in head}
+        for t in ordered:
+            if not needed:
+                break
+            if t['key'] not in p.assigned and t['key'] not in oversized:
+                choose(t,'reservation')
+                for g in self.tags[t['key']][1]:
+                    needed.discard(g)
+        for state in ('dependency','oversized','manual','unresolved_large','price_deferred','technical'):
+            if not any(n and g not in head for (g,_),n in self.summary[state].items()):
+                continue
+            for k in self.bucket[state]:
+                if k in self.tags and any(g not in head for g in self.tags[k][1]):
+                    t = tasks.get(k) or p.answers.pending.get(k)
+                    if t:
+                        choose(t,state)
+        groups = {}
+        now = self.now()
+        for group, count in self.counts.items():
+            leader = s.status['leaders'].get(group)
+            if not leader and self.rte.get(group):
+                cost,M,cid = min(self.rte[group].values())
+                leader = dict(configuration_id=cid,M=M,cost=str(cost))
+            upper = leader and leader.get('upper')
+            if leader and leader.get('closed_eta_5'):
+                state = 'within_eta'
+            elif upper:
+                state = 'range'
+            elif count['passed']:
+                state = 'unbounded'
+            elif not count['eligible'] and count['all_failed']:
+                state = 'all_failed'
+            else:
+                state = 'no_pass'
+            tab = dict(state=state,leader=leader,upper=upper,competitors=count['competitor'],
+                       undecided=count['undecided'])
+            if self.last.get(group) != tab:
+                self.changed[group] = now
+                self.last[group] = tab
+            groups[group] = dict(tab,changed=self.changed[group],cases=+count,
+                                 families=self.families[group],work={})
+        for reason, stats in self.summary.items():
+            for (group,kind),n in stats.items():
+                if n and group in groups:
+                    groups[group]['work'].setdefault(reason,{})[kind] = n
+        # A batch shared with an excluded seed need not unlock any grid.
+        # Only recommend signals tied to a real missing route.
+        unlock = defaultdict(list)
+        for key in self.signals:
+            t = tasks.get(key)
+            if t is None or key in running or key in oversized:
+                continue
+            routes = {comparison_group(l.cases[cid]) for name in t['request']['preparation']['outputs']
+                      for cid in s.consumers.get(output_id(name),())
+                      if 'no_signal' in self.members.get(cid,())}
+            for g in routes:
+                unlock[g].append(t)
+        for g, data in groups.items():
+            work = data['work']
+            if s.withdrawn[g]:
+                work['all_failed_only'] = dict(price=s.withdrawn[g])
+            if unlock[g]:
+                data['signal_count'] = len(unlock[g])
+                data['signals'] = [dict(key=t['key'],priority=t['priority'][0],memory=t['memory'],
+                                        cpu=t['cpu'],seconds=t['seconds'],
+                                        reason='worker_queue' if t['key'] in p.assigned else 'reservation')
+                                   for t in sorted(unlock[g],key=ordering)[:8]]
+            if g in head:
+                data['next'] = head[g]
+            elif work.get('running'):
+                data['next'] = dict(reason='running')
+            elif data['state'] in ('within_eta','all_failed'):
+                data['next'] = dict(reason='no_rule_work')
+            elif data['cases'].get('q3_head') or data['cases'].get('precision_head') or data['cases'].get('no_signal'):
+                data['next'] = dict(reason='no_dispatch')
+            else:
+                data['next'] = dict(reason='user_decision')
+            if not any(work.get(k) for k in ('running','queued','waiting')) and data['state'] not in (
+                    'within_eta','all_failed') and (data['cases'].get('q3_head')
+                    or data['cases'].get('precision_head') or s.wanted):
+                target = self.missing(g)
+                if target:
+                    data['next'] = dict(reason='no_dispatch',add=target)
+        owners = Counter(k for b in beats.values() if b for k in b['running']+b['queued'])
+        last = previous = 0
+        for node, minutes in p.by_minute.items():
+            end = int((beats.get(node) or {}).get('wall',now)//60)
+            for minute,n in list(minutes.items()):
+                if minute < end-240:
+                    del minutes[minute]
+                elif minute < end-120:
+                    previous += n
+                elif minute < end:
+                    last += n
+        result = dict(version=p.run['monitor_version'],time=now,groups=groups,unmapped=+self.unowned,
+            recent_2h=last, previous_2h=previous,
+            nodes={n:dict(cpu=b['cpu'],GiB=round(b['memory']/2**30,3),version=b['version'],
+                          errors=len(b.get('errors',{})),backfill=b.get('backfill'),
+                          running=len(b['running']),queued=len(b['queued']),
+                          sample=b.get('sample'),wall=b.get('wall'))
+                   for n,b in beats.items() if b},
+            requests=self.results(requests),accepted=p.monitor_counts,latest_q3=p.last_q3,
+            overlaps=[k for k,v in owners.items() if v>1][:10],
+            repeated=[k for k in p.repeated if k not in p.answers.rows][:10],
+            issues=status['issue_count'],stalled=status['stalled'],
+            differences=len(status['differences']),precision=status.get('precision'),
+            price_hold=s.status.get('hold'),failures=status['preparation_failures'][:5])
+        if len(json.dumps(result,separators=(',',':')).encode()) > 100000:
+            raise ValueError('oversized monitor')
+        replace(p.root/'monitor.json',result)
+
+    def missing(self, group):
+        l = self.loop
+        s = l.stage1
+        for (pid,i),(level,c,_,_) in s.wanted.items():
+            if comparison_group(c)!=group:
+                continue
+            name = f'prices/{pid}-{i}.json'
+            if ((pid,i) not in l.paid and s.paths.get((pid,i)) not in l.answers.pending
+                    and s.ordinary.get(name) not in l.answers.pending
+                    and not any(v['output']==name for v in self.p.run.get('held_compile',{}).values())):
+                kind = 'calibration' if level==-2 else 'P4' if c['method']=='PR_DF' else 'compile'
+                return dict(kind=kind,physical_id=pid,path=i)
+        for cid in s.cohorts[group]:
+            if cid in l.all_failed or cid in l.excluded or cid in l.adaptive.aliases:
+                continue
+            key = l.cases[cid]['method'],cid
+            if cid in l.search.heads and key in l.search.ready and not any(
+                    k in l.answers.pending for k in l.search.offered[key]):
+                a = l.search.heads[cid]
+                return dict(kind='q3',configuration_id=cid,N_X=a['N_X'],N_Y=a['N_Y'])
+            if cid in l.precision.heads and l.precision.available:
+                a,_ = l.precision.heads[cid]
+                if a['job'] not in l.precision.holds and l.precision.cached.get(a['job']) not in l.answers.pending:
+                    return dict(kind='precision',configuration_id=cid,N_X=a['N_X'],N_Y=a['N_Y'])
+
+    def requests(self):
+        try:
+            rows = read(self.p.root/'ops/requests.json')
+        except FileNotFoundError:
+            rows = []
+        if not isinstance(rows,list):
+            raise ValueError('expected a request list')
+        active = {}
+        for r in rows:
+            if not isinstance(r,dict) or not isinstance(r.get('id'),str) or not 1<=len(r['id'])<=80:
+                continue
+            rid = r['id']
+            if rid in active or not (r.get('reason') and r.get('time') and isinstance(r.get('target'),dict)
+                                      and r.get('kind') in ('raise','add')):
+                self.done[rid] = dict(state='refused',reason='invalid request')
+            active[rid] = r
+        for rid in self.done.keys()-active.keys():
+            del self.done[rid]
+        for rid in self.pinned.keys()-active.keys():
+            del self.pinned[rid]
+        return active
+
+    def build(self, target):
+        """Resolve identifiers only through the current, fixed native frontier."""
+        from .rpe_minimal_selector import allocation_request
+        from .rpe_minimal_import import scientific_key
+        p, l = self.p, self.loop
+        stage = l.stage1
+        kind = target['kind']
+        if kind in ('q3','neighbor_q3','precision'):
+            cid = target['configuration_id']
+            if (cid in l.all_failed or cid in l.excluded or cid in l.adaptive.aliases
+                    or cid in l.adaptive.retired_ids or cid in stage.floor_excluded):
+                raise ValueError('excluded or all failed')
+            case = l.cases[cid]
+            def match(head):
+                return all(isinstance(target[k],list) and all(type(v) is int and v>=0 for v in target[k])
+                           and list(head[k])==target[k] for k in ('N_X','N_Y'))
+            if kind == 'precision':
+                prec = l.precision
+                head,proof = prec.heads[cid]
+                source = head['job']
+                if (not prec.available or not match(head) or source in prec.holds or source in prec.done
+                        or proof is not None):
+                    raise ValueError('not an open V2 head')
+                rank = next(i for i,(k,_) in enumerate(prec.ordered()) if k==source)
+                if (prec.cached.get(source) in p.answers.pending or any(
+                        t.get('precision_adapter') and source in t['dependencies']
+                        for t in p.answers.pending.values())):
+                    raise ValueError('already waiting')
+                key = l.decision(prec.action(source,proof),source,rank)
+                if key in p.answers.pending:
+                    p.answers.pending[key]['priority'] = [-0.5,rank]
+                return key
+            if kind=='neighbor_q3' and cid in stage.seed:
+                raise ValueError('not a neighbor')
+            head = l.search.heads[cid]
+            if not match(head):
+                raise ValueError('not the current grid head')
+            _,template = l.search.ready[case['method'],cid]
+            req = allocation_request(template,head)
+            key = scientific_key(req)
+            if key in p.answers.pending:
+                raise ValueError('already waiting')
+            key = p.answers.offer(req,priority=p.state.get('priorities',{}).get(cid,[0]),
+                                  dependencies=p.state.get('dependencies',{}).get(cid,()))
+            l.search.offered[case['method'],cid].add(key)
+            return key
+        if kind not in ('compile','P4','calibration'):
+            raise ValueError('not an enabled stage')
+        pid,i = pair = target['physical_id'],target['path']
+        if type(i) is not int or i<0:
+            raise ValueError('invalid path')
+        name = f'prices/{pid}-{i}.json'
+        if pair in l.paid or name in l.outputs:
+            raise ValueError('already accepted')
+        if any(name==v['output'] for v in p.run.get('held_compile',{}).values()):
+            raise ValueError('manual hold')
+        if any(name in t['request'].get('preparation',{}).get('outputs',())
+               for t in list(p.answers.pending.values())+[t for n,t in p.assigned.values()]):
+            raise ValueError('already waiting or running')
+        if pair not in stage.wanted:
+            if kind!='compile' or name not in stage.ordinary:
+                raise ValueError('not in current price frontier')
+            # Re-offer just the native mapper's current template. No new campaign.
+            item = stage.compile_templates[stage.ordinary[name]]
+            if item['key'] in p.answers.rows or item['key'] in p.assigned:
+                raise ValueError('already accepted or assigned')
+            p.answers.pending[item['key']] = item.copy()
+            return item['key']
+        level,case,target_cell,probe = stage.wanted[pair]
+        if ((kind=='P4' and (level!=-3 or case['method']!='PR_DF' or case['prefix']==0))
+                or (kind=='calibration' and level!=-2) or case['id'] in l.all_failed
+                or (kind=='compile' and (level!=-3 or case['method']=='PR_DF'))):
+            raise ValueError('wrong price campaign')
+        key = stage.offer(case,target_cell,probe,i,leader=stage.spec['adapter'] if target_cell is None else None)
+        if key in p.answers.pending:
+            item = p.answers.pending[key]
+            item['priority'][0] = level
+            if level==-2:
+                item.pop('leader_price',None)
+        return key
+
+    def add(self, requests, sized, ready, capacity):
+        p, l = self.p, self.loop
+        consumed = sum(v.get('cpu_seconds',0) for v in self.done.values())
+        for rid,r in requests.items():
+            if rid in self.done or r['kind']!='add':
+                continue
+            key = None
+            try:
+                key = self.build(r['target'])
+                if key in p.answers.rows or key in p.assigned:
+                    raise ValueError('already accepted or assigned')
+                t = sized(p.answers.pending[key])
+                if p.exhausted(key) or not ready(t) or t.get('price_deferred'):
+                    raise ValueError('failed, dependency or price hold')
+                if key in l.stage1.unresolved and t['memory']>16*2**30 and t['priority'][0]>=0:
+                    raise ValueError('unresolved large preparation')
+                if t['memory']>capacity or not any(t['cpu']<=n['cpu'] and t['memory']<=n['memory']
+                                                   for n in p.ops['nodes'].values()):
+                    raise ValueError('no compatible node')
+                cost = t['cpu']*t['seconds']
+                if consumed+cost>2*3600*96:
+                    raise ValueError('two-hour budget')
+                if t.get('precision_adapter'):
+                    l.precision.cached[t['dependencies'][0]] = key
+                    l.checks.add(key)
+                if t.get('samer_adapter'):
+                    target = r['target']
+                    l.stage1.paths[target['physical_id'],target['path']] = key
+                consumed += cost
+                self.done[rid] = dict(state='waiting',key=key,cpu_seconds=cost)
+            except Exception as exc:
+                if key is not None and key not in p.assigned:
+                    p.answers.pending.pop(key,None)
+                    if r['target'].get('kind') in ('q3','neighbor_q3'):
+                        cid = r['target']['configuration_id']
+                        l.search.offered[l.cases[cid]['method'],cid].discard(key)
+                self.done[rid] = dict(state='refused',reason=str(exc)[:120] or 'outside fixed frontier')
+
+    def promote(self, requests, tasks, beats, capacity):
+        p, stage = self.p, self.loop.stage1
+        running = {k for h in beats.values() if h for k in h['running']}
+        manual = {a['output'] for a in p.run.get('held_compile',{}).values()}
+        keys = set()
+        for rid,r in requests.items():
+            if rid in self.done or r.get('kind')!='raise':
+                continue
+            try:
+                target = r['target']
+                k = self.pinned.get(rid) or target.get('key')
+                if not k:
+                    group = target['group']
+                    k = min((t for key,t in tasks.items() if key not in running and t['memory']<=capacity
+                             and group in self.describe(key,t)[1]),key=ordering)['key']
+                if k in running or k in p.answers.rows:
+                    if rid in self.pinned:
+                        self.done[rid] = dict(state='issued',key=k)
+                        continue
+                    raise ValueError('already running or accepted')
+                if k not in tasks or k in stage.waiting or k in p.run.get('held_compile',{}):
+                    raise ValueError('not waiting or held')
+                t = tasks[k]
+                if (t['memory']>capacity or t.get('price_deferred') or t.get('standby')
+                        or manual.intersection(t['request'].get('preparation',{}).get('outputs',()))):
+                    raise ValueError('incompatible node or hold')
+                self.pinned[rid] = k
+                if k not in keys:
+                    keys.add(k)
+                    t['priority'] = [-4,*t['priority']]
+            except Exception as exc:
+                self.done[rid] = dict(state='refused',reason=str(exc)[:120])
+        return keys
+
+    def results(self, requests):
+        statuses = {}
+        p = self.p
+        for rid in requests:
+            v = self.done.get(rid)
+            if not v:
+                v = dict(state='waiting',key=self.pinned.get(rid))
+            key = v.get('key')
+            if v['state']=='waiting' and rid not in self.pinned:
+                if key in p.assigned or key in p.answers.rows:
+                    v = self.done[rid] = dict(v,state='issued')
+                elif key not in p.answers.pending:
+                    v = self.done[rid] = dict(v,state='refused',reason='no longer on frontier')
+            statuses[rid] = v
+        return statuses
