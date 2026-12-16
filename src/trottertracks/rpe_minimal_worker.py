@@ -292,9 +292,9 @@ class Worker:
         self.markers.mkdir(exist_ok=True, parents=True)
         self.index = root/'index'/(node+'.jsonl')
         self.version, self.memory = version, memory
-        self.h8 = False
+        self.h68 = False
         with contextlib.suppress(FileNotFoundError):
-            self.h8 = read(root/'RUN.json').get('molecule') == 'H8'
+            self.h68 = read(root/'RUN.json').get('molecule') in ('H6','H8')
         self.active, self.queue, self.errors = {}, {}, {}
         self.held_compile = held_compile or {}
         self.streams = Streams()
@@ -678,7 +678,7 @@ class Worker:
                 self.next_beat = 0
             # Leave the normal pass untouched, including its CPU and disk order.
             for key, task, disk, free_disk in more:
-                if (task['cpu'] > cpu - (BACKFILL_CPU_RESERVE if self.h8 else 0)
+                if (task['cpu'] > cpu - (BACKFILL_CPU_RESERVE if self.h68 else 0)
                         or task['memory'] > extra
                         or free_disk < required + reserved + disk):
                     continue

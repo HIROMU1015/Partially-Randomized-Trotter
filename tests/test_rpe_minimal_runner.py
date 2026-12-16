@@ -8,6 +8,7 @@ import sys
 import time
 import tempfile
 from pathlib import Path
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src'))
@@ -2269,10 +2270,11 @@ def test_backfill_disabled_keeps_running_on_restart(tmp_path):
         child.wait(timeout=3)
 
 
-def test_h8_marked_work_respects_blocked_memory_and_cpu_floor(tmp_path, monkeypatch):
+@pytest.mark.parametrize('molecule',['H6','H8'])
+def test_h68_marked_work_respects_blocked_memory_and_cpu_floor(tmp_path, monkeypatch, molecule):
     from trottertracks.rpe_minimal_worker import GIB
     cfg = fixture(tmp_path)
-    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule=molecule))
     ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
                nodes=dict(a=dict(cpu=10, memory=340*GIB)))
     replace(tmp_path/'OPS.json', ops)
@@ -2293,10 +2295,11 @@ def test_h8_marked_work_respects_blocked_memory_and_cpu_floor(tmp_path, monkeypa
     assert not w.active[2].get('backfill')  # normal admission when no longer blocked
 
 
-def test_h8_backfill_after_normal_dispatch(tmp_path):
+@pytest.mark.parametrize('molecule',['H6','H8'])
+def test_h68_backfill_after_normal_dispatch(tmp_path, molecule):
     from trottertracks.rpe_minimal_worker import GIB
     fixture(tmp_path, [.1]*10)
-    cfg = dict(read(tmp_path/'RUN.json'), molecule='H8')
+    cfg = dict(read(tmp_path/'RUN.json'), molecule=molecule)
     cfg['tasks'][0].update(memory=80*GIB, seconds=30000)
     cfg['tasks'][1].update(memory=17*GIB)
     cfg['tasks'][2].update(seconds=1801)

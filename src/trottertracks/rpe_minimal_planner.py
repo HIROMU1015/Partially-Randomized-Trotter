@@ -722,7 +722,7 @@ class Planner:
                         self.waiting.pop(key, None)
 
         dispatch(batches)
-        if self.run.get('molecule') == 'H8' and self.ops.get('live_memory_backfill') is True:
+        if self.run.get('molecule') in ('H6','H8') and self.ops.get('live_memory_backfill') is True:
             # Include deliveries not yet acknowledged by a heartbeat. Running
             # work already reduced the CPU reported by the worker.
             room = {n: b['cpu'] - BACKFILL_CPU_RESERVE for n,b in live.items()
