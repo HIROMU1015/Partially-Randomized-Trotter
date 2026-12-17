@@ -248,3 +248,17 @@ def test_h4_deterministic_model_band_uses_exact_direct_prices():
             lo,real,missing,gain = bounds(case,dict(vector=[2,0,0,1]),price_axes(loop,case))
             assert not missing and lo==real==202+Fraction(1919,20)
             assert gain=={1:Fraction(101,20)}
+
+
+def test_neighbor_dp_job_preserves_inputs(monkeypatch):
+    import rpe_hchain_q3 as q3
+    monkeypatch.setattr(q3, 'request_inputs', lambda req, expected_compiler:
+                        ('h4', ['rows'], [3], 'h', 'target', 'source', 'identity'))
+    monkeypatch.setattr(m, 'diagnostic', lambda packet, view, output, job, identity: job)
+    case = dict(method='TRUNCATED_PF', formula='2nd', rounds=[dict(system='H4')])
+    packet = dict(case=case, request=dict(route={}), plan=dict(compiler='old'), outcome={},
+                  action=dict(binding={}, diagnostic=True))
+    for formula, workers in [('2nd', 8), ('4th', 1)]:
+        case['formula'] = formula
+        assert m.execute(packet, 'view', None) == (
+            'h4', ['rows'], [3], 'source', workers, 'h', 'target')

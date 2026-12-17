@@ -2489,3 +2489,22 @@ def test_h4_reserve_raised_compile_only_at_normal_head(tmp_path, monkeypatch):
     now[0] += 1
     w.tick(cfg)
     assert not w.holding and w.active['b']['backfill'] and 'old' in w.active
+
+
+def test_inherit_running_diagnostics_without_reissuing(tmp_path):
+    from trottertracks.rpe_minimal_loop import Round
+    fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    p.run.update(molecule='H4', screen_files={})
+    p.ops['nodes']['a']['cpu'] = 96
+    p.state['policy'] = dict(cpu_share='3/10')
+    loop = Round.__new__(Round)
+    loop.planner, loop.answers, loop.state = p, p.answers, p.state
+    loop.actions, loop.checks, loop.check_slots = [], set(), None
+    for n in (1, 2):
+        key = f'neighbor{n}'
+        p.assigned[key] = 'a', dict(key=key, kind='PREPARATION:determination', number=n,
+                memory=10*2**30, cpu=1, seconds=1800, diagnostic=key, dependencies=[key],
+                priority=[0, -.5])
+    loop.fill_checks(cpu_wait=False, beats={'a':dict(running=list(p.assigned), queued=[])})
+    assert p.answers.pending == {k:t for k,(_,t) in p.assigned.items()}

@@ -1078,6 +1078,12 @@ class Round:
         if action['kind'] == 'MSE':
             config = self.precision.config
             adapter = config['adapter']
+            if diagnostic_bounds and config.get('diagnostic_adapter'):
+                from .rpe_hchain_diagnostic import diagnostic_resources
+                workers, memory = diagnostic_resources(self.cases[cid])
+                adapter = dict(config['diagnostic_adapter'], task_cpu_count=workers)
+            else:
+                workers, memory = 1, 10*2**30
             backend.screen_files = dict(backend.screen_files, MSE=adapter['preparation_adapter_manifest']['files'])
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
@@ -1089,7 +1095,7 @@ class Round:
         if action['kind'] == 'MSE':
             if diagnostic_bounds:
                 return self.answers.offer(spec, priority=(0,-.5), dependencies=[source],diagnostic=source,
-                                          precision_adapter=adapter,cpu=1,memory=10*2**30,seconds=1800)
+                                          precision_adapter=adapter,cpu=workers,memory=memory,seconds=1800)
             return self.answers.offer(spec, priority=(2,rank), dependencies=[source],
                     precision_adapter=adapter, cpu=1, memory=config['memory'], seconds=config['seconds'])
         priority = ((0, 0, 0, rank) if self.closing and action['kind']=='TERMINAL'
