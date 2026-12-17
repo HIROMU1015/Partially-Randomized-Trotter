@@ -38,14 +38,11 @@ def precision_group(loop, source):
 
 
 def h8_precision_memory(group, peaks, config, margin):
-    # Only the active grid uses the smaller reservation. Pure RTE is a reference.
-    old = config['fallback_memory']
+    # Bootstrap only unseen groups. Historical maxima survive worker restarts.
     if not group or group.startswith('RTE/'):
-        return old
+        return config['reference_memory']
     peak = peaks.get(group, 0)
-    if peak > 2 * 2**30:
-        return max(old, math.ceil(peak * margin))
-    return config['memory']
+    return math.ceil(peak * margin) if peak else config['memory']
 
 
 def contender_fits(task, used, capacity):
@@ -433,7 +430,7 @@ class Planner:
 
         h6 = self.run.get('molecule') == 'H6'
         config = self.run.get('precision') or {}
-        h8_grid = self.run.get('molecule') == 'H8' and 'fallback_memory' in config
+        h8_grid = self.run.get('molecule') == 'H8' and 'reference_memory' in config
         capacity = max((n['memory'] for n in nodes.values()), default=0)
         margin = self.ops.get('margin', 1.25)
 
@@ -915,9 +912,9 @@ class Planner:
         if getattr(loop, 'precision', None):
             status['precision'] = loop.precision.report()
             if h8_grid:
-                status['precision']['restored'] = {
+                status['precision']['peak_bytes'] = {
                     g: peak for g, peak in self.precision_peaks.items()
-                    if g and not g.startswith('RTE/') and peak > 2 * 2**30}
+                    if g and not g.startswith('RTE/')}
         if getattr(loop, 'leader_prices', None):
             status['leader_prices'] = loop.leader_prices.status
             status['leader_price_seconds'] = loop.leader_prices.seconds

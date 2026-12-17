@@ -2685,12 +2685,12 @@ def test_shared_node_limits_dispatch_and_launch(tmp_path, monkeypatch):
     assert len(w.active) == 10 and len(w.queue) == 3
 
 
-def test_h8_precision_returns_only_over_half_group_and_keeps_running(tmp_path):
+def test_h8_precision_tracks_group_max_and_keeps_running(tmp_path):
     from types import SimpleNamespace as NS
     from trottertracks.rpe_minimal_planner import h8_precision_memory
     G, old = 2**30, 14658800640
     cfg = fixture(tmp_path, [.1]*4)
-    control = dict(memory=4*G, fallback_memory=old)
+    control = dict(memory=2*G, reference_memory=old)
     replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8', precision=control))
     ops = read(tmp_path/'OPS.json')
     replace(tmp_path/'OPS.json', dict(ops, nodes=dict(a=dict(cpu=60, memory=40*G, task_memory=4*G))))
@@ -2706,22 +2706,24 @@ def test_h8_precision_returns_only_over_half_group_and_keeps_running(tmp_path):
         p.answers.rows[src] = dict(configuration_id=src,outcome_status='INCONCLUSIVE')
         p.answers.pending[k].update(precision_adapter=True,dependencies=[src],memory=old)
     p.answers.pending[keys[3]].update(diagnostic='3',memory=10*G)
-    p.precision_samples.append(('0',2*G))
+    p.precision_samples.extend([('0',G),('1',G//2)])
     p.distribute()
     w.receive()
     assert set(w.queue)==set(keys[:3])
-    assert all(t['memory']==4*G for t in w.queue.values())
+    assert w.queue[keys[0]]['memory']==w.queue[keys[1]]['memory']==5*G//4
+    assert w.queue[keys[2]]['memory']==2*G
     numbers = {k:t['number'] for k,t in w.queue.items()}
     w.active[keys[0]]=w.queue.pop(keys[0])
     replace(w.heartbeat,dict(beat(tmp_path),seq=2,queued=list(w.queue),running=list(w.active),
                              received=w.received))
-    p.precision_samples.append(('0',2*G+1))
+    p.precision_samples.extend([('0',2*G+1),('1',G),('2',G//8)])
+    p.retry_memory[keys[2]]=3*G
     p.distribute()
     w.receive()
-    assert w.active[keys[0]]['memory']==4*G
-    assert w.queue[keys[1]]['memory']==old
-    assert w.queue[keys[2]]['memory']==4*G
+    assert w.active[keys[0]]['memory']==5*G//4
+    assert w.queue[keys[1]]['memory']==5*G//2+2
+    assert w.queue[keys[2]]['memory']==3*G
     assert all(t['number']==numbers[k] for k,t in w.queue.items())
     assert h8_precision_memory('RTE/4th',{},control,1.25)==old
-    assert h8_precision_memory('FULL_PF/2nd',{},control,1.25)==4*G
-    assert h8_precision_memory('TRUNCATED_PF/4th',{},control,1.25)==4*G
+    assert h8_precision_memory('FULL_PF/2nd',{},control,1.25)==2*G
+    assert h8_precision_memory('TRUNCATED_PF/4th',{},control,1.25)==2*G
