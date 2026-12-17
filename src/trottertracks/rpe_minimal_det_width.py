@@ -44,6 +44,15 @@ def sections(table, run, plan, worker, pending=None):
                 continue
             if row['fixed_plan_sha256'] != fixed:
                 continue
+            # The measured verdict and q range remain those of the publication.
+            # A later pass supersedes the provisional H8 policy automatically.
+            if (molecule == 'H8' and formula == '4th(m5_best)'
+                    and (row.get('status') == 'pending' or row.get('verdict') == '幅なし')
+                    and row.get('reference_width')):
+                width = Fraction(row['reference_width'])
+                if Fraction(1,20) <= width < 1:
+                    rows[g] = row.get('q_min'),row.get('q_max'),width
+                    continue
             if row.get('status') == 'pending':
                 if pending is not None:
                     pending.add(g)
@@ -101,7 +110,11 @@ class Widths:
 
     def summary(self):
         cfg = self.config if isinstance(self.config,dict) else {}
+        reference = {g:str(self.rows[g][2]) for row in cfg.get('sections',()) if row.get('reference_width')
+                     and (g := row['method']+'/'+row['formula']) in self.rows
+                     and (row.get('status') == 'pending' or row.get('verdict') == '幅なし')}
         return dict(version=cfg.get('version'),sha256=cfg.get('sha256'),
+                    **({'reference_widths':reference} if reference else {}),
                     active=sorted(self.rows),pending=sorted(self.pending),errors=self.errors,violations=self.invalid,
                     above_verified_q={g:len(self.above[g]) for g in self.rows},
                     checked=len(self.checked))
@@ -112,7 +125,8 @@ class Widths:
             return
         _,hi,delta = self.rows[g]
         # q_max describes the observations, not the scope of the price model.
-        self.above[g].update(c['id'] for c in case['rounds'] if c['q']>hi)
+        if hi is not None:
+            self.above[g].update(c['id'] for c in case['rounds'] if c['q']>hi)
         record = stage.loop.state['prices'].get(case['id'])
         if not record or record.get('compiler') != stage.loop.plan['compiler']:
             return

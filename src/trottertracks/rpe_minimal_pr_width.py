@@ -59,7 +59,7 @@ class PRWidths:
 
     def load(self, rows):
         self.rows = defaultdict(list)
-        self.outside = None
+        self.outside = {}
         for formula, band, lo, hi, delta, qmax in rows:
             self.rows[formula].append((lo,hi,formula+'/'+band,delta,qmax))
         self.quotes = {}
@@ -69,7 +69,7 @@ class PRWidths:
     def configure(self, loop):
         cfg = loop.planner.ops.get('pr_width')
         extra = loop.planner.ops.get('pr_width_fallback', {})
-        fallback = extra.get('H6', {}).get(M5) if self.system == 'H6' else None
+        fallback = dict(extra.get(self.system, {}))
         if cfg == self.config and fallback == self.fallback:
             return False
         self.config = cfg
@@ -85,11 +85,20 @@ class PRWidths:
             rows = ()
             self.errors['table'] = str(exc)[:140]
         self.load(rows)
-        if fallback == '3/50' and M5 in self.rows:
-            # A single violation disables the gaps and the upper tail together.
-            # qmax is descriptive only, as for the measured layers.
-            qmax = max(r[4] or 0 for r in self.rows[M5])
-            self.outside = (None, None, M5+'/fallback', Fraction(fallback), qmax)
+        for formula, value in fallback.items():
+            if not cfg or formula not in self.rows:
+                continue
+            try:
+                delta = Fraction(value)
+                if not 0 < delta < 1 or (formula == M5 and self.system == 'H6'
+                                         and delta != Fraction(3,50)):
+                    raise ValueError('invalid PR fallback')
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                self.errors[formula+'/fallback'] = str(exc)[:140]
+                continue
+            # Keep all unvalidated R values in one comparison group per formula.
+            qmax = max(r[4] or 0 for r in self.rows[formula])
+            self.outside[formula] = (None, None, formula+'/fallback', delta, qmax)
         self.changed.update('PR_DF/'+f for f in groups | set(self.rows))
         return True
 
@@ -99,8 +108,8 @@ class PRWidths:
             row = None
             if c['system']==self.system and c['method']=='PR' and c['K']==2 and c['prefix']:
                 row = next((r for r in self.rows.get(c['formula'],()) if r[0]<=c['R_outer']<=r[1]),None)
-                if row is None and c['formula'] == M5:
-                    row = self.outside
+                if row is None or (row[3] is None and c['formula'] != M5):
+                    row = self.outside.get(c['formula'],row)
             self.layers[pid] = row
         return self.layers[pid]
 
@@ -185,7 +194,7 @@ class PRWidths:
         cfg = self.config or {}
         layers = list(self.rows.values())
         if self.outside:
-            layers.append([self.outside])
+            layers.append(self.outside.values())
         return dict(version=cfg.get('version'),sha256=cfg.get('sha256'),
                     checked=len(self.checked),violations=self.invalid,errors=self.errors,
                     active=sorted(k for rows in layers for _,_,k,d,_ in rows
@@ -199,7 +208,7 @@ class PRWidths:
             cell = rounds[pid]
             row = self.layer(cell)
             if self.width(cell):
-                key = 'fallback' if row is self.outside else 'covered'
+                key = 'fallback' if row[2].endswith('/fallback') else 'covered'
             else:
                 key = 'no_width' if row else 'outside'
             counts[key] = counts.get(key, 0) + 1

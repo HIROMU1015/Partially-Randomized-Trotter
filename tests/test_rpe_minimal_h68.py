@@ -439,6 +439,35 @@ def width_fixture(q=64):
     return s,c,t
 
 
+@pytest.mark.parametrize('method',['FULL_PF','TRUNCATED_PF'])
+def test_h8_reference_width_followed_by_publication(method):
+    s,c,t = width_fixture()
+    l = s.loop
+    formula = '4th(m5_best)'
+    group = method+'/'+formula
+    c.update(formula=formula,method=method)
+    row, = t['sections']
+    row.update(method=method,formula=formula,status='pending',verdict='幅なし',
+               delta=None,q_min=None,q_max=None,reference_width='1/20')
+    l.planner.ops['det_width'] = t
+    w = s.widths
+    assert w.configure(l)
+    w.index(s,c)
+    assert w.bounds(group,'x','X',100)==(95,105)
+    assert w.endpoint(c,[(('x','X'),1),(('paid','Y'),2)],
+                      {('x','X'):100,('paid','Y'):50},{'x'})==205
+    assert w.summary()['reference_widths']=={group:'1/20'} and not w.pending
+    for verdict,delta,ref,expected in [('幅なし',None,'7/100',(93,107)),
+                                        ('合格','1/100','7/100',(99,101))]:
+        updated = dict(row,status='complete',verdict=verdict,delta=delta,reference_width=ref,
+                       q_min=3,q_max=64)
+        l.planner.ops['det_width'] = dict(t,sections=[updated])
+        assert w.configure(l)
+        w.index(s,c)
+        assert w.bounds(group,'x','Y',100)==expected
+    assert 'reference_widths' not in w.summary()
+
+
 def test_det_width_both_winners_and_reversible_defer():
     s,c,t = width_fixture()
     l = s.loop
@@ -794,6 +823,45 @@ def test_m5_fallback_excludes_other_formulas_and_h8():
         assert widths.width(dict(cell,id=formula,formula=formula,R_outer=24)) is None
     widths,cell = m5_widths('H8')
     assert widths.width(dict(cell,R_outer=24)) is None
+
+
+def test_pr_formula_width_for_unvalidated_layer_and_gaps():
+    stage,case,row = pr_fixture()
+    w,loop = stage.pr_widths,stage.loop
+    ops = loop.planner.ops
+    ops['pr_width']['sections'].extend([
+        dict(row,formula='2nd',r_min=1,r_max=1,delta='9/100'),
+        dict(row,formula='2nd',band='mid',r_min=60,r_max=180,verdict='幅なし',delta=None),
+        dict(row,band='mid',r_min=60,r_max=180,verdict='幅なし',delta=None),
+        dict(row,band='large',r_min=600,r_max=1397,delta='3/100')])
+    ops['pr_width_fallback'] = {'H6': {'2nd':'3/25','4th':'1/10'}}
+    assert w.configure(loop)
+    cell, = case['rounds']
+    for formula,r,percent in [('2nd',1,9),('2nd',100,12),('2nd',512,12),
+                              ('4th',3,1),('4th',100,10),('4th',600,3),('4th',2000,10)]:
+        x = dict(cell,id=(formula,r),formula=formula,R_outer=r,q=4096,prefix=1)
+        assert w.width(x)==Fraction(percent,100)
+    assert not w.width(dict(cell,id='pure',prefix=0))
+    ops['pr_width_fallback']['H6'].pop('4th')
+    assert w.configure(loop) and w.width(x) is None
+
+
+def test_formula_endpoints_keep_direct_and_measure_no_leader_paths():
+    stage,case,row = pr_fixture()
+    w,loop = stage.pr_widths,stage.loop
+    loop.planner.ops['pr_width_fallback'] = {'H6': {'4th':'1/10'}}
+    row.update(verdict='幅なし',delta=None)
+    w.configure(loop)
+    case['rounds'].append(dict(case['rounds'][0],id='paid'))
+    for i in range(8):
+        loop.paid.add(('paid',i))
+        stage.samples['paid',i] = dict(X=100,Y=200)
+    wanted = {}
+    assert stage.pr_upper(case,dict(N_X=[1,3],N_Y=[2,4]),wanted,{}) == (1650,{'winner'})
+    assert not wanted
+    assert list(w.lower(case,[0]*4,loop.paid))==[90,180,0,0]
+    w.invalid['4th/fallback'] = {}
+    assert w.width(case['rounds'][0]) is None
 
 
 def test_h6_spare_precision_continues_rank_and_skips_closed_or_pr():
