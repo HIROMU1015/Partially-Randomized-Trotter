@@ -71,10 +71,14 @@ def applicable(data, cell, *, production=False):
             continue
         if 0 <= fraction(layer['delta']) < 1:
             matches.append(layer)
-    if extend and not in_layer and cell['formula'] == '4th(m5_best)' and cell['R_outer'] > 11:
+    if extend and not in_layer:
         fallback = data.get('fallback', {}).get(cell['formula'])
-        if fallback and cell['prefix'] in fallback['LD'] and fraction(fallback['delta']) == Fraction(3, 50):
-            return fallback
+        if fallback:
+            if cell['formula'] in ('2nd', '4th') and 0 < fraction(fallback['delta']) < 1:
+                return fallback
+            if (cell['formula'] == '4th(m5_best)' and cell['R_outer'] > 11
+                    and cell['prefix'] in fallback['LD'] and fraction(fallback['delta']) == Fraction(3, 50)):
+                return fallback
     return matches[0] if len(matches) == 1 else None
 
 

@@ -8,6 +8,7 @@ import time
 from .rpe_minimal_screen import comparison_group, pr_group
 from .rpe_minimal_precision import LIMIT, PASS, FAIL
 from .rpe_price_policy import fraction
+from .rpe_minimal_leaders import deterministic_interval
 from .rpe_kappa_price_screen import _interval
 from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
 from .rpe_scaled_shots import TERMINAL_MSE_PRUNED
@@ -57,7 +58,7 @@ def price_axes(l, case):
                 q=direct[k]
                 point=fraction(q['unit_price_RZ'])
                 fixed=q['kind']=='DIRECT_COMPILED_RZ'
-                yield point if fixed else 0,0,point,fixed
+                yield deterministic_interval(q,l.samer)[0],0,point,fixed
                 continue
             rec=l.samer.current.get(k)
             bound=_interval(rec) if rec else None

@@ -226,12 +226,12 @@ def test_reference_precision_not_offered_in_band_without_a_pass():
     assert not list(p.ordered())
 
 
-def test_fourth_open_minimum_uses_same_price_rule_in_kappa(monkeypatch):
-    for formula in ('4th', '4th(m5_best)'):
-        check_fourth_price_deferral(monkeypatch, formula)
+def test_pr_open_minimum_uses_same_price_rule_in_kappa(monkeypatch):
+    for formula in ('2nd', '4th', '4th(m5_best)'):
+        check_pr_price_deferral(monkeypatch, formula)
 
 
-def check_fourth_price_deferral(monkeypatch, formula):
+def check_pr_price_deferral(monkeypatch, formula):
     import test_rpe_kappa_price_screen as fake
     from trottertracks.rpe_minimal_screen import WaveScreen
     from trottertracks.rpe_hchain_adaptive_scope import kappa_frontier
@@ -253,6 +253,9 @@ def check_fourth_price_deferral(monkeypatch, formula):
         row['minimum_status'] = status
         assert frontier()['status'] == 'CLOSED_BY_PRICE_RULE'
         assert 'determination_kappa' not in row
+    if formula == '2nd':
+        row['minimum_status'] = 'ESTIMATED_PRICE_DEFERRED'
+        assert frontier()['status'] == 'CLOSED_BY_PRICE_RULE'
     assert screen._exploratory_row(dict(row,execution_hold=True)).get('determination_kappa') is None
     screen.leaders[group] = (1, False, c['id'])
     assert frontier()['status'] == 'WAITING_FOR_POINT'

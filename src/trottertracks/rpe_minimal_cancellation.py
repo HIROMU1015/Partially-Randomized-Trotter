@@ -9,6 +9,7 @@ from .rpe_minimal_import import scientific_key
 from .rpe_minimal_selector import allocation_request
 from .rpe_minimal_store import read
 from .rpe_price_policy import fraction
+from .rpe_minimal_leaders import deterministic_interval
 from .rpe_scaled_shots import EPSILON
 
 LIMIT = Fraction(EPSILON)
@@ -302,7 +303,7 @@ class Neighbors:
                 if not methods:
                     return False
                 axes = l.leader_prices.axes(next(iter(methods.values()))['axes'])
-                costs = [fraction(a['unit_price_RZ']) if a['kind']=='DIRECT_COMPILED_RZ' else 0 for a in axes]
+                costs = [deterministic_interval(a,l.samer)[0] for a in axes]
             lower = sum(n*c for n,c in zip(vector,costs,strict=True))
             isolated = cid in info['isolated'] and row['minimum_status']=='GRID_MINIMUM_CONFIRMED'
             if not clears_both(info,cid,lower,isolated):

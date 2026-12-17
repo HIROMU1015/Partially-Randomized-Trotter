@@ -11,8 +11,20 @@ GROUPS = {method+'/'+formula for method in ('FULL_PF','TRUNCATED_PF','PR_DF')
           for formula in ('2nd','4th','4th(m5_best)')} - {'PR_DF/2nd'}
 
 
+def deterministic_interval(axis, market):
+    """H4 direct prices take precedence over the formula-wide model band."""
+    point = fraction(axis['unit_price_RZ'])
+    if axis['kind'] == 'DIRECT_COMPILED_RZ':
+        return point, point
+    delta = getattr(market, 'data', {}).get('deterministic_delta')
+    if delta and axis['kind'] == 'CONDITIONAL_COMPILED_PRICE_MODEL' and point > 0:
+        width = fraction(delta)
+        return point*(1-width), point*(1+width)
+    return 0, None
+
+
 def plan_prices(case, best, axes, market):
-    """Only P4 and the current validated layer can supply a PR upper endpoint."""
+    """Use direct prices or the current H4 model upper endpoints."""
     pr = case['method'] == 'PR_DF'
     upper, need = Fraction(), {}
     for cell, x, y in zip(case['rounds'], best['N_X'], best['N_Y'], strict=True):
@@ -30,10 +42,10 @@ def plan_prices(case, best, axes, market):
                 value = fraction(rec['hi'])
             else:
                 quote = axes[pid,axis]
-                if quote['kind'] != 'DIRECT_COMPILED_RZ':
+                _, value = deterministic_interval(quote, market)
+                if value is None:
                     need[pid] = cell
                     continue
-                value = fraction(quote['unit_price_RZ'])
             upper += n*value
     return need, None if need else upper
 

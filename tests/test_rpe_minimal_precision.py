@@ -229,3 +229,22 @@ def test_closure_uses_only_accepted_precision_for_this_source_and_allocation():
         Round.decision_status(loop, action, '1', other)
     with pytest.raises(ValueError, match='Different refined closure'):
         Round.decision_status(loop, dict(action, allocation=m.allocation_id(other)), '1', other)
+
+
+def test_h4_deterministic_model_band_uses_exact_direct_prices():
+    from trottertracks.rpe_minimal_leaders import plan_prices
+    from trottertracks.rpe_minimal_closing import bounds, price_axes
+    market = Obj(data={'deterministic_delta':'1/20'})
+    axes = [dict(physical_id=pid,axis=a,unit_price_RZ=101,
+                 kind='DIRECT_COMPILED_RZ' if pid=='a' else 'CONDITIONAL_COMPILED_PRICE_MODEL')
+            for pid in ('a','b') for a in 'XY']
+    costs = {(q['physical_id'],q['axis']):q for q in axes}
+    loop = Obj(leader_prices=Obj(axes=lambda x:x),samer=market,search=Obj(price_screen=None),
+               state=dict(prices={'test':dict(methods={'PF':dict(axes=axes)})}))
+    for method in ('FULL_PF','TRUNCATED_PF'):
+        for formula in ('2nd','4th','4th(m5_best)'):
+            case = dict(id='test',method=method,formula=formula,rounds=[dict(id='a',q=1),dict(id='b',q=99999)])
+            assert plan_prices(case,dict(N_X=[2,0],N_Y=[0,1]),costs,market)==({},202+Fraction(2121,20))
+            lo,real,missing,gain = bounds(case,dict(vector=[2,0,0,1]),price_axes(loop,case))
+            assert not missing and lo==real==202+Fraction(1919,20)
+            assert gain=={1:Fraction(101,20)}

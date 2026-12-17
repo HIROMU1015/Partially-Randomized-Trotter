@@ -477,3 +477,34 @@ def test_pure_rte_keeps_recorded_scope():
         c = dict(system='H4', method='PR', K=2, formula=formula,
                  prefix=0, R_outer=r, q=8, actual_step=Fraction(1,2))
         assert (price.applicable(m5_table(), c, production=True) or {}).get('delta')==expected
+
+
+def test_h4_formula_width_fills_only_uncovered_pr_cells(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from trottertracks.rpe_minimal_leaders import plan_prices
+    data = read(Path(__file__).parents[1]/'scripts/rpe_minimal_h4_samer_layers_20261217_1.json')
+    old = m5_table()
+    assert old['layers'] == data['layers']
+    assert old['fallback']['4th(m5_best)'] == data['fallback']['4th(m5_best)']
+    for formula,minimum,validated,pp in [('2nd',1,'1/50',17),('4th',3,'3/100',10)]:
+        cell = dict(fixture(tmp_path)[0], formula=formula, prefix=1, R_outer=365, m=0)
+        for ld in (1, 5, 9):
+            for q in (1, 3, 64, 513, 4096):
+                c = dict(cell, q=q, prefix=ld)
+                assert price.applicable(data,c) is None
+                assert price.applicable(data,dict(c,prefix=0),production=True) is None
+                assert price.applicable(data,dict(c,system='H6'),production=True) is None
+                assert price.applicable(data,dict(c,R_outer=minimum),production=True)['delta']==validated
+                assert Fraction(price.applicable(data,c,production=True)['delta'])==Fraction(pp,100)
+        rows,jobs = price.quote(data,'mock',cell,
+            lambda p,i: None if p=='target' else dict(X=100,Y=200),8,production=True)
+        assert not jobs and _interval(rows['target','X'])==(100-pp,100+pp)
+        assert rows['target','X']['basis']['outside_r']
+        direct,jobs = price.quote(data,'mock',dict(cell,id='direct'),
+            lambda p,i: dict(X=101,Y=42),8,production=True)
+        assert not jobs and direct['direct','X']['stage']=='P4'
+        market=SimpleNamespace(current={**rows,**direct},
+                               spec=dict(validation_version=data['validation_version'],sha256='mock'))
+        case=dict(method='PR_DF',rounds=[cell,dict(cell,id='direct')])
+        assert plan_prices(case,dict(N_X=[2,1],N_Y=[3,0]),{},market)==({},8*(100+pp)+101)

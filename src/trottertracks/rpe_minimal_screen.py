@@ -33,10 +33,14 @@ class WaveScreen(KappaPriceScreen):
         case = self.cases.get(cid)
         # An unresolved MSE can block the ordinary minimum, even though
         # SameR already rejected every surviving shot vector on price.
+        # A screened second-order row can contain both deferred shots
+        # and older outcomes. Recheck the full grid against today's U.
+        deferred = (case and comparison_group(case) == 'PR_DF/2nd'
+                    and row.get('minimum_status') == 'ESTIMATED_PRICE_DEFERRED')
         if (projected is not row or self.system != 'H4' or not case
-                or comparison_group(case) not in ('PR_DF/4th', 'PR_DF/4th(m5_best)')
-                or row.get('minimum_status') not in ('PROVISIONAL_EVALUATED_MINIMUM',
-                    'MSE_PASS_COST_UNAVAILABLE', 'NO_CONFIRMED_GRID_POINT')
+                or comparison_group(case) not in ('PR_DF/2nd', 'PR_DF/4th', 'PR_DF/4th(m5_best)')
+                or (not deferred and row.get('minimum_status') not in ('PROVISIONAL_EVALUATED_MINIMUM',
+                    'MSE_PASS_COST_UNAVAILABLE', 'NO_CONFIRMED_GRID_POINT'))
                 or row.get('determination_kappa') or not row.get('allocations')
                 or (row.get('adaptive_shots') or {}).get('wait')
                 or not self._eligible(case) or cid == self.leaders[self.leader_key(case)][2]):
