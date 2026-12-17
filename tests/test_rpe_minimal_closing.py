@@ -262,3 +262,39 @@ def check_pr_price_deferral(monkeypatch, formula):
     lower = sum(x*y for x,y in zip(screen._grid(0)[0], screen._prices(c,c)))
     screen.leaders[group] = (lower, False, 'other')
     assert frontier()['status'] == 'WAITING_FOR_POINT'
+
+
+def test_explicit_p4_add_for_closed_pr_group():
+    import pytest
+    group='PR_DF/4th'
+    cell=dict(id='pid')
+    case=dict(method='PR_DF',formula='4th',prefix=7,rounds=[cell])
+    pending={}
+    def offer(c,pid,r,i,leader):
+        assert (c,pid,r,i,leader)==(case,'pid',cell,7,'direct')
+        pending['key']=dict(leader_price=[pid,i])
+        return 'key'
+    market=Obj(deferred=set(),p4_paths={},jobs={},offer=offer,
+               current={('pid',a):dict(stage='P3') for a in 'XY'})
+    loop=Obj(planner=Obj(assigned={}),answers=Obj(pending=pending),paid=set(),
+             cases={'cid':case},samer=market,leader_prices=Obj(adapter='direct',pending={}))
+    closing=Obj(l=loop,pending={},wanted={},groups={group:{'cid':[(dict(status=PASS),None)]}},
+                capacity=48,budgets=lambda c,r:(21,2400))
+    monitor=Monitor(closing)
+    t=dict(kind='P4',physical_id='pid',path=7)
+    target=dict(t,configuration_id='cid')
+    for invalid in (t,dict(target,path=8),dict(target,physical_id='elsewhere'),dict(target,kind='compile')):
+        with pytest.raises(ValueError):
+            monitor.resolve(invalid,None)
+    cpu,build=monitor.resolve(target,None)
+    assert cpu==2400 and build()=='key' and not closing.pending
+    assert pending['key']['priority']>[0,-.5] and list(monitor.groups(pending['key']))==[group]
+    with pytest.raises(ValueError,match='already active'):
+        monitor.resolve(target,None)
+    pending.clear()
+    closing.capacity=20
+    with pytest.raises(ValueError,match='node memory'):
+        monitor.resolve(target,None)
+    loop.paid.add(('pid',7))
+    with pytest.raises(ValueError,match='accepted'):
+        monitor.resolve(target,None)

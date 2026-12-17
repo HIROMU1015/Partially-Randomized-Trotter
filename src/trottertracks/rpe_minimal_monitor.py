@@ -7,7 +7,7 @@ import time
 from .rpe_minimal_screen import comparison_group
 from .rpe_minimal_memory import shape
 from .rpe_minimal_store import replace
-from .rpe_phase2_decision import allocation_id
+from .rpe_phase2_decision import allocation_id, PASS
 
 
 def kind(task):
@@ -96,7 +96,26 @@ class Monitor:
             if any(k in l.answers.pending or k in self.p.assigned for k in
                    (market.jobs.get(pair),self.closing.pending.get(pair),l.leader_prices.pending.get(pair))):
                 raise ValueError('already active')
-            if task_type=='calibration' and pair in market.needed:
+            if task_type=='P4' and 'configuration_id' in target:
+                # An explicit direct quote can concern a passed design even
+                # after the group closed. It has no automatic contender owner.
+                cid=target['configuration_id']
+                case=l.cases[cid]
+                g=comparison_group(case)
+                cell=next((r for r in case['rounds'] if r['id']==pid),None)
+                if (not g.startswith('PR_DF/') or cell is None or i>=8
+                        or not any(a['status']==PASS for a,_ in self.closing.groups[g].get(cid) or ())
+                        or not all(market.current.get((pid,a),{}).get('stage')=='P3' for a in 'XY')):
+                    raise ValueError('expected a passed PR model cell')
+                if (any(t.get('leader_price')==[pid,i] for t in l.answers.pending.values())
+                        or any(t.get('leader_price')==[pid,i] for _,t in self.p.assigned.values())):
+                    raise ValueError('already active')
+                memory,cpu=self.closing.budgets(case,cell)
+                def build():
+                    key=market.offer(case,pid,cell,i,leader=l.leader_prices.adapter)
+                    l.answers.pending[key].update(priority=[0,4,0,pid,i],contender=g)
+                    return key
+            elif task_type=='calibration' and pair in market.needed:
                 case,target_id,cell,i=market.needed[pair]
                 if case.get('id') in getattr(l,'reference_ids',()):
                     raise ValueError('reference only')
