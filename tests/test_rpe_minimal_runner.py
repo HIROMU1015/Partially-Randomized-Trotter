@@ -2595,3 +2595,60 @@ def test_h68_running_diagnostic_survives_neighbor_restore(tmp_path):
     p.distribute()
     assert not p.assigned
     assert json.loads(p.inbox('a').read_text())['withdraw'] == ['check']
+
+
+def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    node, G = 'cpucluster041', mod.GIB
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+        live_cpu_backfill=True, nodes={node:dict(cpu=96, memory=340*G)}))
+    now, spare = [10.], [0]
+    w = Worker(tmp_path, node, 1, clock=lambda:now[0], memory=lambda:250*G)
+    w.active['old'] = dict(memory=328*G, cpu=1, key='old')
+    w.actual_cpu = 20
+    monkeypatch.setattr(w, 'cpu_ticks', lambda: (int(now[0]*20*os.sysconf('SC_CLK_TCK')), 0))
+    monkeypatch.setattr(w.live, 'budget', lambda *a, **kw:spare[0]*G)
+    monkeypatch.setattr(w, 'start', lambda t,ops:w.active.update({t['key']:t}))
+    monkeypatch.setattr(w, 'check_stalls', lambda:None)
+    monkeypatch.setattr(w, 'collect', lambda:None)
+    head = dict(key='a', number=202491, memory=22*G, cpu=1.6, seconds=60,
+                priority=[-1,9,2,1,203,0,0,1], kind='PREPARATION:compile', price_units=203)
+    small = dict(key='s', number=3, memory=10*G, cpu=1.6, seconds=60,
+                 priority=[-1,10], kind='PREPARATION:audit')
+    assert mod.reserve_compile_head(head)
+    for other in (dict(priority=[0]), dict(priority=[-2]), dict(price_units=None),
+                  dict(price_deferred=True), dict(backfill_only=True), dict(kind='PREPARATION:audit')):
+        assert not mod.reserve_compile_head(dict(head, **other))
+    w.queue.update(a=head, s=small, b=dict(small,key='b',number=2,memory=16*G,priority=[-1,8]))
+    w.tick(cfg)
+    assert w.holding is None and w.active.pop('s') == small
+    w.queue['b']['price_deferred'] = True
+    w.queue['s'] = small
+    now[0] += 1
+    w.tick(cfg)
+    assert w.holding == '202491' and list(w.active)==['old']
+    now[0] += 3601
+    spare[0] = 10
+    w.tick(cfg)
+    assert w.active['s']['backfill'] and w.holding=='202491'
+    assert read(w.heartbeat)['head_waits']['202491']['idle']==76*3601
+    w.active['old']['memory'] = 300*G
+    w.queue['z'] = dict(small, key='z', number=4)
+    now[0] += 1
+    w.tick(cfg)
+    assert w.holding is None and w.head_waits['202491']['idle']==76*3602
+    assert list(w.active)==['old','s','a','z'] and not w.active['z'].get('backfill')
+    w.queue['b'] = dict(head, key='b', number=2, memory=14*G)
+    w.tick(cfg)
+    assert w.holding=='2'
+    spare[0] = 14
+    w.tick(cfg)
+    assert not w.holding and w.active['b']['backfill']
+    w.queue['x'] = dict(head, key='x', number=5)
+    w.tick(cfg)
+    assert w.holding=='5'
+    del w.queue['x']
+    w.tick(cfg)
+    assert w.holding is None
