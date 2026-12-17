@@ -207,3 +207,40 @@ def test_h6_v2_peak_bands_do_not_mix_pure_rte_and_active_precision():
     assert size('p') == 3.75*gib
     peaks['PF'] = 4*gib + 1
     assert size('b') == 5*gib + 2
+
+
+def test_h6_precision_peak_rollback_is_strict_and_per_group():
+    from trottertracks.rpe_minimal_planner import precision_memory
+    cases = {k:dict(method=method, formula=formula, prefix=prefix)
+             for k,method,formula,prefix in (
+             ('t','TRUNCATED_PF','2nd',1), ('y','TRUNCATED_PF','4th',1),
+             ('p','PR_DF','2nd',1), ('q','PR_DF','4th',1),
+             ('m','PR_DF','4th(m5_best)',1), ('r','PR_DF','2nd',0))}
+    loop = Obj(cases=cases, answers=Obj(rows={k:dict(configuration_id=k) for k in cases}))
+    peaks = Counter(PR=4*2**30)
+    def size(k):
+        return precision_memory(loop, k, peaks, 1.25, 14*2**30)
+    expected = [768,896,3456,1792,5120,14336]
+    assert [size(k) for k in cases] == [v*2**20 for v in expected]
+    for key in 'tp':
+        c = cases[key]
+        group = (c['method'], c['formula'])
+        half = size(key)//2
+        peaks[group] = half
+        assert size(key) == 2*half
+        peaks[group] += 1
+    assert size('t') == 2_437_191_680 and size('p') == 5*2**30
+    assert size('y') == 896*2**20 and size('q') == 1792*2**20
+
+
+def test_h6_neighbor_dp_packet(monkeypatch):
+    import rpe_hchain_q3 as q3
+    monkeypatch.setattr(q3, 'request_inputs', lambda req, expected_compiler:
+                        ('h6', ['rows'], [3], 'h', 'target', 'source', 'identity'))
+    monkeypatch.setattr(m, 'diagnostic', lambda packet, view, output, job, identity: job)
+    case = dict(method='TRUNCATED_PF', formula='2nd', rounds=[dict(system='H6')])
+    packet = dict(case=case, request=dict(route={}), plan=dict(compiler='old'), outcome={},
+                  action=dict(binding={}, diagnostic=True,terminal={}))
+    for formula, workers in [('2nd',8), ('4th',1)]:
+        case['formula'] = formula
+        assert m.execute(packet, 'view', None) == ('h6',['rows'],[3],'source',workers,'h','target')

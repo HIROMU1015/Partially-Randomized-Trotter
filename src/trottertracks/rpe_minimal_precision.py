@@ -81,8 +81,10 @@ def execute(packet, view, output):
     name, rows, shots, h, target, source, identity = q3.request_inputs(req, expected_compiler=plan['compiler'])
     b = a['binding']
     if a.get('diagnostic'):
+        from .rpe_hchain_diagnostic import diagnostic_resources
+        workers, _ = diagnostic_resources(case)
         return diagnostic(dict(packet,request=req,outcome=prior), view, output,
-                          (name,rows,shots,source,1,h,target), identity)
+                          (name,rows,shots,source,workers,h,target), identity)
     expected = binding(b['run'], b['plan'], req['request_id'], case, req, proof, target)
     if (b != expected or a['id'] != digest(expected) or a['allocation'] != b['allocation']
             or a['evaluator'] != VERSION or prior['request_id'] != req['request_id']

@@ -1151,7 +1151,18 @@ class Round:
         backend.screen_files = self.planner.run['screen_files']
         if action['kind'] == 'MSE':
             config = self.precision.config
-            adapter = config['diagnostic_adapter' if action.get('diagnostic') else 'adapter']
+            adapter = config['adapter']
+            if action.get('diagnostic'):
+                from .rpe_hchain_diagnostic import diagnostic_resources
+                # An inherited packet must keep the adapter that defines its key.
+                assigned = next((job for _, job in self.planner.assigned.values()
+                                 if job.get('diagnostic') == source), None)
+                if assigned:
+                    adapter = assigned['precision_adapter']
+                    workers, memory = assigned['cpu'], assigned['memory']
+                else:
+                    workers, memory = diagnostic_resources(packet['case'])
+                    adapter = dict(config['diagnostic_adapter'], task_cpu_count=workers)
             backend.screen_files = dict(backend.screen_files or {}, MSE=adapter['preparation_adapter_manifest']['files'])
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
@@ -1163,7 +1174,7 @@ class Round:
         if action['kind'] == 'MSE':
             if action.get('diagnostic'):
                 return self.answers.offer(spec, priority=(0,-.5), dependencies=[source],diagnostic=source,
-                                          precision_adapter=adapter,cpu=1,memory=10*2**30,seconds=1800)
+                                          precision_adapter=adapter,cpu=workers,memory=memory,seconds=1800)
             return self.answers.offer(spec, priority=(2,rank), dependencies=[source],
                     precision_adapter=adapter, cpu=1, memory=config['memory'], seconds=config['seconds'])
         return self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])

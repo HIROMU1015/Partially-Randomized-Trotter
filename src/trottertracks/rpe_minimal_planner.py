@@ -19,12 +19,33 @@ def precision_band(loop, source):
         return 'PR' if case.get('prefix') else 'RTE'
 
 
+# Three times the observed maximum, rounded up to 128 MiB (H6, Dec 17).
+# Keep the original family peak as the fallback, including across restarts.
+H6_PRECISION_MIB = {
+    ('TRUNCATED_PF', '2nd'): 768,
+    ('TRUNCATED_PF', '4th'): 896,
+    ('PR_DF', '2nd'): 3456,
+    ('PR_DF', '4th'): 1792,
+}
+
+
+def precision_group(loop, source):
+    case = loop.cases.get(loop.answers.rows.get(source, {}).get('configuration_id'), {})
+    return case.get('method'), case.get('formula')
+
+
 def precision_memory(loop, source, peaks, margin, default):
     # H6 V2 pilot maximum before the pure-RTE results raised the common estimate.
     band = precision_band(loop, source)
     if band not in ('PF', 'PR'):
         return default
-    return math.ceil(max(1_949_753_344, peaks[band]) * margin)
+    previous = math.ceil(max(1_949_753_344, peaks[band]) * margin)
+    group = precision_group(loop, source)
+    limit = H6_PRECISION_MIB.get(group, 0) * 2**20
+    # Reverting is sticky: peaks includes every accepted tree, even after restart.
+    if limit and 2 * peaks[group] <= limit:
+        return limit
+    return previous
 
 
 def contender_fits(task, used, capacity):
@@ -460,6 +481,9 @@ class Planner:
             for source, peak in self.precision_samples:
                 band = precision_band(loop, source)
                 self.precision_peaks[band] = max(peak, self.precision_peaks[band])
+                if band in ('PF', 'PR'):
+                    group = precision_group(loop, source)
+                    self.precision_peaks[group] = max(peak, self.precision_peaks[group])
             self.precision_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)

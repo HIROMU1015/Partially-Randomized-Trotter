@@ -68,7 +68,7 @@ def test_diagnostic_adapter_uses_original_q3(system,monkeypatch,tmp_path):
     import rpe_hchain_q3 as q3
     from trottertracks import rpe_minimal_precision as p
     plan=dict(binding=dict(system=system),target='target',owner='owner',compiler='compiler')
-    case=dict(id='cid',rounds=[dict(id='p')])
+    case=dict(id='cid',method='TRUNCATED_PF',formula='2nd',rounds=[dict(id='p',system=system)])
     source=dict(source_job='owner',view_commit=q3.RISK_COMMIT,configuration_id='cid')
     req=dict(configuration_id='cid',request_id='job',N_X=[2],N_Y=[1],route=dict(binding=plan['binding']))
     prior=dict(identity='i',request_id='job',MSE_lower='0',MSE_upper='1')
@@ -82,6 +82,7 @@ def test_diagnostic_adapter_uses_original_q3(system,monkeypatch,tmp_path):
     monkeypatch.setattr(res,'write',lambda *args:None)
     def measure(job):
         assert job[3]['evaluator']=='RPE_COUNT_DP'
+        assert job[4] == (8 if system == 'H6' else 1)
         moments=dict(bias=[0,1],variance=[0,1],mean_energy=[0,1])
         return dict(result=dict(moments=moments),MSE_lower='0',MSE_upper='1')
     monkeypatch.setattr(q3,'compute',measure)

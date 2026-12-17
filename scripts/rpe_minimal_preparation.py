@@ -24,7 +24,7 @@ def precision_profile(run, profile, adapter):
     rules = profile['preparation_profiles']
     base = next(item['profile'] for item in rules if item['stage'] == 'signal')
     selected = dict(base, **adapter)
-    selected.update(task_cpu_count=1, preparation_sources={**base['preparation_sources'], **run['views']})
+    selected.update(task_cpu_count=adapter.get('task_cpu_count', 1), preparation_sources={**base['preparation_sources'], **run['views']})
     rules.append(dict(stage='determination', provider='HCHAIN_DETERMINATION', profile=selected))
 
 
