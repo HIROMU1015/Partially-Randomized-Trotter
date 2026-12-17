@@ -886,3 +886,27 @@ def test_h6_spare_precision_continues_rank_and_skips_closed_or_pr():
     l.planner.run['molecule']='H8'
     l.planner.monitor.closed=lambda g:False
     assert not p.open_pf('3')
+
+
+def test_matched_price_reads_only_identical_paid_probe():
+    from trottertracks import rpe_hchain_schedule as schedule
+    from trottertracks.rpe_hchain_preparation_validation import price_counts
+    from trottertracks.rpe_minimal_loop import MatchedReceipts
+
+    plan = dict(owner='fixed', compiler='compiler')
+    cell = dict(system='H6', method='PR', formula='4th(m5_best)', prefix=6, m=6,
+                T=6.4, q=4, R_outer=16, K=2, delta=1.6, actual_step=schedule.enc(Fraction(1.6)))
+    cell['id'] = schedule.physical_id(cell)
+    receipt = dict(candidate=dict(cell, m=None, calibration_only=True), index=1,
+                   compiler='compiler', owner='fixed', cohort='H6_SCOPE_fixed',
+                   preparation_hash='a'*64, axes=dict(X=dict(rz=17), Y=dict(rz=19)))
+    reader = MatchedReceipts(NS(receipt_counts=price_counts), schedule)
+    assert reader.receipt_counts(plan, cell, receipt, 1) == dict(X=17, Y=19)
+    assert reader.receipt_counts(plan, cell, dict(receipt, candidate=cell), 1) == dict(X=17, Y=19)
+    for bad in [dict(receipt, candidate=dict(receipt['candidate'], **delta))
+                for delta in (dict(R_outer=17), dict(q=2), dict(m=5), dict(id='different'),
+                              dict(calibration_only=False), dict(delta=1.5))] + [
+                    dict(receipt, compiler='other'), dict(receipt, index=2),
+                    dict(receipt, cohort='other'), dict(receipt, axes=dict(X=dict(rz=0), Y=dict(rz=19)))]:
+        with pytest.raises(ValueError):
+            reader.receipt_counts(plan, cell, bad, 1)

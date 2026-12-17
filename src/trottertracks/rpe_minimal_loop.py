@@ -64,6 +64,34 @@ def terminal_upper(row):
     return upper
 
 
+class MatchedReceipts:
+    """Read a shared calibration path under its original, verified probe role."""
+
+    def __init__(self, provider, worker):
+        self.provider, self.worker = provider, worker
+
+    def __getattr__(self, name):
+        return getattr(self.provider, name)
+
+    def receipt_counts(self, plan, cell, path, index):
+        try:
+            return self.provider.receipt_counts(plan, cell, path, index)
+        except ValueError as error:
+            if (str(error) != 'Scoped price receipt differs for candidate'
+                    or cell.get('method') != 'PR' or cell.get('m') is None
+                    or 'calibration_only' in cell or cell.get('q') not in (1, 2, 4)):
+                raise
+            # An adaptive round can coincide with an already paid same-R probe.
+            # Rebuild the probe, never take the expected fields from the receipt.
+            from .rpe_hchain_adaptive_price import samer_designs
+            case = dict(method='PR_DF', rounds=[cell])
+            anchors = samer_designs([case], cell['id'], self.worker)[0]['anchors']
+            probe = next(x for x in anchors if x['q'] == cell['q'])
+            if probe != dict(cell, m=None, calibration_only=True):
+                raise
+            return self.provider.receipt_counts(plan, probe, path, index)
+
+
 class Round:
     incremental = False
     samer = None
@@ -238,6 +266,8 @@ class Round:
             for i in range(cap):
                 if available(cell, i):
                     self.link_price(cell, i)
+        if self.stage1 and self.planner.run.get('molecule') == 'H6':
+            provider = MatchedReceipts(provider, self.worker)
         result, work = matched.progress(provider, plan, run, design, allow_extra=allow_extra)
         if result.get('path'):
             path = result['path']
