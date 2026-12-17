@@ -2573,3 +2573,25 @@ def test_cpu_heartbeat_does_not_reuse_gap_on_launch(tmp_path, monkeypatch):
     w.tick(cfg)
     w.tick(cfg)
     assert w.actual_cpu==87 and list(w.queue)==[1]
+
+
+def test_h68_running_diagnostic_survives_neighbor_restore(tmp_path):
+    from types import SimpleNamespace as NS
+    fixture(tmp_path, [])
+    p = Planner(tmp_path)
+    p.selector = NS(loop=NS(stage1=NS(status={}), precision=None))
+    hb = p.inbox('a').with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    assigned = dict(kind='PREPARATION:determination', key='check', number=7,
+                    diagnostic='source', cpu=1, memory=1024, seconds=1800,
+                    priority=[0], request={}, dependencies=['source'])
+    p.assigned['check'] = ('a', assigned)
+    row = dict(state='running',cpu=0,memory=1024,running=['check'],queued=[],received=7)
+    replace(hb, dict(row, seq=1))
+    p.distribute()
+    assert p.assigned == {'check': ('a', assigned)}
+    assert not p.inbox('a').exists()
+    replace(hb, dict(row, seq=2, running=[], queued=['check']))
+    p.distribute()
+    assert not p.assigned
+    assert json.loads(p.inbox('a').read_text())['withdraw'] == ['check']

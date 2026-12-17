@@ -584,6 +584,10 @@ class Planner:
             keep = reference or (price and (park or task.get('price_deferred')
                     or (blocked_cells and closing.suppressed(task))
                     or (not needed and task.get('contender') in widths.rows)))
+            # On restart the neighbor results are read over several cycles.
+            # Keep a running diagnostic under its original assignment meanwhile.
+            if stage and task.get('diagnostic') and hb and key in hb['running']:
+                needed = True
             needed = needed or keep
             if lost or (node, key) in skipped or not needed or key in rows:
                 if key not in rows or (hb and key in hb['running']):
