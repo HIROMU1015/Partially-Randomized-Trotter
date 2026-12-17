@@ -634,16 +634,38 @@ class StageOne(PricePaths):
                      and b['cost']*5 <= threshold*6]
             if extra:
                 broader = families | {family_key(c) for c,_ in extra}
+                # An expensive first fit can expose a much cheaper, already
+                # calibrated family. Keep every completed point, but decide
+                # which extra campaigns are still leading only after ranking.
+                refresh = (group == 'PR_DF/4th(m5_best)' and
+                           loop.planner.run.get('molecule') == 'H6')
+                cohorts = defaultdict(list)
+                for c,b in all_members:
+                    cohorts[family_key(c)].append((c,b))
+                pending = []
                 for family in broader - families:
-                    cohort = [(c,b) for c,b in all_members if family_key(c) == family]
-                    quotes = self.calibrate(cohort,wanted,intervals)
+                    cohort = cohorts[family]
+                    requests = {} if refresh else wanted
+                    quotes = self.calibrate(cohort,requests,intervals)
                     if not quotes:
-                        ready = False
+                        if refresh:
+                            pending.append((family,min(b['cost'] for _,b in cohort),requests))
+                        else:
+                            ready = False
                         continue
                     for c,b in cohort:
                         price = sum(n*quotes[pid][a] for (pid,a),n in shot_weights(c,b) if n)
                         costs[c['id']] = price
                         ranked.append((price,b['M'],c['id']))
+                if pending:
+                    current = min(ranked)[0]
+                    for family,point,requests in pending:
+                        if point*5 > current*6:
+                            broader.remove(family)
+                            continue
+                        ready = False
+                        for pair,request in requests.items():
+                            wanted.setdefault(pair,request)
                 families = broader
         price,m,cid = min(ranked)
         case = loop.cases[cid]

@@ -36,6 +36,13 @@ def measured_room(cores, used):
     return max(0, cores - BACKFILL_CPU_RESERVE - used)
 
 
+def reserve_compile_head(task):
+    # H6/H8 put the price rank first and retain the rest of the sort key.
+    return (task.get('priority', [])[:1] == [-1] and task.get('kind') == 'PREPARATION:compile'
+            and bool(task.get('price_units')) and not task.get('backfill_only')
+            and not task.get('pf_spare') and not task.get('price_deferred'))
+
+
 def backfill_size(task, *, h6=False):
     long_pf = (h6 and task.get('precision_adapter') and not task.get('diagnostic')
                and task.get('pf_backfill', '').startswith(('FULL_PF/', 'TRUNCATED_PF/')))
@@ -327,6 +334,8 @@ class Worker:
             self.seq, self.errors = previous['seq'], previous.get('errors', {})
         self.next_beat = 0
         self.live = LiveMemory(previous.get('backfill', {}))
+        self.holding = None
+        self.head_waits = previous.get('head_waits', {})
         self.children = []
         self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         # A restart replays the whole inbox. Only the last assignment can fail.
@@ -611,6 +620,26 @@ class Worker:
         except Exception as exc:
             print('secondary node sample:', exc, file=sys.stderr)
 
+    def record_head_wait(self, head, sample, capacity):
+        # Attribute only the interval ending at this beat to the previous
+        # head. A missing CPU sample never blocks dispatch.
+        if self.holding is not None:
+            row = self.head_waits[self.holding]
+            last = getattr(self, 'hold_sample', None)
+            if last and sample and sample[0] > last[0] and sample[1] >= last[1]:
+                dt = sample[0] - last[0]
+                busy = (sample[1] - last[1]) / os.sysconf('SC_CLK_TCK')
+                idle = max(0., capacity*dt - busy)
+                if row['seconds'] < 1800 <= row['seconds']+dt:
+                    row['idle_at_30m'] = row['idle'] + idle*(1800-row['seconds'])/dt
+                row['seconds'] += dt
+                row['idle'] += idle
+        self.hold_sample = sample
+        self.holding = str(head['number']) if head else None
+        if head:
+            self.head_waits.setdefault(self.holding, dict(key=head['key'],
+                                       since=time.time(), seconds=0., idle=0.))
+
     def tick(self, control):
         state = control['state'] if Path(control['run']) == self.root else 'stopped'
         if state != 'stopped' and control['version'] != self.version:
@@ -635,6 +664,7 @@ class Worker:
         enabled = ops.get('live_memory_backfill') is True
         measured = enabled and self.h68 and ops.get('live_cpu_backfill') is True
         before_starts = cpu
+        head = None
         extra = 0
         available = cap['memory']
         observed = None
@@ -651,6 +681,7 @@ class Worker:
             reserved = sum(info.get('disk', 0) for info in self.active.values())
             more = []
             memory_blocked = False
+            normal_head = self.h68
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
@@ -662,6 +693,8 @@ class Worker:
                             task['kind'] == 'PREPARATION:compile' and task.get('price_units'))):
                     continue  # queued reservation can shrink on a later refresh
                 if task['cpu'] > cpu:
+                    if not task.get('backfill_only') and not task.get('pf_spare'):
+                        normal_head = False
                     if not measured or not backfill_size(task, h6=self.h6):
                         continue
                     blocked_for_backfill = True
@@ -678,9 +711,14 @@ class Worker:
                         continue
                     self.report(task, 'disk')
                     continue
-                # Marked work cannot consume normal memory ahead of an older
-                # blocked job, even when the small job would fit by itself.
-                if (task['memory'] > mem and self.active) or blocked_for_backfill:
+                # Only a memory-blocked normal head can reserve space. Earlier
+                # tasks keep their order and the extra pass keeps its own limits.
+                if normal_head and not blocked_for_backfill and task['memory'] > mem:
+                    normal_head = False
+                    if (reserve_compile_head(task) and task['memory'] <= cap['memory']
+                            and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
+                        head = task
+                if head or (task['memory'] > mem and self.active) or blocked_for_backfill:
                     if (task['memory'] <= extra and backfill_size(task, h6=self.h6)
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
@@ -700,7 +738,6 @@ class Worker:
                 self.cpu_since_sample += task['cpu']
                 mem -= task['memory']
                 self.next_beat = 0
-            # Leave the normal pass untouched, including its CPU and disk order.
             # Spend each measured gap once, even across several polling ticks.
             room = (measured_room(cap['cpu'], self.actual_cpu) - self.cpu_since_sample
                     if measured else cpu - (BACKFILL_CPU_RESERVE if self.h68 else 0))
@@ -724,6 +761,10 @@ class Worker:
                 reserved += disk
                 cpu = round(cpu-task['cpu'], 1)
                 self.next_beat = 0
+        if head and head['key'] not in self.queue:  # Started in the extra pass.
+            head = None
+        if (str(head['number']) if head else None) != self.holding:
+            self.next_beat = 0
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
             previous_sample = getattr(self, 'usage_start', None)
@@ -731,8 +772,14 @@ class Worker:
             if measured and previous_sample != getattr(self, 'usage_start', None):
                 # The interval just sampled barely includes launches in this tick.
                 self.cpu_since_sample = before_starts - cpu
+            if self.holding is not None or head:
+                sample = None
+                with contextlib.suppress(OSError, ValueError, IndexError):
+                    sample = self.clock(), self.cpu_ticks()[0]
+                self.record_head_wait(head, sample, cap['cpu'])
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem), **usage,
                 running=list(self.active), received=self.received,
+                **(dict(holding=self.holding, head_waits=self.head_waits) if self.head_waits else {}),
                 backfill=self.live.stats, wall=time.time(), sample=getattr(self,'sample',None),
                 stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,
                 overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()

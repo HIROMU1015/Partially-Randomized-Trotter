@@ -910,3 +910,48 @@ def test_matched_price_reads_only_identical_paid_probe():
                     dict(receipt, cohort='other'), dict(receipt, axes=dict(X=dict(rz=0), Y=dict(rz=19)))]:
         with pytest.raises(ValueError):
             reader.receipt_counts(plan, cell, bad, 1)
+
+
+@pytest.mark.parametrize('system,formula,refresh', [
+    ('H6','4th(m5_best)',True), ('H8','4th(m5_best)',False), ('H6','4th',False)])
+def test_reprice_extra_families_before_waiting_for_calibration(system,formula,refresh):
+    cases = [dict(case(cid,1,prefix=i+1),formula=formula)
+             for i,cid in enumerate(['seed','cheap','near','far','priced'])]
+    s = setup(*cases)
+    s.loop.planner.run['molecule'] = system
+    group = 'PR_DF/'+formula
+    members = []
+    for c,cost in zip(cases,[100,130,180,181,250]):
+        best = s.loop.search.results['PR_DF',c['id']]
+        best['cost'] = cost
+        members.append((c,best))
+    points = dict(seed=300,cheap=150,priced=300)
+
+    def calibrate(cohort,wanted,intervals):
+        cid = cohort[0][0]['id']
+        if cid in points:
+            return {cid:dict(X=points[cid],Y=0)}
+        for k in ('shared',cid):
+            wanted[k] = (-2,cid)
+        return {}
+
+    s.calibrate = calibrate
+    s.pr_upper = lambda *args: (159,set())
+    for view in (members,members[::-1]):
+        wanted,prices,upper = {},{},{}
+        info = s.select(group,view,wanted,prices,{},upper)
+        assert prices == points and info['configuration_id'] == 'cheap'
+        assert not upper and not info['ready']
+        assert set(wanted) == ({'shared','near'} if refresh else {'shared','near','far'})
+        assert info['families'] == (4 if refresh else 5)
+    # Completing the inclusive 1.20 boundary releases U. A later rise
+    # brings the outside family back without a permanent exclusion.
+    points['near'] = 210
+    wanted,upper = {},{}
+    info = s.select(group,members,wanted,{}, {},upper)
+    assert info['ready'] == refresh
+    assert info['upper'] == ('159' if refresh else None)
+    points['cheap'] = 160
+    wanted = {}
+    assert not s.select(group,members,wanted,{}, {},{})['ready']
+    assert set(wanted) == {'shared','far'}
