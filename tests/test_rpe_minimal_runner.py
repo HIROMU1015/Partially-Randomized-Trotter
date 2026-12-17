@@ -2435,3 +2435,57 @@ def test_h4_large_lookahead_preserves_short_candidates(tmp_path):
     replace(hb,dict(beat_data,seq=2,queued=list(p.assigned),received=5))
     p.distribute()
     assert assigned() == first
+
+
+def test_h4_reserve_raised_compile_only_at_normal_head(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    node, G = 'cpucluster017', mod.GIB
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H4'))
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+        live_cpu_backfill=True, h4_large_backfill=True, nodes={node:dict(cpu=96, memory=340*G)}))
+    now, spare = [10.], [0]
+    w = Worker(tmp_path, node, 1, clock=lambda:now[0], memory=lambda:250*G)
+    w.active['old'] = dict(memory=300*G, cpu=1, key='old')
+    monkeypatch.setattr(mod, 'cpu_sample', lambda prev: ((now[0], int(now[0]*20*os.sysconf('SC_CLK_TCK'))), 20))
+    monkeypatch.setattr(w.live, 'budget', lambda *a, **kw:spare[0]*G)
+    monkeypatch.setattr(w, 'start', lambda t,ops:w.active.update({t['key']:t}))
+    monkeypatch.setattr(w, 'check_stalls', lambda:None)
+    monkeypatch.setattr(w, 'collect', lambda:None)
+    head = dict(key='a', number=1, memory=140*G, cpu=1, seconds=7200, priority=[-1],
+                kind='PREPARATION:compile', leader_price=True, contender='FULL_PF/4th')
+    small = dict(key='s', number=3, memory=10*G, cpu=1, seconds=50, priority=[2])
+    for group in ('FULL_PF/4th','TRUNCATED_PF/4th','FULL_PF/4th(m5_best)','TRUNCATED_PF/4th(m5_best)'):
+        assert mod.reserve_compile_head(dict(head, contender=group))
+    for other in (dict(priority=[0]), dict(contender='PR_DF/4th'), dict(contender='FULL_PF/2nd'),
+                  dict(leader_price=False), dict(backfill_only=True), dict(kind='PREPARATION:audit')):
+        assert not mod.reserve_compile_head(dict(head, **other))
+    w.queue.update(a=head, s=small, b=dict(head,key='b',number=2,seconds=7500,leader_price=False))
+    w.tick(cfg)
+    assert w.holding is None and w.active.pop('s') == small
+    w.queue['b']['price_deferred'] = True
+    w.queue['s'] = small
+    now[0] += 1
+    w.tick(cfg)
+    assert w.holding == '1' and list(w.active)==['old']
+    now[0] += 1801
+    spare[0] = 10
+    w.tick(cfg)
+    assert w.active['s']['backfill'] and w.holding=='1'
+    assert read(w.heartbeat)['head_waits']['1']['idle_at_30m']==76*1800
+    w.active['old']['memory'] = 190*G
+    w.queue['z'] = dict(small, key='z', number=4)
+    now[0] += 1
+    w.tick(cfg)
+    assert w.holding is None and w.head_waits['1']['idle']==76*1802
+    assert list(w.active)==['old','s','a','z'] and not w.active['z'].get('backfill')
+    # A second head may also enter via the extra pass, ending its hold immediately.
+    w.queue['b']['price_deferred'] = False
+    w.queue['b']['leader_price'] = True
+    now[0] += 1
+    w.tick(cfg)
+    assert w.holding=='2'
+    spare[0] = 140
+    now[0] += 1
+    w.tick(cfg)
+    assert not w.holding and w.active['b']['backfill'] and 'old' in w.active

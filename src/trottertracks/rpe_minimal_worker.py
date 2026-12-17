@@ -46,6 +46,13 @@ def large_backfill(ops, node):
     return node == 'cpucluster017' and ops.get('h4_large_backfill') is True
 
 
+def reserve_compile_head(task):
+    return (task.get('priority') == [-1] and task.get('kind') == 'PREPARATION:compile'
+            and task.get('leader_price') and not task.get('backfill_only')
+            and task.get('contender') in ('FULL_PF/4th', 'TRUNCATED_PF/4th',
+                                          'FULL_PF/4th(m5_best)', 'TRUNCATED_PF/4th(m5_best)'))
+
+
 def backfill_size(task):
     return task['memory'] <= BACKFILL_MEMORY and task['seconds'] <= BACKFILL_SECONDS
 
@@ -316,6 +323,8 @@ class Worker:
             self.seq, self.errors = previous['seq'], previous.get('errors', {})
         self.next_beat = 0
         self.live = LiveMemory(previous.get('backfill', {}))
+        self.holding = None
+        self.head_waits = previous.get('head_waits', {})
         self.children = []
         self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         # A restart replays the whole inbox. Only the last assignment can fail.
@@ -544,6 +553,26 @@ class Worker:
             except (OSError, IndexError, KeyError, TypeError, ValueError):
                 self.sleeping.pop(key, None)
 
+    def record_head_wait(self, head, sample, capacity):
+        # Attribute only the interval ending at this beat to the previous
+        # head. A missing CPU sample never blocks dispatch.
+        if self.holding is not None:
+            row = self.head_waits[self.holding]
+            last = getattr(self, 'hold_sample', None)
+            if last and sample and sample[0] > last[0] and sample[1] >= last[1]:
+                dt = sample[0] - last[0]
+                busy = (sample[1] - last[1]) / os.sysconf('SC_CLK_TCK')
+                idle = max(0., capacity*dt - busy)
+                if row['seconds'] < 1800 <= row['seconds']+dt:
+                    row['idle_at_30m'] = row['idle'] + idle*(1800-row['seconds'])/dt
+                row['seconds'] += dt
+                row['idle'] += idle
+        self.hold_sample = sample
+        self.holding = str(head['number']) if head else None
+        if head:
+            self.head_waits.setdefault(self.holding, dict(group=head['contender'],
+                                       since=time.time(), seconds=0., idle=0.))
+
     def tick(self, control):
         state = control['state'] if Path(control['run']) == self.root else 'stopped'
         if state != 'stopped' and control['version'] != self.version:
@@ -557,6 +586,7 @@ class Worker:
         cap = ops['nodes'][self.node]
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
         initial_cpu = cpu
+        head = None
         enabled = ops.get('live_memory_backfill') is True
         expanded = self.h4 and enabled and large_backfill(ops, self.node)
         use_actual = self.h4 and enabled and ops.get('live_cpu_backfill') is True
@@ -579,6 +609,7 @@ class Worker:
             reserved = sum(info.get('disk', 0) for info in self.active.values())
             more = []
             memory_blocked = False
+            normal_head = self.h4 and self.node == 'cpucluster017'
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 # The new worker can see the previous queue before the first
                 # planner refresh. Hold H4's old RTE packets until withdrawal.
@@ -609,8 +640,15 @@ class Worker:
                         continue
                     self.report(task, 'disk')
                     continue
-                # Do not let extra deliveries consume normal memory ahead of a blocked job.
-                if cpu_blocked or (task['memory'] > mem and self.active) or blocked_for_backfill:
+                # Protect only the first runnable normal candidate. Recompute
+                # after a start, withdrawal or priority change, never cancel.
+                if normal_head and not task.get('backfill_only') and head is None:
+                    if (task['memory'] > mem and reserve_compile_head(task)
+                            and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
+                        head = task
+                    elif cpu_blocked or task['memory'] > mem:
+                        normal_head = False
+                if head is not None or cpu_blocked or (task['memory'] > mem and self.active) or blocked_for_backfill:
                     if (task['memory'] <= extra and (expanded or backfill_size(task))
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
@@ -629,7 +667,7 @@ class Worker:
                 cpu = round(cpu - task['cpu'], 1)
                 mem -= task['memory']
                 self.next_beat = 0
-            # Leave the normal pass untouched, including its CPU and disk order.
+            # The extra pass keeps its own eligibility, order and live budget.
             # Spend each heartbeat's spare cores once, including normal starts.
             budget = (getattr(self, 'extra_cpu_left', 0) - (initial_cpu - cpu) if use_actual
                       else cpu - (BACKFILL_CPU_RESERVE if self.h4 else 0))
@@ -657,6 +695,10 @@ class Worker:
                 self.next_beat = 0
             if use_actual:
                 self.extra_cpu_left = max(0, budget)
+        if head and head['key'] not in self.queue:  # Started in the extra pass.
+            head = None
+        if (str(head['number']) if head else None) != self.holding:
+            self.next_beat = 0
         if self.clock() >= self.next_beat or getattr(self, 'last_state', None) != state:
             self.seq += 1
             try:
@@ -676,10 +718,13 @@ class Worker:
             if actual is not None and len(self.cpu_history)>1:
                 first, count = self.cpu_history[0]
                 average = round((busy-count)/os.sysconf('SC_CLK_TCK')/(now-first), 2)
+            if self.holding is not None or head:
+                self.record_head_wait(head, self.prev_cpu, cap['cpu'])
             replace(self.heartbeat, dict(seq=self.seq, cpu=max(0, cpu), memory=max(0, mem),
                 actual_cpu=actual, actual_cpu_30m=average, mem_available=measured, sampled_at=time.time(),
                 running=list(self.active), received=self.received,
                 backfill=self.live.stats,
+                **(dict(holding=self.holding, head_waits=self.head_waits) if self.head_waits else {}),
                 stall_killed=self.stall_killed, stall_killed_keys=self.stall_killed_keys,
                 overdue={k:self.clock()-v['deadline'] for k,v in self.active.items()
                          if 'deadline' in v and self.clock() >= v['deadline']},
