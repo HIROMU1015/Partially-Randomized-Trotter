@@ -27,6 +27,27 @@ def precision_memory(loop, source, peaks, margin, default):
     return math.ceil(max(1_949_753_344, peaks[band]) * margin)
 
 
+def precision_group(loop, source):
+    from .rpe_minimal_screen import comparison_group
+    cid = loop.answers.rows.get(source, {}).get('configuration_id')
+    case = loop.cases.get(cid)
+    if not case and getattr(loop, 'closing', None):
+        case = loop.closing.neighbors.extra.get(cid)
+    if case:
+        return comparison_group(case)
+
+
+def h8_precision_memory(group, peaks, config, margin):
+    # Only the active grid uses the smaller reservation. Pure RTE is a reference.
+    old = config['fallback_memory']
+    if not group or group.startswith('RTE/'):
+        return old
+    peak = peaks.get(group, 0)
+    if peak > 2 * 2**30:
+        return max(old, math.ceil(peak * margin))
+    return config['memory']
+
+
 def contender_fits(task, used, capacity):
     return not task.get('contender') or 3*(used+task['memory']) <= capacity
 
@@ -324,6 +345,11 @@ class Planner:
                 key = row['key']
                 if 'difference' in row:
                     self.differences.append(dict(key=key, **row['difference']))
+                if (self.run.get('molecule') == 'H8' and row.get('precision')
+                        and not row.get('diagnostic') and 'ended' in row):
+                    peak = row.get('peak_tree_bytes') or row.get('peak_bytes')
+                    if peak:
+                        self.precision_samples.append((row['precision'], peak))
                 if row.get('outcome_status') == 'PREPARATION_FAILED':
                     if archived_compile(row, self.run.get('held_compile')):
                         self.displaced.add((row['node'], key))
@@ -406,6 +432,8 @@ class Planner:
         ahead = min(1800, max(900, self.ops.get('ahead_seconds', 1200)))
 
         h6 = self.run.get('molecule') == 'H6'
+        config = self.run.get('precision') or {}
+        h8_grid = self.run.get('molecule') == 'H8' and 'fallback_memory' in config
         capacity = max((n['memory'] for n in nodes.values()), default=0)
         margin = self.ops.get('margin', 1.25)
 
@@ -442,6 +470,9 @@ class Planner:
                 task['memory'] = precision_memory(loop, source, self.precision_peaks, margin, task['memory'])
                 if group := loop.precision.open_pf(source):
                     task['pf_backfill'] = group
+            if h8_grid and task.get('precision_adapter') and not task.get('diagnostic'):
+                group = precision_group(loop, item['dependencies'][0])
+                task['memory'] = h8_precision_memory(group, self.precision_peaks, config, margin)
             if task.get('key') in self.retry_memory:
                 task['memory'] = max(task['memory'], self.retry_memory[task['key']])
             return task
@@ -454,11 +485,11 @@ class Planner:
             return task['cpu'] * task['seconds']
 
         loop = getattr(self.selector, 'loop', None)
-        if h6 and self.precision_samples and getattr(loop, 'cases', None):
+        if (h6 or h8_grid) and self.precision_samples and getattr(loop, 'cases', None):
             # Intake precedes case restoration. Resolve only new results and
             # retain the maxima across the whole index, including on restart.
             for source, peak in self.precision_samples:
-                band = precision_band(loop, source)
+                band = precision_band(loop, source) if h6 else precision_group(loop, source)
                 self.precision_peaks[band] = max(peak, self.precision_peaks[band])
             self.precision_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
@@ -615,7 +646,7 @@ class Planner:
                 else:
                     revised.pop('price_deferred', None)
                 fresh = tasks.get(key, {})
-                if h6 and task.get('precision_adapter') and not task.get('diagnostic'):
+                if (h6 or h8_grid) and task.get('precision_adapter') and not task.get('diagnostic'):
                     if fresh.get('memory'):
                         revised['memory'] = fresh['memory']
                     revised.pop('pf_backfill', None)
@@ -883,6 +914,10 @@ class Planner:
             status['h68_stage1'] = loop.stage1.status
         if getattr(loop, 'precision', None):
             status['precision'] = loop.precision.report()
+            if h8_grid:
+                status['precision']['restored'] = {
+                    g: peak for g, peak in self.precision_peaks.items()
+                    if g and not g.startswith('RTE/') and peak > 2 * 2**30}
         if getattr(loop, 'leader_prices', None):
             status['leader_prices'] = loop.leader_prices.status
             status['leader_price_seconds'] = loop.leader_prices.seconds
