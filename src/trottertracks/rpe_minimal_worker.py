@@ -661,7 +661,9 @@ class Worker:
                 self.cancel(key, 'stopped')
         cap = ops['nodes'][self.node]
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
-        enabled = ops.get('live_memory_backfill') is True
+        # A shared node's CPU and total memory are hard reservation limits.
+        limited = 'task_memory' in cap
+        enabled = ops.get('live_memory_backfill') is True and not limited
         measured = enabled and self.h68 and ops.get('live_cpu_backfill') is True
         before_starts = cpu
         head = None
@@ -682,7 +684,16 @@ class Worker:
             more = []
             memory_blocked = False
             normal_head = self.h68
+            floor = cap.get('min_available', 0)
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
+                if limited and (task['memory'] > cap['task_memory'] or task.get('backfill_only')):
+                    # A queued estimate may grow, or predate the node limit.
+                    # Give this key back through the normal reservation path.
+                    del self.queue[key]
+                    self.report(task, 'reservation')
+                    continue
+                if floor and (observed is None or observed < floor):
+                    break
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
                 blocked_for_backfill = task.get('pf_spare') or (memory_blocked and task.get('backfill_only'))
@@ -728,6 +739,15 @@ class Worker:
                 if task['memory'] > mem or time.time()+task['seconds'] > cap.get('end', float('inf')):
                     self.report(task, 'memory' if task['memory'] > mem else 'reservation')
                     continue
+                if floor:
+                    # Several starts can share one tick. Check at each launch.
+                    try:
+                        observed = self.memory()
+                    except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError):
+                        observed = None
+                    if observed is None or observed < floor:
+                        self.queue[key] = task
+                        break
                 try:
                     self.start(task, ops)
                 except (OSError, ValueError, KeyError) as exc:

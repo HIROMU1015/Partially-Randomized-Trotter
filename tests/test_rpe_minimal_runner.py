@@ -2652,3 +2652,34 @@ def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
     del w.queue['x']
     w.tick(cfg)
     assert w.holding is None
+
+
+def test_shared_node_limits_dispatch_and_launch(tmp_path, monkeypatch):
+    G = 2**30
+    cfg = fixture(tmp_path, [.1]*14)
+    run = read(tmp_path/'RUN.json')
+    for i, task in enumerate(run['tasks']):
+        task.update(memory=4*G + (i == 0), seconds=1800)
+    replace(tmp_path/'RUN.json', dict(run, molecule='H8'))
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes=dict(a=dict(cpu=60, memory=40*G, task_memory=4*G, min_available=100*G)))
+    replace(tmp_path/'OPS.json', ops)
+    p = Planner(tmp_path)
+    samples = iter([150*G, 100*G, 100*G, 100*G-1])
+    w = Worker(tmp_path, 'a', 1, memory=lambda: next(samples))
+    w.tick(cfg)
+    p.distribute()
+    assert len(p.assigned) == 13
+    assert all(t['memory'] == 4*G and not t.get('backfill_only') for n,t in p.assigned.values())
+    monkeypatch.setattr(w, 'start', lambda task, ops: w.active.update({task['key']:task}))
+    w.tick(cfg)
+    assert len(w.active) == 1 and len(w.queue) == 12
+    w.tick(cfg)  # unavailable measurement
+    assert len(w.active) == 1 and len(w.queue) == 12
+    w.memory = lambda: 150*G
+    w.tick(cfg)
+    assert len(w.active) == 10 and len(w.queue) == 3 and beat(tmp_path)['memory'] == 0
+    assert not w.live.stats['started']
+    w.memory = lambda: 90*G
+    w.tick(cfg)
+    assert len(w.active) == 10 and len(w.queue) == 3

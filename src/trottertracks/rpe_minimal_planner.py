@@ -710,6 +710,7 @@ class Planner:
                     and contender_fits(t, reserved[n], nodes[n]['memory'])
                     and (n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
                     and t['memory'] <= nodes[n]['memory']
+                    and t['memory'] <= nodes[n].get('task_memory', math.inf)
                     and time.time()+t['seconds'] <= nodes[n].get('end', math.inf))
 
         def fits(n, t):
@@ -801,7 +802,7 @@ class Planner:
             measured = self.ops.get('live_cpu_backfill') is True
             room = {n: (measured_room(nodes[n]['cpu'], b.get('actual_cpu')) if measured
                         else b['cpu'] - BACKFILL_CPU_RESERVE) for n,b in live.items()
-                    if ('inbox', n) not in self.issues}
+                    if ('inbox', n) not in self.issues and 'task_memory' not in nodes[n]}
             for n,t in self.assigned.values():
                 if (n in room and t.get('backfill_only')
                         and ((not measured and not t.get('pf_spare')) or backfill_size(t, h6=h6))
