@@ -300,7 +300,7 @@ def preparation_packet(plan, batch):
         "saved_preparation_export", "provider_contract", "signal_backend",
         "adaptive_price_calibration", "matched_pr_price", "matched_pr_all_formulas", "pr_price_domain_validation",
         "pr_df_price_lowering", "price_policy", "price_refinement",
-        "preparation_validation", "price_input_sources", "startup_git_inputs", "samer_calibration", "leader_direct") if k in plan}
+        "preparation_validation", "price_input_sources", "startup_git_inputs", "samer_calibration", "samer_paths", "leader_direct") if k in plan}
     stage = batch[0][0]
     cells = {cell["id"]: cell for _, cell, _ in batch}
     packet = dict(metadata, cases=[], designs=[])

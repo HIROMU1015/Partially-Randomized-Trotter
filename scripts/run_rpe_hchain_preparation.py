@@ -86,6 +86,11 @@ def leaves(plan, stage, targets):
                     or (cell['system'] != 'H4' and (not cell['prefix'] or cell['system'] != plan['binding']['system']))):
                 raise ValueError('Expected a same-R probe')
             paths = {1: 8, 2: 8, 4: 24}[cell['q']]
+            if 'samer_paths' in plan:
+                if (cell['system'] != 'H8' or cell['formula'] != '4th'
+                        or plan['samer_paths'] != [32, 32, 96] or plan.get('leader_direct')):
+                    raise ValueError('Invalid extended PR calibration')
+                paths *= 4
         if type(index) is not int or not 0 <= index < paths:
             raise ValueError("Preparation path index is outside the fixed plan")
         name = f"signals/{physical_id}.json" if stage == "signal" else f"prices/{physical_id}-{index}.json"

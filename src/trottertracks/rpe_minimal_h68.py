@@ -12,7 +12,7 @@ from .rpe_hchain_determination import FAIL
 from .rpe_hchain_matched_price import prediction_weights
 from .rpe_hchain_price_wave import PASS, shot_weights
 from .rpe_minimal_det_width import Widths
-from .rpe_minimal_pr_width import PRWidths, PATHS
+from .rpe_minimal_pr_width import PRWidths, PATHS, EXTENDED
 from .rpe_minimal_memory import CompileMemory, shape
 from .rpe_minimal_samer import PREFETCH_BYTES, PricePaths
 from .rpe_minimal_screen import comparison_group
@@ -519,6 +519,43 @@ class StageOne(PricePaths):
                     self.pr_widths.quotes[target['id']] = points[target['id']]
         return points
 
+    def extend_calibration(self, formula, wanted):
+        # The snapshot fixes the cases and cells once. A shared physical probe
+        # has one owner, but other configurations retain the standard fit.
+        w = self.pr_widths
+        spec = w.expansion[formula]
+        for cid, targets in spec['cases']:
+            case = self.loop.cases[cid]
+            if case['method'] != 'PR_DF' or case['formula'] != formula:
+                raise ValueError('PR calibration case mismatch')
+            for cell in case['rounds']:
+                pid = cell['id']
+                if (pid not in targets or (cid, pid) in w.extended or not w.width(cell)
+                        or all((pid, i) in self.loop.paid for i in range(8))):
+                    continue
+                key = target_key(case, cell)
+                if key not in self.probes:
+                    self.probes[key] = samer_designs([case], pid, self.loop.worker)[0]['anchors']
+                anchors = self.probes[key]
+                if [p['id'] for p in anchors] != targets[pid]:
+                    raise ValueError('PR calibration probe mismatch')
+                work = list(zip(anchors, EXTENDED, strict=True))
+                missing = False
+                for probe, n in work:
+                    missing |= self.require(wanted, case, pid, probe, n, -2)
+                if missing:
+                    continue
+                means = [{a:sum(fraction(self.sample(p['id'], i)[a]) for i in range(n))/n
+                          for a in 'XY'} for p, n in work]
+                w.extended[cid, pid] = fit(cell['q'], means)
+                group = comparison_group(case)
+                self.monitor_dirty.add(cid)
+                self.updated.add(group)
+                self.loop.closing.dirty.add(cid)
+                self.loop.closing.signatures.pop(group, None)
+                self.monitor_bounds.add(group)
+                self.loop.rebuild = True
+
     def prediction(self, case, cell, wanted=None):
         """Use the same fitted point for both endpoints and the P4 comparison."""
         pid = cell['id']
@@ -557,7 +594,7 @@ class StageOne(PricePaths):
                 self.require(wanted,case,None,cell,8,-3)
                 continue
             covered.add(pid)
-            point = self.prediction(case,cell,wanted)
+            point = w.extended.get((case['id'], pid)) or self.prediction(case,cell,wanted)
             if point:
                 for a in 'XY':
                     upper[pid,a] = point[a]*(1+delta)
@@ -635,6 +672,9 @@ class StageOne(PricePaths):
         ready = True
         families = set()
         if pr:
+            formula = group.split('/')[1]
+            if formula in self.pr_widths.expansion:
+                self.extend_calibration(formula, wanted)
             # Keep the original cohort until the new points are comparable.
             # If they expose a cheaper outside family include its neighbours
             # before sending any leader-only P4.
@@ -650,7 +690,8 @@ class StageOne(PricePaths):
                     ready = False
                     price = best['cost']
                 else:
-                    price = sum(n*points[pid][a] for (pid,a),n in weights)
+                    price = sum(n*self.pr_widths.extended.get((cid,pid),points[pid])[a]
+                                for (pid,a),n in weights)
                     costs[cid] = price
             else:
                 price, _ = self.deterministic(case,best,wanted)
@@ -674,7 +715,8 @@ class StageOne(PricePaths):
                         ready = False
                         continue
                     for c,b in cohort:
-                        price = sum(n*quotes[pid][a] for (pid,a),n in shot_weights(c,b) if n)
+                        price = sum(n*self.pr_widths.extended.get((c['id'],pid),quotes[pid])[a]
+                                    for (pid,a),n in shot_weights(c,b) if n)
                         costs[c['id']] = price
                         ranked.append((price,b['M'],c['id']))
                 families = broader
@@ -882,6 +924,11 @@ class StageOne(PricePaths):
             screen._winning_shots[g] = tuple(best['N_X']),tuple(best['N_Y'])
 
     def priority(self, case, probe, index, size):
+        spec = self.pr_widths.expansion.get(case['formula'])
+        if spec and index >= {1:8, 2:8, 4:24}.get(probe['q'], 96):
+            for rank, (cid, _) in enumerate(spec['cases']):
+                if case['id'] == cid:
+                    return [-2, rank, *size, probe['id'], index]
         return [-2, *size, probe['id'], index]
 
     def schedule(self):

@@ -89,7 +89,12 @@ class PricePaths:
                       samer_calibration=target, adaptive_case_definitions=[] if case['id'] in self.seed else [case])
         adapter = self.spec['adapter']
         root = Path(__file__).resolve().parents[2]
-        if leader:
+        if (target and probe['system'] == 'H8' and probe['method'] == 'PR'
+                and index >= {1:8, 2:8, 4:24}.get(probe['q'], 96)):
+            packet['samer_paths'] = [32, 32, 96]
+            adapter = loop.planner.ops['pr_count_adapter']
+            root = Path(adapter['preparation_adapter_root'])
+        elif leader:
             packet.pop('samer_calibration')
             packet['leader_direct'] = True
             if case['method'] != 'PR_DF':

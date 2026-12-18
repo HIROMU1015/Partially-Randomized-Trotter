@@ -161,8 +161,9 @@ class H68Closing(Closing):
                     q = direct[pid,axis]
                     yield q['lo'],0,q['point'],True
                 else:
-                    point = points and points[axis]
                     w = s.pr_widths
+                    quote = w.extended.get((cid, pid), points)
+                    point = quote and quote[axis]
                     delta = w.width(cell, cid) if point and case['prefix'] else None
                     base = point*(1-delta) if delta else 0
                     if base:
@@ -195,7 +196,7 @@ class H68Closing(Closing):
                     selected.update((cid, win['cid']))
         for cid in sorted(selected - w.refined):
             case = self.l.cases[cid]
-            if not any(w.layer(c) is w.outside[formula] and w.width(c)
+            if not any(w.width(c) and w.width(c) > fraction(w.standard[formula])
                        and c['id'] in w.quotes and not all((c['id'], j) in self.l.paid for j in range(8))
                        for c in case['rounds']):
                 continue

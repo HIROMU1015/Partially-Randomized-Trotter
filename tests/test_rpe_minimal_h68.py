@@ -921,3 +921,60 @@ def test_standard_path_refinement_is_per_configuration_and_only_after_comparison
     assert list(w.lower(loop.cases['rank'],[101,200],loop.paid)) == [101,200]
     ops.pop('pr_width_standard')
     assert w.configure(loop) and not w.refined and w.width(shared,'rank') == Fraction(1,10)
+
+
+def test_extended_pr_same_r_only_uses_missing_calibration_indices():
+    s, winner, row = pr_fixture()
+    w, loop = s.pr_widths, s.loop
+    cell, = winner['rounds']
+    cell['system'] = loop.planner.run['molecule'] = loop.plan['binding']['system'] = 'H8'
+    row.update(molecule='H8', delta='1/20')
+    w.system = 'H8'
+    ids = ['p1', 'p2', 'p4']
+    spec = dict(cases=[['winner', {cell['id']:ids}]], delta='1/50')
+    loop.planner.ops.update(pr_width_expansion={'H8':{'4th':spec}},
+                            pr_width_standard={'H8':{'4th':'1/25'}})
+    loop.closing = NS(dirty=set(), signatures={})
+    assert w.configure(loop) and not w.errors
+    s.probes[h.target_key(winner, cell)] = [dict(cell,id='p'+str(q),q=q) for q in (1,2,4)]
+    w.refined.add('winner')
+    w.quotes[cell['id']] = dict(X=100, Y=200)
+    wanted = {}
+    s.extend_calibration('4th', wanted)
+    assert set(wanted) == {(p,i) for p,start,n in zip(ids,(8,8,24),(32,32,96)) for i in range(start,n)}
+    assert all(level == -2 and target == cell['id'] for level,_,target,_ in wanted.values())
+    assert w.width(cell, 'winner') == Fraction(1,25)
+    for k in wanted:
+        s.samples[k] = dict(X=140, Y=240)
+    loop.paid.update(wanted)
+    loop.paid.remove(('p4',95))
+    last = {}
+    s.extend_calibration('4th', last)
+    assert list(last) == [('p4',95)] and not w.extended
+    loop.paid.update(last)
+    s.extend_calibration('4th', {})
+    assert w.width(cell, 'winner') == Fraction(1,50)
+    assert w.extended['winner', cell['id']] == dict(X=130, Y=230)
+    assert s.pr_upper(winner, dict(N_X=[1],N_Y=[2]), {}, {})[0] == 590*Fraction(51,50)
+    assert s.prediction(winner, cell) == dict(X=100, Y=200)
+    assert s.prediction(dict(winner,id='other'), cell) == dict(X=100, Y=200)
+    assert w.width(cell,'other') == Fraction(1,20)
+    assert list(w.lower(winner, [0,0],loop.paid)) == [Fraction(49,50)*v for v in (130,230)]
+    assert loop.closing.dirty == {'winner'}
+
+
+@pytest.mark.parametrize('q,n', [(1,32),(2,32),(4,96)])
+def test_extended_pr_packet_preserves_original_limits(q,n):
+    c = case('a',3,q=q)['rounds'][0]
+    c['formula'] = '4th'
+    plan = dict(designs=[dict(anchors=[c])],scope=dict(price_paths=8),
+                binding=dict(system='H8'),samer_calibration='target')
+    with pytest.raises(ValueError):
+        list(leaves(plan, 'compile', [('a',n//4)]))
+    plan.update(samer_paths=[32,32,96])
+    assert list(leaves(plan,'compile',[('a',n-1)]))[0][1] == n-1
+    with pytest.raises(ValueError):
+        list(leaves(plan,'compile',[('a',n)]))
+    c['formula'] = '2nd'
+    with pytest.raises(ValueError):
+        list(leaves(plan,'compile',[('a',n-1)]))

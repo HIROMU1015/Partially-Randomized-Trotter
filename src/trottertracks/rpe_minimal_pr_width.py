@@ -1,10 +1,11 @@
-"""H6/H8 PR-DF widths for same-R, standard-path calibration only."""
+"""H6/H8 PR-DF widths for same-R calibration."""
 from collections import defaultdict
 from fractions import Fraction
 
 from .rpe_hchain_price_lowering import CONTROLLED_ZZ
 
 PATHS = (8, 8, 24)
+EXTENDED = (32, 32, 96)
 M5 = '4th(m5_best)'
 # The two previously validated rows are replaced, never extended, by the table.
 INITIAL = (('2nd', 'minimum', 1, 1, Fraction(9,100), 64),
@@ -51,6 +52,8 @@ class PRWidths:
         self.config = None
         self.fallback = None
         self.standard = {}
+        self.expansion = {}
+        self.extended = {}
         self.refined = set()
         self.invalid, self.errors, self.checked = {}, {}, {}
         self.cells, self.dependents = {}, defaultdict(set)
@@ -73,11 +76,15 @@ class PRWidths:
         extra = loop.planner.ops.get('pr_width_fallback', {})
         fallback = dict(extra.get(self.system, {}))
         standard = loop.planner.ops.get('pr_width_standard', {}).get(self.system, {})
-        if cfg == self.config and fallback == self.fallback and standard == self.standard:
+        expansion = loop.planner.ops.get('pr_width_expansion', {}).get(self.system, {})
+        if (cfg == self.config and fallback == self.fallback and standard == self.standard
+                and expansion == self.expansion):
             return False
         self.config = cfg
         self.fallback = fallback
         self.standard = dict(standard)
+        self.expansion = expansion
+        self.extended.clear()
         self.refined.clear()
         self.errors.clear()
         self.pending.clear()
@@ -121,7 +128,9 @@ class PRWidths:
     def width(self, c, cid=None):
         row = self.layer(c)
         if row and row[2] not in self.invalid and row[2] not in self.errors:
-            if cid in self.refined and row is self.outside.get(c['formula']):
+            if (cid, c['id']) in self.extended:
+                return Fraction(self.expansion[c['formula']]['delta'])
+            if cid in self.refined and row[3]:
                 return min(row[3], Fraction(self.standard[c['formula']]))
             return row[3]
 
@@ -189,7 +198,7 @@ class PRWidths:
         values = iter(prices)
         for cell in case['rounds']:
             pid = cell['id']
-            quote = self.quotes.get(pid)
+            quote = self.extended.get((case['id'], pid), self.quotes.get(pid))
             delta = quote and self.width(cell, case['id'])
             if delta and all((pid,i) in paid for i in range(8)):
                 delta = None
@@ -204,6 +213,7 @@ class PRWidths:
             layers.append(self.outside.values())
         return dict(version=cfg.get('version'),sha256=cfg.get('sha256'),
                     **(dict(standard=self.standard,refined=len(self.refined)) if self.standard else {}),
+                    **(dict(extended_cells=len(self.extended)) if self.expansion else {}),
                     checked=len(self.checked),violations=self.invalid,errors=self.errors,
                     active=sorted(k for rows in layers for _,_,k,d,_ in rows
                                   if d and k not in self.invalid and k not in self.errors))
