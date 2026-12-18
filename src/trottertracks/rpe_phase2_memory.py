@@ -1,0 +1,43 @@
+"""Tree peaks for the first V2 pass, indexed by attributes known at dispatch."""
+from bisect import bisect_left
+from collections import Counter
+from math import ceil
+
+
+def bucket(molecule, case):
+    """Return the fallback population and the finer reservation bucket."""
+    method = case.get('method')
+    prefix = case.get('prefix')
+    pr = method == 'PR_DF'
+    if (pr and not prefix) or method not in ('PR_DF', 'FULL_PF', 'TRUNCATED_PF'):
+        return None, None
+    group = method + '/' + case.get('formula', '')
+    if molecule == 'H8':
+        # Neighbouring splits share a maximum at the same horizon. Pool L_D >= 13.
+        if pr:
+            return group, (group, min(6, (prefix - 1) // 2), len(case.get('rounds', ())) - 1)
+        return group, (group,)
+    if pr:
+        # Keep the steep change around L_D = 6 separate from both neighbours.
+        return 'PR', (group, bisect_left((2, 5, 6, 7, 8, 10), prefix))
+    return 'PF', (group,)
+
+
+class V2Memory:
+    def __init__(self, molecule):
+        self.molecule = molecule
+        self.parents = Counter()
+        self.peaks = Counter()
+        self.counts = Counter()
+
+    def observe(self, case, peak):
+        parent, key = bucket(self.molecule, case)
+        if key is not None and peak:
+            self.parents[parent] = max(self.parents[parent], peak)
+            self.peaks[key] = max(self.peaks[key], peak)
+            self.counts[key] += 1
+
+    def reservation(self, case, margin, default):
+        parent, key = bucket(self.molecule, case)
+        peak = self.peaks[key] if self.counts[key] >= 20 else self.parents[parent]
+        return ceil(peak * margin) if peak else default
