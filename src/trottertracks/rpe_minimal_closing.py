@@ -13,7 +13,10 @@ from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
 from .rpe_scaled_shots import TERMINAL_MSE_PRUNED
 from .rpe_phase2_decision import allocation_id
 from .rpe_minimal_store import read
-from .rpe_phase2_set_closing import Window, unresolved_head
+from .rpe_phase2_set_closing import Window, unresolved_head, unpriced_kind
+
+
+BUILD_PER_CYCLE = 12
 
 
 def priority(group):
@@ -105,6 +108,7 @@ class Closing:
         self.report={}
         self.targets={}
         self.wanted={}
+        self.passed_prices={}
         self.pending={}
         self.completed=defaultdict(dict)
         self.errors={}
@@ -203,6 +207,8 @@ class Closing:
                     windows[name] = Window(win['cid'],job,fraction(win['upper']),cases.get(win['cid']))
             cuts = [(name,w.cid,w.job,w.upper) for name,w in windows.items()]
         blockers_count = Counter(unpriced=0,below=0,v2=0)
+        unpriced = Counter(passed=0,inconclusive=0,pending=0)
+        probes = {}
         budgets={}
         for cid,rows in cases.items():
             if rows is None:
@@ -233,11 +239,13 @@ class Closing:
                         if windows:
                             hi = None if missing else self.allocation_upper(cid,a['vector'])
                             reason = windows[name].add(cid,a,lo,hi,a['status']==PASS,
-                                                       blocked_head or done.get(key)=='INCONCLUSIVE')
+                                                       done.get(key)=='INCONCLUSIVE', blocked_head)
                             if not reason:
                                 continue
                             if not blockers:
                                 blockers_count[reason] += 1
+                                if reason=='unpriced':
+                                    unpriced[unpriced_kind(a['status']==PASS, done.get(key)=='INCONCLUSIVE')] += 1
                         counts[name]+=1
                         blockers.append(name)
                     elif base<=cut:
@@ -252,9 +260,13 @@ class Closing:
                     if blockers or (not info.get('upper') and group in ('RTE/2nd','RTE/4th(m5_best)')):
                         may_refine.append((lo,key))
                 head=False
-                if windows and missing and a['status']==PASS and any(
-                        lo<=cut for _,cut in thresholds(info,cid,a,first,second,cuts)):
-                    blockers.append('price')
+                if windows and blockers and a['status']==PASS:
+                    # An upper endpoint needs the standard price, never a gain refinement.
+                    for i in sorted(missing):
+                        pid = case['rounds'][i]['id']
+                        for pair in self.market.missing.get(pid,()):
+                            probes.setdefault(pair[0],set()).add(pair)
+                    continue
                 if not blockers or not band:
                     continue
                 if missing:
@@ -310,6 +322,14 @@ class Closing:
         self.targets[group]=[(not group.endswith('/2nd'),group,lo,k) for lo,k in may_refine
                              if info.get('upper') or lo==lower]
         self.wanted[group]=wanted
+        if l.stage1:
+            from run_rpe_hchain_round import circuit_size
+            # Sort probes once per changed group, not every path on every cycle.
+            prices = self.passed_prices[group] = {}
+            for paths in probes.values():
+                size = circuit_size(self.market.needed[next(iter(paths))][2])
+                prices.update(dict.fromkeys(sorted(paths),size))
+            self.passed_prices[group] = dict(sorted(prices.items(),key=lambda row:row[1]))
         self.report[group]=dict(state=state,leader=info.get('cid'),upper=info.get('upper'),
              ordinary_upper=info.get('ordinary',{}).get('upper'),lower=str(lower) if lower is not None else None,
              competitors=counts['main'],ordinary=counts['ordinary'],undecided=counts['undecided'],
@@ -319,7 +339,8 @@ class Closing:
         if windows:
             self.report[group].update(rule='MSE_COST_SET', lower=windows['main'].report()['lower'],
                                       windows={name:w.report() for name,w in windows.items()},
-                                      blockers=dict(blockers_count), competitors=sum(blockers_count.values()))
+                                      blockers=dict(blockers_count), unpriced_breakdown=dict(unpriced),
+                                      competitors=sum(blockers_count.values()))
         if l.stage1 and group.startswith('PR_DF/'):
             self.report[group]['price_excluded'] = counts['price_excluded']
         if l.stage1 and group in self.market.widths.rows:
@@ -385,10 +406,14 @@ class Closing:
                 if pair in l.paid or pair in market.p4_paths or pair in self.prices.pending:
                     continue
                 active.setdefault(pair,(group,*data))
+        if l.stage1:
+            self.include_passed(active)
         for pair,key in list(self.pending.items()):
             if pair not in active:
                 if key not in l.planner.assigned and (not l.stage1 or
-                        l.answers.pending.get(key,{}).get('contender') and pair not in self.prices.pending):
+                        (l.answers.pending.get(key,{}).get('contender') or
+                         self.promote.get(key,(None,None))[1]==-1) and pair not in self.prices.pending
+                        and 'prices/%s-%d.json'%pair not in market.ordinary):
                     l.answers.pending.pop(key,None)
                 del self.pending[pair]
         for key,prior in self.base_priority.items():
@@ -407,7 +432,7 @@ class Closing:
             try:
                 key=self.pending.get(pair) or market.jobs.get(pair)
                 if key not in l.answers.pending:
-                    if built>=12:
+                    if built>=BUILD_PER_CYCLE:
                         continue
                     if cell is None:
                         if pair not in market.needed or pair in market.deferred:
