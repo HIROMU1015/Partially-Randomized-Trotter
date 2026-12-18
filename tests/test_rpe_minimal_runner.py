@@ -2606,7 +2606,9 @@ def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
         live_cpu_backfill=True, nodes={node:dict(cpu=96, memory=340*G)}))
     now, spare = [10.], [0]
     w = Worker(tmp_path, node, 1, clock=lambda:now[0], memory=lambda:250*G)
-    w.active['old'] = dict(memory=328*G, cpu=1, key='old')
+    # Finishing just the 10 GiB reservation lets the head fit exactly.
+    w.active['old'] = dict(memory=318*G, cpu=1, key='old')
+    w.active['ten'] = dict(memory=10*G, cpu=1, key='ten')
     w.actual_cpu = 20
     monkeypatch.setattr(w, 'cpu_ticks', lambda: (int(now[0]*20*os.sysconf('SC_CLK_TCK')), 0))
     monkeypatch.setattr(w.live, 'budget', lambda *a, **kw:spare[0]*G)
@@ -2628,12 +2630,13 @@ def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
     w.queue['s'] = small
     now[0] += 1
     w.tick(cfg)
-    assert w.holding == '202491' and list(w.active)==['old']
+    assert w.holding == '202491' and list(w.active)==['old','ten']
     now[0] += 3601
     spare[0] = 10
     w.tick(cfg)
     assert w.active['s']['backfill'] and w.holding=='202491'
     assert read(w.heartbeat)['head_waits']['202491']['idle']==76*3601
+    del w.active['ten']
     w.active['old']['memory'] = 300*G
     w.queue['z'] = dict(small, key='z', number=4)
     now[0] += 1
@@ -2652,6 +2655,38 @@ def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
     del w.queue['x']
     w.tick(cfg)
     assert w.holding is None
+
+
+def test_price_head_allows_only_guaranteed_normal_slack(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import head_slack
+    G = 2**30
+    assert head_slack([dict(memory=x) for x in [2, 3, 9, 10]], 4, 10) == 3
+    assert head_slack([dict(memory=5), dict(memory=10, backfill=True)], 4, 10) == 0
+    assert head_slack([dict(memory=10)], 10, 10) == 0
+    cfg = fixture(tmp_path)
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    cap = dict(cpu=6, memory=24*G, task_memory=10*G, min_available=100*G)
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'), nodes=dict(a=cap),
+                                      live_memory_backfill=True, live_cpu_backfill=True))
+    w = Worker(tmp_path, 'a', 1, memory=lambda: 160*G)
+    monkeypatch.setattr(w, 'start', lambda task, ops: w.active.update({task['key']:task}))
+    monkeypatch.setattr(w, 'collect', lambda: None)
+    monkeypatch.setattr(w, 'check_stalls', lambda: None)
+    w.active.update(a=dict(cpu=1, memory=9*G), b=dict(cpu=1, memory=10*G))
+    w.queue['head'] = dict(key='head', number=1, memory=10*G, cpu=2, seconds=1000,
+                           priority=[-1], kind='PREPARATION:compile', price_units=100)
+    for i, (size, cpu, seconds) in enumerate([(1,1,1801),(5,1,500),(1,3,60),
+                                             (2,1,60),(2,1,60),(1,1,60)]):
+        w.queue[str(i)] = dict(key=str(i), number=2+i, memory=size*G, cpu=cpu,
+                               seconds=seconds, priority=[i], kind='TRUNCATED_PF')
+    w.tick(cfg)
+    assert set(w.active) == {'a','b','3','4'} and w.holding == '1'
+    assert beat(tmp_path)['memory'] == G and not w.live.stats['started']
+    w.tick(cfg)
+    assert set(w.active) == {'a','b','3','4'}
+    del w.active['a']
+    w.tick(cfg)
+    assert 'head' in w.active and not w.holding
 
 
 def test_shared_node_limits_dispatch_and_launch(tmp_path, monkeypatch):
