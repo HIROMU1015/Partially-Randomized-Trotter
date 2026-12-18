@@ -203,6 +203,23 @@ def test_shared_signal(mon):
     assert work(l,task)==('signal',('FULL_PF/2nd','TRUNCATED_PF/2nd'))
 
 
+def test_stale_running_signal_before_assignment(mon):
+    mon.loop.cases['b'] = dict(CASE, id='b', method='TRUNCATED_PF')
+    mon.loop.stage1.consumers['sig'] = {'b', 'c'}
+    task = dict(key='s', request=dict(preparation=dict(stage='signal', outputs=['signals/sig.json'])))
+    beat = {'n': dict(running=['s'])}
+    assert mon.account({}, beat, set()) == {'s'}
+    # The selector can cache ownership before the next worker heartbeat.
+    mon.describe('s', task)
+    mon.p.assigned['s'] = 'n', task
+    mon.account({'s': task}, beat, set())
+    live = mon.summary['running'].copy()
+    mon.p.assigned.clear()
+    mon.account({}, {}, set())
+    assert not any(mon.summary['running'].values()), mon.summary['running']
+    assert live == {('FULL_PF/2nd', 'signal'): 1, ('TRUNCATED_PF/2nd', 'signal'): 1}
+
+
 def test_continuous_group_raise(mon):
     k=add(mon)['key']
     task=mon.p.answers.pending[k]

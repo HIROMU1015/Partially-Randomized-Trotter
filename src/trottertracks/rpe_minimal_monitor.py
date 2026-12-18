@@ -264,7 +264,10 @@ class Monitor:
         deferred.update(parked)
         if getattr(s,'pr_widths',None):
             s.status['queue_deferred'] = {k:p.assigned[k][1]['memory'] for k in parked}
-        buckets = dict(running=running,queued=assigned-running-parked,waiting=waiting,
+        # A heartbeat can outlive an assignment. Such a key has no task to
+        # count on entry, but can acquire a tag before it leaves. Keep only
+        # owned keys in the incremental counts and return the raw heartbeat.
+        buckets = dict(running=running & assigned,queued=assigned-running-parked,waiting=waiting,
                        oversized=oversized-assigned,manual=manual,unresolved_large=large,
                        price_deferred=deferred,technical=exhausted-deferred,
                        dependency=held-deferred-exhausted)
