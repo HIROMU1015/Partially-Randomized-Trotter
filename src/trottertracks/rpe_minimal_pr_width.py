@@ -50,6 +50,8 @@ class PRWidths:
         self.system = system
         self.config = None
         self.fallback = None
+        self.standard = {}
+        self.refined = set()
         self.invalid, self.errors, self.checked = {}, {}, {}
         self.cells, self.dependents = {}, defaultdict(set)
         self.provisional = {}
@@ -70,10 +72,13 @@ class PRWidths:
         cfg = loop.planner.ops.get('pr_width')
         extra = loop.planner.ops.get('pr_width_fallback', {})
         fallback = dict(extra.get(self.system, {}))
-        if cfg == self.config and fallback == self.fallback:
+        standard = loop.planner.ops.get('pr_width_standard', {}).get(self.system, {})
+        if cfg == self.config and fallback == self.fallback and standard == self.standard:
             return False
         self.config = cfg
         self.fallback = fallback
+        self.standard = dict(standard)
+        self.refined.clear()
         self.errors.clear()
         self.pending.clear()
         groups = set(self.rows)
@@ -113,9 +118,11 @@ class PRWidths:
             self.layers[pid] = row
         return self.layers[pid]
 
-    def width(self, c):
+    def width(self, c, cid=None):
         row = self.layer(c)
         if row and row[2] not in self.invalid and row[2] not in self.errors:
+            if cid in self.refined and row is self.outside.get(c['formula']):
+                return min(row[3], Fraction(self.standard[c['formula']]))
             return row[3]
 
     def observe(self, stage, touched, arrivals):
@@ -183,7 +190,7 @@ class PRWidths:
         for cell in case['rounds']:
             pid = cell['id']
             quote = self.quotes.get(pid)
-            delta = quote and self.width(cell)
+            delta = quote and self.width(cell, case['id'])
             if delta and all((pid,i) in paid for i in range(8)):
                 delta = None
             for axis in 'XY':
@@ -196,6 +203,7 @@ class PRWidths:
         if self.outside:
             layers.append(self.outside.values())
         return dict(version=cfg.get('version'),sha256=cfg.get('sha256'),
+                    **(dict(standard=self.standard,refined=len(self.refined)) if self.standard else {}),
                     checked=len(self.checked),violations=self.invalid,errors=self.errors,
                     active=sorted(k for rows in layers for _,_,k,d,_ in rows
                                   if d and k not in self.invalid and k not in self.errors))

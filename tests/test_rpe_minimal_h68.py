@@ -886,3 +886,38 @@ def test_h6_spare_precision_continues_rank_and_skips_closed_or_pr():
     l.planner.run['molecule']='H8'
     l.planner.monitor.closed=lambda g:False
     assert not p.open_pf('3')
+
+
+def test_standard_path_refinement_is_per_configuration_and_only_after_comparison():
+    from trottertracks.rpe_minimal_h68_closing import H68Closing
+    stage, winner, row = pr_fixture()
+    w, loop = stage.pr_widths, stage.loop
+    ops = loop.planner.ops
+    ops['pr_width_fallback'] = {'H6': {'4th':'1/10'}}
+    ops['pr_width_standard'] = {'H6': {'4th':'3/100'}}
+    w.configure(loop)
+    layer = winner['rounds'][0]
+    shared = dict(layer, id='shared', R_outer=60)
+    w.quotes['shared'] = dict(X=100, Y=200)
+    group = 'PR_DF/4th'
+    rows = {}
+    for cid, low, missing in [('rank', 99, set()), ('five', 95, set()),
+                              ('settled', 101, set()), ('partial', 92, {0})]:
+        loop.cases[cid] = dict(winner, id=cid, rounds=[shared])
+        rows[cid] = [({}, (low, low, missing, {0:10}))]
+    seen = set()
+    close = NS(l=loop, market=stage, groups={group:rows}, refresh=seen.add)
+    assert w.width(shared, 'rank') == Fraction(1,10)
+    for _ in range(2):
+        H68Closing.refine_standard(close, group, dict(cid='winner', upper='100'))
+    assert seen == w.refined == {'rank','five'}
+    assert w.width(layer, 'five') == Fraction(1,100)
+    assert w.width(shared, 'settled') == Fraction(1,10)
+    assert list(w.lower(loop.cases['rank'],[0,0],loop.paid)) == [97,194]
+    assert list(w.lower(loop.cases['settled'],[0,0],loop.paid)) == [90,180]
+    assert not stage.wanted and not loop.answers.pending
+    for j in range(8):
+        loop.paid.add(('shared', j))
+    assert list(w.lower(loop.cases['rank'],[101,200],loop.paid)) == [101,200]
+    ops.pop('pr_width_standard')
+    assert w.configure(loop) and not w.refined and w.width(shared,'rank') == Fraction(1,10)

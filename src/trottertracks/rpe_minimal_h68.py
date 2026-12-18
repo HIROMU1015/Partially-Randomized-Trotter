@@ -519,7 +519,7 @@ class StageOne(PricePaths):
                     upper[pid,a] = intervals[pid,a]['hi']
                 continue
             need.add(pid)
-            delta = w.width(cell)
+            delta = w.width(cell, case['id'])
             if not delta:
                 self.require(wanted,case,None,cell,8,-3)
                 continue

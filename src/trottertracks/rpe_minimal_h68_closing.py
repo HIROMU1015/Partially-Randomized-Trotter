@@ -163,7 +163,7 @@ class H68Closing(Closing):
                 else:
                     point = points and points[axis]
                     w = s.pr_widths
-                    delta = w.width(cell) if point and case['prefix'] else None
+                    delta = w.width(cell, cid) if point and case['prefix'] else None
                     base = point*(1-delta) if delta else 0
                     if base:
                         w.quotes[pid] = points
@@ -171,6 +171,49 @@ class H68Closing(Closing):
                         self.pr_above[comparison_group(case)].add(pid)
                     other = screen._lower(explicit,cell,axis,cell) if eligible else 0
                     yield base,max(0,other-base),point,False
+
+    def refine_standard(self, group, info):
+        """Use the existing same-R fit for undecided comparisons, before choosing P4."""
+        s = self.market
+        w = s.pr_widths
+        method, _, formula = group.partition('/')
+        if method != 'PR_DF' or formula not in w.standard or formula not in w.outside:
+            return
+        wins = [win for win in (info, info.get('ordinary', {})) if win.get('upper')]
+        selected = set()
+        for win in wins:
+            high = fraction(win['upper'])
+            for cid, rows in self.groups[group].items():
+                if not rows or (cid in selected and win['cid'] in selected):
+                    continue
+                # L > U already settles both rank and the weaker U * 20/21 test.
+                # Missing standard paths are not evidence of width ambiguity.
+                if any(not missing and low <= high
+                       and (cid != win['cid'] or a.get('job') != win.get('key'))
+                       and (win.get('provisional') or any(gains.values()))
+                       for a, (_, low, missing, gains) in rows):
+                    selected.update((cid, win['cid']))
+        for cid in sorted(selected - w.refined):
+            case = self.l.cases[cid]
+            if not any(w.layer(c) is w.outside[formula] and w.width(c)
+                       and c['id'] in w.quotes and not all((c['id'], j) in self.l.paid for j in range(8))
+                       for c in case['rounds']):
+                continue
+            w.refined.add(cid)
+            try:
+                self.refresh(cid)
+            except (KeyError, TypeError, ValueError, ArithmeticError, OSError) as exc:
+                w.refined.discard(cid)
+                self.errors[cid] = str(exc)
+                continue
+            s.monitor_dirty.add(cid)
+            s.updated.add(group)
+            if any(win['cid'] == cid for win in wins):
+                s.retry = True
+
+    def scan(self, group, info):
+        self.refine_standard(group, info)
+        super().scan(group, info)
 
     def update(self,sized):
         s = self.market
