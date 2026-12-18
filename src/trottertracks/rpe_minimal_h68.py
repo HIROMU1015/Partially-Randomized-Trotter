@@ -104,10 +104,42 @@ class CompileBands:
 
 
 class StageOne(PricePaths):
+    b0i = ()
+    cut_ids = frozenset()
+
     def reference(self, case):
-        return case['method']=='PR_DF' and case['prefix']==0
+        return ((case['method']=='PR_DF' and case['prefix']==0)
+                or (case['method']=='TRUNCATED_PF' and case['prefix'] in self.b0i))
+
+    def cut_task(self, task):
+        from .rpe_minimal_monitor import output_id
+        req = task['request']
+        source = task.get('diagnostic')
+        if not source and task.get('precision_adapter'):
+            source = task['dependencies'][0]
+        cid = (self.loop.answers.rows.get(source,{}).get('configuration_id')
+               if source else req.get('configuration_id'))
+        if cid:
+            return cid in self.cut_ids
+        # Physical B0I circuit IDs fix the prefix. Keep the whole batch if
+        # even one output has a retained (or still unknown) consumer.
+        outputs = req.get('preparation',{}).get('outputs',())
+        for name in outputs:
+            pid = output_id(name)
+            owners = self.consumers.get(pid)
+            if owners and not self.cut_ids.issuperset(owners):
+                return False
+            family = self.memory.cells.get(pid) or task.get('compile_shape')
+            if family:
+                if family[0]!='B0I' or family[2] not in self.b0i:
+                    return False
+            elif not owners:
+                return False
+        return bool(outputs)
 
     def excluded_task(self, task):
+        if self.b0i and self.cut_task(task):
+            return True
         # Use the same physical owners as monitor.json, including old-model
         # probes and V2 jobs whose source is an accepted Q3.
         from .rpe_minimal_monitor import work
@@ -122,6 +154,14 @@ class StageOne(PricePaths):
 
     def __init__(self, loop, adapter):
         self.loop, self.spec = loop, dict(adapter=adapter)
+        from .rpe_phase2_b0i import excluded_prefixes
+        self.b0i = excluded_prefixes(loop.planner.run,
+                    loop.state['problem'].get('accuracy',{}).get('epsilon_E_decimal'))
+        if self.b0i:
+            self.cut_ids = {cid for cid,c in loop.cases.items()
+                            if c['method']=='TRUNCATED_PF' and c['prefix'] in self.b0i}
+            loop.excluded.update((cid,dict(configuration_id=cid,minimum_status='B0I_OFFSET_OVER_10E'))
+                                 for cid in self.cut_ids)
         self.seed = set(loop.state['adaptive']['seed_ids'])
         self.p4_paths, self.samples = {}, {}
         self.grid = TerminalAllFail(loop)

@@ -207,6 +207,10 @@ class IncrementalSearch:
             key = method, cid
             try:
                 self.heads.pop(cid, None)
+                if method=='TRUNCATED_PF' and cid in getattr(getattr(self.loop,'stage1',None),'cut_ids',()):
+                    # Retain all accepted series, but do not generate a leader,
+                    # diagnostic, V2 head, price request or standby for this split.
+                    continue
                 rows = self.series[key]
                 if self.loop and cid not in self.loop.cases and rows and all(r.get('neighbor') for r in rows.values()):
                     continue

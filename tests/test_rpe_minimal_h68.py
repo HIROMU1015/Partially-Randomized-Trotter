@@ -1003,3 +1003,21 @@ def test_extended_pr_packet_preserves_original_limits(q,n):
     c['formula'] = '2nd'
     with pytest.raises(ValueError):
         list(leaves(plan,'compile',[('a',n-1)]))
+
+
+def test_only_dropped_b0i_consumers_park_the_batch():
+    stage = setup(case('cut',1,method='TRUNCATED_PF'),case('keep',1,method='TRUNCATED_PF',prefix=15))
+    stage.b0i,stage.cut_ids = range(15),{'cut'}
+    stage.loop.answers.rows['q'] = dict(configuration_id='cut')
+    assert stage.cut_task(dict(request=dict(configuration_id='cut')))
+    assert stage.cut_task(dict(request={},diagnostic='q'))
+    assert stage.cut_task(dict(request={},precision_adapter=True,dependencies=['q']))
+    assert not stage.cut_task(dict(request=dict(configuration_id='keep')))
+    stage.memory.cells['a'] = ('B0I','2nd',14)
+    stage.memory.cells['b'] = ('B0I','2nd',15)
+    batch = dict(request=dict(preparation=dict(outputs=['signals/a.json'])))
+    assert stage.cut_task(batch)
+    batch['request']['preparation']['outputs'].append('prices/b-0.json')
+    assert not stage.cut_task(batch)
+    stage.consumers['a'].add('keep')
+    assert not stage.cut_task(dict(request=dict(preparation=dict(outputs=['prices/a-0.json']))))
