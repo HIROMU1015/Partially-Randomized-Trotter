@@ -6,7 +6,7 @@ import time
 import zlib
 from pathlib import Path
 
-from .rpe_phase2_memory import V2Memory
+from .rpe_phase2_memory import V2Memory, v2_band
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
 from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, large_backfill, measured_room, ordering, raised_contender
@@ -442,6 +442,9 @@ class Planner:
                     and not item.get('diagnostic')):
                 task.pop('pf_backfill', None)
                 source = item['dependencies'][0]
+                case = loop.cases.get(loop.answers.rows.get(source, {}).get('configuration_id'), {})
+                if band := v2_band(case):
+                    task['v2_band'] = band
                 task['memory'] = precision_memory(loop, source, self.v2_memory, margin, task['memory'])
                 if group := loop.precision.open_pf(source):
                     task['pf_backfill'] = group
@@ -605,6 +608,10 @@ class Planner:
                 else:
                     del self.assigned[key]
                 continue
+            if (h6 and hb and key in hb['running'] and not task.get('v2_band')
+                    and tasks.get(key, {}).get('v2_band')):
+                # Carry the label to inherited extras without changing their lease.
+                updates[node].append(dict(task, v2_band=tasks[key]['v2_band']))
             if keep and hb and key in hb.get('queued', ()):
                 if bool(park) != bool(task.get('price_deferred')):
                     revised = task.copy()
@@ -628,6 +635,8 @@ class Planner:
                 if h6 and task.get('precision_adapter') and not task.get('diagnostic'):
                     if fresh.get('memory'):
                         revised['memory'] = fresh['memory']
+                    if fresh.get('v2_band'):
+                        revised['v2_band'] = fresh['v2_band']
                     revised.pop('pf_backfill', None)
                     if fresh.get('pf_backfill'):
                         revised['pf_backfill'] = fresh['pf_backfill']

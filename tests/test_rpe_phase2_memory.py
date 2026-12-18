@@ -35,3 +35,18 @@ def test_v2_split_and_horizon_boundaries():
         table.observe(pf, 400)
         assert table.reservation(a, 1.25, 42) == 42
         assert table.reservation(pf, 1.25, 42) == 500
+
+
+def test_extra_charge_uses_original_split_bands_and_only_first_pass():
+    from trottertracks.rpe_phase2_memory import backfill_bytes, v2_band
+    case = dict(method='PR_DF', formula='4th', prefix=3, rounds=[None]*12)
+    band = v2_band(case)
+    assert band == v2_band(dict(case, prefix=5, rounds=[None]*9))
+    assert band != v2_band(dict(case, prefix=6))
+    ratios = {'V2': {band: .25}}
+    t = dict(precision_adapter=True, memory=13, v2_band=band)
+    assert backfill_bytes(t, ratios)==4
+    assert backfill_bytes(dict(t, diagnostic='source'), ratios)==13
+    assert backfill_bytes(dict(t, v2_band='unknown'), ratios)==13
+    assert backfill_bytes(t, None)==13
+    assert backfill_bytes(dict(memory=32), ratios, t)==8

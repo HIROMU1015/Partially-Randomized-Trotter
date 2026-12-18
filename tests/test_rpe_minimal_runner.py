@@ -2882,3 +2882,63 @@ def test_v2_resizes_only_waiting_determinations_at_twenty_samples(tmp_path):
     assert w.queue[keys[1]] == dict(old[keys[1]], memory=5*g//4+2)
     assert w.queue[keys[2]] == dict(old[keys[2]], memory=15*g//2)
     assert w.queue[keys[3]] == old[keys[3]]
+
+
+def test_h6_peak_backfill(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    node, G = 'cpucluster006', mod.GIB
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H6'))
+    bands = {'PREPARATION:compile': [[16, .75], [113, .8]], 'PREPARATION:audit': [[12, 1.21]]}
+    cap = dict(cpu=96, memory=340*G, large_backfill=True, peak_ratios=bands)
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes={node:cap})
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path,node,1,memory=lambda:120*G)
+    w.active['normal'] = dict(memory=340*G,cpu=70,key='normal')
+    w.active['old'] = dict(memory=16*G,cpu=1,key='old',backfill=True,pgid=1,kind='PREPARATION:compile')
+    monkeypatch.setattr(mod,'group_usage',lambda ids:{i:(6*G,3) for i in ids})
+    monkeypatch.setattr(w,'start',lambda t,ops:w.active.update({t['key']:dict(t, pgid=t['number'])}))
+    monkeypatch.setattr(w,'collect',lambda:None)
+    for i in (2,3):
+        w.queue[i]=dict(key=i,number=i,memory=42*G,cpu=1,seconds=4333,priority=[-1,i],
+                        kind='PREPARATION:compile',price_units=200)
+    for h6, on in [(True,False), (False,True), (True,True)]:
+        w.h6 = h6
+        cap['peak_backfill'] = on
+        replace(tmp_path/'OPS.json', ops)
+        w.actual_cpu=72
+        w.tick(cfg)
+        if not h6 or not on:
+            assert list(w.queue)==[2,3]
+    # 120 - 80 - (16*.75 - 6) = 34 GiB, enough for one 33.6 GiB charge.
+    assert list(w.queue)==[3] and w.holding is None
+    assert w.active[2]['backfill'] and w.active[2]['memory']==42*G
+    assert mod.backfill_bytes(dict(memory=10*G,kind='PREPARATION:audit'),bands)>12*G
+    assert mod.backfill_bytes(dict(memory=114*G,kind='PREPARATION:compile'),bands)==114*G
+    assert not mod.large_backfill(dict(cap,task_memory=10*G))
+    cap['peak_backfill']=False
+    replace(tmp_path/'OPS.json', ops)
+    w.actual_cpu=72
+    w.tick(cfg)
+    assert list(w.queue)==[3] and w.active[2]['backfill']
+
+
+def test_h6_inherited_extra_gets_band_without_changing_current_lease(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    node, G = 'cpucluster029', mod.GIB
+    fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H6'))
+    w = Worker(tmp_path,node,1,memory=lambda:100*G)
+    v = dict(key='v',number=8,kind='PREPARATION:determination',memory=12*G,cpu=1)
+    w.active['v'] = dict(v,backfill=True,pgid=7)
+    w.live.tasks['v'] = dict(v,precision_adapter=True)
+    monkeypatch.setattr(mod,'group_usage',lambda ids:{7:(G,3)})
+    ratios = {'V2': {'PR_DF/4th/1':.25}}
+    assert w.live.budget(w,100*G,True,headroom=80*G,ratios=ratios)==9*G
+    for num,free in ((7,9),(8,18)):
+        msg = dict(priority_only=True,assign=[dict(v,number=num,memory=24*G,v2_band='PR_DF/4th/1')])
+        monkeypatch.setattr(w.streams,'tail',lambda path:[msg])
+        w.receive()
+        assert w.live.budget(w,100*G,True,headroom=80*G,ratios=ratios)==free*G
+    assert w.active['v']['memory']==w.live.tasks['v']['memory']==12*G and not w.queue
