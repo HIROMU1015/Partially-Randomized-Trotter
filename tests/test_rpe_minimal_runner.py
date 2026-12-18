@@ -2722,7 +2722,6 @@ def test_shared_node_limits_dispatch_and_launch(tmp_path, monkeypatch):
 
 def test_h8_precision_tracks_group_max_and_keeps_running(tmp_path):
     from types import SimpleNamespace as NS
-    from trottertracks.rpe_minimal_planner import h8_precision_memory
     G, old = 2**30, 14658800640
     cfg = fixture(tmp_path, [.1]*4)
     control = dict(memory=2*G, reference_memory=old)
@@ -2739,7 +2738,7 @@ def test_h8_precision_tracks_group_max_and_keeps_running(tmp_path):
         src = str(i)
         loop.cases[src] = dict(method='PR_DF',prefix=2,formula='2nd' if i<2 else '4th')
         p.answers.rows[src] = dict(configuration_id=src,outcome_status='INCONCLUSIVE')
-        p.answers.pending[k].update(precision_adapter=True,dependencies=[src],memory=old)
+        p.answers.pending[k].update(kind='PREPARATION:determination',precision_adapter=True,dependencies=[src],memory=old)
     p.answers.pending[keys[3]].update(diagnostic='3',memory=10*G)
     p.precision_samples.extend([('0',G),('1',G//2)])
     p.distribute()
@@ -2759,9 +2758,6 @@ def test_h8_precision_tracks_group_max_and_keeps_running(tmp_path):
     assert w.queue[keys[1]]['memory']==5*G//2+2
     assert w.queue[keys[2]]['memory']==3*G
     assert all(t['number']==numbers[k] for k,t in w.queue.items())
-    assert h8_precision_memory('RTE/4th',{},control,1.25)==old
-    assert h8_precision_memory('FULL_PF/2nd',{},control,1.25)==2*G
-    assert h8_precision_memory('TRUNCATED_PF/4th',{},control,1.25)==2*G
 
 
 def test_h68_large_backfill_admission_and_rollback(tmp_path, monkeypatch):
@@ -2962,3 +2958,43 @@ def test_named_technical_retry_retains_failed_attempts(tmp_path):
     p.tick()
     p = Planner(tmp_path)
     assert p.tick()['exhausted'] == [key] and p.count[key] == p.limits+1 and not p.assigned
+
+
+def test_v2_resizes_only_waiting_determinations_at_twenty_samples(tmp_path):
+    from types import SimpleNamespace as NS
+    cfg = fixture(tmp_path, [.1]*4)
+    g = 2**30
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8',
+                                     precision=dict(memory=3*g, reference_memory=12*g)))
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'),
+                                     nodes=dict(a=dict(cpu=32, memory=64*g))))
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    cases = dict(a=dict(method='PR_DF', formula='4th', prefix=6, rounds=[0]*11),
+                 b=dict(method='PR_DF', formula='4th', prefix=7, rounds=[0]*11))
+    p.selector = NS(loop=NS(cases=cases, answers=p.answers,
+                            precision=NS(open_pf=lambda k: None, report=lambda: {})))
+    for src in cases:
+        p.answers.rows[src] = dict(configuration_id=src, outcome_status='INCONCLUSIVE')
+    keys = sorted(p.answers.pending, key=lambda k:p.answers.pending[k]['priority'])
+    for k in keys:
+        p.answers.pending[k].update(kind='PREPARATION:determination', precision_adapter=True,
+                                    memory=3*g, dependencies=['a'])
+    p.answers.pending[keys[3]]['diagnostic'] = True
+    p.precision_samples.extend([('b', 4*g)] + [('a', g)]*19)
+    p.distribute()
+    w.receive()
+    assert w.queue[keys[0]]['memory'] == 5*g
+    old = {k:dict(t) for k,t in w.queue.items()}
+    w.active[keys[0]] = w.queue.pop(keys[0])
+    replace(w.heartbeat, dict(beat(tmp_path), seq=2, running=list(w.active),
+                              queued=list(w.queue), received=w.received))
+    p.precision_samples.append(('a', g+1))
+    p.raise_memory(keys[2], 6*g)
+    p.distribute()
+    w.receive()
+    assert w.active[keys[0]] == old[keys[0]]
+    assert w.queue[keys[1]] == dict(old[keys[1]], memory=5*g//4+2)
+    assert w.queue[keys[2]] == dict(old[keys[2]], memory=15*g//2)
+    assert w.queue[keys[3]] == old[keys[3]]

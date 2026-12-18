@@ -6,6 +6,7 @@ import time
 import zlib
 from pathlib import Path
 
+from .rpe_phase2_memory import V2Memory
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
 from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, large_backfill, measured_room, ordering
@@ -27,22 +28,12 @@ def precision_memory(loop, source, peaks, margin, default):
     return math.ceil(max(1_949_753_344, peaks[band]) * margin)
 
 
-def precision_group(loop, source):
-    from .rpe_minimal_screen import comparison_group
+def precision_case(loop, source):
     cid = loop.answers.rows.get(source, {}).get('configuration_id')
     case = loop.cases.get(cid)
     if not case and getattr(loop, 'closing', None):
         case = loop.closing.neighbors.extra.get(cid)
-    if case:
-        return comparison_group(case)
-
-
-def h8_precision_memory(group, peaks, config, margin):
-    # Bootstrap only unseen groups. Historical maxima survive worker restarts.
-    if not group or group.startswith('RTE/'):
-        return config['reference_memory']
-    peak = peaks.get(group, 0)
-    return math.ceil(peak * margin) if peak else config['memory']
+    return case or {}
 
 
 def contender_fits(task, used, capacity):
@@ -220,7 +211,9 @@ class Planner:
         self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
         self.samples = Samples(self.run.get('samples', ()))
         self.last_error, self.retry_memory = {}, {}
-        self.precision_samples, self.precision_peaks = [], collections.Counter()
+        self.precision_samples = []
+        self.precision_peaks = collections.Counter()
+        self.v2_memory = V2Memory(self.run.get('molecule'))
         self.monitor_counts, self.last_q3 = collections.Counter(), {}
         self.by_minute = collections.defaultdict(collections.Counter)
         self.repeated, self.monitor = set(), None
@@ -473,9 +466,13 @@ class Planner:
                 task['memory'] = precision_memory(loop, source, self.precision_peaks, margin, task['memory'])
                 if group := loop.precision.open_pf(source):
                     task['pf_backfill'] = group
-            if h8_grid and task.get('precision_adapter') and not task.get('diagnostic'):
-                group = precision_group(loop, item['dependencies'][0])
-                task['memory'] = h8_precision_memory(group, self.precision_peaks, config, margin)
+            if (h8_grid and kind == 'PREPARATION:determination' and task.get('precision_adapter')
+                    and not task.get('diagnostic')):
+                case = precision_case(loop, item['dependencies'][0])
+                default = config['reference_memory']
+                if case and (case['method'] != 'PR_DF' or case.get('prefix')):
+                    default = config['memory']
+                task['memory'] = self.v2_memory.reservation(case, margin, default)
             if task.get('key') in self.retry_memory:
                 task['memory'] = max(task['memory'], self.retry_memory[task['key']])
             return task
@@ -492,8 +489,11 @@ class Planner:
             # Intake precedes case restoration. Resolve only new results and
             # retain the maxima across the whole index, including on restart.
             for source, peak in self.precision_samples:
-                band = precision_band(loop, source) if h6 else precision_group(loop, source)
-                self.precision_peaks[band] = max(peak, self.precision_peaks[band])
+                if h6:
+                    band = precision_band(loop, source)
+                    self.precision_peaks[band] = max(peak, self.precision_peaks[band])
+                else:
+                    self.v2_memory.observe(precision_case(loop, source), peak)
             self.precision_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
@@ -956,9 +956,7 @@ class Planner:
         if getattr(loop, 'precision', None):
             status['precision'] = loop.precision.report()
             if h8_grid:
-                status['precision']['peak_bytes'] = {
-                    g: peak for g, peak in self.precision_peaks.items()
-                    if g and not g.startswith('RTE/')}
+                status['precision']['peak_bytes'] = dict(self.v2_memory.parents)
         if getattr(loop, 'leader_prices', None):
             status['leader_prices'] = loop.leader_prices.status
             status['leader_price_seconds'] = loop.leader_prices.seconds
