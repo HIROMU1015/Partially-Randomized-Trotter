@@ -43,12 +43,16 @@ def reserve_compile_head(task):
             and not task.get('pf_spare') and not task.get('price_deferred'))
 
 
-def backfill_size(task, *, h6=False):
+def large_backfill(cap):
+    return cap.get('large_backfill') is True and 'task_memory' not in cap
+
+
+def backfill_size(task, *, h6=False, expanded=False):
     long_pf = (h6 and task.get('precision_adapter') and not task.get('diagnostic')
                and task.get('pf_backfill', '').startswith(('FULL_PF/', 'TRUNCATED_PF/')))
     if task.get('pf_spare') and not long_pf:
         return False
-    return task['memory'] <= BACKFILL_MEMORY and (task['seconds'] <= BACKFILL_SECONDS or bool(long_pf))
+    return expanded or (task['memory'] <= BACKFILL_MEMORY and (task['seconds'] <= BACKFILL_SECONDS or bool(long_pf)))
 
 
 def group_usage(groups):
@@ -81,7 +85,7 @@ class LiveMemory:
                           reclaim=False, minimum=None, regular_signal9=0)
         self.stats.update(previous)
 
-    def budget(self, worker, available, enabled):
+    def budget(self, worker, available, enabled, *, headroom=FLOOR):
         if not enabled:
             self.history.clear()
             self.stats['reclaim'] = False
@@ -133,7 +137,7 @@ class LiveMemory:
         if any(v['pgid'] not in usage or usage[v['pgid']][0] <= 0 for v in extra):
             return 0
         growth = sum(max(0, v['memory']-usage[v['pgid']][0]) for v in extra)
-        return max(0, available-FLOOR-drop-growth)
+        return max(0, available-headroom-drop-growth)
 
 
 def kill_group(pgid):
@@ -519,6 +523,9 @@ class Worker:
                     stats = self.live.stats
                     if self.queue[key].get('pf_backfill'):
                         stats['pf_stopped'] = stats.get('pf_stopped', 0) + 1
+                    if old['memory'] > BACKFILL_MEMORY:
+                        stats['large_stopped'] = stats.get('large_stopped', 0) + 1
+                        stats['large_stopped_cpu'] = stats.get('large_stopped_cpu', 0.) + old['returning']
                     stats['stopped'] += 1
                     stats['stopped_cpu'] += old['returning']
                     stats['cooldown'] = self.clock()+300
@@ -542,6 +549,8 @@ class Worker:
             task = self.live.tasks.pop(key, None)
             if task and task.get('pf_backfill'):
                 self.live.stats['pf_finished'] = self.live.stats.get('pf_finished', 0) + 1
+            if old['memory'] > BACKFILL_MEMORY:
+                self.live.stats['large_finished'] = self.live.stats.get('large_finished', 0) + 1
             self.live.stats['finished'] += 1
         del self.active[key]
         self.remove_marker(key)
@@ -665,6 +674,7 @@ class Worker:
         limited = 'task_memory' in cap
         enabled = ops.get('live_memory_backfill') is True and not limited
         measured = enabled and self.h68 and ops.get('live_cpu_backfill') is True
+        expanded = measured and large_backfill(cap)
         before_starts = cpu
         head = None
         extra = 0
@@ -672,7 +682,11 @@ class Worker:
         observed = None
         try:
             observed = available = self.memory()
-            extra = self.live.budget(self, available, enabled and state == 'running')
+            # Admission only. Keep the existing LOW/FLOOR reclaim thresholds.
+            if expanded:
+                extra = self.live.budget(self, available, state == 'running', headroom=80*GIB)
+            else:
+                extra = self.live.budget(self, available, enabled and state == 'running')
         except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError) as exc:
             print('backfill unavailable:', exc, file=sys.stderr)
         mem = min(available, cap['memory'] - sum(v['memory'] for v in self.active.values()
@@ -706,7 +720,7 @@ class Worker:
                 if task['cpu'] > cpu:
                     if not task.get('backfill_only') and not task.get('pf_spare'):
                         normal_head = False
-                    if not measured or not backfill_size(task, h6=self.h6):
+                    if not measured or not backfill_size(task, h6=self.h6, expanded=expanded):
                         continue
                     blocked_for_backfill = True
                 try:
@@ -730,7 +744,7 @@ class Worker:
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         head = task
                 if head or (task['memory'] > mem and self.active) or blocked_for_backfill:
-                    if (task['memory'] <= extra and backfill_size(task, h6=self.h6)
+                    if (task['memory'] <= extra and backfill_size(task, h6=self.h6, expanded=expanded)
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
                     # A preloaded job can wait for this node's own allocations.
@@ -775,6 +789,8 @@ class Worker:
                 if task.get('pf_backfill'):
                     self.live.stats['pf_started'] = self.live.stats.get('pf_started', 0) + 1
                 self.live.stats['started'] += 1
+                if task['memory'] > BACKFILL_MEMORY:
+                    self.live.stats['large_started'] = self.live.stats.get('large_started', 0) + 1
                 room -= task['cpu']
                 self.cpu_since_sample += task['cpu']
                 extra -= task['memory']

@@ -2727,3 +2727,134 @@ def test_h8_precision_tracks_group_max_and_keeps_running(tmp_path):
     assert h8_precision_memory('RTE/4th',{},control,1.25)==old
     assert h8_precision_memory('FULL_PF/2nd',{},control,1.25)==2*G
     assert h8_precision_memory('TRUNCATED_PF/4th',{},control,1.25)==2*G
+
+
+def test_h68_large_backfill_admission_and_rollback(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    node, G = 'cpucluster019', mod.GIB
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes={node:dict(cpu=96, memory=340*G, large_backfill=True)})
+    assert not mod.large_backfill(dict(cpu=96, memory=340*G))
+    replace(tmp_path/'OPS.json', ops)
+    now, mem = [0.], [148]
+    w = Worker(tmp_path,node,1,clock=lambda:now[0],memory=lambda:mem[0]*G)
+    w.active['normal'] = dict(memory=340*G,cpu=80,key='normal')
+    w.active['old'] = dict(memory=16*G,cpu=1,key='old',backfill=True,pgid=1)
+    monkeypatch.setattr(mod,'group_usage',lambda ids:{i:(6*G,3) for i in ids})
+    monkeypatch.setattr(w,'start',lambda t,ops:w.active.update({t['key']:dict(t, pgid=t['number'])}))
+    monkeypatch.setattr(w,'collect',lambda:None)
+    w.tick(cfg)
+    for i in (2,3):
+        w.queue[i]=dict(key=i,number=i,memory=42*G,cpu=1,seconds=4333,priority=[-1,i],kind='PREPARATION:compile',price_units=200)
+    # At 60 s the spendable memory is 139 - 80 - 9 - (16 - 6) = 40 GiB.
+    now[0]=60
+    mem[0]=139
+    w.actual_cpu=80
+    w.tick(cfg)
+    assert list(w.queue)==[2,3]
+    now[0]=120
+    mem[0]=132
+    w.actual_cpu=80
+    w.tick(cfg)
+    assert list(w.queue)==[2,3]
+    now[0]=180
+    w.actual_cpu=80
+    w.tick(cfg)
+    assert w.holding is None
+    assert w.active[2]['backfill'] and list(w.queue)==[3]
+    assert w.live.stats['large_started']==1
+    replace(tmp_path/'OPS.json',dict(ops,nodes={node:dict(cpu=96,memory=340*G)}))
+    mem[0]=300
+    w.actual_cpu=80
+    w.tick(cfg)
+    assert list(w.queue)==[3] and w.active[2]['backfill'] and 'old' in w.active
+
+
+def test_h68_large_planner_after_normal_pass(tmp_path):
+    from trottertracks.rpe_minimal_worker import GIB
+    node='cpucluster019'
+    fixture(tmp_path,[.1]*4,nodes=(node,))
+    cfg=dict(read(tmp_path/'RUN.json'),molecule='H8')
+    for t in cfg['tasks']:
+        t.update(cpu=1,memory=42*GIB,seconds=4333)
+    cfg['tasks'][0]['seconds']=120000
+    replace(tmp_path/'RUN.json',cfg)
+    ops=dict(read(tmp_path/'OPS.json'),live_memory_backfill=True,live_cpu_backfill=True,
+             nodes={node:dict(cpu=96,memory=340*GIB, large_backfill=True)})
+    replace(tmp_path/'OPS.json',ops)
+    p=Planner(tmp_path)
+    hb=p.inbox(node).with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    replace(hb,dict(seq=1,state='running',cpu=0,memory=0,running=[],queued=[],received=0,actual_cpu=86))
+    p.distribute()
+    extra=[t for n,t in p.assigned.values() if t.get('backfill_only')]
+    assert len(extra)==2
+    assert all(t['memory']==42*GIB and t['seconds']==4333 for t in extra)
+
+
+def test_h68_large_lookahead_preserves_short_candidates(tmp_path):
+    from trottertracks.rpe_minimal_worker import GIB
+    node = 'cpucluster019'
+    fixture(tmp_path, [.1]*8, nodes=(node,))
+    cfg = dict(read(tmp_path/'RUN.json'), molecule='H8')
+    for i,t in enumerate(cfg['tasks']):
+        t.update(memory=(42 if i < 4 else 2)*GIB, seconds=4333 if i < 4 else 120)
+    cfg['tasks'][0]['seconds'] = 120000
+    replace(tmp_path/'RUN.json',cfg)
+    replace(tmp_path/'OPS.json',dict(read(tmp_path/'OPS.json'), live_memory_backfill=True,
+            live_cpu_backfill=True, nodes={node:dict(cpu=96,memory=340*GIB, large_backfill=True)}))
+    p = Planner(tmp_path)
+    hb = p.inbox(node).with_name('heartbeat.json')
+    hb.parent.mkdir(parents=True)
+    beat_data = dict(seq=1,state='running',cpu=0,memory=0,running=[],queued=[],received=0,actual_cpu=86)
+    replace(hb,beat_data)
+    p.distribute()
+    def assigned():
+        return [(t['request']['case'],t['number'],bool(t.get('backfill_only'))) for n,t in p.assigned.values()]
+    first = assigned()
+    assert first == [(0,1,False),(1,2,True),(2,3,True),(4,4,True),(5,5,True)]
+    p.distribute()  # Still in transit.
+    assert assigned() == first
+    replace(hb,dict(beat_data,seq=2,queued=list(p.assigned),received=5))
+    p.distribute()
+    assert assigned() == first
+
+
+def test_h68_shared_guest_has_no_extra_or_large_admissions(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import GIB, large_backfill
+    node = 'cpucluster017'
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    cap = dict(cpu=90, memory=134*GIB, task_memory=10*GIB, min_available=100*GIB)
+    assert not large_backfill(cap) and not large_backfill(dict(cap, large_backfill=True))
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'), nodes={node:cap},
+                                     live_memory_backfill=True, live_cpu_backfill=True))
+    w = Worker(tmp_path, node, 1, memory=lambda:300*GIB)
+    w.active['normal'] = dict(memory=134*GIB,cpu=40)
+    w.actual_cpu = 40
+    monkeypatch.setattr(w,'collect',lambda:None)
+    monkeypatch.setattr(w,'start',lambda *args:pytest.fail('shared guest started extra'))
+    w.queue['q'] = dict(key='q', number=1, priority=[0], cpu=1, memory=GIB, seconds=120)
+    w.tick(cfg)
+    assert 'q' in w.queue and w.live.stats['started']==0
+
+
+def test_h68_measured_large_price_bands():
+    from trottertracks.rpe_minimal_h68 import CompileBands
+    from trottertracks.rpe_minimal_worker import GIB
+    bands = CompileBands({})
+    family = ('PR','2nd',1)
+    row = dict(price_units=150, peak_tree_bytes=16*GIB, outcome_status='PREPARATION_COMPLETE')
+    for _ in range(9):
+        bands.observe(row, family)
+    bands.observe(row, ('PR','4th',1))
+    bands.observe(row, ('FULL','2nd',1))
+    assert bands.measured(family,150,0,1.25,42*GIB)==42*GIB
+    bands.observe(dict(row,price_units=151,peak_tree_bytes=24*GIB),family)
+    assert bands.measured(family,150,0,1.25,42*GIB)==30*GIB
+    bands.observe(row, family)
+    assert bands.measured(family,150,0,1.25,42*GIB)==20*GIB
+    assert bands.measured(family,150,0,1.25,19*GIB)==19*GIB
+    assert bands.measured(family,150,20*GIB,1.25,42*GIB)==25*GIB
