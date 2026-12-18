@@ -207,3 +207,37 @@ def test_h6_v2_peak_bands_do_not_mix_pure_rte_and_active_precision():
     assert size('p') == 3.75*gib
     peaks['PF'] = 4*gib + 1
     assert size('b') == 5*gib + 2
+
+
+def test_failed_v2_supersedes_only_named_failure_once():
+    from trottertracks.rpe_minimal_loop import Round
+    l, p, _ = setup()
+    l.precision = p
+    p.grid_only = True
+    l.stage1 = True
+    l.plan.update(binding={}, compiler={}, owner='owner', provider_contract={})
+    l.planner.run['inputs'] = 'inputs'
+    l.answers.rows['1'].update(directory='original', ended=1)
+    l.dispatch_check = lambda packet, source, rank: packet
+    old = dict(key='failed', kind='PREPARATION:determination', precision='1',
+               outcome_status='PREPARATION_FAILED', failure_phase='PROVIDER_RETURN')
+    l.answers.rows['failed'] = old
+    action = p.action('1', None)
+    original = Round.decision(l, action, '1', 7)
+    assert 'retry_of' not in original
+    p.config['retry_failed_v2'] = {'1':'failed'}
+    retry = Round.decision(l, action, '1', 7)
+    assert retry == dict(original, retry_of='failed')
+    assert p.retry_of('2') is None
+    for mismatch in (dict(precision='2'), dict(outcome_status='PREPARATION_COMPLETE'),
+                     dict(failure_phase='other'), dict(diagnostic='1')):
+        l.answers.rows['failed'] = dict(old, **mismatch)
+        assert p.retry_of('1') is None
+    l.answers.rows['failed'] = old
+    l.answers.rows['retry'] = dict(old, key='retry')
+    assert Round.decision(l, action, '1', 7) == retry
+    p.ordered = lambda: iter([('1', None)])
+    l.decision = lambda a, k, rank: 'retry'
+    offered = set()
+    p.offer(1, offered)
+    assert not offered and '1' in p.holds and l.answers.rows['failed'] == old
