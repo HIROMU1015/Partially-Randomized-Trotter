@@ -23,7 +23,8 @@ def test_v2_sparse_buckets_use_the_whole_parent_then_keep_every_peak():
 
 def test_v2_split_and_horizon_boundaries():
     a = dict(method='PR_DF', formula='4th(m5_best)', prefix=3, rounds=[0]*11)
-    assert bucket('H6', a) == bucket('H6', dict(a, prefix=5, rounds=[0]*12))
+    assert bucket('H6', a) == bucket('H6', dict(a, prefix=5))
+    assert bucket('H6', a) != bucket('H6', dict(a, rounds=[0]*12))
     assert bucket('H6', a) != bucket('H6', dict(a, prefix=6))
     assert bucket('H8', a) == bucket('H8', dict(a, prefix=4))
     assert bucket('H8', a) != bucket('H8', dict(a, rounds=[0]*10))
