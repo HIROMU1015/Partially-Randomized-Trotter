@@ -41,3 +41,26 @@ class V2Memory:
         parent, key = bucket(self.molecule, case)
         peak = self.peaks[key] if self.counts[key] >= 20 else self.parents[parent]
         return ceil(peak * margin) if peak else default
+
+
+def v2_band(case):
+    """Use the original H6 split bands for observed ratios, across horizons."""
+    _, key = bucket('H6', case)
+    if key:
+        return '/'.join(map(str, key[:2]))
+
+
+def backfill_bytes(task, ratios, assigned=None):
+    """Charge a measured band only in the extra pool. Keep the original lease."""
+    size = task['memory']
+    # A same-number revision can race a launch. The marker has the actual
+    # lease, the inbox copy only supplies the first-pass label.
+    label = assigned or task
+    if ratios and label.get('v2_band') and label.get('precision_adapter') and not label.get('diagnostic'):
+        ratio = ratios.get('V2', {}).get(label['v2_band'], 1)
+        return ceil(size * ratio) if 0 < ratio < float("inf") else size
+    if ratios and task.get('kind') in ('PREPARATION:compile', 'PREPARATION:audit'):
+        for limit, ratio in ratios.get(task['kind'], ()):
+            if size <= limit * 2**30:
+                return ceil(size * ratio) if 0 < ratio < float("inf") else size
+    return size
