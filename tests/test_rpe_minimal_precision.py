@@ -295,3 +295,46 @@ def test_issued_v2_keeps_adapter_and_key_after_restore():
     d.update(precision=a['binding'],request_id=a['id'],pilot=False)
     p.accept(dict(d,early_stop=True,stop_round=1),restored=True)
     assert p.done=={'1':m.PASS}
+
+
+def test_price_filter_keeps_original_head_promotions_and_materialized_work():
+    l,p,_=setup()
+    g='FULL_PF/2nd'
+    l.cases['c'].update(method='FULL_PF')
+    l.search.results={}
+    l.search.price_screen=None
+    l.planner.monitor=Obj(done={},raised_groups=set())
+    l.planner.issues={}
+    l.planner.assigned={}
+    l.planner.exhausted=lambda k:False
+    l.stage1=Obj(upper={g:(100,True,'leader')},retry=False,cohorts={g:{'c'}})
+    l.paid=set()
+    l.all_failed=set()
+    a=p.heads['c'][0]
+    a.update(vector=(1,1))
+    p.heads={'c':(a,None)}
+    p.grid_only=p.available=True
+    p.config['skip_overpriced_heads']=True
+    pr=dict(cid='leader',upper='100',classification='ordinary',group_close_ready=True)
+    l.closing=Obj(active={g},dirty=set(),market=l.stage1,prices=Obj(status={g:pr}),
+                  errors={},groups={g:{'c':[(a,(0,101,{0},{}))]}})
+    l.answers.pending={'old':dict(priority=[-0.5,7])}
+    l.checks={'old'}
+    p.cached={'1':'old'}
+    p.dispatch(2)
+    assert list(p.ordered())==[] and 'old' in p.deferred
+    assert 'old' in l.answers.pending and p.heads['c'][0] is a and not p.holds
+    p.dispatch(2,{'raise':dict(kind='raise',target=dict(key='old'))})
+    assert not p.deferred
+    p.protected.clear()
+    p.pilot_jobs.add('1')
+    assert list(p.ordered())==[('1',None)]
+    p.pilot_jobs.clear()
+    l.planner.monitor.raised_groups.add(g)
+    assert list(p.ordered())==[('1',None)]
+    l.planner.monitor.raised_groups.clear()
+    assert not list(p.ordered())
+    l.closing.groups[g]['c']=[(a,(0,100,set(),{}))]
+    p.dispatch(2)
+    assert not p.deferred and l.checks=={'old'}
+    assert list(p.ordered())==[('1',None)]

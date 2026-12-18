@@ -550,12 +550,6 @@ class Planner:
                 requests = monitor.requests()
             except Exception as exc:
                 print('monitor requests:', exc, flush=True)
-        if stage and loop.precision:
-            try:
-                loop.precision.dispatch(sum(n['cpu'] for n in nodes.values()))
-                self.issues.pop(('precision_queue','retry'),None)
-            except Exception as exc:
-                self.issue('precision_queue','retry',exc)
         closing = getattr(loop,'closing',None)
         if stage and closing:
             try:
@@ -566,13 +560,20 @@ class Planner:
                 closing.signatures.clear()
                 closing.active.clear()
                 closing.report.clear()
+        if stage and loop.precision:
+            try:
+                loop.precision.dispatch(sum(n['cpu'] for n in nodes.values()), requests)
+                self.issues.pop(('precision_queue','retry'),None)
+            except Exception as exc:
+                self.issue('precision_queue','retry',exc)
         if monitor and requests:
             monitor.add(requests, sized, ready, capacity)
         widths = getattr(stage,'widths',None)
         blocked_cells = widths and widths.blocked
         excluded = getattr(stage,'excluded_task',None) if getattr(stage,'loop',None) else None
+        deferred = getattr(getattr(loop, 'precision', None), 'deferred', ())
         tasks = {k: sized(v) for k,v in pending.items()
-                 if not v.get('price_deferred') and not self.exhausted(k) and ready(v)
+                 if k not in deferred and not v.get('price_deferred') and not self.exhausted(k) and ready(v)
                  and not (excluded and excluded(v))
                  and not (blocked_cells and v['kind']=='PREPARATION:compile'
                           and k not in self.assigned and closing.suppressed(v))}
