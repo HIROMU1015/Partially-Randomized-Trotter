@@ -241,3 +241,20 @@ def test_failed_v2_supersedes_only_named_failure_once():
     offered = set()
     p.offer(1, offered)
     assert not offered and '1' in p.holds and l.answers.rows['failed'] == old
+
+
+def test_issued_v2_keeps_adapter_and_key_after_restore():
+    l,p,d = setup()
+    p.available = p.grid_only = True
+    l.answers.pending = {}
+    l.planner.assigned = {'issued': ('node',dict(precision_adapter='old',dependencies=['1']))}
+    l.planner.exhausted = lambda k: False
+    l.checks = set()
+    p.ordered = lambda: iter([('1', None)])
+    p.dispatch(5)
+    assert not p.holds and l.checks == {'issued'}
+    assert l.answers.pending['issued']['precision_adapter']=='old'
+    a = p.action('1',None)
+    d.update(precision=a['binding'],request_id=a['id'],pilot=False)
+    p.accept(dict(d,early_stop=True,stop_round=1),restored=True)
+    assert p.done=={'1':m.PASS}

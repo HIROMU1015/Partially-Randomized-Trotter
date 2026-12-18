@@ -99,15 +99,24 @@ def execute(packet, view, output):
     previous = [(lo,hi)]
     if proof is not None:
         previous.append((fraction(proof['lower']),hi))
+    details = {}
     if a.get('pilot'):
         saved = res.read(Path(a['pilot'])/(b['allocation']+'.json.gz'))
         if saved['binding'] != expected:
             raise ValueError('Different pilot inputs')
         z = saved['result']
     else:
+        # Import before fixed() temporarily swaps the package for the Q3 view.
+        if proof is None:
+            from .rpe_phase2_early_stop import compute
         with res.fixed(req) as (risk,total):
-            z = res.v2((name,rows,shots,source,1,h,target), frontier=FRONTIER, pairs=b['pairs'],
-                       previous_bounds=previous, threshold=LIMIT, risk=risk, total=total, round_cells=16384)
+            job = (name,rows,shots,source,1,h,target)
+            options = dict(frontier=FRONTIER, pairs=b['pairs'], previous_bounds=previous,
+                           threshold=LIMIT, risk=risk, total=total, round_cells=16384)
+            if proof is None:
+                z, details = compute(job, **options)
+            else:
+                z = res.v2(job, **options)
     cert = z['certificate']
     if (z['version'] != VERSION or z['frontier'] != FRONTIER or z['pairs'] > b['pairs']
             or cert['source'] != source or cert['horizon'] != len(rows)-1):
@@ -121,7 +130,7 @@ def execute(packet, view, output):
     res.write(output/'MSE_PROOF.json.gz',dict(binding=b,result=z))
     return dict(request_id=a['id'], allocation=b['allocation'], evaluator=VERSION, precision=b,
                 MSE_lower=z['MSE_lower'], MSE_upper=z['MSE_upper'], status=status,
-                pilot=bool(a.get('pilot')))
+                pilot=bool(a.get('pilot')), **details)
 
 
 def diagnostic(packet, view, output, job, identity):
@@ -428,7 +437,11 @@ class Precision:
         assigned = {k for k, (_,t) in l.planner.assigned.items()
                     if t.get('precision_adapter') and not t.get('diagnostic') and k not in l.answers.rows}
         for k in assigned:
-            l.answers.pending.setdefault(k, l.planner.assigned[k][1].copy())
+            packet = l.planner.assigned[k][1]
+            l.answers.pending.setdefault(k, packet.copy())
+            # A new adapter produces a different preparation key for the
+            # same Q3 source. Keep its issued predecessor until it finishes.
+            self.cached[packet['dependencies'][0]] = k
         offered = set()
         self.offer(slots, offered)
         monitor = getattr(l.planner,'monitor',None)
