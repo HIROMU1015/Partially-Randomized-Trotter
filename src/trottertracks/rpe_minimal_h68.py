@@ -17,6 +17,7 @@ from .rpe_minimal_memory import CompileMemory, shape
 from .rpe_minimal_samer import PREFETCH_BYTES, PricePaths
 from .rpe_minimal_screen import comparison_group
 from .rpe_minimal_wave import TerminalAllFail
+from .rpe_phase2_set_closing import outside_window
 from .rpe_price_policy import direct_interval, fraction
 
 
@@ -915,8 +916,12 @@ class StageOne(PricePaths):
         if incumbent:
             high,model,winner = incumbent
             low = self.lower(case, vector)
-            use_width = comparison_group(case) in self.widths.rows
-            if (low*21 > high*20 if use_width else low > high):
+            # Only the legacy screen without set closing uses a 5% gap.
+            if not getattr(self.loop, 'closing', None) and comparison_group(case) in self.widths.rows:
+                defer = low * 21 > high * 20
+            else:
+                defer = outside_window(low, high)
+            if defer:
                 return dict(lower=str(low),upper=str(high),leader=winner,
                             model_upper=model,status='ESTIMATED_PRICE_DEFERRED')
 
