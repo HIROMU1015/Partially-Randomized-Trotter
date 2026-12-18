@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
-from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, measured_room, ordering, raised_contender
+from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, large_backfill, measured_room, ordering, raised_contender
 
 
 def precision_band(loop, source):
@@ -46,6 +46,20 @@ def precision_memory(loop, source, peaks, margin, default):
     if limit and 2 * peaks[group] <= limit:
         return limit
     return previous
+
+
+def measured_precision(task, loop, peaks, counts, margin):
+    # Same V2 first pass throughout this run. Do not borrow another formula's peak.
+    memory = task['memory']
+    if not 16*2**30 < memory <= 64*2**30 or task.get('diagnostic'):
+        return memory
+    source = task['dependencies'][0]
+    if precision_band(loop, source) not in ('PR', 'PF'):
+        return memory
+    group = precision_group(loop, source)
+    if counts[group] < 10:
+        return memory
+    return min(memory, math.ceil(peaks[group] * max(1.25, margin)))
 
 
 def contender_fits(task, used, capacity):
@@ -224,6 +238,7 @@ class Planner:
         self.samples = Samples(self.run.get('samples', ()))
         self.last_error, self.retry_memory = {}, {}
         self.precision_samples, self.precision_peaks = [], collections.Counter()
+        self.precision_counts = collections.Counter()
         self.monitor_counts, self.last_q3 = collections.Counter(), {}
         self.by_minute = collections.defaultdict(collections.Counter)
         self.repeated, self.monitor = set(), None
@@ -484,6 +499,7 @@ class Planner:
                 if band in ('PF', 'PR'):
                     group = precision_group(loop, source)
                     self.precision_peaks[group] = max(peak, self.precision_peaks[group])
+                    self.precision_counts[group] += 1
             self.precision_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
@@ -578,6 +594,15 @@ class Planner:
                 promoted = monitor.promote(requests, tasks, beats, capacity)
             except Exception as exc:
                 print('monitor promotion:', exc, flush=True)
+        # Apply tighter reservations only at dispatch, after scientific holds.
+        measured_nodes = {n for n, cap in nodes.items() if cap.get('measured_large_compile') is True
+                          and 'task_memory' not in cap} if stage else set()
+
+        def measured_memory(task):
+            if h6 and task.get('precision_adapter') and task['key'] not in self.retry_memory:
+                return measured_precision(task, loop, self.precision_peaks, self.precision_counts, margin)
+            return stage.large_reservation(task, margin)
+
         for key, (node, task) in list(self.assigned.items()):
             hb = beats.get(node)
             failed = (hb or {}).get('errors', {}).get(key)
@@ -653,6 +678,8 @@ class Planner:
                     revised.update(memory=fresh['memory'], price_units=fresh['price_units'])
                 if stage and task.get('banded') and stage.bands and fresh:
                     stage.refine(revised, margin)
+                if node in measured_nodes and fresh:
+                    revised['memory'] = measured_memory(revised)
                 if revised != task:
                     updates[node].append(revised)
             if not keep and key in pending and pending[key].get('price_deferred'):
@@ -729,7 +756,14 @@ class Planner:
             if task.get('contender'):
                 reserved[node] += task['memory']
 
+        # A candidate may be shared with an unflagged node. Keep the original
+        # estimate there, including its per-task admission limit.
+        smaller = {}
+        def on_node(n, t):
+            return smaller.get(t['key'], t) if n in measured_nodes else t
+
         def eligible(n, t):
+            t = on_node(n, t)
             return (not (excluded and (t.get('standby') or t['key'] not in visible) and excluded(t))
                     and contender_fits(t, reserved[n], nodes[n]['memory'])
                     and (n,t['key']) not in skipped and t['cpu'] <= nodes[n]['cpu']
@@ -757,6 +791,12 @@ class Planner:
             for k, task in tasks.items():
                 if k not in self.assigned:
                     stage.refine(task, margin)
+        if measured_nodes:
+            for k, t in tasks.items():
+                if k not in self.assigned and (t['memory'] > 16*2**30 or t['kind'] == 'PREPARATION:audit'):
+                    size = measured_memory(t)
+                    if size < t['memory']:
+                        smaller[k] = dict(t, memory=size)
         visible = tasks
         tasks = sorted((t for k,t in tasks.items() if k not in self.assigned), key=ordering)
         planned = self.issued.copy()
@@ -773,7 +813,7 @@ class Planner:
             for node in live:
                 if not eligible(node, task):
                     continue
-                immediate = fits(node, task)
+                immediate = fits(node, on_node(node, task))
                 delay = load[node]/nodes[node]['cpu']
                 # A keyed closing raise takes the next normal slot, ahead of
                 # preloaded work. Keep node eligibility and the one-third cap.
@@ -784,6 +824,7 @@ class Planner:
             if not options:
                 continue
             queued, _, _, node = min(options)
+            task = on_node(node, task)
             kind = category(task)
             if planned[kind] >= self.run.get('limits', {}).get(kind, math.inf):
                 continue
@@ -827,17 +868,22 @@ class Planner:
             measured = self.ops.get('live_cpu_backfill') is True
             room = {n: (measured_room(nodes[n]['cpu'], b.get('actual_cpu')) if measured
                         else b['cpu'] - BACKFILL_CPU_RESERVE) for n,b in live.items()
-                    if ('inbox', n) not in self.issues}
+                    if ('inbox', n) not in self.issues and 'task_memory' not in nodes[n]}
+            # Large deliveries can fill the lookahead while none fits. Reserve
+            # a shortlist for short jobs too, sharing one budget at launch.
+            small_room = {n: v for n,v in room.items() if measured and large_backfill(nodes[n])}
             for n,t in self.assigned.values():
                 if (n in room and t.get('backfill_only')
-                        and ((not measured and not t.get('pf_spare')) or backfill_size(t, h6=h6))
+                        and ((not measured and not t.get('pf_spare')) or backfill_size(t, h6=h6, expanded=n in small_room))
                         and not t.get('price_deferred') and t['key'] not in live[n]['running']
                         and committed(n, t)):
                     room[n] = round(room[n] - t['cpu'], 6)
+                    if n in small_room and backfill_size(t, h6=h6):
+                        small_room[n] = round(small_room[n] - t['cpu'], 6)
             extra = collections.defaultdict(list)
             normal = {t['key'] for batch in batches.values() for t in batch}
             candidates_extra = tasks
-            slots = int(max(room.values(), default=0))
+            slots = int(max(max(room.values(), default=0), max(small_room.values(), default=0)))
             if h6 and monitor and slots > 0 and not self.issues.get(('precision_queue','retry')):
                 # These heads must never spend the normal queue's reservations.
                 spare = []
@@ -851,23 +897,36 @@ class Planner:
                 if spare:
                     candidates_extra = sorted(tasks + spare, key=ordering)
             for task in candidates_extra:
-                if not room or max(room.values()) < 1:
+                if max(room.values(), default=0) < 1 and max(small_room.values(), default=0) < 1:
                     break
                 key = task['key']
-                if (key in normal or key in self.assigned or not backfill_size(task, h6=h6)
+                if (key in normal or key in self.assigned
                         or key in self.run.get('held_compile', {}) or task.get('price_deferred')):
                     continue
                 kind = category(task)
                 if planned[kind] >= self.run.get('limits', {}).get(kind, math.inf):
                     continue
-                node = max((n for n in room if task['cpu'] <= room[n] and eligible(n, task)),
-                           key=room.get, default=None)
+                small = backfill_size(task, h6=h6)
+                if not small and not small_room and key not in smaller:
+                    continue
+                node = max((n for n in room if task['cpu'] <= room[n]
+                            and (small or backfill_size(on_node(n, task), h6=h6, expanded=n in small_room))
+                            and eligible(n, task)), key=room.get, default=None)
+                if node is None and small_room and (small or key in smaller):
+                    node = max((n for n in small_room if task['cpu'] <= small_room[n]
+                                and backfill_size(on_node(n, task), h6=h6)
+                                and eligible(n, task)), key=small_room.get, default=None)
                 if node is None:
                     continue
+                task = on_node(node, task)
+                small = backfill_size(task, h6=h6)
                 planned[kind] += 1
                 if task.get('contender'):
                     reserved[node] += task['memory']
-                room[node] = round(room[node] - task['cpu'], 6)
+                if task['cpu'] <= room[node]:
+                    room[node] = round(room[node] - task['cpu'], 6)
+                if node in small_room and small:
+                    small_room[node] = round(small_room[node] - task['cpu'], 6)
                 extra[node].append(dict(task, backfill_only=True))
             dispatch(extra)
         cutoff = time.time()-3600

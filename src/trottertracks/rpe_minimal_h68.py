@@ -58,6 +58,7 @@ class CompileBands:
     def __init__(self, enabled):
         self.enabled = {role: set(bounds) for role, bounds in enabled.items()}
         self.history = {}
+        self.large_peaks = {}
 
     def band(self, task):
         role = 'direct' if task.get('leader_price') else 'sameR' if task.get('compile_shape') else 'base'
@@ -66,7 +67,16 @@ class CompileBands:
         if low in self.enabled.get(role, ()):
             return role, low
 
-    def observe(self, row):
+    def observe(self, row, family=None):
+        # The old bands pool methods. Keep large price measurements separate
+        # by method and formula, using the same power-of-two unit boundaries.
+        if family:
+            units = row['price_units']
+            for size in (units, -units.bit_length()):
+                key = (*family[:2], size)
+                count, peak = self.large_peaks.get(key, (0, 0))
+                self.large_peaks[key] = (count + (row.get('outcome_status') == 'PREPARATION_COMPLETE'),
+                                         max(peak, row['peak_tree_bytes']))
         key = self.band(row)
         if not key:
             return
@@ -75,6 +85,14 @@ class CompileBands:
             sizes.add(row['price_units'])
             count += 1
         self.history[key] = count, sizes, max(peak, row['peak_tree_bytes'])
+
+    def measured(self, family, units, physical, margin, memory):
+        # Exact sizes take precedence when there are ten completed samples.
+        for size in (units, -units.bit_length()):
+            count, peak = self.large_peaks.get((*family[:2], size), (0, 0))
+            if count >= 10:
+                return min(memory, math.ceil(max(peak, physical)*max(margin, 1.25)))
+        return memory
 
     def reservation(self, task, physical, margin):
         old = task['memory']
@@ -119,6 +137,7 @@ class StageOne(PricePaths):
         self.predictions = {}
         bands = (loop.planner.run.get('precision') or {}).get('reservation_bands')
         self.bands = CompileBands(bands) if bands else None
+        self.audit_bands = CompileBands({}) if loop.planner.run.get('molecule') == 'H6' else None
         self.first_dispatch = True
         self.shots = self.grid.policy
         self.allowed_methods = ('FULL_PF', 'TRUNCATED_PF')
@@ -193,13 +212,15 @@ class StageOne(PricePaths):
             units, peak = row.get('price_units'), row.get('peak_tree_bytes')
             if not (units and peak) or row.get('serial_axes'):
                 continue
-            if self.bands and row.get('kind') == 'PREPARATION:compile':
-                self.bands.observe(row)
             self.predictions.clear()
             pid = price_id(row)
             if pid:
                 self.physical_peaks[pid] = max(peak, self.physical_peaks.get(pid, 0))
             family = tuple(row.get('compile_shape') or ()) or self.memory.cells.get(pid)
+            if self.bands and row.get('kind') == 'PREPARATION:compile':
+                self.bands.observe(row, family if pid else None)
+            elif row.get('kind') == 'PREPARATION:audit' and self.audit_bands and pid and family:
+                self.audit_bands.observe(row, family)
             if row.get('compile_shape'):
                 size, high = self.peaks.get(family, (0,0))
                 self.peaks[family] = max(size,units), max(high,peak)
@@ -222,6 +243,29 @@ class StageOne(PricePaths):
         # Both axes still run in parallel. Do not apply H4's serial discount.
         task['memory'] = max(task['memory'], math.ceil(4.08*2**30),
                              math.ceil(peak*max(margin, 1.25)))
+
+    def large_reservation(self, task, margin):
+        memory = task['memory']
+        if task['kind'] == 'PREPARATION:audit':
+            bands = self.audit_bands
+        elif task['kind'] == 'PREPARATION:compile':
+            # H6 targets the 64–113⅓ GiB waiting band only.
+            if self.loop.planner.run.get('molecule') == 'H6' and not 64*2**30 < memory <= 340*2**30/3:
+                return memory
+            bands = self.bands if memory > 16*2**30 else None
+        else:
+            return memory
+        if (not bands or memory > 340*2**30 or not task.get('price_units')
+                or task.get('serial_axes') or task.get('price_deferred')
+                or task['key'] in self.loop.planner.retry_memory
+                or task['key'] in self.loop.planner.run.get('held_compile', {})):
+            return memory
+        pid = price_id(task['request']['preparation'])
+        family = task.get('compile_shape') or self.memory.cells.get(pid)
+        if not pid or not family:
+            return memory
+        return bands.measured(family, task['price_units'], self.physical_peaks.get(pid, 0),
+                              margin, memory)
 
     def refine(self, task, margin):
         if task['kind'] != 'PREPARATION:compile' or not task.get('price_units'):
