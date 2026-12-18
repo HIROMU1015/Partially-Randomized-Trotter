@@ -138,8 +138,6 @@ class StageOne(PricePaths):
         return bool(outputs)
 
     def excluded_task(self, task):
-        if self.b0i and self.cut_task(task):
-            return True
         # Use the same physical owners as monitor.json, including old-model
         # probes and V2 jobs whose source is an accepted Q3.
         from .rpe_minimal_monitor import work
@@ -148,6 +146,11 @@ class StageOne(PricePaths):
             _,groups = monitor.describe(task['key'],task)
         else:
             _,groups = work(self.loop,task)
+        # The H8 compile queue has tens of thousands of PR rows. Use
+        # the monitor's cached owners before decoding physical outputs.
+        if self.b0i and (not groups or any(g.startswith('TRUNCATED_PF/') for g in groups)):
+            if self.cut_task(task):
+                return True
         return bool(groups) and all(g.startswith('RTE/') for g in groups)
 
     bands = None
