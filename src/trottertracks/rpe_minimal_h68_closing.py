@@ -2,7 +2,7 @@
 from collections import defaultdict
 
 from .rpe_minimal_cancellation import Neighbors, LIMIT
-from .rpe_minimal_closing import Closing
+from .rpe_minimal_closing import BUILD_PER_CYCLE, Closing
 from .rpe_minimal_leaders import LeaderPrices
 from .rpe_minimal_screen import comparison_group
 from .rpe_price_policy import fraction
@@ -203,6 +203,7 @@ class H68Closing(Closing):
         for g in self.active-active:
             self.report.pop(g,None)
             self.wanted.pop(g,None)
+            self.passed_prices.pop(g,None)
             self.signatures.pop(g,None)
         self.active = active
         for g in active:
@@ -230,6 +231,12 @@ class H68Closing(Closing):
             leader['closed_eta_5'] = self.report.get(g,{}).get('state')=='許容幅の中'
         for key,(group,band) in self.promote.items():
             task = self.l.answers.pending[key]
+            if band == -1:
+                task.pop('contender', None)
+                task.pop('leader_price', None)
+                if task['priority'][0] != -1:
+                    task['priority'] = [-1, *task['priority'][1:]]
+                continue
             task.update(contender=group,priority=[2**60,band,task['price_units'],key])
             if task['request']['preparation']['outputs'][0][7:].rsplit('-',1)[0] not in s.pass_cells:
                 s.unresolved.add(key)
@@ -285,6 +292,41 @@ class H68Closing(Closing):
         # A calibration anchor may also be a physical leader cell.
         return pid in self.market.widths.blocked and not (
             pid in self.market.pr_widths.cells and task['priority'][0] == -2)
+
+    def include_passed(self, active):
+        # Keep the existing wave of 12 builds. Reuse owned paths even if a
+        # lower-bound request was first to submit the same physical output.
+        l, s = self.l, self.market
+        def include(pair, group):
+            if (pair in l.paid or pair in s.p4_paths or pair in self.prices.pending
+                    or pair in s.deferred or 'prices/%s-%d.json'%pair in s.ordinary):
+                return False
+            active[pair] = group, -1, None, None
+            return True
+
+        for key, (_, task) in l.planner.assigned.items():
+            if task.get('contender') and key in l.answers.pending:
+                name = task['request']['preparation']['outputs'][0]
+                pid, i = name[7:-5].rsplit('-',1)
+                pair = pid, int(i)
+                if pair in self.passed_prices.get(task['contender'], {}):
+                    self.pending[pair] = key
+        for group, prices in self.passed_prices.items():
+            for pair in self.pending:
+                if pair in prices:
+                    include(pair,group)
+        from heapq import merge
+        def offers(group, prices):
+            for pair, size in prices.items():
+                if pair not in self.pending:
+                    yield size, group, pair
+        streams = (offers(g,p) for g,p in self.passed_prices.items())
+        left = BUILD_PER_CYCLE
+        for _,group,pair in merge(*streams, key=lambda row:row[:2]):
+            if include(pair,group):
+                left -= 1
+                if not left:
+                    break
 
     def issue(self):
         self.prices.pending.update((pid,i) for pid in self.market.widths.blocked for i in range(8))

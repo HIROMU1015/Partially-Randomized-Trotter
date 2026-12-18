@@ -497,7 +497,8 @@ class Monitor:
             if windows:
                 status.setdefault('closing_sets', {})[group] = windows
                 closing['windows'] = {name:dict(lower=w['lower'], upper=w['upper'],
-                    blockers=w['blockers'], member_count=len(w['members']),
+                    blockers=w['blockers'], unpriced_breakdown=w['unpriced_breakdown'],
+                    member_count=len(w['members']),
                     uncertain_count=len(w['uncertain']), details='status.json/closing_sets')
                     for name,w in windows.items()}
         if len(json.dumps(result,separators=(',',':')).encode()) > 100000:
