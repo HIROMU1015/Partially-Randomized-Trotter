@@ -165,7 +165,7 @@ class IncrementalSearch:
         state, answers = planner.state, planner.answers
         changed = set()
         for method, cid in sorted(answers.dirty):
-            if method.startswith('PREPARATION:'):
+            if method.startswith('PREPARATION:') or cid in getattr(self.loop, 'b0i_excluded', ()):
                 continue
             key = method, cid
             try:

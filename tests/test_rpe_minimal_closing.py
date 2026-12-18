@@ -298,3 +298,32 @@ def test_explicit_p4_add_for_closed_pr_group():
     loop.paid.add(('pid',7))
     with pytest.raises(ValueError,match='accepted'):
         monitor.resolve(target,None)
+
+
+def test_excluded_b0i_series_keeps_receipts_out_of_selection(monkeypatch):
+    from trottertracks import rpe_minimal_selector as sel
+    method = 'TRUNCATED_PF'
+    cases = {cid: dict(id=cid, method=method, formula='2nd', prefix=p, rounds=[{}]*12)
+             for cid, p in [('cheap', 5), ('ordinary', 7)]}
+    search = sel.IncrementalSearch()
+    search.loop = Obj(cases=cases, b0i_excluded={'cheap'}, closing=None)
+    rows = {cid: dict(configuration_id=cid, kind=method, key=cid, N_X=[1]*12)
+            for cid in cases}
+    for row in rows.values():
+        search.changed(row)
+    planner = Obj(answers=Obj(rows=rows, dirty=set(search.series)), issues={},
+                  state=dict(problem=dict(search={}), cases=list(cases.values())))
+    def select(method, candidates, accepted, policy):
+        cid = candidates[0]['configuration_id']
+        win = dict(configuration_id=cid, cost=1 if cid=='cheap' else 2, M=11, evidence=cid)
+        return dict(scaled_shots=dict(all_M_best=win), by_configuration=[{}], pending_request=None)
+    monkeypatch.setattr(sel, 'select', select)
+    planner.record = lambda **kw: planner.state.update(kw)
+    search.refresh(planner)
+    assert not planner.issues
+    assert search.leaders[method+'/2nd']['configuration_id'] == 'ordinary'
+    assert list(search.allocations) == ['ordinary']
+    assert search.series[method, 'cheap']['cheap'] is rows['cheap']
+    search.loop.b0i_excluded.clear()
+    search.refresh(planner)
+    assert search.leaders[method+'/2nd']['configuration_id'] == 'cheap'

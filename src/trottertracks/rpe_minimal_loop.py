@@ -71,6 +71,7 @@ class Round:
     precision = None
     closing = None
     reference_ids = frozenset()
+    b0i_excluded = frozenset()
     leader_prices = None
     all_failed = frozenset()
 
@@ -173,6 +174,13 @@ class Round:
                     from .rpe_minimal_closing import Closing
                     self.reference_ids = {cid for cid,c in self.cases.items()
                                           if comparison_group(c).startswith('RTE/')}
+                    from .rpe_hchain_b0i import excluded_b0i_ids
+                    # Reuse the no-dispatch path, but omit these series entirely
+                    # from selection. Keep RTE reference reporting unchanged.
+                    self.b0i_excluded = excluded_b0i_ids(
+                        self.cases, planner.run['molecule'],
+                        self.state['problem']['accuracy']['epsilon_E_decimal'])
+                    self.reference_ids.update(self.b0i_excluded)
                     self.closing = Closing(self)
 
     def index(self, rows):

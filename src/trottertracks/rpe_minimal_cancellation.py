@@ -277,7 +277,8 @@ class Neighbors:
                     return False
         first, other = info['cid'], info['ordinary']['cid']
         for cid in self.groups[group]:
-            if cid in l.all_failed or cid in l.excluded or cid in l.adaptive.aliases:
+            if (cid in l.all_failed or cid in l.excluded or cid in l.adaptive.aliases
+                    or cid in getattr(l, 'b0i_excluded', ())):
                 continue
             row = l.search.allocations.get(cid)
             if not row or row.get('execution_hold') or row.get('technical_recovery_only'):

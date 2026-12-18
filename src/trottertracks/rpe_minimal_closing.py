@@ -168,7 +168,8 @@ class Closing:
         case=l.cases[cid]
         group=comparison_group(case)
         bucket=self.groups[group]
-        if (cid in l.excluded or cid in l.adaptive.aliases or cid in l.adaptive.retired_ids
+        if (cid in l.excluded or cid in getattr(l, 'b0i_excluded', ())
+                or cid in l.adaptive.aliases or cid in l.adaptive.retired_ids
                 or len(case['rounds'])<=8):
             bucket.pop(cid,None)
             return
