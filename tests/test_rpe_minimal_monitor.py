@@ -323,3 +323,29 @@ def test_progress_counts_both_competitors_and_names_waits():
     g='FULL_PF/4th(m5_best)'
     assert waiting_for('H8',g,dict(data,upper=None),{g})=='008 H8 '+g+' 決定論の幅'
     assert not waiting_for('H8',g,dict(data,upper=None),set())
+
+
+def test_h6_b0i_small_contenders_need_individual_keys(mon):
+    from trottertracks.rpe_minimal_worker import backfill_size, ordering, reserve_compile_head
+    group = 'TRUNCATED_PF/2nd'
+    mon.p.run['molecule'] = 'H6'
+    mon.counts[group] = {'eligible': 2}
+    tasks = {k: dict(key=k, kind='PREPARATION:compile', contender=group, price_units=12,
+                     request={}, priority=[2**60, 4, 12, k], memory=45*GIB//4, seconds=140)
+             for k in ('a','b','c','held','big','slow','other','running')}
+    tasks['other']['contender'] = 'TRUNCATED_PF/4th'
+    tasks['big']['memory'] = 17*GIB
+    tasks['slow']['seconds'] = 1801
+    mon.loop.stage1.waiting.add('held')
+    beats = {'n': dict(running=['running'])}
+    req = {'group':dict(kind='raise', target=dict(group=group))}
+    req.update({k:dict(kind='raise',target=dict(key=k)) for k in tasks if k != 'c'})
+    assert mon.promote(req, tasks, beats, 340*GIB) == {'a','b'}
+    assert mon.promotions['group']['raised'] == 0
+    for k,t in tasks.items():
+        assert reserve_compile_head(t) == (k in ('a','b'))
+        assert t['priority'][0] == (-4 if k in ('a','b') else 2**60)
+    assert not backfill_size(tasks['a'], h6=True)
+    assert ordering(tasks['a']) < ordering(dict(priority=[-3], key='leader', seconds=99))
+    mon.p.run['molecule'] = 'H8'
+    assert not mon.promote({'third':dict(kind='raise',target=dict(key='c'))},tasks,beats,340*GIB)

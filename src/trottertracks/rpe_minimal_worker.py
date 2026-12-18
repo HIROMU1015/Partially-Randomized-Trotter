@@ -36,14 +36,21 @@ def measured_room(cores, used):
     return max(0, cores - BACKFILL_CPU_RESERVE - used)
 
 
+def raised_contender(task):
+    return task.get('contender') == 'TRUNCATED_PF/2nd' and task.get('priority', [])[:1] == [-4]
+
+
 def reserve_compile_head(task):
     # H6/H8 put the price rank first and retain the rest of the sort key.
-    return (task.get('priority', [])[:1] == [-1] and task.get('kind') == 'PREPARATION:compile'
+    return ((task.get('priority', [])[:1] == [-1] or raised_contender(task))
+            and task.get('kind') == 'PREPARATION:compile'
             and bool(task.get('price_units')) and not task.get('backfill_only')
             and not task.get('pf_spare') and not task.get('price_deferred'))
 
 
 def backfill_size(task, *, h6=False):
+    if raised_contender(task):
+        return False  # Wait for a normal reservation even if live memory is free.
     long_pf = (h6 and task.get('precision_adapter') and not task.get('diagnostic')
                and task.get('pf_backfill', '').startswith(('FULL_PF/', 'TRUNCATED_PF/')))
     if task.get('pf_spare') and not long_pf:

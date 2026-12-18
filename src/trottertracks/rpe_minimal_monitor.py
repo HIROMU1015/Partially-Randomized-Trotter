@@ -411,6 +411,11 @@ class Monitor:
                             next=dict(reason='no_rule_work'))
                 s.status.setdefault('reference',{})[g] = dict(last,state='対象外（参考）')
                 continue
+            # Expose the keys of a small closing queue for individual requests.
+            if (g == 'TRUNCATED_PF/2nd' and p.run.get('molecule') == 'H6'
+                    and 0 < work.get('waiting', {}).get('contender', 0) <= 2):
+                data['contender_keys'] = sorted(k for k in self.contenders
+                    if k in self.bucket['waiting'] and tasks[k].get('contender') == g)
             if s.withdrawn[g]:
                 work['all_failed_only'] = dict(price=s.withdrawn[g])
             if unlock[g]:
@@ -702,11 +707,16 @@ class Monitor:
         keys = set()
         self.promotions.clear()
         by_group = defaultdict(list)
-        def boost(key):
+        def boost(key, *, single=False):
             t = tasks.get(key)
             if (not t or key in running or key in stage.waiting or key in p.run.get('held_compile',{})
-                    or t.get('contender') or t['memory']>capacity or t.get('price_deferred') or t.get('standby')
+                    or t['memory']>capacity or t.get('price_deferred') or t.get('standby')
                     or manual.intersection(t['request'].get('preparation',{}).get('outputs',()))):
+                return False
+            if t.get('contender') and not (
+                    single and p.run.get('molecule') == 'H6' and t['contender'] == 'TRUNCATED_PF/2nd'
+                    and t['kind'] == 'PREPARATION:compile' and t['memory'] <= 16*2**30
+                    and t['seconds'] <= 1800):
                 return False
             if key not in keys:
                 keys.add(key)
@@ -737,7 +747,7 @@ class Monitor:
                 groups = self.describe(k,tasks.get(k) or p.answers.pending[k])[1]
                 if groups and all(self.closed(g) for g in groups):
                     self.done[rid] = dict(state='done',reason='closed',key=k)
-                elif boost(k):
+                elif boost(k, single=True):
                     self.promotions[rid] = dict(state='waiting',key=k)
                 else:
                     self.promotions[rid] = dict(state='held',key=k,reason='reservation or hold')

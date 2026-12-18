@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
-from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, measured_room, ordering
+from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, measured_room, ordering, raised_contender
 
 
 def precision_band(loop, source):
@@ -775,7 +775,9 @@ class Planner:
                     continue
                 immediate = fits(node, task)
                 delay = load[node]/nodes[node]['cpu']
-                if not immediate and (delay >= ahead or
+                # A keyed closing raise takes the next normal slot, ahead of
+                # preloaded work. Keep node eligibility and the one-third cap.
+                if not immediate and not raised_contender(task) and (delay >= ahead or
                         time.time()+delay+task['seconds'] > nodes[node].get('end', math.inf)):
                     continue
                 options.append((not immediate, delay, -free[node][0], node))
