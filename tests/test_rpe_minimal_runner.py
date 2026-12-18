@@ -2893,3 +2893,43 @@ def test_h68_measured_large_price_bands():
     assert bands.measured(family,150,0,1.25,42*GIB)==20*GIB
     assert bands.measured(family,150,0,1.25,19*GIB)==19*GIB
     assert bands.measured(family,150,20*GIB,1.25,42*GIB)==25*GIB
+
+
+def test_h8_peak_backfill(tmp_path, monkeypatch):
+    from trottertracks import rpe_minimal_worker as mod
+    node, G = 'cpucluster019', mod.GIB
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    bands = {'PREPARATION:compile': [[16, .75], [113, .8]], 'PREPARATION:audit': [[12, 1.21]]}
+    cap = dict(cpu=96, memory=340*G, large_backfill=True, peak_ratios=bands)
+    ops = dict(read(tmp_path/'OPS.json'), live_memory_backfill=True, live_cpu_backfill=True,
+               nodes={node:cap})
+    replace(tmp_path/'OPS.json', ops)
+    w = Worker(tmp_path,node,1,memory=lambda:120*G)
+    w.active['normal'] = dict(memory=340*G,cpu=70,key='normal')
+    w.active['old'] = dict(memory=16*G,cpu=1,key='old',backfill=True,pgid=1,kind='PREPARATION:compile')
+    monkeypatch.setattr(mod,'group_usage',lambda ids:{i:(6*G,3) for i in ids})
+    monkeypatch.setattr(w,'start',lambda t,ops:w.active.update({t['key']:dict(t, pgid=t['number'])}))
+    monkeypatch.setattr(w,'collect',lambda:None)
+    for i in (2,3):
+        w.queue[i]=dict(key=i,number=i,memory=42*G,cpu=1,seconds=4333,priority=[-1,i],
+                        kind='PREPARATION:compile',price_units=200)
+    for h6, on in [(False,False), (True,True), (False,True)]:
+        w.h6 = h6
+        cap['peak_backfill'] = on
+        replace(tmp_path/'OPS.json', ops)
+        w.actual_cpu=72
+        w.tick(cfg)
+        if h6 or not on:
+            assert list(w.queue)==[2,3]
+    # 120 - 80 - (16*.75 - 6) = 34 GiB, enough for one 33.6 GiB charge.
+    assert list(w.queue)==[3] and w.holding is None
+    assert w.active[2]['backfill'] and w.active[2]['memory']==42*G
+    assert mod.backfill_bytes(dict(memory=10*G,kind='PREPARATION:audit'),bands)>12*G
+    assert mod.backfill_bytes(dict(memory=114*G,kind='PREPARATION:compile'),bands)==114*G
+    assert not mod.large_backfill(dict(cap,task_memory=10*G))
+    cap['peak_backfill']=False
+    replace(tmp_path/'OPS.json', ops)
+    w.actual_cpu=72
+    w.tick(cfg)
+    assert list(w.queue)==[3] and w.active[2]['backfill']

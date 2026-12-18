@@ -63,6 +63,16 @@ def large_backfill(cap):
     return cap.get('large_backfill') is True and 'task_memory' not in cap
 
 
+def backfill_bytes(task, ratios):
+    """Charge a measured band only in the extra pool. Keep the original lease."""
+    size = task['memory']
+    if ratios and task.get('kind') in ('PREPARATION:compile', 'PREPARATION:audit'):
+        for limit, ratio in ratios.get(task['kind'], ()):
+            if size <= limit * GIB:
+                return math.ceil(size * ratio) if 0 < ratio < math.inf else size
+    return size
+
+
 def backfill_size(task, *, h6=False, expanded=False):
     long_pf = (h6 and task.get('precision_adapter') and not task.get('diagnostic')
                and task.get('pf_backfill', '').startswith(('FULL_PF/', 'TRUNCATED_PF/')))
@@ -101,7 +111,7 @@ class LiveMemory:
                           reclaim=False, minimum=None, regular_signal9=0)
         self.stats.update(previous)
 
-    def budget(self, worker, available, enabled, *, headroom=FLOOR):
+    def budget(self, worker, available, enabled, *, headroom=FLOOR, ratios=None):
         if not enabled:
             self.history.clear()
             self.stats['reclaim'] = False
@@ -152,7 +162,7 @@ class LiveMemory:
             return 0
         if any(v['pgid'] not in usage or usage[v['pgid']][0] <= 0 for v in extra):
             return 0
-        growth = sum(max(0, v['memory']-usage[v['pgid']][0]) for v in extra)
+        growth = sum(max(0, backfill_bytes(v, ratios)-usage[v['pgid']][0]) for v in extra)
         return max(0, available-headroom-drop-growth)
 
 
@@ -691,6 +701,10 @@ class Worker:
         enabled = ops.get('live_memory_backfill') is True and not limited
         measured = enabled and self.h68 and ops.get('live_cpu_backfill') is True
         expanded = measured and large_backfill(cap)
+        ratios = None
+        if (expanded and not self.h6 and cap.get('peak_backfill') is True
+                and self.node in ('cpucluster019', 'cpucluster041', 'cpucluster039')):
+            ratios = cap.get('peak_ratios')
         before_starts = cpu
         head = None
         extra = 0
@@ -700,7 +714,7 @@ class Worker:
             observed = available = self.memory()
             # Admission only. Keep the existing LOW/FLOOR reclaim thresholds.
             if expanded:
-                extra = self.live.budget(self, available, state == 'running', headroom=80*GIB)
+                extra = self.live.budget(self, available, state == 'running', headroom=80*GIB, ratios=ratios)
             else:
                 extra = self.live.budget(self, available, enabled and state == 'running')
         except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError) as exc:
@@ -762,7 +776,7 @@ class Worker:
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         head = task
                         head_disk = disk
-                        if observed is not None and (task['memory'] > extra or not backfill_size(
+                        if observed is not None and (backfill_bytes(task, ratios) > extra or not backfill_size(
                                 task, h6=self.h6, expanded=expanded)):
                             slack = min(head_slack(self.active.values(), normal_free, task['memory']),
                                         observed - max(floor, task['memory']))
@@ -773,7 +787,7 @@ class Worker:
                                and time.time()+task['seconds'] <= cap.get('end', float('inf'))
                                and free_disk >= need + head_disk)
                 if (head and not spare_start) or (task['memory'] > mem and self.active) or blocked_for_backfill:
-                    if (task['memory'] <= extra and backfill_size(task, h6=self.h6, expanded=expanded)
+                    if (backfill_bytes(task, ratios) <= extra and backfill_size(task, h6=self.h6, expanded=expanded)
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
                     # A preloaded job can wait for this node's own allocations.
@@ -803,6 +817,8 @@ class Worker:
                 normal_free -= task['memory']
                 if spare_start:
                     slack -= task['memory']
+                if spare_start or ratios:
+                    # New ordinary starts have not yet appeared in MemAvailable.
                     extra -= task['memory']
                 self.next_beat = 0
             # Spend each measured gap once, even across several polling ticks.
@@ -810,7 +826,7 @@ class Worker:
                     if measured else cpu - (BACKFILL_CPU_RESERVE if self.h68 else 0))
             for key, task, disk, free_disk in more:
                 if (task['cpu'] > round(room, 6)
-                        or task['memory'] > extra
+                        or backfill_bytes(task, ratios) > extra
                         or free_disk < required + reserved + disk):
                     continue
                 try:
@@ -826,7 +842,7 @@ class Worker:
                     self.live.stats['large_started'] = self.live.stats.get('large_started', 0) + 1
                 room -= task['cpu']
                 self.cpu_since_sample += task['cpu']
-                extra -= task['memory']
+                extra -= backfill_bytes(task, ratios)
                 reserved += disk
                 cpu = round(cpu-task['cpu'], 1)
                 self.next_beat = 0
