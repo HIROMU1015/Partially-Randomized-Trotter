@@ -86,6 +86,8 @@ class H68Closing(Closing):
         self.extra = {}
         self.ranks = {}
         self.pr_above = defaultdict(set)
+        self.upper_terms = {}
+        self.upper_cache = {}
 
     def connect(self,leaders,wanted,costs,upper,groups):
         l = self.l
@@ -112,10 +114,28 @@ class H68Closing(Closing):
                 if pair not in wanted or wanted[pair][0]>data[0]:
                     wanted[pair] = data
 
+    def refresh(self, cid):
+        self.upper_terms.pop(cid, None)
+        self.upper_cache.pop(cid, None)
+        super().refresh(cid)
+
+    def allocation_upper(self, cid, vector):
+        cache = self.upper_cache.setdefault(cid,{})
+        if vector not in cache:
+            total = 0
+            for n,(point,delta) in zip(vector,self.upper_terms[cid],strict=True):
+                if point is None or delta is None:
+                    total = None
+                    break
+                total += n * (point if not delta else point*(1+delta))
+            cache[vector] = total
+        return cache[vector]
+
     def axes(self,case):
         s = self.market
         l = self.l
         cid = case['id']
+        terms = self.upper_terms[cid] = []
         for cell in case['rounds']:
             self.prices.owners[cell['id']].add((case['method'],cid))
         if case['method']!='PR_DF':
@@ -128,15 +148,18 @@ class H68Closing(Closing):
                     a = values.get((pid,axis))
                     if (pid,0) in l.paid:
                         point = s.sample(pid,0)[axis]
+                        terms.append((point,0))
                         yield point,0,point,True
                     elif a and a['kind']=='DIRECT_COMPILED_RZ':
                         point = fraction(a['unit_price_RZ'])
+                        terms.append((point,0))
                         yield point,0,point,True
                     else:
                         point = fraction(a['unit_price_RZ']) if a else None
                         interval = (s.widths.bounds(comparison_group(case),pid,axis,point)
                                     if s.widths.rows and a and a['kind']=='CONDITIONAL_COMPILED_PRICE_MODEL'
                                     else None)
+                        terms.append((interval[1] if interval else None,0))
                         yield 0,interval[0] if interval else 0,point,False
             return
         screen = l.search.price_screen
@@ -159,6 +182,7 @@ class H68Closing(Closing):
                     if cell['system']=='H6':
                         self.pr_above[comparison_group(case)].discard(pid)
                     q = direct[pid,axis]
+                    terms.append((q['hi'],0))
                     yield q['lo'],0,q['point'],True
                 else:
                     point = points and points[axis]
@@ -170,6 +194,7 @@ class H68Closing(Closing):
                     if base and cell['q']>w.layer(cell)[4]:
                         self.pr_above[comparison_group(case)].add(pid)
                     other = screen._lower(explicit,cell,axis,cell) if eligible else 0
+                    terms.append((point,delta))
                     yield base,max(0,other-base),point,False
 
     def update(self,sized):

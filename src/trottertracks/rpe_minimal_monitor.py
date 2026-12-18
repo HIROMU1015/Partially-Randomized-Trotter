@@ -490,6 +490,16 @@ class Monitor:
                 result['det_width'] = s.status['det_width']
             result['closing_errors'] = [str(k)[:24]+' '+v[:130] for k,v in list(l.closing.errors.items())[:4]]
         self.durations(groups, result['nodes'], now)
+        # Keep full allocation lists in status and compact summaries in monitor.
+        for group, tab in groups.items():
+            closing = tab.get('closing') or {}
+            windows = closing.get('windows')
+            if windows:
+                status.setdefault('closing_sets', {})[group] = windows
+                closing['windows'] = {name:dict(lower=w['lower'], upper=w['upper'],
+                    blockers=w['blockers'], member_count=len(w['members']),
+                    uncertain_count=len(w['uncertain']), details='status.json/closing_sets')
+                    for name,w in windows.items()}
         if len(json.dumps(result,separators=(',',':')).encode()) > 100000:
             raise ValueError('oversized monitor')
         replace(p.root/'monitor.json',result)

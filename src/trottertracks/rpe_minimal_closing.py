@@ -13,6 +13,7 @@ from .rpe_schedule_search import KAPPA_FAMILY_CLOSED
 from .rpe_scaled_shots import TERMINAL_MSE_PRUNED
 from .rpe_phase2_decision import allocation_id
 from .rpe_minimal_store import read
+from .rpe_phase2_set_closing import Window, unresolved_head
 
 
 def priority(group):
@@ -195,6 +196,13 @@ class Closing:
         nodes=set()
         restricted=set()
         cuts=limits(info,first,second)
+        windows = {}
+        if l.stage1 and info.get('upper'):
+            for name,win,job in [('main', info, first), ('ordinary', info.get('ordinary',{}), second)]:
+                if win.get('upper'):
+                    windows[name] = Window(win['cid'],job,fraction(win['upper']),cases.get(win['cid']))
+            cuts = [(name,w.cid,w.job,w.upper) for name,w in windows.items()]
+        blockers_count = Counter(unpriced=0,below=0,v2=0)
         budgets={}
         for cid,rows in cases.items():
             if rows is None:
@@ -202,23 +210,39 @@ class Closing:
                 continue
             case=l.cases[cid]
             head=True
+            done = l.precision.done if windows else {}
+            blocked_head = False
+            if windows and any(a['status']=='INCONCLUSIVE' for a,_ in rows):
+                raw = l.search.allocations[cid]['allocations']
+                blocked_head = unresolved_head(((a,None) for a in raw),done,PASS)
             for a,(base,lo,missing,gains) in rows:
                 counts['remaining']+=1
                 lower=lo if lower is None else min(lower,lo)
                 key=a.get('job')
                 counts['passed']+=int(a['status']==PASS)
                 counts['undecided']+=int(a['status']=='INCONCLUSIVE')
+                for window in windows.values():
+                    if cid==window.cid and key==window.job:
+                        window.add(cid,a,lo,window.upper,True,False)
                 tests=thresholds(info,cid,a,first,second,cuts)
                 blockers=[]
                 for name,cut in tests:
                     if name=='main' and lo>cut:
                         counts['price_excluded']+=1
                     if lo<=cut:
+                        if windows:
+                            hi = None if missing else self.allocation_upper(cid,a['vector'])
+                            reason = windows[name].add(cid,a,lo,hi,a['status']==PASS,
+                                                       blocked_head or done.get(key)=='INCONCLUSIVE')
+                            if not reason:
+                                continue
+                            if not blockers:
+                                blockers_count[reason] += 1
                         counts[name]+=1
                         blockers.append(name)
                     elif base<=cut:
                         counts['assumption']+=1
-                if l.stage1 and lo>base and not blockers and any(
+                if l.stage1 and lo>base and not blockers and (not windows or lo>cuts[0][-1]) and any(
                         base<=cut for _,cut in thresholds(info,cid,a,first,second,cuts)):
                     counts['width_removed']+=1
                 if not info.get('upper') and key!=first:
@@ -228,6 +252,9 @@ class Closing:
                     if blockers or (not info.get('upper') and group in ('RTE/2nd','RTE/4th(m5_best)')):
                         may_refine.append((lo,key))
                 head=False
+                if windows and missing and a['status']==PASS and any(
+                        lo<=cut for _,cut in thresholds(info,cid,a,first,second,cuts)):
+                    blockers.append('price')
                 if not blockers or not band:
                     continue
                 if missing:
@@ -289,6 +316,10 @@ class Closing:
              assumed=counts['assumption'],held=len(held),waiting_families=pending_family,
              over_third=len(restricted))
 
+        if windows:
+            self.report[group].update(rule='MSE_COST_SET', lower=windows['main'].report()['lower'],
+                                      windows={name:w.report() for name,w in windows.items()},
+                                      blockers=dict(blockers_count), competitors=sum(blockers_count.values()))
         if l.stage1 and group.startswith('PR_DF/'):
             self.report[group]['price_excluded'] = counts['price_excluded']
         if l.stage1 and group in self.market.widths.rows:

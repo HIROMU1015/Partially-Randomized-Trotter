@@ -19,7 +19,7 @@ def bucket(molecule, case):
         return group, (group,)
     if pr:
         # Keep the steep change around L_D = 6 separate from both neighbours.
-        return 'PR', (group, bisect_left((2, 5, 6, 7, 8, 10), prefix))
+        return 'PR', (group, bisect_left((2, 5, 6, 7, 8, 10), prefix), len(case.get('rounds', ())) - 1)
     return 'PF', (group,)
 
 

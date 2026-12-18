@@ -588,7 +588,9 @@ class Planner:
             # already started the key. A withdrawal could cancel a live wrapper.
             price = closing and widths and task['kind']=='PREPARATION:compile'
             reference = excluded and excluded(task)
-            park = reference or (price and closing.defer_queued(task))
+            # Reuse the queued-only update. A withdrawal can race a start.
+            stale = price and not needed and task.get('contender')
+            park = reference or stale or (price and closing.defer_queued(task))
             keep = reference or (price and (park or task.get('price_deferred')
                     or (blocked_cells and closing.suppressed(task))
                     or (not needed and task.get('contender') in widths.rows)))
@@ -942,6 +944,8 @@ class Planner:
                 self.price_rule_shadow = shadow_status(self, sized)
             status['price_rule_shadow'] = self.price_rule_shadow
         status['wave'] = len(self.state.get('adaptive', {}).get('waves', ()))
+        if closing:
+            status['closing_seconds'] = getattr(closing,'last',None)
         if monitor:
             try:
                 large = {t['key'] for t in tasks if t['memory'] > capacity}
