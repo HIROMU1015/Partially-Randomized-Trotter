@@ -180,6 +180,8 @@ class Precision:
         self.grid_only = bool(getattr(loop, 'stage1', None))
         self.bands = Counter()
         self.pilot_jobs = set()
+        self.deferred = set()
+        self.protected = set()
         self.returned = set()
         self.seconds = 0.
 
@@ -290,7 +292,46 @@ class Precision:
                 self.holds[cid] = str(e)
         self.initial = False
 
+    def price_skips(self):
+        from .rpe_minimal_screen import comparison_group
+        from .rpe_phase2_head_price import ceilings, above
+        l = self.loop
+        if not self.grid_only or not self.config.get('skip_overpriced_heads'):
+            return set()
+        closing = getattr(l, 'closing', None)
+        if not closing or ('advance', 'retry') in l.planner.issues:
+            return set()
+        limits = ceilings(closing)
+        raised = getattr(l.planner.monitor, 'raised_groups', ())
+        skipped = set()
+        for cid,(head,_) in self.heads.items():
+            try:
+                job = head['job']
+                key = self.cached.get(job)
+                if (job in self.pilot_jobs or key in self.protected or key in l.planner.assigned
+                        or cid in closing.errors):
+                    continue
+                group = comparison_group(l.cases[cid])
+                if (group in limits and group not in raised and
+                        above(closing.groups[group].get(cid), head, limits[group])):
+                    skipped.add(job)
+            except (KeyError, TypeError, ArithmeticError, ValueError):
+                continue
+        return skipped
+
     def ordered(self):
+        # Filter the completed ranking. A skipped band-1 entry must not
+        # change the order of other families sharing its physical cells.
+        try:
+            skipped = self.price_skips()
+        except Exception:
+            skipped = set()
+        self.deferred = {self.cached[k] for k in skipped if k in self.cached}
+        for job, proof in self.ranked():
+            if job not in skipped:
+                yield job, proof
+
+    def ranked(self):
         from .rpe_minimal_screen import comparison_group
         from .rpe_hchain_mapper import family_key
         l = self.loop
@@ -426,12 +467,19 @@ class Precision:
             self.loop.checks.update(extra)
         return extra
 
-    def dispatch(self, slots):
+    def dispatch(self, slots, requests=None):
         # Materialize only the front of the queue. Never revoke an issued job.
         import time
         l = self.loop
+        self.deferred.clear()
         if not self.available:
             return
+        self.protected = {r['target']['key'] for r in (requests or {}).values()
+                          if r.get('kind') == 'raise' and isinstance(r.get('target',{}).get('key'),str)}
+        monitor = getattr(l.planner,'monitor',None)
+        if monitor:
+            self.protected.update(v['key'] for v in monitor.done.values()
+                                  if v.get('state')=='waiting' and v.get('key'))
         self.spare_candidates = None
         begin = time.monotonic()
         assigned = {k for k, (_,t) in l.planner.assigned.items()
@@ -439,8 +487,8 @@ class Precision:
         for k in assigned:
             packet = l.planner.assigned[k][1]
             l.answers.pending.setdefault(k, packet.copy())
-            # A new adapter produces a different preparation key for the
-            # same Q3 source. Keep its issued predecessor until it finishes.
+            # Reuse the issued packet keyed by its Q3 source. Rebuilding
+            # it here would serialize the same inputs with a new adapter.
             self.cached[packet['dependencies'][0]] = k
         offered = set()
         self.offer(slots, offered)
@@ -453,6 +501,8 @@ class Precision:
                     cid = l.answers.rows[source]['configuration_id']
                     if cid in self.heads and self.heads[cid][0]['job']==source and source not in self.holds:
                         offered.add(key)
+        # Keep already materialized packets without offering them to a worker.
+        offered.update(self.deferred.intersection(l.checks))
         for key in set(l.checks) - offered - assigned:
             l.answers.pending.pop(key, None)
         l.checks = offered | assigned
