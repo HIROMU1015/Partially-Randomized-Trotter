@@ -1,6 +1,11 @@
 """Aggregate one price window from the current, non-dominated allocations."""
 
 
+def outside_window(lower, upper):
+    """Use the same strict boundary for Q3 deferral and set membership."""
+    return lower > upper
+
+
 def unresolved_head(rows, done, passed):
     """Match Precision.head: an inconclusive first grid job blocks later V2s."""
     head = min((a for a, _ in rows if a.get('smallest_grid_k') is not None
@@ -28,7 +33,7 @@ class Window:
         """The leader belongs to the set but never blocks its own window."""
         job = a.get('job')
         leader = (cid, job) == (self.cid, self.job)
-        if not leader and lo > self.upper:
+        if not leader and outside_window(lo, self.upper):
             return None
         reason = None
         if leader or (passed and hi is not None):

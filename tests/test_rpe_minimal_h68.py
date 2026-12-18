@@ -487,6 +487,10 @@ def test_det_width_both_winners_and_reversible_defer():
         assert info['upper']=='303' and not wanted
     assert s.lower(c,(1,2))==297
     s.upper[g] = 303,True,'x'
+    assert s.allocation('x',(1,2)) is None  # inside the old 5% gap
+    s.upper[g] = 297,True,'x'
+    assert s.allocation('x',(1,2)) is None  # L == U
+    s.upper[g] = 296,True,'x'
     assert s.allocation('x',(1,2))['model_upper']
     l.planner.ops.clear()
     assert s.widths.configure(l)
