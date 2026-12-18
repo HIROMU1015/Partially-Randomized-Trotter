@@ -176,6 +176,19 @@ class Precision:
         self.returned = set()
         self.seconds = 0.
 
+    def retry_of(self, source):
+        # Only a named, failed first pass can be superseded. Keep both
+        # immutable result paths, including when we replay the log.
+        failed = self.config.get('retry_failed_v2', {}).get(source)
+        if not failed or not self.grid_only:
+            return None
+        row = self.loop.answers.rows.get(failed, {})
+        if (row.get('kind') == 'PREPARATION:determination'
+                and row.get('outcome_status') == 'PREPARATION_FAILED'
+                and row.get('failure_phase') == 'PROVIDER_RETURN'
+                and row.get('precision') == source and not row.get('diagnostic')):
+            return failed
+
     def action(self, key, proof):
         l = self.loop
         row = l.answers.rows[key]
@@ -395,6 +408,13 @@ class Precision:
         case = l.cases[cid]
         if case['method'] in ('FULL_PF','TRUNCATED_PF'):
             group = comparison_group(case)
+            # A closed group can temporarily look open while the planner
+            # restores the saved neighbors. Only defer the extra PF slot.
+            if getattr(l, 'closing', None):
+                info = l.closing.prices.status.get(group, {})
+                if any(n.get('reading') for row in (info, info.get('waiting') or {})
+                       for n in row.get('neighbors', ())):
+                    return None
             if not l.planner.monitor.closed(group):
                 return group
 

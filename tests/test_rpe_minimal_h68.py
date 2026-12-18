@@ -881,6 +881,14 @@ def test_h6_spare_precision_continues_rank_and_skips_closed_or_pr():
     p.offer(1,normal)
     assert normal=={'t0'} and p.spare_pf(1)=={'t3'}
     assert l.answers.pending['t3']['priority']==[-.5,3]
+    reading = dict(neighbors=[dict(reading=True)])
+    status = {'TRUNCATED_PF/4th': reading}
+    l.closing = NS(prices=NS(status=status))
+    assert not p.open_pf('3')
+    status['TRUNCATED_PF/4th'] = dict(waiting=reading)
+    assert not p.open_pf('3')
+    reading['neighbors'][0].clear()
+    assert p.open_pf('3') == 'TRUNCATED_PF/4th'
     l.planner.monitor.closed=lambda g:True
     assert not p.open_pf('3')
     l.planner.run['molecule']='H8'

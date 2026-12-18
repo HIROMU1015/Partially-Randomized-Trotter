@@ -628,7 +628,8 @@ class Round:
                         self.precision.holds[row['precision']] = str(exc)
                     self.planner.issue('decision_result', (row['kind'],row['key']), exc)
             elif self.precision and row.get('precision'):
-                self.precision.holds[row['precision']] = 'Failed precision task'
+                if self.precision.retry_of(row['precision']) != row['key']:
+                    self.precision.holds[row['precision']] = 'Failed precision task'
         if self.precision:
             self.precision.seconds = time.monotonic()-start
             if any(row.get('precision') for row in updates):
@@ -1126,6 +1127,10 @@ class Round:
                           original=row['directory'], inputs=run['inputs'] if 'ended' in row else run['inherited_inputs'])
             if action.get('diagnostic'):
                 packet['run'] = str(self.root)
+            elif failed := self.precision.retry_of(source):
+                # Distinguish the preparation packet without changing the
+                # V2 binding, allocation, Q3 source or decision identity.
+                packet['retry_of'] = failed
             return self.dispatch_check(packet, source, rank)
         row = self.answers.rows[source]
         directory = Path(row['directory'])
