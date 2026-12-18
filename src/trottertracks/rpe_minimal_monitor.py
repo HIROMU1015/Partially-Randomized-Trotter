@@ -9,6 +9,13 @@ from .rpe_minimal_worker import ordering
 from .rpe_hchain_adaptive_scope import _kappa_grid_blockers
 
 
+# Individual normal-queue raises for the two outstanding H6 B0I lower bounds.
+H6_B0I_CLOSING_KEYS = frozenset((
+    'a63e5ca25dbef696c2e5eb35b269a1e0574014a614ca7a5c27d1ee0d68673cff',
+    'ee40623b7df1724346d41ad9a61232d936f86811a5facf513322d7b7695c801c',
+))
+
+
 def physical_group(shape):
     method, formula, prefix = shape
     if method == 'PR':
@@ -715,8 +722,7 @@ class Monitor:
                 return False
             if t.get('contender') and not (
                     single and p.run.get('molecule') == 'H6' and t['contender'] == 'TRUNCATED_PF/2nd'
-                    and t['kind'] == 'PREPARATION:compile' and t['memory'] <= 16*2**30
-                    and t['seconds'] <= 1800):
+                    and t['kind'] == 'PREPARATION:compile' and key in H6_B0I_CLOSING_KEYS):
                 return False
             if key not in keys:
                 keys.add(key)
