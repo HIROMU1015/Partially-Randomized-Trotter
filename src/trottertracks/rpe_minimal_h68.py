@@ -540,6 +540,11 @@ class StageOne(PricePaths):
                 if [p['id'] for p in anchors] != targets[pid]:
                     raise ValueError('PR calibration probe mismatch')
                 work = list(zip(anchors, EXTENDED, strict=True))
+                # Retain completed fits. Only buy more paths for unresolved comparisons.
+                demand = getattr(self.loop.closing, 'expand', None)
+                if demand is not None and cid not in demand.get(formula, ()):
+                    if any((p['id'],i) not in self.loop.paid for p,n in work for i in range(n)):
+                        continue
                 missing = False
                 for probe, n in work:
                     missing |= self.require(wanted, case, pid, probe, n, -2)

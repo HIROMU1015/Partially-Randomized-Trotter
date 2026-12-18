@@ -240,6 +240,8 @@ class Precision:
         self.counts['pilot'] += int(d['pilot'])
         cid = action['configuration_id']
         self.heads.pop(cid, None)
+        if d['status']=='INCONCLUSIVE' and self.grid_only and getattr(l,'closing',None):
+            l.closing.dirty.add(cid)
         self.cached.pop(key, None)
         if d['status'] in (PASS,FAIL):
             self.overrides[key] = d['status']
