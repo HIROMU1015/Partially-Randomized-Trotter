@@ -292,8 +292,14 @@ class Planner:
         # A displaced result and its original assignment arrive separately.
         self.retry_memory[key] = max(self.retry_memory.get(key, 0), (5*previous + 3)//4)
 
+    def at_failure_limit(self, key):
+        # Keep all past failures. A named technical fix permits one more attempt.
+        count = self.count[key]
+        return count >= self.limits and not (
+            count == self.limits and self.ops.get('technical_retry_once', {}).get(key) is True)
+
     def exhausted(self, key):
-        return self.count[key] >= self.limits or (
+        return self.at_failure_limit(key) or (
             key in self.retry_memory and all(self.retry_memory[key] > n['memory']
                                               for n in self.ops['nodes'].values()))
 
@@ -918,9 +924,9 @@ class Planner:
         oversized = {k for k in retries if all(sized(pending[k])['memory'] > n['memory']
                                                   for n in nodes.values())}
         exhausted = [k for k in pending if k not in self.assigned and
-                     (self.count[k] >= self.limits or k in oversized)]
+                     (self.at_failure_limit(k) or k in oversized)]
         retry_waiting = [k for k in self.retry_memory if k in retries and k not in oversized
-                         and self.count[k] < self.limits]
+                         and not self.at_failure_limit(k)]
         status = dict(accepted=len(rows), assigned=len(self.assigned), pending=len(pending),
                       idle_cpu={n:b['cpu'] for n,b in beats.items() if b},
                       wait_seconds=max((self.clock()-t for t in self.waiting.values()), default=0),

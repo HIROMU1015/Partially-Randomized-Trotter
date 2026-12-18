@@ -2933,3 +2933,32 @@ def test_h8_peak_backfill(tmp_path, monkeypatch):
     w.actual_cpu=72
     w.tick(cfg)
     assert list(w.queue)==[3] and w.active[2]['backfill']
+
+
+def test_named_technical_retry_retains_failed_attempts(tmp_path):
+    cfg = fixture(tmp_path)
+    w = Worker(tmp_path, 'a', 1)
+    w.tick(cfg)
+    p = Planner(tmp_path)
+    p.tick()
+    key, (_, original) = next(iter(p.assigned.items()))
+    for i in range(p.limits):
+        assert p.tick()["assigned"] == 1
+        w.receive()
+        w.report(w.queue.pop(key), 'exit 1')
+        w.tick(cfg)
+        status = p.tick()
+    assert status['exhausted'] == [key] and p.count[key] == p.limits
+    replace(tmp_path/'OPS.json', dict(p.ops, technical_retry_once={key: True}))
+    p = Planner(tmp_path)
+    p.count['other'] = p.limits
+    assert p.exhausted('other')
+    assert p.tick()['exhausted_count'] == 0
+    t = p.assigned[key][1]
+    assert t['request'] == original['request'] and t['number'] > original['number']
+    w.receive()
+    w.report(w.queue.pop(key), 'exit 1')
+    w.tick(cfg)
+    p.tick()
+    p = Planner(tmp_path)
+    assert p.tick()['exhausted'] == [key] and p.count[key] == p.limits+1 and not p.assigned
