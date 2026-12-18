@@ -825,6 +825,31 @@ def test_m5_fallback_excludes_other_formulas_and_h8():
     assert widths.width(dict(cell,R_outer=24)) is None
 
 
+def test_h8_m5_fallback_covers_layers_without_width():
+    from trottertracks.rpe_minimal_pr_width import PRWidths
+    def build(system, fallback):
+        stage,c,row = pr_fixture()
+        loop = stage.loop
+        loop.planner.run['molecule'] = loop.plan['binding']['system'] = system
+        ops = loop.planner.ops
+        ops['pr_width_fallback'] = fallback
+        ops['pr_width']['sections'] = [
+            dict(row, molecule=system, formula='4th(m5_best)', band=band, r_min=low, r_max=high,
+                 delta=None, verdict=verdict, status=status)
+            for band,low,high,verdict,status in [('minimum',11,11,'幅なし','pending'),
+                                                 ('mid',60,180,'打ち切り','complete'),
+                                                 ('large',600,1397,'打ち切り','complete')]]
+        widths = PRWidths(system)
+        widths.configure(loop)
+        return widths, dict(c['rounds'][0], system=system, formula='4th(m5_best)')
+    widths,cell = build('H8', {'H8': {'4th(m5_best)': '1/10'}})
+    assert [widths.width(dict(cell,id=r,R_outer=r)) for r in (11,24,100,1000,10**6)] == [Fraction(1,10)]*5
+    widths,cell = build('H8', {'H8': {'2nd': '1/10', '4th': '1/10'}})
+    assert all(widths.width(dict(cell,id=r,R_outer=r)) is None for r in (11,24,100))
+    widths,cell = build('H6', {'H6': {'4th(m5_best)': '3/50'}})
+    assert [widths.width(dict(cell,id=r,R_outer=r)) for r in (11,24,100)] == [None,Fraction(3,50),None]
+
+
 def test_pr_formula_width_for_unvalidated_layer_and_gaps():
     stage,case,row = pr_fixture()
     w,loop = stage.pr_widths,stage.loop

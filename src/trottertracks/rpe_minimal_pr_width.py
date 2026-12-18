@@ -120,7 +120,10 @@ class PRWidths:
             row = None
             if c['system']==self.system and c['method']=='PR' and c['K']==2 and c['prefix']:
                 row = next((r for r in self.rows.get(c['formula'],()) if r[0]<=c['R_outer']<=r[1]),None)
-                if row is None or (row[3] is None and c['formula'] != M5):
+                # H8 new 4th has no validated layer yet: its pending and cut
+                # layers use the formula fallback like 2nd and Yoshida (user
+                # 12-18). H6 keeps its measured new 4th layers unchanged.
+                if row is None or (row[3] is None and (c['formula'] != M5 or self.system == 'H8')):
                     row = self.outside.get(c['formula'],row)
             self.layers[pid] = row
         return self.layers[pid]
