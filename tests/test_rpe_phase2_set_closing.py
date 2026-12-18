@@ -10,11 +10,14 @@ def test_closed_set_keeps_exact_edges_and_original_job():
     w = Window('x','first',100,[(a,(0,80,set(),{}))])
     assert w.add('x',a,80,None,True,False) is None
     assert w.add('y',dict(a,job='tie'),100,110,True,False) is None
-    assert w.add('y',dict(a,job='unpriced'),97,None,True,False) is None
+    assert w.add('y',dict(a,job='unpriced'),0,None,True,False)=='unpriced'
+    assert w.add('z',a,0,None,False,True)=='unpriced'
+    assert w.add('z',a,0,None,False,False,True)=='unpriced'
+    assert w.report()['unpriced_breakdown']==dict(inconclusive=1,pending=1,passed=1)
     assert w.add('z',a,101,None,False,False) is None
     assert w.add('x',dict(a,job='other'),71,Fraction(80),False,True) is None
-    assert [t['job'] for t in w.members]==['first','tie','unpriced']
-    assert len(w.uncertain)==1 and w.low==80 and not sum(w.blockers.values())
+    assert [t['job'] for t in w.members]==['first','tie']
+    assert len(w.uncertain)==1 and w.low==80 and w.blockers==dict(unpriced=3,below=0,v2=0)
 
 
 def test_first_v2_inconclusive_blocks_later_grid_work_only():
