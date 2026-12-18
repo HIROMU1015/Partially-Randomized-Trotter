@@ -6,6 +6,7 @@ import time
 import zlib
 from pathlib import Path
 
+from .rpe_phase2_memory import V2Memory
 from .rpe_minimal_import import scientific_key
 from .rpe_minimal_store import Streams, append, interval, legacy_failure, price_units, read, replace
 from .rpe_minimal_worker import BACKFILL_CPU_RESERVE, archived_compile, backfill_size, large_backfill, measured_room, ordering, raised_contender
@@ -19,62 +20,11 @@ def precision_band(loop, source):
         return 'PR' if case.get('prefix') else 'RTE'
 
 
-# Three times the observed maximum, rounded up to 128 MiB (H6, Dec 17).
-# Keep the original family peak as the fallback, including across restarts.
-H6_PRECISION_MIB = {
-    ('TRUNCATED_PF', '2nd'): 768,
-    ('TRUNCATED_PF', '4th'): 896,
-    ('PR_DF', '2nd'): 3456,
-    ('PR_DF', '4th'): 1792,
-}
-
-
-def precision_group(loop, source):
+def precision_memory(loop, source, memory, margin, default):
     case = loop.cases.get(loop.answers.rows.get(source, {}).get('configuration_id'), {})
-    return case.get('method'), case.get('formula')
-
-
-def precision_memory(loop, source, peaks, margin, default):
-    # H6 V2 pilot maximum before the pure-RTE results raised the common estimate.
-    band = precision_band(loop, source)
-    if band not in ('PF', 'PR'):
+    if precision_band(loop, source) not in ('PF', 'PR'):
         return default
-    previous = math.ceil(max(1_949_753_344, peaks[band]) * margin)
-    group = precision_group(loop, source)
-    limit = H6_PRECISION_MIB.get(group, 0) * 2**20
-    # Reverting is sticky: peaks includes every accepted tree, even after restart.
-    if limit and 2 * peaks[group] <= limit:
-        return limit
-    return previous
-
-
-def h6_yoshida_band(loop, source, group):
-    if group == ('PR_DF', '4th'):
-        case = loop.cases.get(loop.answers.rows.get(source, {}).get('configuration_id'), {})
-        if (case.get('prefix') or 0) >= 6:
-            return (*group, 'L_D>=6')
-
-
-def measured_precision(task, loop, peaks, counts, margin):
-    # Same V2 first pass throughout this run. Do not borrow another formula's peak.
-    memory = task['memory']
-    if not 16*2**30 < memory <= 64*2**30 or task.get('diagnostic'):
-        return memory
-    source = task['dependencies'][0]
-    if precision_band(loop, source) not in ('PR', 'PF'):
-        return memory
-    group = precision_group(loop, source)
-    # Keep the original formula peak for other splits and for reversion.
-    # 3 x 2.272 GiB, rounded up to 128 MiB. Never shrink a running task.
-    split = h6_yoshida_band(loop, source, group)
-    if split and counts.get(split, 0) >= 20:
-        limit = 7040 * 2**20
-        peak = peaks[split]
-        if 0 < 2 * peak <= limit:
-            return min(memory, max(limit, math.ceil(peak * max(1.25, margin))))
-    if counts[group] < 10:
-        return memory
-    return min(memory, math.ceil(peaks[group] * max(1.25, margin)))
+    return memory.reservation(case, margin, math.ceil(1_949_753_344 * margin))
 
 
 def contender_fits(task, used, capacity):
@@ -252,8 +202,8 @@ class Planner:
         self.prefetch_counts = dict(issued=0, used=0, withdrawn=0)
         self.samples = Samples(self.run.get('samples', ()))
         self.last_error, self.retry_memory = {}, {}
-        self.precision_samples, self.precision_peaks = [], collections.Counter()
-        self.precision_counts = collections.Counter()
+        self.precision_samples = []
+        self.v2_memory = V2Memory(self.run.get('molecule'))
         self.monitor_counts, self.last_q3 = collections.Counter(), {}
         self.by_minute = collections.defaultdict(collections.Counter)
         self.repeated, self.monitor = set(), None
@@ -387,6 +337,11 @@ class Planner:
                     self.preparation_failures[row['kind'], row['failure_phase'], False] += 1
                 if key in self.answers.rows:
                     continue
+                if (self.run.get('molecule') == 'H6' and 'ended' in row
+                        and row.get('precision') and not row.get('diagnostic')):
+                    peak = row.get('peak_tree_bytes') or row.get('peak_bytes')
+                    if peak:
+                        self.precision_samples.append((row['precision'], peak))
                 if row.get('standby'):
                     self.prefetched.add(key)
                 self.answers.ingest(row)
@@ -404,10 +359,6 @@ class Planner:
                                 self.last_q3[path.stem] = row['ended']
                         if self.compile_memory and row['kind'] == 'PREPARATION:compile':
                             self.compile_memory.ingest(row)
-                        if self.run.get('molecule') == 'H6' and row.get('precision') and not row.get('diagnostic'):
-                            peak = row.get('peak_tree_bytes') or row.get('peak_bytes')
-                            if peak:
-                                self.precision_samples.append((row['precision'], peak))
                         if row.get('serial_axes') or row.get('precision') or row.get('diagnostic'):
                             continue  # Never mix axis modes in the parallel estimates.
                         self.samples.append((row['kind'], row['ended']-row['started'],
@@ -487,10 +438,11 @@ class Planner:
                                          estimate.get('memory', 0))
                 if getattr(loop, 'stage1', None) and kind == 'PREPARATION:compile':
                     loop.stage1.reserve_tree(task, margin)
-            if h6 and item.get('precision_adapter') and not item.get('diagnostic'):
+            if (h6 and kind == 'PREPARATION:determination' and item.get('precision_adapter')
+                    and not item.get('diagnostic')):
                 task.pop('pf_backfill', None)
                 source = item['dependencies'][0]
-                task['memory'] = precision_memory(loop, source, self.precision_peaks, margin, task['memory'])
+                task['memory'] = precision_memory(loop, source, self.v2_memory, margin, task['memory'])
                 if group := loop.precision.open_pf(source):
                     task['pf_backfill'] = group
             if task.get('key') in self.retry_memory:
@@ -509,15 +461,8 @@ class Planner:
             # Intake precedes case restoration. Resolve only new results and
             # retain the maxima across the whole index, including on restart.
             for source, peak in self.precision_samples:
-                band = precision_band(loop, source)
-                self.precision_peaks[band] = max(peak, self.precision_peaks[band])
-                if band in ('PF', 'PR'):
-                    group = precision_group(loop, source)
-                    self.precision_peaks[group] = max(peak, self.precision_peaks[group])
-                    self.precision_counts[group] += 1
-                    if split := h6_yoshida_band(loop, source, group):
-                        self.precision_peaks[split] = max(peak, self.precision_peaks[split])
-                        self.precision_counts[split] += 1
+                cid = loop.answers.rows.get(source, {}).get('configuration_id')
+                self.v2_memory.observe(loop.cases.get(cid, {}), peak)
             self.precision_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
@@ -617,11 +562,6 @@ class Planner:
         measured_nodes = {n for n, cap in nodes.items() if cap.get('measured_large_compile') is True
                           and 'task_memory' not in cap} if stage else set()
 
-        def measured_memory(task):
-            if h6 and task.get('precision_adapter') and task['key'] not in self.retry_memory:
-                return measured_precision(task, loop, self.precision_peaks, self.precision_counts, margin)
-            return stage.large_reservation(task, margin)
-
         for key, (node, task) in list(self.assigned.items()):
             hb = beats.get(node)
             failed = (hb or {}).get('errors', {}).get(key)
@@ -698,7 +638,7 @@ class Planner:
                 if stage and task.get('banded') and stage.bands and fresh:
                     stage.refine(revised, margin)
                 if node in measured_nodes and fresh:
-                    revised['memory'] = measured_memory(revised)
+                    revised['memory'] = stage.large_reservation(revised, margin)
                 if revised != task:
                     updates[node].append(revised)
             if not keep and key in pending and pending[key].get('price_deferred'):
@@ -813,7 +753,7 @@ class Planner:
         if measured_nodes:
             for k, t in tasks.items():
                 if k not in self.assigned and (t['memory'] > 16*2**30 or t['kind'] == 'PREPARATION:audit'):
-                    size = measured_memory(t)
+                    size = stage.large_reservation(t, margin)
                     if size < t['memory']:
                         smaller[k] = dict(t, memory=size)
         visible = tasks

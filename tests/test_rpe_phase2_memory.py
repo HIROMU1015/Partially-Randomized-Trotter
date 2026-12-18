@@ -1,0 +1,36 @@
+from trottertracks.rpe_phase2_memory import V2Memory, bucket
+
+
+def test_v2_sparse_buckets_use_the_whole_parent_then_keep_every_peak():
+    for mol in ('H6', 'H8'):
+        table = V2Memory(mol)
+        a = dict(method='PR_DF', formula='4th', prefix=6, rounds=[0]*11)
+        b = dict(a, prefix=7)
+        table.observe(dict(a, prefix=0), 5000)
+        assert table.reservation(a, 1.25, 42) == 42
+        table.observe(b, 1000)
+        table.observe(dict(a, formula='2nd'), 2000)
+        table.observe(a, 101)
+        for _ in range(18):
+            table.observe(a, 80)
+        assert table.reservation(a, 1.25, 42) == (2500 if mol == 'H6' else 1250)
+        table.observe(a, 90)
+        assert table.reservation(a, 1.25, 42) == 127
+        table.observe(a, 123)
+        assert table.reservation(a, 1.25, 42) == 154
+        assert table.reservation(dict(a, prefix=0), 1.25, 42) == 42
+
+
+def test_v2_split_and_horizon_boundaries():
+    a = dict(method='PR_DF', formula='4th(m5_best)', prefix=3, rounds=[0]*11)
+    assert bucket('H6', a) == bucket('H6', dict(a, prefix=5, rounds=[0]*12))
+    assert bucket('H6', a) != bucket('H6', dict(a, prefix=6))
+    assert bucket('H8', a) == bucket('H8', dict(a, prefix=4))
+    assert bucket('H8', a) != bucket('H8', dict(a, rounds=[0]*10))
+    assert bucket('H8', dict(a, prefix=13)) == bucket('H8', dict(a, prefix=27))
+    for mol in ('H6', 'H8'):
+        table = V2Memory(mol)
+        pf = dict(a, method='FULL_PF')
+        table.observe(pf, 400)
+        assert table.reservation(a, 1.25, 42) == 42
+        assert table.reservation(pf, 1.25, 42) == 500

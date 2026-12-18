@@ -190,7 +190,6 @@ def test_promote_only_sharing_consumers():
 
 
 def test_h6_v2_peak_bands_do_not_mix_pure_rte_and_active_precision():
-    from collections import Counter
     from types import SimpleNamespace
     from trottertracks.rpe_minimal_planner import precision_band, precision_memory
     cases = dict(f=dict(method='FULL_PF'), b=dict(method='TRUNCATED_PF'),
@@ -198,39 +197,18 @@ def test_h6_v2_peak_bands_do_not_mix_pure_rte_and_active_precision():
     loop = SimpleNamespace(cases=cases, answers=SimpleNamespace(
         rows={k: dict(configuration_id=k) for k in cases}))
     gib = 2**30
-    peaks = Counter(RTE=12*gib, PR=3*gib)
+    from trottertracks.rpe_phase2_memory import V2Memory
+    peaks = V2Memory('H6')
+    peaks.observe(cases['r'], 12*gib)
+    peaks.observe(cases['p'], 3*gib)
     def size(k):
         return precision_memory(loop, k, peaks, 1.25, 14*gib)
     assert precision_band(loop, 'r') == 'RTE'
     assert size('f') == size('b') == 2_437_191_680
     assert size('r') == size('unknown') == 14*gib
     assert size('p') == 3.75*gib
-    peaks['PF'] = 4*gib + 1
+    peaks.observe(cases['b'], 4*gib + 1)
     assert size('b') == 5*gib + 2
-
-
-def test_h6_precision_peak_rollback_is_strict_and_per_group():
-    from trottertracks.rpe_minimal_planner import precision_memory
-    cases = {k:dict(method=method, formula=formula, prefix=prefix)
-             for k,method,formula,prefix in (
-             ('t','TRUNCATED_PF','2nd',1), ('y','TRUNCATED_PF','4th',1),
-             ('p','PR_DF','2nd',1), ('q','PR_DF','4th',1),
-             ('m','PR_DF','4th(m5_best)',1), ('r','PR_DF','2nd',0))}
-    loop = Obj(cases=cases, answers=Obj(rows={k:dict(configuration_id=k) for k in cases}))
-    peaks = Counter(PR=4*2**30)
-    def size(k):
-        return precision_memory(loop, k, peaks, 1.25, 14*2**30)
-    expected = [768,896,3456,1792,5120,14336]
-    assert [size(k) for k in cases] == [v*2**20 for v in expected]
-    for key in 'tp':
-        c = cases[key]
-        group = (c['method'], c['formula'])
-        half = size(key)//2
-        peaks[group] = half
-        assert size(key) == 2*half
-        peaks[group] += 1
-    assert size('t') == 2_437_191_680 and size('p') == 5*2**30
-    assert size('y') == 896*2**20 and size('q') == 1792*2**20
 
 
 def test_h6_neighbor_dp_packet(monkeypatch):
