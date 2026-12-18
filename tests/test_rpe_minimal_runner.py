@@ -2606,7 +2606,9 @@ def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
         live_cpu_backfill=True, nodes={node:dict(cpu=96, memory=340*G)}))
     now, spare = [10.], [0]
     w = Worker(tmp_path, node, 1, clock=lambda:now[0], memory=lambda:250*G)
-    w.active['old'] = dict(memory=328*G, cpu=1, key='old')
+    # Finishing just the 10 GiB reservation lets the head fit exactly.
+    w.active['old'] = dict(memory=318*G, cpu=1, key='old')
+    w.active['ten'] = dict(memory=10*G, cpu=1, key='ten')
     w.actual_cpu = 20
     monkeypatch.setattr(w, 'cpu_ticks', lambda: (int(now[0]*20*os.sysconf('SC_CLK_TCK')), 0))
     monkeypatch.setattr(w.live, 'budget', lambda *a, **kw:spare[0]*G)
@@ -2628,12 +2630,13 @@ def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
     w.queue['s'] = small
     now[0] += 1
     w.tick(cfg)
-    assert w.holding == '202491' and list(w.active)==['old']
+    assert w.holding == '202491' and list(w.active)==['old','ten']
     now[0] += 3601
     spare[0] = 10
     w.tick(cfg)
     assert w.active['s']['backfill'] and w.holding=='202491'
     assert read(w.heartbeat)['head_waits']['202491']['idle']==76*3601
+    del w.active['ten']
     w.active['old']['memory'] = 300*G
     w.queue['z'] = dict(small, key='z', number=4)
     now[0] += 1
@@ -2652,6 +2655,37 @@ def test_h8_price_compile_reserves_only_at_normal_head(tmp_path, monkeypatch):
     del w.queue['x']
     w.tick(cfg)
     assert w.holding is None
+
+
+def test_price_head_allows_only_guaranteed_normal_slack(tmp_path, monkeypatch):
+    from trottertracks.rpe_minimal_worker import head_slack
+    G = 2**30
+    assert head_slack([dict(memory=x) for x in [2, 3, 9, 10]], 4, 10) == 3
+    assert head_slack([dict(memory=5), dict(memory=10, backfill=True)], 4, 10) == 0
+    assert head_slack([dict(memory=10)], 10, 10) == 0
+    cfg = fixture(tmp_path)
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H6'))
+    cap = dict(cpu=6, memory=24*G)
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'), nodes=dict(a=cap)))
+    w = Worker(tmp_path, 'a', 1, memory=lambda: 160*G)
+    monkeypatch.setattr(w, 'start', lambda task, ops: w.active.update({task['key']:task}))
+    monkeypatch.setattr(w, 'collect', lambda: None)
+    monkeypatch.setattr(w, 'check_stalls', lambda: None)
+    w.active.update(a=dict(cpu=1, memory=9*G), b=dict(cpu=1, memory=10*G))
+    w.queue['head'] = dict(key='head', number=1, memory=10*G, cpu=2, seconds=1000,
+                           priority=[-1], kind='PREPARATION:compile', price_units=100)
+    for i, (size, cpu, seconds) in enumerate([(1,1,1801),(5,1,500),(1,3,60),
+                                             (2,1,60),(2,1,60),(1,1,60)]):
+        w.queue[str(i)] = dict(key=str(i), number=2+i, memory=size*G, cpu=cpu,
+                               seconds=seconds, priority=[i], kind='TRUNCATED_PF')
+    w.tick(cfg)
+    assert set(w.active) == {'a','b','3','4'} and w.holding == '1'
+    assert beat(tmp_path)['memory'] == G and not w.live.stats['started']
+    w.tick(cfg)
+    assert set(w.active) == {'a','b','3','4'}
+    del w.active['a']
+    w.tick(cfg)
+    assert 'head' in w.active and not w.holding
 
 
 def test_h68_large_backfill_admission_and_rollback(tmp_path, monkeypatch):
@@ -2783,6 +2817,30 @@ def test_h68_measured_large_price_bands():
     assert bands.measured(family,150,0,1.25,42*GIB)==20*GIB
     assert bands.measured(family,150,0,1.25,19*GIB)==19*GIB
     assert bands.measured(family,150,20*GIB,1.25,42*GIB)==25*GIB
+
+
+def test_h6_yoshida_split_uses_only_its_own_peaks_and_reverts():
+    from types import SimpleNamespace as Obj
+    from trottertracks.rpe_minimal_planner import measured_precision, h6_yoshida_band
+    G = 2**30
+    case = dict(method='PR_DF', formula='4th', prefix=6)
+    loop = Obj(cases={'cid':case}, answers=Obj(rows={'q':dict(configuration_id='cid')}))
+    g = ('PR_DF', '4th')
+    split = h6_yoshida_band(loop, 'q', g)
+    peaks = {g:24*G, split:2*G}
+    counts = {g:100, split:19}
+    task = dict(memory=30*G, dependencies=['q'], precision_adapter=True)
+    assert measured_precision(task,loop,peaks,counts,1.25) == 30*G
+    counts[split] += 1
+    assert measured_precision(task,loop,peaks,counts,1.25) == 7040*2**20
+    assert measured_precision(dict(task,diagnostic=True),loop,peaks,counts,1.25) == 30*G
+    case['prefix'] = 5
+    assert measured_precision(task,loop,peaks,counts,1.25) == 30*G
+    case['prefix'] = 9
+    peaks[split] = 3520*2**20
+    assert measured_precision(task,loop,peaks,counts,1.25) == 7040*2**20
+    peaks[split] += 1
+    assert measured_precision(task,loop,peaks,counts,1.25) == 30*G
 
 
 def test_h6_large_v2_formula_bands_and_diagnostics():

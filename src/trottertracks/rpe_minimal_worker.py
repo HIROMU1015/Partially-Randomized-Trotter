@@ -48,6 +48,22 @@ def reserve_compile_head(task):
             and not task.get('pf_spare') and not task.get('price_deferred'))
 
 
+def head_slack(active, free, needed):
+    """Normal bytes usable without delaying any sufficient set of releases."""
+    deficit = needed - free
+    if deficit <= 0:
+        return 0  # Physical memory, not the reservation ledger, is limiting.
+    # Even all the reservations smaller than the crossing size together
+    # cannot cover the deficit. Any sufficient release includes at least
+    # one reservation that large. Never count releases from the extra pool.
+    total = 0
+    for size in sorted(t['memory'] for t in active if not t.get('backfill')):
+        total += size
+        if total >= deficit:
+            return max(0, min(free, size - deficit))
+    return 0
+
+
 def large_backfill(cap):
     return cap.get('large_backfill') is True and 'task_memory' not in cap
 
@@ -694,8 +710,9 @@ class Worker:
                 extra = self.live.budget(self, available, enabled and state == 'running')
         except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError) as exc:
             print('backfill unavailable:', exc, file=sys.stderr)
-        mem = min(available, cap['memory'] - sum(v['memory'] for v in self.active.values()
-                                                if not v.get('backfill')))
+        normal_free = cap['memory'] - sum(v['memory'] for v in self.active.values()
+                                         if not v.get('backfill'))
+        mem = min(available, normal_free)
         if state == 'running':
             self.check_stalls()
             required = ops.get('disk_reserve', 0)
@@ -703,6 +720,7 @@ class Worker:
             more = []
             memory_blocked = False
             normal_head = self.h68
+            slack = 0
             for key, task in sorted(self.queue.items(), key=lambda pair: ordering(pair[1])):
                 if task.get('price_deferred'):
                     continue  # reversible same-number update, never cancel a running task
@@ -739,7 +757,18 @@ class Worker:
                     if (reserve_compile_head(task) and task['memory'] <= cap['memory']
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         head = task
-                if head or (task['memory'] > mem and self.active) or blocked_for_backfill:
+                        head_disk = disk
+                        if observed is not None and (task['memory'] > extra or not backfill_size(
+                                task, h6=self.h6, expanded=expanded)):
+                            slack = min(head_slack(self.active.values(), normal_free, task['memory']),
+                                        observed - task['memory'])
+                spare_start = (head and task is not head and not blocked_for_backfill
+                               and not task.get('backfill_only') and backfill_size(task)
+                               and task['memory'] <= slack and task['memory'] <= mem
+                               and round(task['cpu'] + head['cpu'], 6) <= cpu
+                               and time.time()+task['seconds'] <= cap.get('end', float('inf'))
+                               and free_disk >= need + head_disk)
+                if (head and not spare_start) or (task['memory'] > mem and self.active) or blocked_for_backfill:
                     if (task['memory'] <= extra and backfill_size(task, h6=self.h6, expanded=expanded)
                             and time.time()+task['seconds'] <= cap.get('end', float('inf'))):
                         more.append((key, task, disk, free_disk))
@@ -758,6 +787,10 @@ class Worker:
                 cpu = round(cpu - task['cpu'], 1)
                 self.cpu_since_sample += task['cpu']
                 mem -= task['memory']
+                normal_free -= task['memory']
+                if spare_start:
+                    slack -= task['memory']
+                    extra -= task['memory']
                 self.next_beat = 0
             # Spend each measured gap once, even across several polling ticks.
             room = (measured_room(cap['cpu'], self.actual_cpu) - self.cpu_since_sample

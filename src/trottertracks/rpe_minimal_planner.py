@@ -48,6 +48,13 @@ def precision_memory(loop, source, peaks, margin, default):
     return previous
 
 
+def h6_yoshida_band(loop, source, group):
+    if group == ('PR_DF', '4th'):
+        case = loop.cases.get(loop.answers.rows.get(source, {}).get('configuration_id'), {})
+        if (case.get('prefix') or 0) >= 6:
+            return (*group, 'L_D>=6')
+
+
 def measured_precision(task, loop, peaks, counts, margin):
     # Same V2 first pass throughout this run. Do not borrow another formula's peak.
     memory = task['memory']
@@ -57,6 +64,14 @@ def measured_precision(task, loop, peaks, counts, margin):
     if precision_band(loop, source) not in ('PR', 'PF'):
         return memory
     group = precision_group(loop, source)
+    # Keep the original formula peak for other splits and for reversion.
+    # 3 x 2.272 GiB, rounded up to 128 MiB. Never shrink a running task.
+    split = h6_yoshida_band(loop, source, group)
+    if split and counts.get(split, 0) >= 20:
+        limit = 7040 * 2**20
+        peak = peaks[split]
+        if 0 < 2 * peak <= limit:
+            return min(memory, max(limit, math.ceil(peak * max(1.25, margin))))
     if counts[group] < 10:
         return memory
     return min(memory, math.ceil(peaks[group] * max(1.25, margin)))
@@ -500,6 +515,9 @@ class Planner:
                     group = precision_group(loop, source)
                     self.precision_peaks[group] = max(peak, self.precision_peaks[group])
                     self.precision_counts[group] += 1
+                    if split := h6_yoshida_band(loop, source, group):
+                        self.precision_peaks[split] = max(peak, self.precision_peaks[split])
+                        self.precision_counts[split] += 1
             self.precision_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
