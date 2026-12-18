@@ -1,5 +1,7 @@
 # 研究別SOURCE
 
+[`rpe_phase2_early_stop.py`](rpe_phase2_early_stop.py) は V2 のラウンド末に合否が決まると、既存の pairs 予算終了処理で証明書を作る。[`rpe_phase2_head_price.py`](rpe_phase2_head_price.py) は同じ周の閉鎖処理の価格下限と首位・通常首位の上限で、新規 V2 発行の見送りを判定する。
+
 [`rpe_phase2_risk_v2.py`](rpe_phase2_risk_v2.py)：固定decoderの決定フェーズV1と同じ整数遷移質量・厳密区間を、上限下限一致による高速重み計算と共通分母で評価する独立SHADOW版。順位専用MCとround checkpoint対応。通常V1を置き換えない。
 
 [`rpe_phase2_terminal_bound.py`](rpe_phase2_terminal_bound.py) は最終ラウンドの全分枝から厳密MSE下限を計算し、全ラウンドの厳密評価が必要な配分を絞る。
