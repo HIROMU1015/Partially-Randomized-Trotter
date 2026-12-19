@@ -63,3 +63,18 @@ def test_first_tree_peaks_need_twenty_and_do_not_change_second():
         table.observe_first(case,90)
         assert table.first_reservation(case,1.25,1250)==127
         assert table.reservation(case,1.25,0)==1250
+
+
+def test_h8_peak_admission_uses_the_lease_for_shared_limits():
+    from trottertracks.rpe_phase2_memory import h8_peak_backfill_bytes
+    ops = dict(live_memory_backfill=True, live_cpu_backfill=True)
+    task = dict(kind='PREPARATION:compile', memory=100)
+    cap = dict(task_memory=100, min_available=1000, peak_ratios={task['kind']: [[4, .8]]})
+    assert h8_peak_backfill_bytes(task, ops, cap, 1000) is None
+    cap['peak_backfill'] = True
+    assert h8_peak_backfill_bytes(task, ops, cap, 1000) == 80
+    assert h8_peak_backfill_bytes(dict(task, memory=101), ops, cap, 1000) is None
+    assert h8_peak_backfill_bytes(task, ops, cap, 999) is None
+    assert h8_peak_backfill_bytes(task, dict(ops, live_cpu_backfill=False), cap, 1000) is None
+    dedicated = dict(large_backfill=True, peak_backfill=True, peak_ratios=cap['peak_ratios'])
+    assert h8_peak_backfill_bytes(task, ops, dedicated, 1000) == 80

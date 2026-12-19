@@ -78,3 +78,18 @@ def backfill_bytes(task, ratios, assigned=None):
             if size <= limit * 2**30:
                 return ceil(size * ratio) if 0 < ratio < float("inf") else size
     return size
+
+
+def h8_peak_backfill_bytes(task, ops, cap, available):
+    """Return the extra-pool charge, or None when peak admission is unavailable."""
+    if (cap.get('peak_backfill') is not True or ops.get('live_memory_backfill') is not True
+            or ops.get('live_cpu_backfill') is not True):
+        return None
+    if 'task_memory' in cap:
+        if task['memory'] > cap['task_memory'] or task.get('backfill_only'):
+            return None
+    elif cap.get('large_backfill') is not True:
+        return None
+    if available is None or available < cap.get('min_available', 0):
+        return None
+    return backfill_bytes(task, cap.get('peak_ratios'))
