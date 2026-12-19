@@ -696,15 +696,15 @@ class Worker:
                 self.cancel(key, 'stopped')
         cap = ops['nodes'][self.node]
         cpu = round(cap['cpu'] - sum(v['cpu'] for v in self.active.values()), 1)
-        # A shared node's CPU and total memory are hard reservation limits.
+        # A shared H8 node can backfill its own queue only by explicit opt-in.
+        # Keep the original task limit and the ordinary reservation ledger.
         limited = 'task_memory' in cap
-        enabled = ops.get('live_memory_backfill') is True and not limited
+        peak = self.h68 and not self.h6 and cap.get('peak_backfill') is True
+        shared_peak = limited and peak and ops.get('live_cpu_backfill') is True
+        enabled = ops.get('live_memory_backfill') is True and (not limited or shared_peak)
         measured = enabled and self.h68 and ops.get('live_cpu_backfill') is True
-        expanded = measured and large_backfill(cap)
-        ratios = None
-        if (expanded and not self.h6 and cap.get('peak_backfill') is True
-                and self.node in ('cpucluster019', 'cpucluster041', 'cpucluster039')):
-            ratios = cap.get('peak_ratios')
+        expanded = measured and (large_backfill(cap) or shared_peak)
+        ratios = cap.get('peak_ratios') if expanded and peak else None
         before_starts = cpu
         head = None
         extra = 0
@@ -829,6 +829,13 @@ class Worker:
                         or backfill_bytes(task, ratios) > extra
                         or free_disk < required + reserved + disk):
                     continue
+                if floor:
+                    try:
+                        observed = self.memory()
+                    except (OSError, StopIteration, ValueError, IndexError, KeyError, TypeError):
+                        observed = None
+                    if observed is None or observed < floor:
+                        break
                 try:
                     self.start(dict(task, backfill=True), ops)
                 except (OSError, ValueError, KeyError) as exc:

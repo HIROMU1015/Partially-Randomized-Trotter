@@ -2872,6 +2872,37 @@ def test_h68_shared_guest_has_no_extra_or_large_admissions(tmp_path, monkeypatch
     assert 'q' in w.queue and w.live.stats['started']==0
 
 
+@pytest.mark.parametrize("peak, samples, count", [
+    (False, [120], 0),
+    (True, [100, 100, 100, 100, 100], 3),  # 20 GiB budget at 6.4 GiB per task
+    (True, [120, 101, 99], 1),  # floor applies to each additional launch
+])
+def test_h8_shared_peak_limits(tmp_path, monkeypatch, peak, samples, count):
+    node, G = 'cpucluster017', 2**30
+    cfg = fixture(tmp_path, nodes=(node,))
+    replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
+    cap = dict(cpu=90, memory=255*G, task_memory=10*G, min_available=100*G,
+               peak_backfill=peak, peak_ratios={'PREPARATION:compile': [[10, .64]]})
+    replace(tmp_path/'OPS.json', dict(read(tmp_path/'OPS.json'), nodes={node:cap},
+                                     live_memory_backfill=True, live_cpu_backfill=True))
+    free = iter(samples)
+    w = Worker(tmp_path, node, 1, memory=lambda: next(free)*G)
+    w.active['normal'] = dict(memory=255*G, cpu=60)
+    w.actual_cpu = 60
+    monkeypatch.setattr(w, 'collect', lambda: None)
+    monkeypatch.setattr(w, 'start', lambda t, ops: w.active.update({t['key']:t}))
+    rejected = []
+    monkeypatch.setattr(w, 'report', lambda t, reason: rejected.append((t['key'],reason)))
+    for i in range(5):
+        w.queue[i] = dict(key=i, number=i+1, memory=10*G+(i==0), cpu=1, seconds=1200,
+                          priority=[-1,i], kind='PREPARATION:compile', price_units=100)
+    w.tick(cfg)
+    assert rejected == [(0, 'reservation')]
+    assert w.live.stats['started'] == count
+    assert set(w.queue) == set(range(count+1, 5))
+    assert all(w.active[i]['backfill'] and w.active[i]['memory']==10*G for i in range(1,count+1))
+
+
 def test_h68_measured_large_price_bands():
     from trottertracks.rpe_minimal_h68 import CompileBands
     from trottertracks.rpe_minimal_worker import GIB
@@ -2891,9 +2922,10 @@ def test_h68_measured_large_price_bands():
     assert bands.measured(family,150,20*GIB,1.25,42*GIB)==25*GIB
 
 
-def test_h8_peak_backfill(tmp_path, monkeypatch):
+@pytest.mark.parametrize("node", ["cpucluster019", "cpucluster041", "cpucluster039"])
+def test_h8_peak_backfill(tmp_path, monkeypatch, node):
     from trottertracks import rpe_minimal_worker as mod
-    node, G = 'cpucluster019', mod.GIB
+    G = mod.GIB
     cfg = fixture(tmp_path, nodes=(node,))
     replace(tmp_path/'RUN.json', dict(read(tmp_path/'RUN.json'), molecule='H8'))
     bands = {'PREPARATION:compile': [[16, .75], [113, .8]], 'PREPARATION:audit': [[12, 1.21]]}
