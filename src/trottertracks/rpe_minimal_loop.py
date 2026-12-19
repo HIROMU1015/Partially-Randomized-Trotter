@@ -601,7 +601,11 @@ class Round:
                 self.leader_prices.collect(updates)
             except (KeyError,TypeError,OSError,ValueError) as exc:
                 self.planner.issue('leader_collect','retry',exc)
-        decisions = {r['request_id'] for r in self.state['decisions']}
+        if 'decision_ids' not in vars(self):
+            self.decision_ids = {r['request_id'] for name in ('decisions', 'intermediate')
+                                 for r in self.state.get(name, ())}
+        decisions = self.decision_ids
+        intermediate = []
         additions, direct = [], []
         for row in updates:
             if self.closing:
@@ -618,6 +622,12 @@ class Round:
                         if row.get('precision') or 'precision' in decision:
                             if not self.precision or row.get('precision') != decision['precision']['job']:
                                 raise ValueError('Different precision source')
+                            from .rpe_minimal_precision import FIRST
+                            if (decision['precision']['frontier'] == FIRST and decision['status'] == 'INCONCLUSIVE'):
+                                decision['certificate'] = str(Path(row['directory'])/'artifacts/MSE_PROOF.json.gz')
+                                self.precision.accept(decision)
+                                intermediate.append(decision)
+                                continue
                             self.precision.accept(decision)
                         if 'receipts' in decision:
                             direct.extend(self.revise_prices(row, decision))
@@ -639,8 +649,12 @@ class Round:
                 changed = changed | self.answers.dirty
                 self.search.refresh(self.planner)
                 self.answers.dirty = set()
+        if intermediate:
+            self.planner.record(new_intermediate=intermediate)
+            decisions.update(d['request_id'] for d in intermediate)
         if additions:
             self.planner.record(new_decisions=additions, new_direct=direct)
+            decisions.update(d['request_id'] for d in additions)
         affected = set()
         if self.terminal_allfail is not None:
             try:
@@ -721,8 +735,15 @@ class Round:
                 self.samer.reconsider(snapshot)
             return
         from .rpe_df_closure_screening import recorded_closure
-        closure = {item['physical_id']:recorded_closure(item)
-                   for check in self.state['decisions'] for item in check.get('rounds', {}).values()}
+        if 'closure_by_cell' not in vars(self):
+            self.closure_by_cell = {}
+            self.closure_offset = 0
+        records = self.state['decisions']
+        closure = self.closure_by_cell
+        for check in records[self.closure_offset:]:
+            for item in check.get('rounds', {}).values():
+                closure[item['physical_id']] = recorded_closure(item)
+        self.closure_offset = len(records)
         rows = []
         for cid, row in self.search.allocations.items():
             evidence = dict(self.state.get('entries', {}).get(cid, {}).get('signal_closure', {}))
@@ -1198,6 +1219,13 @@ class Round:
                 else:
                     workers, memory = diagnostic_resources(packet['case'])
                     adapter = dict(config['diagnostic_adapter'], task_cpu_count=workers)
+            if not action.get('diagnostic'):
+                from .rpe_minimal_precision import FIRST
+                b = action['binding']
+                if b['frontier'] == FIRST or 'previous' in b:
+                    if 'staged_adapter' not in vars(self):
+                        self.staged_adapter = read(Path(__file__).resolve().parents[2]/'v2_adapter.json')
+                    adapter = self.staged_adapter
             backend.screen_files = dict(backend.screen_files or {}, MSE=adapter['preparation_adapter_manifest']['files'])
         raw = backend.serialize(packet)
         sha = hashlib.sha256(raw).hexdigest()
@@ -1211,5 +1239,5 @@ class Round:
                 return self.answers.offer(spec, priority=(0,-.5), dependencies=[source],diagnostic=source,
                                           precision_adapter=adapter,cpu=workers,memory=memory,seconds=1800)
             return self.answers.offer(spec, priority=(2,rank), dependencies=[source],
-                    precision_adapter=adapter, cpu=1, memory=config['memory'], seconds=config['seconds'])
+                    precision_adapter=adapter, v2_frontier=b['frontier'], cpu=1, memory=config['memory'], seconds=config['seconds'])
         return self.answers.offer(spec, priority=(self.plan['scope']['M']+1, rank), dependencies=[source])

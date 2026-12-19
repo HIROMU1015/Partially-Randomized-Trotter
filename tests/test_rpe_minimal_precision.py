@@ -316,3 +316,99 @@ def test_price_filter_keeps_original_head_promotions_and_materialized_work():
     p.dispatch(2)
     assert not p.deferred and l.checks=={'old'}
     assert list(p.ordered())==[('1',None)]
+
+
+def staged():
+    l, _, _ = setup()
+    l.stage1 = True
+    l.planner.run['molecule'] = 'H8'
+    l.planner.assigned = {}
+    l.planner.exhausted = lambda k:False
+    l.adaptive = Obj(aliases=set())
+    l.state.update(decisions=[],intermediate=[])
+    l.answers.pending = {}
+    l.checks = set()
+    p = m.Precision(l,dict(allocations=[]))
+    p.refresh(set(),[])
+    return l,p
+
+
+def receipt(a, status):
+    b = a['binding']
+    return dict(precision=b,evaluator=m.VERSION,request_id=a['id'],allocation=b['allocation'],
+                status=status,MSE_lower='0',MSE_upper='1' if status=='INCONCLUSIVE' else str(m.LIMIT),
+                pilot=False)
+
+
+def test_small_first_final_once_and_legacy_pilot():
+    l,p = staged()
+    a = p.action('1',None)
+    assert a['binding']['frontier']==2048
+    p.config.update(allocations=[a['allocation']],pilot='old')
+    assert p.action('1',None)['binding']['frontier']==8192
+    p.config['allocations'].clear()
+    d = receipt(a,m.PASS)
+    p.accept(d)
+    p.accept(d)
+    assert p.done=={'1':m.PASS} and p.counts[m.PASS]==1 and not p.intermediate
+    assert not p.heads and p.overrides=={'1':m.PASS}
+
+
+def test_intermediate_recovery_single_second_and_rollback(tmp_path):
+    import json
+    from trottertracks.rpe_minimal_planner import Planner
+    l,p = staged()
+    l.answers.rows['1'].update(N_X=[2,3],N_Y=[2,3])
+    a = p.action('1',None)
+    assert a['binding']['pairs']==9+2048*16
+    d = receipt(a,'INCONCLUSIVE')
+    (tmp_path/'DECISION_RESULT.json').write_text(json.dumps(d))
+    d['certificate'] = str(tmp_path/'MSE_PROOF.json.gz')
+    p.accept(d)
+    assert not p.done and not p.report()['undecided'] and 'c' in p.heads
+    Planner.apply(l,dict(new_intermediate=[d]))
+    restored = m.Precision(l,p.config)
+    restored.initial_frontier = lambda:8192
+    restored.restore()
+    assert restored.intermediate==p.intermediate and not restored.done
+    second = restored.action('1',None)
+    b = second['binding']
+    assert b['frontier']==8192 and b['pairs']==9+8192*16
+    assert second==p.action('1',None) and b['previous']['request_id']==a['id']
+    assert m.previous_interval(b['previous'],a['binding'],(0,1))==(0,1)
+    with pytest.raises(ValueError):
+        m.previous_interval(b['previous'],dict(a['binding'],plan='other'),(0,1))
+    assert second['id']!=m.digest({k:v for k,v in b.items() if k!='previous'})
+    assert restored.action('2',None)['binding']['frontier']==8192
+    calls = []
+    def decision(action,source,rank):
+        calls.append(action)
+        l.answers.pending['second'] = {}
+        return 'second'
+    l.decision = decision
+    restored.ordered = lambda:iter([('1',None)])
+    restored.available = True
+    restored.dispatch(1)
+    restored.dispatch(1)
+    assert calls==[second]
+    final = receipt(second,'INCONCLUSIVE')
+    restored.accept(final)
+    assert not restored.intermediate and restored.report()['undecided']==1
+    Planner.apply(l,dict(new_decisions=[final]))
+    again = m.Precision(l,p.config)
+    again.restore()
+    assert again.done==restored.done and not again.intermediate and not again.holds
+
+
+@pytest.mark.parametrize('frontier',[2048,8192])
+def test_rollback_keeps_issued_packet_and_receipt(frontier):
+    l,p = staged()
+    a = p.action('1',None,frontier=frontier)
+    p.initial_frontier = lambda:8192
+    p.available = True
+    p.ordered = lambda:iter([('1',None)])
+    l.planner.assigned['assigned'] = 'node',dict(precision_adapter='issued',dependencies=['1'])
+    p.dispatch(2)
+    assert l.checks=={'assigned'} and not p.holds
+    p.accept(receipt(a,m.PASS))
+    assert p.done=={'1':m.PASS}

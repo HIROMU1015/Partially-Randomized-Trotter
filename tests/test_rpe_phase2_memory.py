@@ -50,3 +50,16 @@ def test_extra_charge_uses_original_split_bands_and_only_first_pass():
     assert backfill_bytes(dict(t, v2_band='unknown'), ratios)==13
     assert backfill_bytes(t, None)==13
     assert backfill_bytes(dict(memory=32), ratios, t)==8
+
+
+def test_first_tree_peaks_need_twenty_and_do_not_change_second():
+    for molecule in ('H6','H8'):
+        table = V2Memory(molecule)
+        case = dict(method='PR_DF',formula='4th',prefix=4,rounds=[0]*10)
+        table.observe(case,1000)
+        for _ in range(19):
+            table.observe_first(case,101)
+        assert table.first_reservation(case,1.25,1250)==1250
+        table.observe_first(case,90)
+        assert table.first_reservation(case,1.25,1250)==127
+        assert table.reservation(case,1.25,0)==1250

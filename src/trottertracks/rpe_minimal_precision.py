@@ -1,4 +1,4 @@
-"""One V2 refinement per unresolved grid head, using the independent check queue."""
+"""Certify unresolved grid heads, refining only inconclusive first passes."""
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
@@ -12,9 +12,10 @@ from .rpe_price_policy import fraction
 
 LIMIT = Fraction(EPSILON)**2
 FRONTIER = 8192
+FIRST = 2048
 
 
-def binding(run, plan, key, case, row, proof, target):
+def binding(run, plan, key, case, row, proof, target, *, frontier=FRONTIER, previous=None):
     aid = allocation_id(row)
     cells = [min((x+1)*(y+1), 16384) for x,y in zip(row['N_X'], row['N_Y'], strict=True)]
     if proof is not None and (proof['allocation'] != aid
@@ -24,11 +25,15 @@ def binding(run, plan, key, case, row, proof, target):
             or proof['source']['configuration_id'] != case['id']
             or not 0 <= fraction(proof['lower']) <= LIMIT):
         raise ValueError('Not a matching unresolved terminal check')
+    if (frontier not in (FIRST, FRONTIER) or (previous and frontier != FRONTIER)
+            or (proof is not None and (previous or frontier != FRONTIER))):
+        raise ValueError('Invalid precision stage')
     return dict(run=str(run), plan=plan, job=key, allocation=aid,
                 rounds=[x['id'] for x in case['rounds']],
                 source=proof['source'] if proof else dict(configuration_id=case['id']),
                 terminal=proof['request_id'] if proof else None, threshold=str(LIMIT), target=target,
-                version=VERSION, frontier=FRONTIER, pairs=cells[0]+FRONTIER*sum(cells[1:]))
+                version=VERSION, frontier=frontier, pairs=cells[0]+frontier*sum(cells[1:]),
+                **({'previous':previous} if previous else {}))
 
 
 def verdict(bounds):
@@ -64,6 +69,21 @@ def original(packet):
     return req, prior
 
 
+def previous_interval(reference, expected, q3):
+    """Use the accepted result adjacent to the immutable first certificate."""
+    from .rpe_minimal_store import read
+    cert = Path(reference['certificate'])
+    d = read(cert.with_name('DECISION_RESULT.json'))
+    if (cert.name != 'MSE_PROOF.json.gz' or d['precision'] != expected
+            or d['request_id'] != reference['request_id'] or d['request_id'] != digest(expected)
+            or d['status'] != 'INCONCLUSIVE' or d['pilot']):
+        raise ValueError('Different first precision receipt')
+    lo, hi = fraction(d['MSE_lower']), fraction(d['MSE_upper'])
+    if verdict([q3,(lo,hi)]) != (lo,hi,'INCONCLUSIVE'):
+        raise ValueError('Different first precision interval')
+    return lo, hi
+
+
 def execute(packet, view, output):
     """Restore the fixed Q3 view. Pilot results follow the same intersection and checks."""
     import rpe_hchain_q3 as q3
@@ -85,7 +105,8 @@ def execute(packet, view, output):
         workers, _ = diagnostic_resources(case)
         return diagnostic(dict(packet,request=req,outcome=prior), view, output,
                           (name,rows,shots,source,workers,h,target), identity)
-    expected = binding(b['run'], b['plan'], req['request_id'], case, req, proof, target)
+    args = b['run'], b['plan'], req['request_id'], case, req, proof, target
+    expected = binding(*args, frontier=b['frontier'], previous=b.get('previous'))
     if (b != expected or a['id'] != digest(expected) or a['allocation'] != b['allocation']
             or a['evaluator'] != VERSION or prior['request_id'] != req['request_id']
             or req['configuration_id'] != case['id'] or req['method'] != case['method']
@@ -99,6 +120,8 @@ def execute(packet, view, output):
     if not 0 <= lo <= LIMIT < hi:
         raise ValueError('Not an inconclusive Q3 interval')
     previous = [(lo,hi)]
+    if b.get('previous'):
+        previous.append(previous_interval(b['previous'], binding(*args, frontier=FIRST), previous[0]))
     if proof is not None:
         previous.append((fraction(proof['lower']),hi))
     details = {}
@@ -113,14 +136,14 @@ def execute(packet, view, output):
             from .rpe_phase2_early_stop import compute
         with res.fixed(req) as (risk,total):
             job = (name,rows,shots,source,1,h,target)
-            options = dict(frontier=FRONTIER, pairs=b['pairs'], previous_bounds=previous,
+            options = dict(frontier=b['frontier'], pairs=b['pairs'], previous_bounds=previous,
                            threshold=LIMIT, risk=risk, total=total, round_cells=16384)
             if proof is None:
                 z, details = compute(job, **options)
             else:
                 z = res.v2(job, **options)
     cert = z['certificate']
-    if (z['version'] != VERSION or z['frontier'] != FRONTIER or z['pairs'] > b['pairs']
+    if (z['version'] != VERSION or z['frontier'] != b['frontier'] or z['pairs'] > b['pairs']
             or cert['source'] != source or cert['horizon'] != len(rows)-1):
         raise ValueError('Different precision evaluator or signal')
     lower, upper, status = verdict([*previous, cert['raw_bounds']])
@@ -175,6 +198,7 @@ class Precision:
         self.loop, self.config = loop, config
         self.done, self.overrides, self.heads, self.cached = {}, {}, {}, {}
         self.holds = {}
+        self.intermediate = {}
         self.refined = set()
         self.available = False
         self.counts = Counter()
@@ -200,24 +224,42 @@ class Precision:
                 and row.get('precision') == source and not row.get('diagnostic')):
             return failed
 
-    def action(self, key, proof):
+    def initial_frontier(self):
+        # A rollback changes only this return value. Prior receipts still refine.
+        return FIRST
+
+    def action(self, key, proof, *, frontier=None):
         l = self.loop
         row = l.answers.rows[key]
         cid = row['configuration_id']
         case = l.cases[cid]
         if row['outcome_status'] != 'INCONCLUSIVE' or case['method'] != row['kind']:
             raise ValueError('Different original Q3')
-        b = binding(l.root, l.planner.run['fixed_plan_sha256'], key, case, row, proof, l.plan['target'])
+        prior = self.intermediate.get(key)
+        pilot = allocation_id(row) in self.config['allocations']
+        staged = self.grid_only and not pilot and not proof and l.planner.run.get('molecule') in ('H6','H8')
+        if frontier is None:
+            frontier = self.initial_frontier() if staged and not prior else FRONTIER
+        if frontier == FIRST and not staged:
+            raise ValueError('Not a regular precision job')
+        b = binding(l.root, l.planner.run['fixed_plan_sha256'], key, case, row, proof, l.plan['target'],
+                    frontier=frontier, previous=prior)
         return dict(kind='MSE', evaluator=VERSION, id=digest(b), allocation=b['allocation'],
                     configuration_id=cid, terminal=proof, binding=b,
-                    pilot=self.config['pilot'] if b['allocation'] in self.config['allocations'] else None)
+                    pilot=self.config['pilot'] if pilot else None)
 
     def accept(self, d, *, restored=False):
         l = self.loop
         b = d['precision']
         key, aid = b['job'], b['allocation']
         proof = None if self.grid_only else l.terminal_allfail.proofs[aid]
-        action = self.action(key, proof)
+        if key in self.done:
+            return
+        if key in self.intermediate and b['frontier'] == FIRST:
+            if self.intermediate[key]['request_id'] != d['request_id']:
+                raise ValueError('Different first precision request')
+            return
+        action = self.action(key, proof, frontier=b['frontier'])
         if (d['evaluator'] != VERSION or d['request_id'] != action['id']
                 or d['allocation'] != aid or b != action['binding']):
             raise ValueError('Mismatched precision receipt')
@@ -231,10 +273,13 @@ class Precision:
                 lo = max(lo, fraction(proof['lower']))
             if verdict([(lo,hi),(lower,upper)]) != (lower,upper,d['status']):
                 raise ValueError('Inconsistent precision receipt')
-        if key in self.done:
-            return
         if d['status'] not in (PASS, FAIL, 'INCONCLUSIVE'):
             raise ValueError('Invalid V2 status')
+        if b['frontier'] == FIRST and d['status'] == 'INCONCLUSIVE':
+            self.intermediate[key] = dict(request_id=d['request_id'], certificate=d['certificate'])
+            self.cached.pop(key, None)
+            return
+        self.intermediate.pop(key, None)
         self.done[key] = d['status']
         if d['status'] != 'INCONCLUSIVE':
             self.refined.add(aid)
@@ -312,7 +357,7 @@ class Precision:
             try:
                 job = head['job']
                 key = self.cached.get(job)
-                if (job in self.pilot_jobs or key in self.protected or key in l.planner.assigned
+                if (job in self.intermediate or job in self.pilot_jobs or key in self.protected or key in l.planner.assigned
                         or cid in closing.errors):
                     continue
                 group = comparison_group(l.cases[cid])
@@ -407,7 +452,8 @@ class Precision:
         if not self.grid_only:
             l.terminal_allfail.proofs.update((d['allocation'],d) for d in l.state['decisions']
                                              if 'terminal_version' in d)
-        for d in l.state['decisions']:
+        from itertools import chain
+        for d in chain(l.state.get('intermediate', ()), l.state['decisions']):
             if 'precision' in d:
                 try:
                     self.accept(d, restored=True)
@@ -520,7 +566,7 @@ class Precision:
         self.seconds += time.monotonic() - begin
 
     def report(self):
-        return dict(heads=len(self.heads),accepted=len(self.done),bands=dict(self.bands),
+        return dict(heads=len(self.heads),intermediate=len(self.intermediate),accepted=len(self.done),bands=dict(self.bands),
                     passed=self.counts[PASS],failed=self.counts[FAIL],undecided=self.counts['INCONCLUSIVE'],
                     pilot=self.counts['pilot'],holds=len(self.holds),price_returns=len(self.returned),
                     seconds=round(self.seconds,6))
