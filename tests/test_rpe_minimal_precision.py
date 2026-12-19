@@ -397,3 +397,14 @@ def test_rollback_keeps_issued_packet_and_receipt(frontier):
     assert l.checks=={'assigned'} and not p.holds
     p.accept(receipt(a,m.PASS))
     assert p.done=={'1':m.PASS}
+
+
+def test_shared_profile_survives_keeper_local_copy(tmp_path,monkeypatch):
+    import json
+    from trottertracks import rpe_minimal_loop as loop
+    monkeypatch.setattr(loop,'__file__',str(tmp_path/'scratch/src/trottertracks/loop.py'))
+    target = tmp_path/'shared/rev-54c9c528b95/transport'
+    target.mkdir(parents=True)
+    profile = dict(preparation_adapter_root=str(target))
+    (target/'v2_adapter.json').write_text(json.dumps(profile))
+    assert loop.staged_profile(tmp_path/'shared/run')==profile
