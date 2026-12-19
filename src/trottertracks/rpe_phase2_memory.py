@@ -29,6 +29,20 @@ class V2Memory:
         self.parents = Counter()
         self.peaks = Counter()
         self.counts = Counter()
+        self.first_counts = Counter()
+        self.first_peaks = Counter()
+
+    def observe_first(self, case, peak):
+        _, key = bucket(self.molecule, case)
+        if key is not None and peak:
+            self.first_counts[key] += 1
+            self.first_peaks[key] = max(self.first_peaks[key], peak)
+
+    def first_reservation(self, case, margin, fallback):
+        _, key = bucket(self.molecule, case)
+        if self.first_counts[key] < 20:
+            return fallback
+        return ceil(self.first_peaks[key] * margin)
 
     def observe(self, case, peak):
         parent, key = bucket(self.molecule, case)
