@@ -212,7 +212,7 @@ def test_v2_only_next_allocation_all_failed_and_restore():
         assert a['job']==i and proof is None
         action = p.action(i,proof)
         b = action['binding']
-        assert b['terminal'] is None and b['frontier']==8192 and b['version']==m.VERSION
+        assert b['terminal'] is None and b['frontier']==2048 and b['version']==m.VERSION
         d = dict(precision=b,evaluator=m.VERSION,request_id=action['id'],allocation=b['allocation'],
                  status=m.FAIL,MSE_lower='1',MSE_upper='1',pilot=False)
         with pytest.raises(ValueError):
@@ -271,6 +271,20 @@ def test_cached_v2_uses_original_q3_and_shared_or_published_cas(tmp_path, monkey
     from run_rpe_phase1_screen_worker import execute
     receipt = execute(packet, None, None, tmp_path, tmp_path/'out')
     assert receipt['pilot'] and receipt['status']==m.PASS
+    from contextlib import nullcontext
+    from trottertracks import rpe_phase2_early_stop as early
+    monkeypatch.setattr(res,'fixed',lambda req:nullcontext((None,None)))
+    first = m.binding(tmp_path,'plan',b['job'],c,req,None,0,frontier=2048)
+    ref = dict(request_id=m.digest(first),certificate=str(tmp_path/'MSE_PROOF.json.gz'))
+    (tmp_path/'DECISION_RESULT.json').write_text(json.dumps(dict(precision=first,request_id=ref['request_id'],
+        pilot=False,status='INCONCLUSIVE',MSE_lower='0',MSE_upper='1/3')))
+    second = dict(b,previous=ref)
+    def fake_compute(job,**kw):
+        assert kw['frontier']==8192 and kw['previous_bounds']==[(0,1),(0,Fraction(1,3))]
+        return z,{}
+    monkeypatch.setattr(early,'compute',fake_compute)
+    a2 = dict(action,id=m.digest(second),binding=second,pilot=None)
+    assert m.execute(dict(packet,action=a2),tmp_path,tmp_path/'second')['status']==m.PASS
     cert.update(raw_bounds=['2','3'])
     res.write(pilot,dict(binding=b,result=z))
     with pytest.raises(ValueError,match='Disagreeing'):

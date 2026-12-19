@@ -212,6 +212,7 @@ class Planner:
         self.samples = Samples(self.run.get('samples', ()))
         self.last_error, self.retry_memory = {}, {}
         self.precision_samples = []
+        self.first_samples = []
         self.precision_peaks = collections.Counter()
         self.v2_memory = V2Memory(self.run.get('molecule'))
         self.monitor_counts, self.last_q3 = collections.Counter(), {}
@@ -319,7 +320,7 @@ class Planner:
             elif name == 'new_waves':
                 self.state['adaptive']['waves'].extend(value)
                 self.state['cases'].extend(c for wave in value for c in wave)
-            elif name in ('new_decisions', 'new_direct'):
+            elif name in ('new_decisions', 'new_intermediate', 'new_direct'):
                 self.state.setdefault(name[4:], []).extend(value)
             else:
                 self.state[name] = value
@@ -345,7 +346,7 @@ class Planner:
                         and not row.get('diagnostic') and 'ended' in row):
                     peak = row.get('peak_tree_bytes') or row.get('peak_bytes')
                     if peak:
-                        self.precision_samples.append((row['precision'], peak))
+                        (self.first_samples if row.get('v2_frontier') == 2048 else self.precision_samples).append((row['precision'], peak))
                 if row.get('outcome_status') == 'PREPARATION_FAILED':
                     if archived_compile(row, self.run.get('held_compile')):
                         self.displaced.add((row['node'], key))
@@ -378,7 +379,7 @@ class Planner:
                         if self.run.get('molecule') == 'H6' and row.get('precision') and not row.get('diagnostic'):
                             peak = row.get('peak_tree_bytes') or row.get('peak_bytes')
                             if peak:
-                                self.precision_samples.append((row['precision'], peak))
+                                (self.first_samples if row.get('v2_frontier') == 2048 else self.precision_samples).append((row['precision'], peak))
                         if row.get('serial_axes') or row.get('precision') or row.get('diagnostic'):
                             continue  # Never mix axis modes in the parallel estimates.
                         self.samples.append((row['kind'], row['ended']-row['started'],
@@ -473,6 +474,8 @@ class Planner:
                 if case and (case['method'] != 'PR_DF' or case.get('prefix')):
                     default = config['memory']
                 task['memory'] = self.v2_memory.reservation(case, margin, default)
+            if task.get('v2_frontier') == 2048:
+                task['memory'] = self.v2_memory.first_reservation(case, margin, task['memory'])
             if task.get('key') in self.retry_memory:
                 task['memory'] = max(task['memory'], self.retry_memory[task['key']])
             return task
@@ -495,6 +498,11 @@ class Planner:
                 else:
                     self.v2_memory.observe(precision_case(loop, source), peak)
             self.precision_samples.clear()
+        if self.first_samples and getattr(loop, 'cases', None):
+            for source, peak in self.first_samples:
+                cid = loop.answers.rows.get(source, {}).get('configuration_id')
+                self.v2_memory.observe_first(loop.cases.get(cid, {}), peak)
+            self.first_samples.clear()
         elastic = (loop is not None and self.run.get('molecule') == 'H4'
                    and self.state.get('policy') is not None and 'screen_files' in self.run)
         if getattr(loop, 'stage1', None):

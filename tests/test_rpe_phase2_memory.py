@@ -34,3 +34,16 @@ def test_v2_split_and_horizon_boundaries():
         table.observe(pf, 400)
         assert table.reservation(a, 1.25, 42) == 42
         assert table.reservation(pf, 1.25, 42) == 500
+
+
+def test_first_tree_peaks_need_twenty_and_do_not_change_second():
+    for molecule in ('H6','H8'):
+        table = V2Memory(molecule)
+        case = dict(method='PR_DF',formula='4th',prefix=4,rounds=[0]*10)
+        table.observe(case,1000)
+        for _ in range(19):
+            table.observe_first(case,101)
+        assert table.first_reservation(case,1.25,1250)==1250
+        table.observe_first(case,90)
+        assert table.first_reservation(case,1.25,1250)==127
+        assert table.reservation(case,1.25,0)==1250

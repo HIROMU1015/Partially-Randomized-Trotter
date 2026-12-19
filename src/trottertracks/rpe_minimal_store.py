@@ -216,6 +216,8 @@ def publish(root, task, work, metrics):
                     row[field] = task[field]
             if task.get('precision_adapter') and not task.get('diagnostic'):
                 row['precision'] = task['dependencies'][0]
+                if 'v2_frontier' in task:
+                    row['v2_frontier'] = task['v2_frontier']
             if task.get('leader_price'):
                 row['leader_price'] = task['leader_price']
         if 'configuration_id' in req:
