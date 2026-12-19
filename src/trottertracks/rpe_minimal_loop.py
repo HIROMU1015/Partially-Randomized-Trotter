@@ -92,6 +92,12 @@ class MatchedReceipts:
             return self.provider.receipt_counts(plan, probe, path, index)
 
 
+def staged_profile(run):
+    # The keeper copies only src/ and scripts/ to node scratch. All workers
+    # use the pinned preparation release beside the shared RUN instead.
+    return read(run.parent/'rev-f6453accdf4/transport/v2_adapter.json')
+
+
 class Round:
     incremental = False
     samer = None
@@ -1224,7 +1230,7 @@ class Round:
                 b = action['binding']
                 if b['frontier'] == FIRST or 'previous' in b:
                     if 'staged_adapter' not in vars(self):
-                        self.staged_adapter = read(Path(__file__).resolve().parents[2]/'v2_adapter.json')
+                        self.staged_adapter = staged_profile(self.root)
                     adapter = self.staged_adapter
             backend.screen_files = dict(backend.screen_files or {}, MSE=adapter['preparation_adapter_manifest']['files'])
         raw = backend.serialize(packet)
